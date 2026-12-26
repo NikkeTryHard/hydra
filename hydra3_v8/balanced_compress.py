@@ -1,10 +1,11 @@
-"""Randomized Moment-Preserving World Compressor (Cube/Martingale Flight Phase).
+"""Randomized Moment-Preserving World Compressor (Box-Split Tillé Cube Flight Phase).
 
 Implements exact moment-preserving, martingale-unbiased world sparsification
-(`K -> k_target`, e.g. `192 -> 32 + 32`) via Hayakawa-style randomized tree
-recombination backed by a Gauss-Jordan simplex-pivot flight phase with lazy
-column-pivoted QR refactorization, plus a vectorized Mahjong feature builder
-and dual-stage `192 -> 32 + 32` helper for Hydra3 v8 search.
+(`K -> k_target`, e.g. `192 -> 32 + 32`) via exact integer copy splitting plus
+box-constrained `[0, 1/k]` Tillé Cube flight phase and Hayakawa-style randomized
+tree recombination backed by Gauss-Jordan simplex pivots with lazy column-pivoted
+QR refactorization, plus a vectorized Mahjong feature builder and dual-stage
+`192 -> 32 + 32` helper for Hydra3 v8 search.
 
 Mathematical invariants guaranteed on every draw:
   1. Exact nonnegativity and unit mass: `weights >= 0.0`, `sum(weights) == 1.0`.
@@ -13,6 +14,10 @@ Mathematical invariants guaranteed on every draw:
   3. Exact pathwise moment preservation: `max |weights @ phi[idx] - p @ phi| < 1e-11`.
   4. Exact martingale unbiasedness: `E[p_tilde] == p` and `E[p_tilde @ U] == p @ U`
      for every nonlinear payoff `U` (even orthogonal to `phi`).
+  5. High rollout ESS (`box_split=True` default): heavy worlds receive
+     `floor(k * p_i)` independent `1/k` slots (capped at `k - r_eff`), and the
+     `[0, 1/k]` box flight phase locks up to `k - r_eff` equal-weight `1/k` slots
+     before exact `r_eff`-slot simplex compression of the remaining fractional mass.
 """
 
 from __future__ import annotations
@@ -197,7 +202,7 @@ def _reduce_tableau_1d(
         row_buf = np.empty(max(1, n_nb), dtype=np.float64)
         growth = 1.0
 
-    with np.errstate(divide="ignore", invalid="ignore"):
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         step_since_check = 0
         while r + n_nb > target_n and n_nb > 0:
             j = n_nb - 1
@@ -358,7 +363,7 @@ def _compress_core_1d(
         cur_idx = cur_idx[order]
         cur_p = cur_p[order]
 
-        n_g = min(2 * target, n // 2)
+        n_g = min(max(2 * target, min(24, 4 * target)), n // 2)
         q, rem = divmod(n, n_g)
         if rem == 0:
             p_2d = cur_p.reshape(n_g, q)
@@ -404,6 +409,626 @@ def _compress_core_1d(
             break
 
     return cur_idx, cur_p
+
+
+def _cap_integer_splits_1d(u: np.ndarray, cap: int) -> np.ndarray:
+    """Compute deterministic integer copy counts `0 <= m_i <= floor(u_i)` with `sum(m) <= cap`."""
+    m = np.floor(u).astype(np.int64)
+    m_tot = int(np.sum(m))
+    if m_tot <= cap:
+        return m
+    if cap <= 0:
+        return np.zeros_like(m)
+    # Water-fill reduction: decrement slots with smallest fractional remainder `u_i - m_i`
+    # so the maximum leftover remainder in the simplex core is minimized deterministically.
+    excess = m_tot - cap
+    for _ in range(excess):
+        pos = np.flatnonzero(m > 0)
+        rem_u = u[pos] - m[pos]
+        m[int(pos[int(np.argmin(rem_u))])] -= 1
+    return m
+
+
+def _pivotal_sample_batch_np(
+    p_b: np.ndarray,
+    k_tgt: int,
+    rng: np.random.Generator,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized O(log K)-round parallel pairwise pivotal sampling for `r_eff == 1` batches.
+
+    Produces exact equal-weight `1 / k_tgt` slots (`ESS == float(k_tgt)`) with exact
+    martingale unbiasedness `E[count_i / k_tgt] == p_i` across `[B, K]` simultaneously.
+    """
+    b_sz, k_in = int(p_b.shape[0]), int(p_b.shape[1])
+    inv_k = 1.0 / float(k_tgt)
+    u = float(k_tgt) * p_b
+    m = np.floor(u).astype(np.int64)
+    u_cur = np.maximum(u - m, 0.0)
+    init_one = u_cur >= 1.0 - _ZERO_SNAP_EPS
+    if bool(np.any(init_one)):
+        m += init_one.astype(np.int64)
+        u_cur = np.where(init_one, 0.0, u_cur)
+
+    idx_cur = np.broadcast_to(np.arange(k_in, dtype=np.int32), (b_sz, k_in)).copy()
+    while int(u_cur.shape[1]) > 1:
+        w_m = int(u_cur.shape[1])
+        n_pairs = w_m // 2
+        has_odd = (w_m & 1) == 1
+        ua = u_cur[:, 0 : 2 * n_pairs : 2]
+        ub = u_cur[:, 1 : 2 * n_pairs : 2]
+        ia = idx_cur[:, 0 : 2 * n_pairs : 2]
+        ib = idx_cur[:, 1 : 2 * n_pairs : 2]
+
+        alpha = np.minimum(1.0 - ua, ub)
+        beta = np.minimum(ua, 1.0 - ub)
+        denom = alpha + beta
+        draws = rng.random((b_sz, n_pairs))
+        go_plus = draws * denom < beta
+        ua_new = np.where(go_plus, np.minimum(1.0, ua + alpha), np.maximum(0.0, ua - beta))
+        ub_new = np.where(go_plus, np.maximum(0.0, ub - alpha), np.minimum(1.0, ub + beta))
+
+        active_p = denom > _ZERO_SNAP_EPS
+        ua_new = np.where(
+            active_p & go_plus & (1.0 - ua <= ub),
+            1.0,
+            np.where(active_p & (~go_plus) & (ua <= 1.0 - ub), 0.0, ua_new),
+        )
+        ub_new = np.where(
+            active_p & go_plus & (ub <= 1.0 - ua),
+            0.0,
+            np.where(active_p & (~go_plus) & (1.0 - ub <= ua), 1.0, ub_new),
+        )
+
+        a_one = ua_new >= 1.0 - _ZERO_SNAP_EPS
+        b_one = ub_new >= 1.0 - _ZERO_SNAP_EPS
+        if bool(np.any(a_one)):
+            ra, ca = np.nonzero(a_one)
+            m[ra, ia[ra, ca]] += 1
+            ua_new = np.where(a_one, 0.0, ua_new)
+        if bool(np.any(b_one)):
+            rb, cb = np.nonzero(b_one)
+            m[rb, ib[rb, cb]] += 1
+            ub_new = np.where(b_one, 0.0, ub_new)
+
+        keep_a = ua_new > _ZERO_SNAP_EPS
+        u_pair = np.where(keep_a, ua_new, np.where(ub_new > _ZERO_SNAP_EPS, ub_new, 0.0))
+        i_pair = np.where(keep_a, ia, ib)
+        if has_odd:
+            u_cur = np.concatenate([u_pair, u_cur[:, -1:]], axis=1)
+            idx_cur = np.concatenate([i_pair, idx_cur[:, -1:]], axis=1)
+        else:
+            u_cur = u_pair
+            idx_cur = i_pair
+
+    fin_one = u_cur[:, 0] >= 0.5
+    if bool(np.any(fin_one)):
+        rf = np.flatnonzero(fin_one)
+        m[rf, idx_cur[rf, 0]] += 1
+
+    m_sums = np.sum(m, axis=1)
+    if not bool(np.all(m_sums == k_tgt)):
+        for b in np.flatnonzero(m_sums != k_tgt).tolist():
+            diff = k_tgt - int(m_sums[b])
+            if diff > 0:
+                m[b, int(np.argmax(p_b[b]))] += diff
+            elif diff < 0:
+                for _ in range(-diff):
+                    pos = np.flatnonzero(m[b] > 0)
+                    m[b, int(pos[int(np.argmin(p_b[b, pos]))])] -= 1
+
+    base_k = np.broadcast_to(np.arange(k_in, dtype=np.int32), (b_sz, k_in)).ravel()
+    out_idx = np.repeat(base_k, m.ravel()).reshape(b_sz, k_tgt)
+    out_w = np.full((b_sz, k_tgt), inv_k, dtype=np.float64)
+    return out_idx, out_w
+
+
+def _pivotal_sample_1d(
+    idx_in: np.ndarray,
+    u_in: np.ndarray,
+    n_pick: int,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Exact O(n) parallel pairwise pivotal sampling of `n_pick` equal-weight `1/k` slots."""
+    if n_pick <= 0:
+        return np.empty(0, dtype=np.intp)
+    cur_idx = idx_in.copy()
+    cur_u = np.clip(u_in.astype(np.float64, copy=True), 0.0, 1.0)
+    picked: list[np.ndarray] = []
+    n_got = 0
+
+    while n_got < n_pick and int(cur_idx.size) > 0:
+        is_one = cur_u >= 1.0 - _ZERO_SNAP_EPS
+        is_frac = (cur_u > _ZERO_SNAP_EPS) & (~is_one)
+        if bool(np.any(is_one)):
+            o_idx = cur_idx[is_one]
+            take = min(int(o_idx.size), n_pick - n_got)
+            picked.append(o_idx[:take])
+            n_got += take
+            if n_got >= n_pick:
+                break
+        cur_idx = cur_idx[is_frac]
+        cur_u = cur_u[is_frac]
+        n_f = int(cur_idx.size)
+        if n_f == 0:
+            break
+        if n_f == 1:
+            if float(cur_u[0]) >= 0.5:
+                picked.append(cur_idx[:1])
+                n_got += 1
+            break
+
+        n_pairs = n_f // 2
+        ua = cur_u[0 : 2 * n_pairs : 2]
+        ub = cur_u[1 : 2 * n_pairs : 2]
+        alpha = np.minimum(1.0 - ua, ub)
+        beta = np.minimum(ua, 1.0 - ub)
+        denom = alpha + beta
+        draws = rng.random(n_pairs)
+        go_plus = draws * denom < beta
+        ua_new = np.where(go_plus, np.minimum(1.0, ua + alpha), np.maximum(0.0, ua - beta))
+        ub_new = np.where(go_plus, np.maximum(0.0, ub - alpha), np.minimum(1.0, ub + beta))
+        ua_new = np.where(
+            go_plus & (1.0 - ua <= ub),
+            1.0,
+            np.where((~go_plus) & (ua <= 1.0 - ub), 0.0, ua_new),
+        )
+        ub_new = np.where(
+            go_plus & (ub <= 1.0 - ua),
+            0.0,
+            np.where((~go_plus) & (1.0 - ub <= ua), 1.0, ub_new),
+        )
+        cur_u[0 : 2 * n_pairs : 2] = ua_new
+        cur_u[1 : 2 * n_pairs : 2] = ub_new
+
+    if n_got < n_pick:
+        need = n_pick - n_got
+        fallback = int(idx_in[int(np.argmax(u_in))]) if int(idx_in.size) > 0 else 0
+        picked.append(np.full(need, fallback, dtype=np.intp))
+    return np.concatenate(picked) if picked else np.empty(0, dtype=np.intp)
+
+
+def _box_flight_tableau_window_1d(
+    M_sub: np.ndarray,
+    win_loc: np.ndarray,
+    u_work: np.ndarray,
+    cap_ones: int,
+    rng: np.random.Generator,
+    tol: float,
+) -> tuple[list[int], np.ndarray]:
+    """Run exact `[0, 1]` box-constrained Tillé Cube steps on one tableau window.
+
+    Updates `u_work` in place for surviving local positions and returns
+    `(ones_local_list, surviving_local_positions)` locking at most `cap_ones`
+    elements.
+    """
+    ones_loc: list[int] = []
+    if int(win_loc.size) == 0 or cap_ones <= 0:
+        return ones_loc, win_loc
+
+    ord_loc, T, r = _build_tableau_1d(M_sub, win_loc, tol)
+    n_nb = int(ord_loc.size) - r
+    if r == 0 or n_nb <= 0:
+        return ones_loc, ord_loc
+
+    u_B = u_work[ord_loc[:r]].copy()
+    u_N = u_work[ord_loc[r:]].copy()
+    u_draws = rng.random(n_nb + 16).tolist()
+    u_idx = 0
+    neg_tol = -tol
+    rat_lo = np.empty(r, dtype=np.float64)
+    rat_hi = np.empty(r, dtype=np.float64)
+    one_m = np.empty(r, dtype=np.float64)
+    col_buf = np.empty(r, dtype=np.float64)
+    row_buf = np.empty(max(1, n_nb), dtype=np.float64)
+    growth = 1.0
+    max_refactors = max(16, 2 * int(win_loc.size))
+    n_refactors = 0
+
+    def _refactor_window() -> None:
+        nonlocal ord_loc, T, r, n_nb, u_B, u_N
+        nonlocal rat_lo, rat_hi, one_m, col_buf, row_buf, growth, n_refactors
+        n_refactors += 1
+        u_work[ord_loc[:r]] = np.clip(u_B, 0.0, 1.0)
+        if n_nb > 0:
+            u_work[ord_loc[r : r + n_nb]] = np.clip(u_N[:n_nb], 0.0, 1.0)
+        rem = ord_loc[: r + n_nb]
+        ur = u_work[rem]
+        is_o = ur >= 1.0 - _ZERO_SNAP_EPS
+        is_f = (ur > _ZERO_SNAP_EPS) & (~is_o)
+        if bool(np.any(is_o)):
+            o_r = rem[is_o]
+            take = min(int(o_r.size), cap_ones - len(ones_loc))
+            if take > 0:
+                ones_loc.extend(o_r[:take].tolist())
+                u_work[o_r[:take]] = 0.0
+            if len(ones_loc) >= cap_ones:
+                keep_r = np.concatenate([o_r[take:], rem[is_f]])
+                ord_loc = keep_r
+                r = int(keep_r.size)
+                n_nb = 0
+                u_B = u_work[keep_r].copy()
+                u_N = np.empty(0, dtype=np.float64)
+                return
+        f_rem = rem[is_f]
+        if int(f_rem.size) == 0:
+            ord_loc = np.empty(0, dtype=np.intp)
+            r = 0
+            n_nb = 0
+            u_B = np.empty(0, dtype=np.float64)
+            u_N = np.empty(0, dtype=np.float64)
+            return
+        dist_f = np.minimum(u_work[f_rem], 1.0 - u_work[f_rem])
+        f_rem = f_rem[np.argsort(-dist_f)]
+        ord_loc, T, r = _build_tableau_1d(M_sub, f_rem, tol)
+        n_nb = int(ord_loc.size) - r
+        u_B = u_work[ord_loc[:r]].copy()
+        u_N = u_work[ord_loc[r:]].copy() if n_nb > 0 else np.empty(0, dtype=np.float64)
+        rat_lo = np.empty(r, dtype=np.float64)
+        rat_hi = np.empty(r, dtype=np.float64)
+        one_m = np.empty(r, dtype=np.float64)
+        col_buf = np.empty(r, dtype=np.float64)
+        row_buf = np.empty(max(1, n_nb), dtype=np.float64)
+        growth = 1.0
+
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        step_since_check = 0
+        while n_nb > 0 and len(ones_loc) < cap_ones:
+            j = n_nb - 1
+            uj = float(u_N[j])
+            if uj <= _ZERO_SNAP_EPS:
+                u_work[int(ord_loc[r + j])] = 0.0
+                n_nb -= 1
+                continue
+            if uj >= 1.0 - _ZERO_SNAP_EPS:
+                loc_j = int(ord_loc[r + j])
+                ones_loc.append(loc_j)
+                u_work[loc_j] = 0.0
+                n_nb -= 1
+                continue
+
+            t_j = T[:, j]
+            step_since_check += 1
+            if step_since_check >= 8:
+                step_since_check = 0
+                t_sum = float(t_j.sum())
+                if (not math.isfinite(t_sum)) or abs(t_sum - 1.0) > _SUM_DRIFT_TOL:
+                    if n_refactors >= max_refactors:
+                        break
+                    _refactor_window()
+                    continue
+
+            np.subtract(1.0, u_B, out=one_m)
+            np.divide(t_j, u_B, out=rat_lo)
+            np.divide(t_j, one_m, out=rat_hi)
+            ia0 = int(rat_lo.argmax())
+            inv_a0 = float(rat_lo[ia0])
+            ia1 = int(rat_hi.argmin())
+            inv_a1 = -float(rat_hi[ia1])
+            ib0 = int(rat_lo.argmin())
+            inv_b0 = -float(rat_lo[ib0])
+            ib1 = int(rat_hi.argmax())
+            inv_b1 = float(rat_hi[ib1])
+
+            fast_ok = (
+                (inv_a0 <= 0.0 or (math.isfinite(inv_a0) and float(t_j[ia0]) > tol))
+                and (inv_a1 <= 0.0 or (math.isfinite(inv_a1) and float(t_j[ia1]) < neg_tol))
+                and (inv_b0 <= 0.0 or (math.isfinite(inv_b0) and float(t_j[ib0]) < neg_tol))
+                and (inv_b1 <= 0.0 or (math.isfinite(inv_b1) and float(t_j[ib1]) > tol))
+            )
+            if fast_ok:
+                if inv_a0 >= inv_a1 and inv_a0 > 0.0:
+                    alpha_b = float(u_B[ia0]) / float(t_j[ia0])
+                    i_ab = ia0
+                    a_b_one = False
+                elif inv_a1 > 0.0:
+                    alpha_b = float(one_m[ia1]) / (-float(t_j[ia1]))
+                    i_ab = ia1
+                    a_b_one = True
+                else:
+                    alpha_b = math.inf
+                    i_ab = -1
+                    a_b_one = True
+                if alpha_b < 1.0 - uj:
+                    alpha = alpha_b
+                    i_a = i_ab
+                    a_one = a_b_one
+                else:
+                    alpha = 1.0 - uj
+                    i_a = -1
+                    a_one = True
+
+                if inv_b0 >= inv_b1 and inv_b0 > 0.0:
+                    beta_b = float(u_B[ib0]) / (-float(t_j[ib0]))
+                    i_bb = ib0
+                    b_b_one = False
+                elif inv_b1 > 0.0:
+                    beta_b = float(one_m[ib1]) / float(t_j[ib1])
+                    i_bb = ib1
+                    b_b_one = True
+                else:
+                    beta_b = math.inf
+                    i_bb = -1
+                    b_b_one = False
+                if beta_b < uj:
+                    beta = beta_b
+                    i_b = i_bb
+                    b_one = b_b_one
+                else:
+                    beta = uj
+                    i_b = -1
+                    b_one = False
+            else:
+                np.clip(u_B, 0.0, 1.0, out=u_B)
+                np.subtract(1.0, u_B, out=one_m)
+                pos = t_j > tol
+                neg = t_j < neg_tol
+                sig = pos | neg
+                abs_t = np.abs(t_j)
+                ra = np.where(sig, np.where(pos, u_B, one_m) / abs_t, np.inf)
+                i_ab = int(ra.argmin())
+                alpha_b = float(ra[i_ab])
+                if alpha_b < 1.0 - uj:
+                    alpha = alpha_b
+                    i_a = i_ab
+                    a_one = bool(neg[i_ab])
+                else:
+                    alpha = 1.0 - uj
+                    i_a = -1
+                    a_one = True
+                rb = np.where(sig, np.where(neg, u_B, one_m) / abs_t, np.inf)
+                i_bb = int(rb.argmin())
+                beta_b = float(rb[i_bb])
+                if beta_b < uj:
+                    beta = beta_b
+                    i_b = i_bb
+                    b_one = bool(pos[i_bb])
+                else:
+                    beta = uj
+                    i_b = -1
+                    b_one = False
+
+            if not (math.isfinite(alpha) and math.isfinite(beta)):
+                if n_refactors >= max_refactors:
+                    break
+                _refactor_window()
+                step_since_check = 0
+                continue
+
+            if u_idx >= len(u_draws):
+                u_draws = rng.random(n_nb + 16).tolist()
+                u_idx = 0
+            u_draw = u_draws[u_idx]
+            u_idx += 1
+
+            if u_draw * (alpha + beta) < beta:
+                daxpy(t_j, u_B, a=-alpha)
+                np.clip(u_B, 0.0, 1.0, out=u_B)
+                uj_new = min(1.0, uj + alpha)
+                leave_b = i_a
+                hit_one = a_one
+            else:
+                daxpy(t_j, u_B, a=beta)
+                np.clip(u_B, 0.0, 1.0, out=u_B)
+                uj_new = max(0.0, uj - beta)
+                leave_b = i_b
+                hit_one = b_one
+
+            if leave_b == -1:
+                loc_j = int(ord_loc[r + j])
+                if hit_one:
+                    ones_loc.append(loc_j)
+                u_work[loc_j] = 0.0
+                n_nb -= 1
+                continue
+
+            leaving_loc = int(ord_loc[leave_b])
+            if hit_one:
+                ones_loc.append(leaving_loc)
+            u_work[leaving_loc] = 0.0
+            piv_val = float(t_j[leave_b])
+            u_B[leave_b] = uj_new
+            ord_loc[leave_b] = ord_loc[r + j]
+            n_nb -= 1
+            if n_nb == 0 or len(ones_loc) >= cap_ones:
+                break
+
+            abs_piv = abs(piv_val)
+            max_tj = max(float(t_j.max()), -float(t_j.min()))
+            scale_ref = max(max_tj, 1.0)
+            need_ref = abs_piv < _PIVOT_REL_TOL * scale_ref
+            if not need_ref:
+                growth *= 1.0 + max_tj / abs_piv
+                if growth > 1.0e6:
+                    cur_max = float(np.abs(T[:, :n_nb]).max())
+                    if cur_max > _TABLEAU_MAX_BOUND:
+                        need_ref = True
+                    else:
+                        growth = max(1.0, cur_max)
+
+            if need_ref and n_refactors < max_refactors:
+                _refactor_window()
+                step_since_check = 0
+                continue
+
+            inv_p = 1.0 / piv_val
+            rv = row_buf[:n_nb]
+            np.multiply(T[leave_b, :n_nb], inv_p, out=rv)
+            col_buf[:] = t_j
+            col_buf[leave_b] = 0.0
+            dger(-1.0, col_buf, rv, a=T[:, :n_nb], overwrite_a=1)
+            T[leave_b, :n_nb] = rv
+
+    if r > 0:
+        u_work[ord_loc[:r]] = np.clip(u_B, 0.0, 1.0)
+    if n_nb > 0:
+        u_work[ord_loc[r : r + n_nb]] = np.clip(u_N[:n_nb], 0.0, 1.0)
+    surv = ord_loc[: r + n_nb]
+    return ones_loc, surv
+
+
+def _box_flight_1d(
+    M_act: np.ndarray,
+    idx_in: np.ndarray,
+    u_in: np.ndarray,
+    cap_ones: int,
+    rng: np.random.Generator,
+    tol: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Chunked, largest-`u`-first `[0, 1]` Tillé Cube flight phase for 1D distributions.
+
+    Locks up to `cap_ones` exact `1/k` slots (or all slots if zero fractional items
+    survive) while preserving `M_act @ (ones + rem_u)` pathwise and `E[u'] == u_in`.
+    """
+    r_eff = int(M_act.shape[0])
+    n = int(idx_in.size)
+    if n == 0 or cap_ones <= 0:
+        return np.empty(0, dtype=np.intp), idx_in.copy(), u_in.copy()
+
+    u_work = np.clip(u_in.astype(np.float64, copy=True), 0.0, 1.0)
+    ones_glob: list[int] = []
+    is_one = u_work >= 1.0 - _ZERO_SNAP_EPS
+    is_frac = (u_work > _ZERO_SNAP_EPS) & (~is_one)
+    if bool(np.any(is_one)):
+        o_pos = np.flatnonzero(is_one)
+        if not bool(np.any(is_frac)):
+            return (
+                idx_in[o_pos].copy(),
+                np.empty(0, dtype=np.intp),
+                np.empty(0, dtype=np.float64),
+            )
+        take = min(int(o_pos.size), cap_ones)
+        ones_glob.extend(idx_in[o_pos[:take]].tolist())
+        u_work[o_pos[:take]] = 0.0
+        if take < int(o_pos.size):
+            keep = np.concatenate([o_pos[take:], np.flatnonzero(is_frac)])
+            return np.asarray(ones_glob, dtype=np.intp), idx_in[keep], u_work[keep]
+
+    act = np.flatnonzero(is_frac)
+    if int(act.size) <= r_eff or len(ones_glob) >= cap_ones:
+        return np.asarray(ones_glob, dtype=np.intp), idx_in[act], u_work[act]
+
+    # Seed the basis with `r_eff` interior elements closest to 0.5, and process remaining
+    # items largest-`u` first in L1-friendly chunks of size `max(24, 2 * r_eff)`.
+    dist = np.minimum(u_work[act], 1.0 - u_work[act])
+    b_ord = np.argsort(-dist)
+    cur_B_loc = act[b_ord[:r_eff]]
+    rest = act[b_ord[r_eff:]]
+    rest = rest[np.argsort(-u_work[rest])]
+
+    M_sub = M_act[:, idx_in]
+    chunk_sz = max(24, 2 * r_eff)
+    cursor = 0
+    while cursor < int(rest.size) and len(ones_glob) < cap_ones:
+        c_end = min(int(rest.size), cursor + chunk_sz)
+        # Reverse chunk so popping from the tail (`j = n_nb - 1`) hits largest `u` first.
+        chunk = rest[cursor:c_end][::-1]
+        cursor = c_end
+        win = np.concatenate([cur_B_loc, chunk])
+        o_loc, surv = _box_flight_tableau_window_1d(
+            M_sub, win, u_work, cap_ones - len(ones_glob), rng, tol
+        )
+        if o_loc:
+            ones_glob.extend(idx_in[np.asarray(o_loc, dtype=np.intp)].tolist())
+        cur_B_loc = surv
+
+    rem_all = np.concatenate([cur_B_loc, rest[cursor:]]) if cursor < int(rest.size) else cur_B_loc
+    rem_u = u_work[rem_all]
+    is_o_fin = rem_u >= 1.0 - _ZERO_SNAP_EPS
+    is_f_fin = (rem_u > _ZERO_SNAP_EPS) & (~is_o_fin)
+    if bool(np.any(is_o_fin)) and not bool(np.any(is_f_fin)):
+        ones_glob.extend(idx_in[rem_all[is_o_fin]].tolist())
+        return (
+            np.asarray(ones_glob, dtype=np.intp),
+            np.empty(0, dtype=np.intp),
+            np.empty(0, dtype=np.float64),
+        )
+    nz = rem_u > _ZERO_SNAP_EPS
+    return np.asarray(ones_glob, dtype=np.intp), idx_in[rem_all[nz]], rem_u[nz]
+
+
+def _compress_box_split_1d(
+    M_act: np.ndarray,
+    idx_in: np.ndarray,
+    p_in: np.ndarray,
+    k_tgt: int,
+    rng: np.random.Generator,
+    tol: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact 3-step Integer-Split + Box-Constrained `[0, 1/k]` Tillé Cube compression."""
+    r_eff = int(M_act.shape[0])
+    if r_eff >= k_tgt or k_tgt <= 1:
+        return _compress_core_1d(M_act, idx_in, p_in, k_tgt, rng, tol)
+
+    u = float(k_tgt) * p_in
+    m_raw = np.floor(u).astype(np.int64)
+    u_rem_raw = np.maximum(u - m_raw, 0.0)
+    m_tot_raw = int(np.sum(m_raw))
+    rem_nz = u_rem_raw > _ZERO_SNAP_EPS
+    n_rem_nz = int(np.sum(rem_nz))
+    inv_k = 1.0 / float(k_tgt)
+
+    # Exact-fit shortcut (e.g. exact integer multiples of 1/k).
+    if m_tot_raw + n_rem_nz <= k_tgt:
+        ones_idx = np.repeat(idx_in, m_raw) if m_tot_raw > 0 else np.empty(0, dtype=np.intp)
+        if n_rem_nz == 0:
+            return ones_idx, np.full(m_tot_raw, inv_k, dtype=np.float64)
+        out_idx = np.concatenate([ones_idx, idx_in[rem_nz]])
+        out_w = np.concatenate(
+            [np.full(m_tot_raw, inv_k, dtype=np.float64), u_rem_raw[rem_nz] * inv_k]
+        )
+        return out_idx, out_w
+
+    # Quiet-turn (`r_eff == 1`) exact equal-weight `1/k` pivotal sampling (`ESS == k_tgt`).
+    if r_eff == 1:
+        ones_0 = np.repeat(idx_in, m_raw) if m_tot_raw > 0 else np.empty(0, dtype=np.intp)
+        ones_1 = _pivotal_sample_1d(idx_in[rem_nz], u_rem_raw[rem_nz], k_tgt - m_tot_raw, rng)
+        out_idx = np.concatenate([ones_0, ones_1]) if m_tot_raw > 0 else ones_1
+        return out_idx, np.full(int(out_idx.size), inv_k, dtype=np.float64)
+
+    cap = k_tgt - r_eff
+    if m_tot_raw >= cap:
+        # Case B: deterministic integer splits already fill `cap = k_tgt - r_eff` slots.
+        m_cap = _cap_integer_splits_1d(u, cap)
+        m_used = int(np.sum(m_cap))
+        ones_idx = np.repeat(idx_in, m_cap) if m_used > 0 else np.empty(0, dtype=np.intp)
+        u_rem = np.maximum(u - m_cap, 0.0)
+        nz = u_rem > _ZERO_SNAP_EPS
+        f_idx = idx_in[nz]
+        f_u = u_rem[nz]
+    else:
+        # Case A: lock `m_raw` deterministic copies, then run `[0, 1]` box flight up to `cap`.
+        ones_0 = np.repeat(idx_in, m_raw) if m_tot_raw > 0 else np.empty(0, dtype=np.intp)
+        ones_1, f_idx, f_u = _box_flight_1d(
+            M_act, idx_in[rem_nz], u_rem_raw[rem_nz], cap - m_tot_raw, rng, tol
+        )
+        ones_idx = np.concatenate([ones_0, ones_1]) if int(ones_1.size) > 0 else ones_0
+
+    n_ones = int(ones_idx.size)
+    n_f = int(f_idx.size)
+    if n_f == 0:
+        return ones_idx, np.full(n_ones, inv_k, dtype=np.float64)
+    if n_ones + n_f <= k_tgt:
+        out_idx = np.concatenate([ones_idx, f_idx]) if n_ones > 0 else f_idx
+        out_w = (
+            np.concatenate([np.full(n_ones, inv_k, dtype=np.float64), f_u * inv_k])
+            if n_ones > 0
+            else f_u * inv_k
+        )
+        return out_idx, out_w
+
+    # Step 3: compress remaining fractional mass into exact `k_left >= r_eff` core slots.
+    k_left = max(r_eff, k_tgt - n_ones)
+    f_sum = float(np.sum(f_u))
+    if f_sum <= _ZERO_SNAP_EPS:
+        return ones_idx, np.full(n_ones, inv_k, dtype=np.float64)
+    c_idx, c_p_norm = _compress_core_1d(M_act, f_idx, f_u / f_sum, k_left, rng, tol)
+    c_w = c_p_norm * (f_sum * inv_k)
+    if n_ones == 0:
+        return c_idx, c_w
+    return (
+        np.concatenate([ones_idx, c_idx]),
+        np.concatenate([np.full(n_ones, inv_k, dtype=np.float64), c_w]),
+    )
 
 
 def _pad_and_sort_output(
@@ -467,12 +1092,17 @@ def randomized_moment_compress_1d(
     *,
     retain_top_m: int = 0,
     tol: float = 1.0e-12,
+    box_split: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compress a 1D discrete distribution `(p, phi)` to `<= max(k_target, rank)` support.
 
     Exact pathwise moment preservation (`weights @ phi[idx] == p @ phi`) and exact
-    martingale unbiasedness (`E[p_tilde] == p`) via Hayakawa tree recombination and
-    Gauss-Jordan simplex-pivot flight phase with lazy column-pivoted QR refactorization.
+    martingale unbiasedness (`E[p_tilde] == p`). When `box_split=True` (default), uses
+    exact integer copy splitting (`floor(k * p_i)` independent `1/k` slots) plus a
+    box-constrained `[0, 1/k]` Tillé Cube flight phase locking up to `k - rank` equal-weight
+    slots before simplex core compression, maximizing stochastic-rollout ESS while keeping
+    exact `< 1e-12` moment preservation. Pass `box_split=False` for legacy unbounded-cone
+    Hayakawa tree recombination.
 
     Args:
         p: `[K]` non-negative weights summing to a positive value (normalized to 1.0).
@@ -484,6 +1114,8 @@ def randomized_moment_compress_1d(
             columns retain linear dependence (`|active_unfrozen| > rank`). Unfreezes
             automatically if needed so final support reaches `<= max(k_target, rank)`.
         tol: Pivot and support tolerance (default `1e-12`).
+        box_split: If `True` (default), use integer copy splitting + `[0, 1/k]` Tillé Cube
+            box flight phase; if `False`, use legacy unbounded simplex-cone pivots.
 
     Returns:
         `(selected_indices, weights)` with dtypes `(int32, float64)` and equal length
@@ -533,7 +1165,7 @@ def randomized_moment_compress_1d(
     M_act[0, :] = 1.0
     if d_eff > 0:
         M_act[1:, :] = phi_norm.T
-    if d_eff + 1 > k_tgt:
+    if d_eff > 0 and (box_split or d_eff + 1 > k_tgt):
         M_act = _extract_independent_rows(M_act, tol_f)
 
     r_eff = int(M_act.shape[0])
@@ -555,14 +1187,24 @@ def randomized_moment_compress_1d(
             p_unf = p_act[unfrozen_loc]
             p_unf_sum = float(np.sum(p_unf))
             if int(unfrozen_loc.size) > k_unf_target and p_unf_sum > 0.0:
-                u_rel, u_p_norm = _compress_core_1d(
-                    M_unf,
-                    np.arange(int(unfrozen_loc.size), dtype=np.intp),
-                    p_unf / p_unf_sum,
-                    k_unf_target,
-                    gen,
-                    tol_f,
-                )
+                if box_split:
+                    u_rel, u_p_norm = _compress_box_split_1d(
+                        M_unf,
+                        np.arange(int(unfrozen_loc.size), dtype=np.intp),
+                        p_unf / p_unf_sum,
+                        k_unf_target,
+                        gen,
+                        tol_f,
+                    )
+                else:
+                    u_rel, u_p_norm = _compress_core_1d(
+                        M_unf,
+                        np.arange(int(unfrozen_loc.size), dtype=np.intp),
+                        p_unf / p_unf_sum,
+                        k_unf_target,
+                        gen,
+                        tol_f,
+                    )
                 surv_unf_loc = unfrozen_loc[u_rel]
                 u_p_sum = float(np.sum(u_p_norm))
                 surv_unf_p = (
@@ -581,7 +1223,21 @@ def randomized_moment_compress_1d(
             return _pad_and_sort_output(active[comb_loc], comb_p, k_tot, k_tgt)
 
         # Phase 2: unfreeze so support strictly reaches `<= max(k_target, rank)`.
-        s_loc, s_p = _compress_core_1d(M_act, comb_loc, comb_p, k_tgt, gen, tol_f)
+        if box_split:
+            s_loc, s_p = _compress_box_split_1d(M_act, comb_loc, comb_p, k_tgt, gen, tol_f)
+        else:
+            s_loc, s_p = _compress_core_1d(M_act, comb_loc, comb_p, k_tgt, gen, tol_f)
+        return _pad_and_sort_output(active[s_loc], s_p, k_tot, k_tgt)
+
+    if box_split:
+        s_loc, s_p = _compress_box_split_1d(
+            M_act,
+            np.arange(n_act, dtype=np.intp),
+            p_act,
+            k_tgt,
+            gen,
+            tol_f,
+        )
         return _pad_and_sort_output(active[s_loc], s_p, k_tot, k_tgt)
 
     s_loc, s_p = _compress_core_1d(
@@ -644,6 +1300,43 @@ def _batch_reduce_groups_np(
         sum_ok = np.max(np.abs(np.sum(t_ok, axis=1) - 1.0), axis=1) < 1.0e-7
         ok[np.flatnonzero(ok)] = finite_ok & bound_ok & sum_ok
 
+    # Deterministic column-pivoted QR basis repair (BEFORE any random draw, zero bias!)
+    # rescues genuinely full-rank sparse-binary roots (e.g. rare Mahjong Ron indicators)
+    # whose top-r weight columns happened to be singular.
+    if not bool(np.all(ok)) and n_nb > 0:
+        for bi in np.flatnonzero(~ok).tolist():
+            _, R_loc, piv_loc = sp_qr(
+                np.ascontiguousarray(Mg[bi].T), mode="economic", pivoting=True, check_finite=False
+            )
+            diag_l = np.abs(np.diag(R_loc))
+            if (
+                diag_l.size < r
+                or float(diag_l[0]) <= tol
+                or float(diag_l[r - 1]) <= max(tol, 1.0e-10 * float(diag_l[0]))
+            ):
+                continue
+            try:
+                T_loc = np.linalg.solve(
+                    np.ascontiguousarray(R_loc[:r, :r]), np.ascontiguousarray(R_loc[:r, r:])
+                )
+            except np.linalg.LinAlgError:
+                continue
+            if not (
+                bool(np.all(np.isfinite(T_loc)))
+                and float(np.max(np.abs(T_loc))) < 1.0e4
+                and float(np.max(np.abs(np.sum(T_loc, axis=0) - 1.0))) < 1.0e-7
+            ):
+                continue
+            # Sort non-basic columns descending by weight so zero/light groups leave first.
+            nb_piv = piv_loc[r:]
+            nb_ord = np.argsort(-pg[bi, nb_piv])
+            nb_sorted = nb_piv[nb_ord]
+            new_perm = np.concatenate([piv_loc[:r], nb_sorted])
+            desc[bi] = desc[bi, new_perm]
+            pg[bi] = pg[bi, new_perm]
+            T_grn[bi] = T_loc[:, nb_ord]
+            ok[bi] = True
+
     if not bool(np.any(ok)):
         return desc[:, :out_k], np.zeros((b_sz, out_k), dtype=np.float64), ok
 
@@ -669,11 +1362,13 @@ def _batch_reduce_groups_np(
     peel_idx: dict[int, np.ndarray] = {}
     peel_p: dict[int, np.ndarray] = {}
 
-    with np.errstate(divide="ignore", invalid="ignore"):
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
         for step in range(n_elim):
             j = n_nb - 1 - step
-            t_j = T[j]
             p_j = p_N[:, j]
+            if bool(np.all((~live_ok) | (p_j <= _ZERO_SNAP_EPS))):
+                continue
+            t_j = T[j]
             np.divide(t_j, p_B, out=rat)
             i_a = rat.argmax(axis=1)
             inv_a = rat[l_flat, i_a]
@@ -711,7 +1406,10 @@ def _batch_reduce_groups_np(
 
             # Check tableau sum invariant before stepping.
             drift_bad = live_ok & (
-                (~np.isfinite(alpha)) | (np.abs(t_j.sum(axis=1) - 1.0) > _SUM_DRIFT_TOL)
+                (~np.isfinite(alpha))
+                | (~np.isfinite(beta))
+                | (~np.all(np.isfinite(t_j), axis=1))
+                | (np.abs(t_j.sum(axis=1) - 1.0) > _SUM_DRIFT_TOL)
             )
             if bool(np.any(drift_bad)):
                 for li in np.flatnonzero(drift_bad).tolist():
@@ -725,8 +1423,8 @@ def _batch_reduce_groups_np(
 
             go_plus = u_all[step] * (alpha + beta) < beta
             step_v = np.where(live_ok, np.where(go_plus, -alpha, beta), 0.0)
-            p_B += step_v[:, None] * t_j
-            np.maximum(p_B, 0.0, out=p_B)
+            p_B[live_ok] += step_v[live_ok, None] * t_j[live_ok]
+            p_B[live_ok] = np.maximum(p_B[live_ok], 0.0)
             p_j_new = np.where(go_plus, p_j + alpha, p_j - beta)
             leave_b = np.where(live_ok, np.where(go_plus, i_a, i_b), -1)
 
@@ -811,6 +1509,330 @@ def _batch_reduce_groups_np(
     return idx_res, w_res, ok_final
 
 
+def _compress_batch_tree_on_M(
+    M_in: np.ndarray,
+    P_in: np.ndarray,
+    target: int,
+    rng: np.random.Generator,
+    tol: float,
+    *,
+    allow_interleaved_zeros: bool = False,
+    finish_via_1d_phi: np.ndarray | None = None,
+    r_per_root: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Run vectorized Hayakawa tree recombination on pre-normalized `M_in [B, K, r]`.
+
+    When `r_per_root` is provided (`r_per_root[b] <= r == target`), roots with `r_b < r`
+    are augmented with `r - r_b` orthogonal identity dummy basis groups during each
+    reduction step so every root `b` reduces cleanly to `r_b` real slots (followed by
+    `r - r_b` zero-weight slots) in one shared vectorized batch call.
+
+    Returns `(idx [B, target], w [B, target], ok [B])`. Any root failing conditioning
+    in Round 0 returns `ok[b] == False` BEFORE any random draw for that root; any root
+    peeled in Round `>= 1` is finished from its exact martingale state via 1D pivoted QR.
+    """
+    b_sz, k_in, r = int(M_in.shape[0]), int(M_in.shape[1]), int(M_in.shape[2])
+    tgt = max(int(target), r)
+    use_pad = r_per_root is not None and bool(np.any(r_per_root < r))
+    r_vec_all = (
+        r_per_root.astype(np.intp, copy=False)
+        if r_per_root is not None
+        else np.full(b_sz, r, dtype=np.intp)
+    )
+    active_roots = np.arange(b_sz, dtype=np.intp)
+    ar_idx = np.broadcast_to(np.arange(k_in, dtype=np.intp), (b_sz, k_in)).copy()
+    ar_p = P_in.astype(np.float64, copy=True)
+    ar_M = M_in.astype(np.float64, copy=True)
+
+    out_idx = np.zeros((b_sz, tgt), dtype=np.int32)
+    out_w = np.zeros((b_sz, tgt), dtype=np.float64)
+    ok_all = np.zeros(b_sz, dtype=bool)
+    round_num = 0
+
+    def _augment_groups_for_pad(
+        M_g: np.ndarray,
+        P_g: np.ndarray,
+        g_ids: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        b_a_loc, n_g_loc, _ = int(M_g.shape[0]), int(M_g.shape[1]), int(M_g.shape[2])
+        rv = r_vec_all[g_ids]
+        max_pad = r - int(np.min(rv))
+        if max_pad <= 0:
+            return M_g, P_g
+        M_aug = np.zeros((b_a_loc, n_g_loc + max_pad, r), dtype=np.float64)
+        P_aug = np.zeros((b_a_loc, n_g_loc + max_pad), dtype=np.float64)
+        M_aug[:, :n_g_loc, :] = M_g
+        P_aug[:, :n_g_loc] = P_g
+        # Fill trailing slots with real group 0 (weight 0.0) as baseline, then overwrite
+        # the first `r - rb` slots with orthogonal identity dummy basis columns (weight 10.0).
+        M_aug[:, n_g_loc:, :] = M_g[:, :1, :]
+        for li in range(b_a_loc):
+            rb = int(rv[li])
+            pad_b = r - rb
+            for d in range(pad_b):
+                M_aug[li, n_g_loc + d, :] = 0.0
+                M_aug[li, n_g_loc + d, rb + d] = 1.0
+                P_aug[li, n_g_loc + d] = 10.0
+        return M_aug, P_aug
+
+    def _finish_root_1d(g_orig: int, r_idx: np.ndarray, r_p: np.ndarray) -> None:
+        nz = r_p > _ZERO_SNAP_EPS
+        r_idx_nz = r_idx[nz]
+        r_p_nz = r_p[nz]
+        tgt_g = int(r_vec_all[g_orig]) if use_pad else tgt
+        if int(r_idx_nz.size) <= tgt_g:
+            oi, ow = _pad_and_sort_output(r_idx_nz, r_p_nz, k_in, tgt)
+            assert int(oi.size) <= tgt
+            out_idx[g_orig] = oi
+            out_w[g_orig] = ow
+            ok_all[g_orig] = True
+            return
+        if finish_via_1d_phi is not None:
+            oi, ow = randomized_moment_compress_1d(
+                r_p_nz,
+                finish_via_1d_phi[g_orig, r_idx_nz],
+                tgt_g,
+                rng,
+                retain_top_m=0,
+                tol=tol,
+                box_split=False,
+            )
+            assert int(oi.size) <= tgt
+            out_idx[g_orig] = r_idx_nz[oi].astype(np.int32)
+            out_w[g_orig] = ow
+            ok_all[g_orig] = True
+            return
+        p_sum = float(np.sum(r_p_nz))
+        rb = int(r_vec_all[g_orig])
+        M_loc = np.ascontiguousarray(M_in[g_orig, r_idx_nz, :rb].T)
+        s_rel, s_p = _compress_core_1d(
+            M_loc,
+            np.arange(int(r_idx_nz.size), dtype=np.intp),
+            r_p_nz / max(p_sum, 1.0e-300),
+            tgt_g,
+            rng,
+            tol,
+        )
+        oi, ow = _pad_and_sort_output(r_idx_nz[s_rel], s_p * p_sum, k_in, tgt)
+        assert int(oi.size) <= tgt
+        out_idx[g_orig] = oi
+        out_w[g_orig] = ow
+        ok_all[g_orig] = True
+
+    def _peel_failed(ok_step: np.ndarray) -> bool:
+        nonlocal active_roots, ar_idx, ar_p, ar_M
+        if bool(np.all(ok_step)):
+            return True
+        for li in np.flatnonzero(~ok_step).tolist():
+            if round_num > 0:
+                _finish_root_1d(int(active_roots[li]), ar_idx[li], ar_p[li])
+        active_roots = active_roots[ok_step]
+        ar_idx = ar_idx[ok_step]
+        ar_p = ar_p[ok_step]
+        ar_M = ar_M[ok_step]
+        return int(active_roots.size) > 0
+
+    while int(active_roots.size) > 0 and int(ar_idx.shape[1]) > tgt:
+        b_a = int(active_roots.size)
+        n = int(ar_idx.shape[1])
+        a_ar = np.arange(b_a, dtype=np.intp)[:, None]
+
+        if n <= 2 * tgt + 1:
+            if use_pad:
+                M_aug, P_aug = _augment_groups_for_pad(ar_M, ar_p, active_roots)
+                s_loc, s_p, ok_step = _batch_reduce_groups_np(M_aug, P_aug, tgt, rng, tol)
+                if _peel_failed(ok_step):
+                    s_loc = s_loc[ok_step]
+                    s_p = s_p[ok_step]
+                    a_ar = np.arange(int(active_roots.size), dtype=np.intp)[:, None]
+                    is_real = s_loc < n
+                    s_safe = np.minimum(s_loc, n - 1)
+                    ar_idx = ar_idx[a_ar, s_safe]
+                    ar_p = np.where(is_real, s_p, 0.0)
+            else:
+                s_loc, s_p, ok_step = _batch_reduce_groups_np(ar_M, ar_p, tgt, rng, tol)
+                if _peel_failed(ok_step):
+                    s_loc = s_loc[ok_step]
+                    s_p = s_p[ok_step]
+                    a_ar = np.arange(int(active_roots.size), dtype=np.intp)[:, None]
+                    ar_idx = ar_idx[a_ar, s_loc]
+                    ar_p = s_p
+            break
+
+        order = np.argsort(-ar_p, axis=1)
+        ar_idx = ar_idx[a_ar, order]
+        ar_p = ar_p[a_ar, order]
+        ar_M = ar_M[a_ar, order]
+
+        n_g = (
+            min(max(2 * tgt, min(32, 4 * tgt)), n // 2)
+            if allow_interleaved_zeros
+            else min(2 * tgt, n // 2)
+        )
+        if allow_interleaved_zeros and bool(np.any(ar_p[:, -1] <= _ZERO_SNAP_EPS)):
+            min_nz = int(np.min(np.sum(ar_p > _ZERO_SNAP_EPS, axis=1)))
+            if min_nz <= tgt:
+                # Already compact enough: run direct singleton reduction (skips zeros in O(1)).
+                n_g = 0
+            elif n_g > min_nz:
+                n_g = min_nz
+        if n_g <= tgt:
+            if use_pad:
+                M_aug, P_aug = _augment_groups_for_pad(ar_M, ar_p, active_roots)
+                s_loc, s_p, ok_step = _batch_reduce_groups_np(M_aug, P_aug, tgt, rng, tol)
+                if _peel_failed(ok_step):
+                    s_loc = s_loc[ok_step]
+                    s_p = s_p[ok_step]
+                    a_ar = np.arange(int(active_roots.size), dtype=np.intp)[:, None]
+                    is_real = s_loc < n
+                    s_safe = np.minimum(s_loc, n - 1)
+                    ar_idx = ar_idx[a_ar, s_safe]
+                    ar_p = np.where(is_real, s_p, 0.0)
+            else:
+                s_loc, s_p, ok_step = _batch_reduce_groups_np(ar_M, ar_p, tgt, rng, tol)
+                if _peel_failed(ok_step):
+                    s_loc = s_loc[ok_step]
+                    s_p = s_p[ok_step]
+                    a_ar = np.arange(int(active_roots.size), dtype=np.intp)[:, None]
+                    ar_idx = ar_idx[a_ar, s_loc]
+                    ar_p = s_p
+            break
+        q, rem = divmod(n, n_g)
+        use_interleave = allow_interleaved_zeros and bool(np.any(ar_p[:, -1] <= _ZERO_SNAP_EPS))
+        if rem == 0:
+            if use_interleave:
+                p_2d = np.ascontiguousarray(ar_p.reshape(b_a, q, n_g).swapaxes(1, 2))
+                idx_2d = np.ascontiguousarray(ar_idx.reshape(b_a, q, n_g).swapaxes(1, 2))
+                M_2d = np.ascontiguousarray(ar_M.reshape(b_a, q, n_g, r).swapaxes(1, 2))
+            else:
+                p_2d = ar_p.reshape(b_a, n_g, q)
+                idx_2d = ar_idx.reshape(b_a, n_g, q)
+                M_2d = ar_M.reshape(b_a, n_g, q, r)
+            P_g = np.sum(p_2d, axis=2)
+            has_empty_g = np.any(P_g <= _ZERO_SNAP_EPS, axis=1)
+            M_g = np.einsum("gnq,gnqr->gnr", p_2d, M_2d) / np.maximum(P_g[:, :, None], 1.0e-300)
+            if use_pad:
+                M_aug, P_aug = _augment_groups_for_pad(M_g, P_g, active_roots)
+                sg, npg, ok_step = _batch_reduce_groups_np(M_aug, P_aug, tgt, rng, tol)
+            else:
+                sg, npg, ok_step = _batch_reduce_groups_np(M_g, P_g, tgt, rng, tol)
+            ok_step = ok_step & (~has_empty_g)
+            if not _peel_failed(ok_step):
+                break
+            p_2d = p_2d[ok_step]
+            idx_2d = idx_2d[ok_step]
+            M_2d = M_2d[ok_step]
+            P_g = P_g[ok_step]
+            sg = sg[ok_step]
+            npg = npg[ok_step]
+            b_a = int(active_roots.size)
+            a_ar = np.arange(b_a, dtype=np.intp)[:, None]
+            if use_pad:
+                is_real = sg < n_g
+                sg_safe = np.minimum(sg, n_g - 1)
+                scale = np.where(is_real, npg / np.maximum(P_g[a_ar, sg_safe], 1.0e-300), 0.0)
+                ar_idx = idx_2d[a_ar, sg_safe].reshape(b_a, tgt * q)
+                ar_p = (p_2d[a_ar, sg_safe] * scale[:, :, None]).reshape(b_a, tgt * q)
+                ar_M = M_2d[a_ar, sg_safe].reshape(b_a, tgt * q, r)
+            else:
+                scale = npg / np.maximum(P_g[a_ar, sg], 1.0e-300)
+                ar_idx = idx_2d[a_ar, sg].reshape(b_a, tgt * q)
+                ar_p = (p_2d[a_ar, sg] * scale[:, :, None]).reshape(b_a, tgt * q)
+                ar_M = M_2d[a_ar, sg].reshape(b_a, tgt * q, r)
+        elif tgt * (q + 1) < n:
+            q1 = q + 1
+            p_2d = np.zeros((b_a, n_g, q1), dtype=np.float64)
+            idx_2d = np.zeros((b_a, n_g, q1), dtype=np.intp)
+            M_2d = np.zeros((b_a, n_g, q1, r), dtype=np.float64)
+            if use_interleave:
+                # Deal sorted items round-robin across `n_g` groups so every group has positive mass.
+                full_n = q * n_g
+                p_2d[:, :, :q] = ar_p[:, :full_n].reshape(b_a, q, n_g).swapaxes(1, 2)
+                idx_2d[:, :, :q] = ar_idx[:, :full_n].reshape(b_a, q, n_g).swapaxes(1, 2)
+                M_2d[:, :, :q, :] = ar_M[:, :full_n, :].reshape(b_a, q, n_g, r).swapaxes(1, 2)
+                p_2d[:, :rem, q] = ar_p[:, full_n:]
+                idx_2d[:, :rem, q] = ar_idx[:, full_n:]
+                M_2d[:, :rem, q, :] = ar_M[:, full_n:, :]
+                idx_2d[:, rem:, q] = ar_idx[:, :1]
+                M_2d[:, rem:, q, :] = ar_M[:, :1, :]
+            else:
+                split_pt = rem * q1
+                p_2d[:, :rem, :] = ar_p[:, :split_pt].reshape(b_a, rem, q1)
+                idx_2d[:, :rem, :] = ar_idx[:, :split_pt].reshape(b_a, rem, q1)
+                M_2d[:, :rem, :, :] = ar_M[:, :split_pt, :].reshape(b_a, rem, q1, r)
+                n_short = n_g - rem
+                p_2d[:, rem:, :q] = ar_p[:, split_pt:].reshape(b_a, n_short, q)
+                idx_2d[:, rem:, :q] = ar_idx[:, split_pt:].reshape(b_a, n_short, q)
+                M_2d[:, rem:, :q, :] = ar_M[:, split_pt:, :].reshape(b_a, n_short, q, r)
+                idx_2d[:, rem:, q] = ar_idx[:, :1]
+                M_2d[:, rem:, q, :] = ar_M[:, :1, :]
+            P_g = np.sum(p_2d, axis=2)
+            has_empty_g = np.any(P_g <= _ZERO_SNAP_EPS, axis=1)
+            M_g = np.einsum("gnq,gnqr->gnr", p_2d, M_2d) / np.maximum(P_g[:, :, None], 1.0e-300)
+            if use_pad:
+                M_aug, P_aug = _augment_groups_for_pad(M_g, P_g, active_roots)
+                sg, npg, ok_step = _batch_reduce_groups_np(M_aug, P_aug, tgt, rng, tol)
+            else:
+                sg, npg, ok_step = _batch_reduce_groups_np(M_g, P_g, tgt, rng, tol)
+            ok_step = ok_step & (~has_empty_g)
+            if not _peel_failed(ok_step):
+                break
+            p_2d = p_2d[ok_step]
+            idx_2d = idx_2d[ok_step]
+            M_2d = M_2d[ok_step]
+            P_g = P_g[ok_step]
+            sg = sg[ok_step]
+            npg = npg[ok_step]
+            b_a = int(active_roots.size)
+            a_ar = np.arange(b_a, dtype=np.intp)[:, None]
+            if use_pad:
+                is_real = sg < n_g
+                sg_safe = np.minimum(sg, n_g - 1)
+                scale = np.where(is_real, npg / np.maximum(P_g[a_ar, sg_safe], 1.0e-300), 0.0)
+                ar_idx = idx_2d[a_ar, sg_safe].reshape(b_a, tgt * q1)
+                ar_p = (p_2d[a_ar, sg_safe] * scale[:, :, None]).reshape(b_a, tgt * q1)
+                ar_M = M_2d[a_ar, sg_safe].reshape(b_a, tgt * q1, r)
+            else:
+                scale = npg / np.maximum(P_g[a_ar, sg], 1.0e-300)
+                ar_idx = idx_2d[a_ar, sg].reshape(b_a, tgt * q1)
+                ar_p = (p_2d[a_ar, sg] * scale[:, :, None]).reshape(b_a, tgt * q1)
+                ar_M = M_2d[a_ar, sg].reshape(b_a, tgt * q1, r)
+        else:
+            if use_pad:
+                M_aug, P_aug = _augment_groups_for_pad(ar_M, ar_p, active_roots)
+                s_loc, s_p, ok_step = _batch_reduce_groups_np(M_aug, P_aug, tgt, rng, tol)
+                if _peel_failed(ok_step):
+                    s_loc = s_loc[ok_step]
+                    s_p = s_p[ok_step]
+                    a_ar = np.arange(int(active_roots.size), dtype=np.intp)[:, None]
+                    is_real = s_loc < n
+                    s_safe = np.minimum(s_loc, n - 1)
+                    ar_idx = ar_idx[a_ar, s_safe]
+                    ar_p = np.where(is_real, s_p, 0.0)
+            else:
+                s_loc, s_p, ok_step = _batch_reduce_groups_np(ar_M, ar_p, tgt, rng, tol)
+                if _peel_failed(ok_step):
+                    s_loc = s_loc[ok_step]
+                    s_p = s_p[ok_step]
+                    a_ar = np.arange(int(active_roots.size), dtype=np.intp)[:, None]
+                    ar_idx = ar_idx[a_ar, s_loc]
+                    ar_p = s_p
+            break
+        round_num += 1
+
+    if int(active_roots.size) > 0:
+        w_fin = np.maximum(ar_p, 0.0)
+        w_sums = np.sum(w_fin, axis=1, keepdims=True)
+        w_fin = np.where(w_sums > 0.0, w_fin / np.maximum(w_sums, 1.0e-300), 0.0)
+        ord_fin = np.argsort(-w_fin, axis=1)
+        f_ar = np.arange(int(active_roots.size), dtype=np.intp)[:, None]
+        out_idx[active_roots] = ar_idx[f_ar, ord_fin].astype(np.int32)
+        out_w[active_roots] = w_fin[f_ar, ord_fin]
+        ok_all[active_roots] = True
+
+    return out_idx, out_w, ok_all
+
+
 def _compress_batch_tree_fast(
     P: np.ndarray,
     Phi: np.ndarray,
@@ -829,7 +1851,6 @@ def _compress_batch_tree_fast(
     r = d_in + 1
     target = max(int(k_target), r)
 
-    # Per-root min/max normalization into [-1, 1] directly into M_cur (avoids extra 9MB temps).
     lo = Phi.min(axis=1, keepdims=True)
     hi = Phi.max(axis=1, keepdims=True)
     span = hi - lo
@@ -843,8 +1864,6 @@ def _compress_batch_tree_fast(
 
     active_roots = np.flatnonzero(has_var)
     b_act = int(active_roots.size)
-    ar_idx = np.broadcast_to(np.arange(k_in, dtype=np.intp), (b_act, k_in)).copy()
-    ar_p = P[active_roots].astype(np.float64, copy=True)
     ar_M = np.empty((b_act, k_in, r), dtype=np.float64)
     ar_M[:, :, 0] = 1.0
     mid = 0.5 * (hi[active_roots] + lo[active_roots])
@@ -852,141 +1871,647 @@ def _compress_batch_tree_fast(
     np.subtract(Phi[active_roots], mid, out=ar_M[:, :, 1:])
     ar_M[:, :, 1:] *= inv_half
 
+    sub_idx, sub_w, sub_ok = _compress_batch_tree_on_M(
+        ar_M,
+        P[active_roots],
+        target,
+        rng,
+        tol,
+        allow_interleaved_zeros=False,
+        finish_via_1d_phi=Phi[active_roots],
+    )
     out_idx = np.zeros((b_sz, target), dtype=np.int32)
     out_w = np.zeros((b_sz, target), dtype=np.float64)
     ok_all = np.zeros(b_sz, dtype=bool)
-    round_num = 0
+    out_idx[active_roots] = sub_idx
+    out_w[active_roots] = sub_w
+    ok_all[active_roots] = sub_ok
+    return out_idx, out_w, ok_all
 
-    def _finish_root_1d(g_orig: int, r_idx: np.ndarray, r_p: np.ndarray) -> None:
-        nz = r_p > _ZERO_SNAP_EPS
-        r_idx_nz = r_idx[nz]
-        r_p_nz = r_p[nz]
-        if int(r_idx_nz.size) <= target:
-            oi, ow = _pad_and_sort_output(r_idx_nz, r_p_nz, k_in, target)
-            out_idx[g_orig] = oi[:target]
-            out_w[g_orig] = ow[:target]
-            ok_all[g_orig] = True
-            return
-        oi, ow = randomized_moment_compress_1d(
-            r_p_nz, Phi[g_orig, r_idx_nz], target, rng, retain_top_m=0, tol=tol
-        )
-        out_idx[g_orig] = r_idx_nz[oi[:target]].astype(np.int32)
-        out_w[g_orig] = ow[:target]
-        ok_all[g_orig] = True
 
-    def _peel_failed(ok_step: np.ndarray) -> bool:
-        nonlocal active_roots, ar_idx, ar_p, ar_M
-        if bool(np.all(ok_step)):
-            return True
-        for li in np.flatnonzero(~ok_step).tolist():
-            if round_num > 0:
-                _finish_root_1d(int(active_roots[li]), ar_idx[li], ar_p[li])
-        active_roots = active_roots[ok_step]
-        ar_idx = ar_idx[ok_step]
-        ar_p = ar_p[ok_step]
-        ar_M = ar_M[ok_step]
-        return int(active_roots.size) > 0
+def _batch_box_flight_np(
+    M_b: np.ndarray,
+    u_b: np.ndarray,
+    cap_ones: np.ndarray,
+    rng: np.random.Generator,
+    tol: float,
+    *,
+    r_per_root: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Chunked, largest-`u`-first vectorized `[0, 1]` Tillé Cube flight phase over `[B, K, r]`.
 
-    while int(active_roots.size) > 0 and int(ar_idx.shape[1]) > target:
-        b_a = int(active_roots.size)
-        n = int(ar_idx.shape[1])
-        a_ar = np.arange(b_a, dtype=np.intp)[:, None]
+    When `r_per_root` is provided (with `r_per_root[b] <= r`), roots with `r_b < r`
+    are augmented with `r - r_b` orthogonal identity dummy basis columns (zero in all
+    real columns' rows `r_b..r-1`, so `T[:, b, r_b:] == 0` bit-exact forever!), letting
+    heterogeneous-rank roots share a single vectorized batch pass without changing any
+    root's effective rank or `cap_ones`.
 
-        if n <= 2 * target + 1:
-            s_loc, s_p, ok_step = _batch_reduce_groups_np(ar_M, ar_p, target, rng, tol)
-            if _peel_failed(ok_step):
-                s_loc = s_loc[ok_step]
-                s_p = s_p[ok_step]
-                a_ar = np.arange(int(active_roots.size), dtype=np.intp)[:, None]
-                ar_idx = ar_idx[a_ar, s_loc]
-                ar_p = s_p
-            break
+    Returns `(ones_idx [B, max_cap], ones_cnt [B], rem_u [B, K], ok [B])`.
+    Roots failing Chunk 0 conditioning return `ok[b] == False` BEFORE any random draw
+    (zero selection bias). Any root peeling mid-flight is finished from its exact
+    current martingale state via 1D pivoted QR `_box_flight_1d`.
+    """
+    b_sz, k_in, r = int(M_b.shape[0]), int(M_b.shape[1]), int(M_b.shape[2])
+    max_cap = int(np.max(cap_ones)) if b_sz > 0 else 0
+    ones_idx = np.full((b_sz, max(1, max_cap)), -1, dtype=np.intp)
+    ones_cnt = np.zeros(b_sz, dtype=np.intp)
+    rem_u_real = np.clip(u_b.astype(np.float64, copy=True), 0.0, 1.0)
+    ok_all = np.zeros(b_sz, dtype=bool)
+    if b_sz == 0 or max_cap <= 0 or k_in <= r:
+        ok_all[:] = True
+        return ones_idx, ones_cnt, rem_u_real, ok_all
 
-        order = np.argsort(-ar_p, axis=1)
-        ar_idx = ar_idx[a_ar, order]
-        ar_p = ar_p[a_ar, order]
-        ar_M = ar_M[a_ar, order]
+    k_ext = k_in
+    use_pad = r_per_root is not None and bool(np.any(r_per_root < r))
+    if use_pad:
+        assert r_per_root is not None
+        r_vec = r_per_root.astype(np.intp, copy=False)
+        max_pad = r - int(np.min(r_vec))
+        k_ext = k_in + max_pad
+        # Allocate `max_pad` orthogonal identity basis cols + 1 zero-weight dummy rest col `k_ext`.
+        M_work = np.zeros((b_sz, k_ext + 1, r), dtype=np.float64)
+        M_work[:, :k_in, :] = M_b
+        rem_u = np.zeros((b_sz, k_ext + 1), dtype=np.float64)
+        rem_u[:, :k_in] = rem_u_real
+        idx_B_all = np.empty((b_sz, r), dtype=np.intp)
+        n_rest = k_in - int(np.min(r_vec))
+        rest_all = np.full((b_sz, n_rest), k_ext, dtype=np.intp)
+        dist_all = np.minimum(rem_u_real, 1.0 - rem_u_real)
+        b_ord_all = np.argsort(-dist_all, axis=1)
+        for b in range(b_sz):
+            rb = int(r_vec[b])
+            pad_b = r - rb
+            idx_B_all[b, :rb] = b_ord_all[b, :rb]
+            for d in range(pad_b):
+                d_col = k_in + d
+                M_work[b, d_col, rb + d] = 1.0
+                rem_u[b, d_col] = 0.5
+                idx_B_all[b, rb + d] = d_col
+            # Copy basis col 0 into zero-weight `k_ext` so `T[:, k_ext] == e_0` (well-conditioned).
+            M_work[b, k_ext, :] = M_work[b, idx_B_all[b, 0], :]
+            real_rest = b_ord_all[b, rb:]
+            real_rest = real_rest[np.argsort(-rem_u_real[b, real_rest])]
+            rest_all[b, : int(real_rest.size)] = real_rest
+    else:
+        r_vec = np.full(b_sz, r, dtype=np.intp)
+        M_work = M_b
+        rem_u = rem_u_real
+        g_ar_all = np.arange(b_sz, dtype=np.intp)[:, None]
+        dist = np.minimum(rem_u, 1.0 - rem_u)
+        b_ord = np.argsort(-dist, axis=1)
+        idx_B_all = b_ord[:, :r].copy()
+        rest_all = b_ord[:, r:]
+        rest_u = rem_u[g_ar_all, rest_all]
+        rest_ord = np.argsort(-rest_u, axis=1)
+        rest_all = rest_all[g_ar_all, rest_ord]
+        n_rest = k_in - r
 
-        n_g = min(2 * target, n // 2)
-        q, rem = divmod(n, n_g)
-        if rem == 0:
-            p_2d = ar_p.reshape(b_a, n_g, q)
-            P_g = np.sum(p_2d, axis=2)
-            has_empty_g = np.any(P_g <= _ZERO_SNAP_EPS, axis=1)
-            M_g = np.einsum("gnq,gnqr->gnr", p_2d, ar_M.reshape(b_a, n_g, q, r)) / np.maximum(
-                P_g[:, :, None], 1.0e-300
+    live_roots = np.flatnonzero(cap_ones > 0)
+    ok_all[cap_ones <= 0] = True
+    peeled_roots: list[int] = []
+    chunk_sz = max(24, 2 * r)
+    cursor = 0
+    neg_tol = -tol
+
+    def _solve_chunk_tableau(
+        g_ids: np.ndarray,
+        idx_B_c: np.ndarray,
+        idx_N_c: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        b_c = int(g_ids.size)
+        w_c = int(idx_N_c.shape[1])
+        M_B_c = np.swapaxes(M_work[g_ids[:, None], idx_B_c], 1, 2)
+        M_N_c = np.swapaxes(M_work[g_ids[:, None], idx_N_c], 1, 2)
+        ok_c = np.ones(b_c, dtype=bool)
+        T_c = np.zeros((b_c, r, w_c), dtype=np.float64)
+        try:
+            T_c = np.linalg.solve(M_B_c, M_N_c)
+        except np.linalg.LinAlgError:
+            _, R_c = np.linalg.qr(M_B_c)
+            diag = np.abs(np.diagonal(R_c, axis1=-2, axis2=-1))
+            d_max = np.max(diag, axis=1)
+            d_min = np.min(diag, axis=1)
+            ok_c = (d_max > tol) & (d_min > 1.0e-6 * d_max)
+            if bool(np.any(ok_c)):
+                gi = np.flatnonzero(ok_c)
+                try:
+                    T_c[gi] = np.linalg.solve(M_B_c[gi], M_N_c[gi])
+                except np.linalg.LinAlgError:
+                    ok_c[:] = False
+        if bool(np.any(ok_c)):
+            t_ok = T_c[ok_c]
+            fin_ok = np.all(np.isfinite(t_ok), axis=(1, 2))
+            bnd_ok = np.max(np.abs(t_ok), axis=(1, 2)) < 1.0e4
+            sum_ok = np.max(np.abs(np.sum(t_ok, axis=1) - 1.0), axis=1) < 1.0e-7
+            ok_c[np.flatnonzero(ok_c)] = fin_ok & bnd_ok & sum_ok
+        return T_c, ok_c
+
+    chunk_num = 0
+    while cursor < n_rest and int(live_roots.size) > 0:
+        c_end = min(n_rest, cursor + chunk_sz)
+        w_c = c_end - cursor
+        idx_B_c = idx_B_all[live_roots]
+        # Reverse chunk so popping `j = w_c - 1` hits largest-`u` items first.
+        idx_N_c = np.ascontiguousarray(rest_all[live_roots, cursor:c_end][:, ::-1])
+        cursor = c_end
+
+        T_grn, ok_solve = _solve_chunk_tableau(live_roots, idx_B_c, idx_N_c)
+        if chunk_num == 0 and not bool(np.all(ok_solve)):
+            # Deterministic pivoted-QR basis repair BEFORE any random draw (zero bias)
+            # rescues sparse-binary Mahjong roots whose interior-sorted basis was singular.
+            for li in np.flatnonzero(~ok_solve).tolist():
+                b_rep = int(live_roots[li])
+                rb_rep = int(r_vec[b_rep])
+                _, R_rep, piv_rep = sp_qr(
+                    np.ascontiguousarray(M_b[b_rep, :, :rb_rep].T),
+                    mode="economic",
+                    pivoting=True,
+                    check_finite=False,
+                )
+                diag_r = np.abs(np.diag(R_rep))
+                if (
+                    diag_r.size < rb_rep
+                    or float(diag_r[0]) <= tol
+                    or float(diag_r[rb_rep - 1]) <= max(tol, 1.0e-10 * float(diag_r[0]))
+                ):
+                    continue
+                idx_B_all[b_rep, :rb_rep] = piv_rep[:rb_rep]
+                if use_pad:
+                    M_work[b_rep, k_ext, :] = M_work[b_rep, idx_B_all[b_rep, 0], :]
+                rem_rep = piv_rep[rb_rep:]
+                rem_rep = rem_rep[np.argsort(-rem_u[b_rep, rem_rep])]
+                rest_all[b_rep, : int(rem_rep.size)] = rem_rep
+                idx_B_c[li] = idx_B_all[b_rep]
+                idx_N_c[li] = rest_all[b_rep, :c_end][::-1]
+                M_B_1 = M_work[b_rep, idx_B_c[li], :].T
+                M_N_1 = M_work[b_rep, idx_N_c[li], :].T
+                try:
+                    T_1 = np.linalg.solve(M_B_1, M_N_1)
+                except np.linalg.LinAlgError:
+                    continue
+                if (
+                    bool(np.all(np.isfinite(T_1)))
+                    and float(np.max(np.abs(T_1))) < 1.0e4
+                    and float(np.max(np.abs(np.sum(T_1, axis=0) - 1.0))) < 1.0e-7
+                ):
+                    T_grn[li] = T_1
+                    ok_solve[li] = True
+
+        if not bool(np.all(ok_solve)):
+            if chunk_num > 0:
+                for li in np.flatnonzero(~ok_solve).tolist():
+                    peeled_roots.append(int(live_roots[li]))
+            live_roots = live_roots[ok_solve]
+            if int(live_roots.size) == 0:
+                break
+            idx_B_c = idx_B_c[ok_solve]
+            idx_N_c = idx_N_c[ok_solve]
+            T_grn = T_grn[ok_solve]
+
+        b_l = int(live_roots.size)
+        T = np.ascontiguousarray(np.transpose(T_grn, (2, 0, 1)))
+        idx_B_start = idx_B_c.copy()
+        idx_B = idx_B_c.copy()
+        idx_N = idx_N_c
+        u_B = rem_u[live_roots[:, None], idx_B].copy()
+        u_N = rem_u[live_roots[:, None], idx_N].copy()
+        cap_l = cap_ones[live_roots]
+        cnt_l = ones_cnt[live_roots].copy()
+        live = cnt_l < cap_l
+        peeled_in_chunk = np.zeros(b_l, dtype=bool)
+        u_all = rng.random((w_c, b_l))
+        l_flat = np.arange(b_l, dtype=np.intp)
+        one_m = np.empty((b_l, r), dtype=np.float64)
+        rat_lo = np.empty((b_l, r), dtype=np.float64)
+        rat_hi = np.empty((b_l, r), dtype=np.float64)
+        col_f = np.empty((b_l, r), dtype=np.float64)
+        row_f = np.empty((w_c, b_l), dtype=np.float64)
+        buf = np.empty((w_c, b_l, r), dtype=np.float64)
+
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            for step in range(w_c):
+                if not bool(np.any(live)):
+                    break
+                j = w_c - 1 - step
+                t_j = T[j]
+                uj = u_N[:, j]
+                hit_zero_j = live & (uj <= _ZERO_SNAP_EPS)
+                hit_one_j = live & (uj >= 1.0 - _ZERO_SNAP_EPS)
+                if bool(np.any(hit_one_j)):
+                    hi_i = np.flatnonzero(hit_one_j)
+                    ones_idx[live_roots[hi_i], cnt_l[hi_i]] = idx_N[hi_i, j]
+                    cnt_l[hi_i] += 1
+                    live[hi_i] = cnt_l[hi_i] < cap_l[hi_i]
+                step_live = live & (~hit_zero_j) & (~hit_one_j)
+                if not bool(np.any(step_live)):
+                    u_N[hit_zero_j | hit_one_j, j] = 0.0
+                    continue
+
+                np.subtract(1.0, u_B, out=one_m)
+                np.divide(t_j, u_B, out=rat_lo)
+                np.divide(t_j, one_m, out=rat_hi)
+
+                ia0 = rat_lo.argmax(axis=1)
+                inv_a0 = rat_lo[l_flat, ia0]
+                ia1 = rat_hi.argmin(axis=1)
+                inv_a1 = -rat_hi[l_flat, ia1]
+                ib0 = rat_lo.argmin(axis=1)
+                inv_b0 = -rat_lo[l_flat, ib0]
+                ib1 = rat_hi.argmax(axis=1)
+                inv_b1 = rat_hi[l_flat, ib1]
+
+                fast_ok = (
+                    ((inv_a0 <= 0.0) | (np.isfinite(inv_a0) & (t_j[l_flat, ia0] > tol)))
+                    & ((inv_a1 <= 0.0) | (np.isfinite(inv_a1) & (t_j[l_flat, ia1] < neg_tol)))
+                    & ((inv_b0 <= 0.0) | (np.isfinite(inv_b0) & (t_j[l_flat, ib0] < neg_tol)))
+                    & ((inv_b1 <= 0.0) | (np.isfinite(inv_b1) & (t_j[l_flat, ib1] > tol)))
+                )
+
+                a_use0 = (inv_a0 >= inv_a1) & (inv_a0 > 0.0)
+                a_use1 = (~a_use0) & (inv_a1 > 0.0)
+                i_ab = np.where(a_use0, ia0, ia1)
+                alpha_b = np.where(
+                    a_use0,
+                    u_B[l_flat, ia0] / t_j[l_flat, ia0],
+                    np.where(a_use1, one_m[l_flat, ia1] / (-t_j[l_flat, ia1]), np.inf),
+                )
+                a_b_wins = alpha_b < (1.0 - uj)
+                alpha = np.where(a_b_wins, alpha_b, 1.0 - uj)
+                i_a = np.where(a_b_wins, i_ab, -1)
+                a_one = np.where(a_b_wins, a_use1, True)
+
+                b_use0 = (inv_b0 >= inv_b1) & (inv_b0 > 0.0)
+                b_use1 = (~b_use0) & (inv_b1 > 0.0)
+                i_bb = np.where(b_use0, ib0, ib1)
+                beta_b = np.where(
+                    b_use0,
+                    u_B[l_flat, ib0] / (-t_j[l_flat, ib0]),
+                    np.where(b_use1, one_m[l_flat, ib1] / t_j[l_flat, ib1], np.inf),
+                )
+                b_b_wins = beta_b < uj
+                beta = np.where(b_b_wins, beta_b, uj)
+                i_b = np.where(b_b_wins, i_bb, -1)
+                b_one = np.where(b_b_wins, b_use1, False)
+
+                if not bool(np.all(fast_ok | (~step_live))):
+                    fix_i = np.flatnonzero(step_live & (~fast_ok))
+                    u_f = np.clip(u_B[fix_i], 0.0, 1.0)
+                    om_f = 1.0 - u_f
+                    t_f = t_j[fix_i]
+                    abs_tf = np.abs(t_f)
+                    pos_f = t_f > tol
+                    neg_f = t_f < neg_tol
+                    sig_f = pos_f | neg_f
+                    ar_f = np.arange(int(fix_i.size), dtype=np.intp)
+
+                    ra_f = np.where(sig_f, np.where(pos_f, u_f, om_f) / abs_tf, np.inf)
+                    ia_f = ra_f.argmin(axis=1)
+                    ab_f = ra_f[ar_f, ia_f]
+                    a_wins_f = ab_f < (1.0 - uj[fix_i])
+                    alpha[fix_i] = np.where(a_wins_f, ab_f, 1.0 - uj[fix_i])
+                    i_a[fix_i] = np.where(a_wins_f, ia_f, -1)
+                    a_one[fix_i] = np.where(a_wins_f, neg_f[ar_f, ia_f], True)
+
+                    rb_f = np.where(sig_f, np.where(neg_f, u_f, om_f) / abs_tf, np.inf)
+                    ib_f = rb_f.argmin(axis=1)
+                    bb_f = rb_f[ar_f, ib_f]
+                    b_wins_f = bb_f < uj[fix_i]
+                    beta[fix_i] = np.where(b_wins_f, bb_f, uj[fix_i])
+                    i_b[fix_i] = np.where(b_wins_f, ib_f, -1)
+                    b_one[fix_i] = np.where(b_wins_f, pos_f[ar_f, ib_f], False)
+
+                drift_bad = step_live & (
+                    (~np.isfinite(alpha))
+                    | (~np.isfinite(beta))
+                    | (~np.all(np.isfinite(t_j), axis=1))
+                    | (np.abs(t_j.sum(axis=1) - 1.0) > _SUM_DRIFT_TOL)
+                )
+                if bool(np.any(drift_bad)):
+                    peeled_in_chunk[drift_bad] = True
+                    live[drift_bad] = False
+                    step_live = step_live & (~drift_bad)
+                    if not bool(np.any(step_live)):
+                        u_N[hit_zero_j | hit_one_j, j] = 0.0
+                        continue
+
+                go_plus = u_all[step] * (alpha + beta) < beta
+                step_v = np.where(step_live, np.where(go_plus, -alpha, beta), 0.0)
+                u_B[step_live] += step_v[step_live, None] * t_j[step_live]
+                u_B[step_live] = np.clip(u_B[step_live], 0.0, 1.0)
+                uj_new = np.where(go_plus, np.minimum(1.0, uj + alpha), np.maximum(0.0, uj - beta))
+                leave_b = np.where(step_live, np.where(go_plus, i_a, i_b), -2)
+                hit_one = np.where(go_plus, a_one, b_one)
+
+                j_one = (leave_b == -1) & hit_one
+                if bool(np.any(j_one)):
+                    ji = np.flatnonzero(j_one)
+                    ones_idx[live_roots[ji], cnt_l[ji]] = idx_N[ji, j]
+                    cnt_l[ji] += 1
+                    live[ji] = cnt_l[ji] < cap_l[ji]
+
+                piv_m = leave_b >= 0
+                if bool(np.any(piv_m)):
+                    pg_i = l_flat[piv_m]
+                    lb = leave_b[piv_m]
+                    b_hit_one = hit_one[piv_m]
+                    if bool(np.any(b_hit_one)):
+                        bi = pg_i[b_hit_one]
+                        blb = lb[b_hit_one]
+                        ones_idx[live_roots[bi], cnt_l[bi]] = idx_B[bi, blb]
+                        cnt_l[bi] += 1
+                        live[bi] = cnt_l[bi] < cap_l[bi]
+                    u_B[pg_i, lb] = uj_new[pg_i]
+                    idx_B[pg_i, lb] = idx_N[pg_i, j]
+
+                    still_p = live[pg_i]
+                    if j > 0 and bool(np.any(still_p)):
+                        pg_i = pg_i[still_p]
+                        lb = lb[still_p]
+                        tj_p = t_j[pg_i]
+                        ar_p = np.arange(int(pg_i.size), dtype=np.intp)
+                        piv_v = tj_p[ar_p, lb]
+                        abs_piv = np.abs(piv_v)
+                        max_tj = np.maximum(1.0, np.maximum(tj_p.max(axis=1), -tj_p.min(axis=1)))
+                        bad_piv = abs_piv < _PIVOT_REL_TOL * max_tj
+                        if bool(np.any(bad_piv)):
+                            bad_li = pg_i[bad_piv]
+                            peeled_in_chunk[bad_li] = True
+                            live[bad_li] = False
+                            good_piv = ~bad_piv
+                            if bool(np.any(good_piv)):
+                                pg_i = pg_i[good_piv]
+                                lb = lb[good_piv]
+                                tj_p = tj_p[good_piv]
+                                piv_v = piv_v[good_piv]
+                                ar_p = np.arange(int(pg_i.size), dtype=np.intp)
+                            else:
+                                pg_i = np.empty(0, dtype=np.intp)
+                        if int(pg_i.size) > 0:
+                            inv_p = 1.0 / piv_v
+                            row_p = T[:j, pg_i, lb] * inv_p[None, :]
+                            if int(pg_i.size) * 2 >= b_l:
+                                col_f.fill(0.0)
+                                col_f[pg_i] = tj_p
+                                col_f[pg_i, lb] = 0.0
+                                row_f[:j].fill(0.0)
+                                row_f[:j, pg_i] = row_p
+                                np.multiply(row_f[:j, :, None], col_f[None, :, :], out=buf[:j])
+                                T[:j] -= buf[:j]
+                                T[:j, pg_i, lb] = row_p
+                            else:
+                                col_p = tj_p.copy()
+                                col_p[ar_p, lb] = 0.0
+                                T[:j, pg_i, :] -= row_p[:, :, None] * col_p[None, :, :]
+                                T[:j, pg_i, lb] = row_p
+
+                u_N[step_live | hit_zero_j | hit_one_j, j] = 0.0
+
+        # Exact 3-line scatter back into `rem_u`: zero starting basis, write `u_N`, then `u_B`.
+        rem_u[live_roots[:, None], idx_B_start] = 0.0
+        rem_u[live_roots[:, None], idx_N] = u_N
+        rem_u[live_roots[:, None], idx_B] = u_B
+        ones_cnt[live_roots] = cnt_l
+        idx_B_all[live_roots] = idx_B
+
+        if bool(np.any(peeled_in_chunk)):
+            for li in np.flatnonzero(peeled_in_chunk).tolist():
+                peeled_roots.append(int(live_roots[li]))
+
+        done_chunk = (cnt_l >= cap_l) & (~peeled_in_chunk)
+        ok_all[live_roots[done_chunk]] = True
+        keep_live = live & (~peeled_in_chunk)
+        live_roots = live_roots[keep_live]
+        chunk_num += 1
+
+    # Any still-live roots after exhausting all chunks finished cleanly (all non-basic exhausted).
+    if int(live_roots.size) > 0:
+        ok_all[live_roots] = True
+
+    # Finish peeled roots from their exact current martingale state via 1D pivoted QR.
+    for g_p in peeled_roots:
+        need = int(cap_ones[g_p]) - int(ones_cnt[g_p])
+        if need > 0:
+            rb_p = int(r_vec[g_p])
+            rem_real_p = rem_u[g_p, :k_in]
+            nz = rem_real_p > _ZERO_SNAP_EPS
+            nz_idx = np.flatnonzero(nz)
+            o1, ridx, ru = _box_flight_1d(
+                np.ascontiguousarray(M_b[g_p, :, :rb_p].T),
+                nz_idx,
+                rem_real_p[nz_idx],
+                need,
+                rng,
+                tol,
             )
-            sg, npg, ok_step = _batch_reduce_groups_np(M_g, P_g, target, rng, tol)
-            ok_step = ok_step & (~has_empty_g)
-            if not _peel_failed(ok_step):
-                break
-            p_2d = p_2d[ok_step]
-            P_g = P_g[ok_step]
-            sg = sg[ok_step]
-            npg = npg[ok_step]
-            b_a = int(active_roots.size)
-            a_ar = np.arange(b_a, dtype=np.intp)[:, None]
-            scale = npg / np.maximum(P_g[a_ar, sg], 1.0e-300)
-            ar_idx = ar_idx.reshape(b_a, n_g, q)[a_ar, sg].reshape(b_a, target * q)
-            ar_p = (p_2d[a_ar, sg] * scale[:, :, None]).reshape(b_a, target * q)
-            ar_M = ar_M.reshape(b_a, n_g, q, r)[a_ar, sg].reshape(b_a, target * q, r)
-        elif target * (q + 1) < n:
-            # Put 1 zero-weight dummy slot in the last `n_g - rem` groups so every group has P_g > 0.
-            q1 = q + 1
-            p_2d = np.zeros((b_a, n_g, q1), dtype=np.float64)
-            idx_2d = np.zeros((b_a, n_g, q1), dtype=np.intp)
-            M_2d = np.zeros((b_a, n_g, q1, r), dtype=np.float64)
-            split_pt = rem * q1
-            p_2d[:, :rem, :] = ar_p[:, :split_pt].reshape(b_a, rem, q1)
-            idx_2d[:, :rem, :] = ar_idx[:, :split_pt].reshape(b_a, rem, q1)
-            M_2d[:, :rem, :, :] = ar_M[:, :split_pt, :].reshape(b_a, rem, q1, r)
-            n_short = n_g - rem
-            p_2d[:, rem:, :q] = ar_p[:, split_pt:].reshape(b_a, n_short, q)
-            idx_2d[:, rem:, :q] = ar_idx[:, split_pt:].reshape(b_a, n_short, q)
-            M_2d[:, rem:, :q, :] = ar_M[:, split_pt:, :].reshape(b_a, n_short, q, r)
-            # Copy slot 0's index and feature row (weight 0.0, M[0] == 1.0) into dummy
-            # slots so Round 2 keeps valid unit-mass columns instead of falling back to 1D.
-            idx_2d[:, rem:, q] = ar_idx[:, :1]
-            M_2d[:, rem:, q, :] = ar_M[:, :1, :]
-            P_g = np.sum(p_2d, axis=2)
-            has_empty_g = np.any(P_g <= _ZERO_SNAP_EPS, axis=1)
-            M_g = np.einsum("gnq,gnqr->gnr", p_2d, M_2d) / np.maximum(P_g[:, :, None], 1.0e-300)
-            sg, npg, ok_step = _batch_reduce_groups_np(M_g, P_g, target, rng, tol)
-            ok_step = ok_step & (~has_empty_g)
-            if not _peel_failed(ok_step):
-                break
-            p_2d = p_2d[ok_step]
-            idx_2d = idx_2d[ok_step]
-            M_2d = M_2d[ok_step]
-            P_g = P_g[ok_step]
-            sg = sg[ok_step]
-            npg = npg[ok_step]
-            b_a = int(active_roots.size)
-            a_ar = np.arange(b_a, dtype=np.intp)[:, None]
-            scale = npg / np.maximum(P_g[a_ar, sg], 1.0e-300)
-            ar_idx = idx_2d[a_ar, sg].reshape(b_a, target * q1)
-            ar_p = (p_2d[a_ar, sg] * scale[:, :, None]).reshape(b_a, target * q1)
-            ar_M = M_2d[a_ar, sg].reshape(b_a, target * q1, r)
-        else:
-            s_loc, s_p, ok_step = _batch_reduce_groups_np(ar_M, ar_p, target, rng, tol)
-            if _peel_failed(ok_step):
-                s_loc = s_loc[ok_step]
-                s_p = s_p[ok_step]
-                a_ar = np.arange(int(active_roots.size), dtype=np.intp)[:, None]
-                ar_idx = ar_idx[a_ar, s_loc]
-                ar_p = s_p
-            break
-        round_num += 1
+            rem_u[g_p, :k_in] = 0.0
+            if int(ridx.size) > 0:
+                rem_u[g_p, ridx] = ru
+            n_o1 = int(o1.size)
+            if n_o1 > 0:
+                c0 = int(ones_cnt[g_p])
+                take = min(n_o1, int(cap_ones[g_p]) - c0)
+                if take > 0:
+                    ones_idx[g_p, c0 : c0 + take] = o1[:take]
+                    ones_cnt[g_p] = c0 + take
+                if n_o1 > take:
+                    # Exact-completion overflow (0 fractional items left): put extras in rem_u=1.0.
+                    rem_u[g_p, o1[take:]] = 1.0
+        ok_all[g_p] = True
 
-    if int(active_roots.size) > 0:
-        w_fin = np.maximum(ar_p, 0.0)
-        w_sums = np.sum(w_fin, axis=1, keepdims=True)
-        w_fin = np.where(w_sums > 0.0, w_fin / np.maximum(w_sums, 1.0e-300), 0.0)
-        ord_fin = np.argsort(-w_fin, axis=1)
-        f_ar = np.arange(int(active_roots.size), dtype=np.intp)[:, None]
-        out_idx[active_roots] = ar_idx[f_ar, ord_fin].astype(np.int32)
-        out_w[active_roots] = w_fin[f_ar, ord_fin]
-        ok_all[active_roots] = True
+    return ones_idx, ones_cnt, rem_u[:, :k_in], ok_all
+
+
+def _compress_batch_box_split_same_r(
+    P_b: np.ndarray,
+    M_b: np.ndarray,
+    k_tgt: int,
+    rng: np.random.Generator,
+    tol: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized 3-step box-split compression for `B` roots sharing exact rank `2 <= r < k_tgt`."""
+    b_sz, k_in, r = int(M_b.shape[0]), int(M_b.shape[1]), int(M_b.shape[2])
+    cap = k_tgt - r
+    inv_k = 1.0 / float(k_tgt)
+    out_idx = np.zeros((b_sz, k_tgt), dtype=np.int32)
+    out_w = np.zeros((b_sz, k_tgt), dtype=np.float64)
+    ok_all = np.zeros(b_sz, dtype=bool)
+
+    u_init = float(k_tgt) * P_b
+    m_raw = np.floor(u_init).astype(np.int64)
+    u_frac_raw = np.maximum(u_init - m_raw, 0.0)
+    m_tot = np.sum(m_raw, axis=1)
+    n_rem_nz = np.sum(u_frac_raw > _ZERO_SNAP_EPS, axis=1)
+
+    ones_total = np.zeros((b_sz, k_tgt), dtype=np.int32)
+    ones_cnt = np.zeros(b_sz, dtype=np.intp)
+    rem_u = np.zeros((b_sz, k_in), dtype=np.float64)
+    from_flight = np.zeros(b_sz, dtype=bool)
+    ready_s3 = np.zeros(b_sz, dtype=bool)
+
+    # 1. Exact-fit roots (`m_tot + n_rem_nz <= k_tgt`) finish immediately.
+    exact_fit = (m_tot + n_rem_nz) <= k_tgt
+    for b in np.flatnonzero(exact_fit).tolist():
+        mt = int(m_tot[b])
+        nz = np.flatnonzero(u_frac_raw[b] > _ZERO_SNAP_EPS)
+        o_b = (
+            np.repeat(np.arange(k_in, dtype=np.int32), m_raw[b])
+            if mt > 0
+            else np.empty(0, dtype=np.int32)
+        )
+        s_idx = np.concatenate([o_b, nz.astype(np.int32)]) if mt > 0 else nz.astype(np.int32)
+        s_w = (
+            np.concatenate([np.full(mt, inv_k, dtype=np.float64), u_frac_raw[b, nz] * inv_k])
+            if mt > 0
+            else u_frac_raw[b, nz] * inv_k
+        )
+        oi, ow = _pad_and_sort_output(s_idx, s_w, k_in, k_tgt)
+        assert int(oi.size) <= k_tgt
+        out_idx[b] = oi
+        out_w[b] = ow
+        ok_all[b] = True
+
+    # 2. Subgroup A (`m_tot >= cap`): deterministic water-fill split fills `cap` slots directly.
+    sub_a = (~exact_fit) & (m_tot >= cap)
+    if bool(np.any(sub_a)):
+        ar_k = np.arange(k_in, dtype=np.int32)
+        for b in np.flatnonzero(sub_a).tolist():
+            m_cap = _cap_integer_splits_1d(u_init[b], cap)
+            m_u = int(np.sum(m_cap))
+            if m_u > 0:
+                ones_total[b, :m_u] = np.repeat(ar_k, m_cap)
+                ones_cnt[b] = m_u
+            rem_u[b] = np.maximum(u_init[b] - m_cap, 0.0)
+            ready_s3[b] = True
+
+    # 3. Subgroup B (`m_tot < cap`): lock `m_raw` deterministic copies + vectorized `[0, 1]` flight.
+    sub_b_idx = np.flatnonzero((~exact_fit) & (m_tot < cap))
+    if int(sub_b_idx.size) > 0:
+        ar_k = np.arange(k_in, dtype=np.int32)
+        cap_need = (cap - m_tot[sub_b_idx]).astype(np.intp)
+        f_ones, f_cnt, f_rem, f_ok = _batch_box_flight_np(
+            M_b[sub_b_idx], u_frac_raw[sub_b_idx], cap_need, rng, tol
+        )
+        for li in np.flatnonzero(f_ok).tolist():
+            b = int(sub_b_idx[li])
+            mt = int(m_tot[b])
+            if mt > 0:
+                ones_total[b, :mt] = np.repeat(ar_k, m_raw[b])
+            fc = int(f_cnt[li])
+            if fc > 0:
+                ones_total[b, mt : mt + fc] = f_ones[li, :fc].astype(np.int32)
+            ones_cnt[b] = mt + fc
+            rem_u[b] = f_rem[li]
+            from_flight[b] = True
+            ready_s3[b] = True
+
+    if not bool(np.any(ready_s3)):
+        return out_idx, out_w, ok_all
+
+    # 4. Handle any Subgroup-B roots whose fractional pool already fits in `k_tgt - ones_cnt`.
+    s3_cand = np.flatnonzero(ready_s3)
+    rem_sums = np.sum(rem_u[s3_cand], axis=1)
+    rem_nz_cnt = np.sum(rem_u[s3_cand] > _ZERO_SNAP_EPS, axis=1)
+    direct_done = (rem_sums <= _ZERO_SNAP_EPS) | ((ones_cnt[s3_cand] + rem_nz_cnt) <= k_tgt)
+    if bool(np.any(direct_done)):
+        for li in np.flatnonzero(direct_done).tolist():
+            b = int(s3_cand[li])
+            nc = int(ones_cnt[b])
+            nz = np.flatnonzero(rem_u[b] > _ZERO_SNAP_EPS)
+            if int(nz.size) == 0:
+                s_idx = ones_total[b, :nc]
+                s_w = np.full(nc, inv_k, dtype=np.float64)
+            else:
+                s_idx = np.concatenate([ones_total[b, :nc], nz.astype(np.int32)])
+                s_w = np.concatenate([np.full(nc, inv_k, dtype=np.float64), rem_u[b, nz] * inv_k])
+            oi, ow = _pad_and_sort_output(s_idx, s_w, k_in, k_tgt)
+            assert int(oi.size) <= k_tgt
+            out_idx[b] = oi
+            out_w[b] = ow
+            ok_all[b] = True
+
+    # 5. Step 3: vectorized simplex core compression `rem_u -> r` slots for remaining roots.
+    s3_roots_all = s3_cand[~direct_done]
+    if int(s3_roots_all.size) == 0:
+        return out_idx, out_w, ok_all
+
+    assert bool(np.all(ones_cnt[s3_roots_all] <= cap))
+    short_cap = ones_cnt[s3_roots_all] < cap
+    for b in s3_roots_all[short_cap].tolist():
+        nc = int(ones_cnt[b])
+        k_left = k_tgt - nc
+        nz = np.flatnonzero(rem_u[b] > _ZERO_SNAP_EPS)
+        r_sum = float(np.sum(rem_u[b, nz]))
+        M_loc = np.ascontiguousarray(M_b[b].T)
+        c_rel, c_pn = _compress_core_1d(
+            M_loc, nz, rem_u[b, nz] / max(r_sum, 1.0e-300), k_left, rng, tol
+        )
+        s_idx = (
+            np.concatenate([ones_total[b, :nc], c_rel.astype(np.int32)])
+            if nc > 0
+            else c_rel.astype(np.int32)
+        )
+        s_w = (
+            np.concatenate([np.full(nc, inv_k, dtype=np.float64), c_pn * (r_sum * inv_k)])
+            if nc > 0
+            else c_pn * (r_sum * inv_k)
+        )
+        oi, ow = _pad_and_sort_output(s_idx, s_w, k_in, k_tgt)
+        assert int(oi.size) <= k_tgt
+        out_idx[b] = oi
+        out_w[b] = ow
+        ok_all[b] = True
+
+    s3_roots = s3_roots_all[~short_cap]
+    if int(s3_roots.size) == 0:
+        return out_idx, out_w, ok_all
+
+    # All `s3_roots` here strictly satisfy `ones_cnt == cap`, leaving exact `r` core slots.
+    s3_sums = np.sum(rem_u[s3_roots], axis=1)
+    s3_p = rem_u[s3_roots] / np.maximum(s3_sums[:, None], 1.0e-300)
+    c_idx, c_w_norm, c_ok = _compress_batch_tree_on_M(
+        M_b[s3_roots], s3_p, r, rng, tol, allow_interleaved_zeros=True
+    )
+
+    good_s3 = np.flatnonzero(c_ok)
+    if int(good_s3.size) > 0:
+        g_ids = s3_roots[good_s3]
+        comb_idx = np.empty((int(good_s3.size), k_tgt), dtype=np.int32)
+        comb_w = np.empty((int(good_s3.size), k_tgt), dtype=np.float64)
+        comb_idx[:, :cap] = ones_total[g_ids, :cap]
+        comb_w[:, :cap] = inv_k
+        comb_idx[:, cap:] = c_idx[good_s3]
+        comb_w[:, cap:] = c_w_norm[good_s3] * (s3_sums[good_s3, None] * inv_k)
+        w_s = np.sum(comb_w, axis=1, keepdims=True)
+        comb_w = np.where(w_s > 0.0, comb_w / np.maximum(w_s, 1.0e-300), 0.0)
+        ord_f = np.argsort(-comb_w, axis=1, kind="stable")
+        f_ar = np.arange(int(good_s3.size), dtype=np.intp)[:, None]
+        out_idx[g_ids] = comb_idx[f_ar, ord_f]
+        out_w[g_ids] = comb_w[f_ar, ord_f]
+        ok_all[g_ids] = True
+
+    # For Step-3 Round-0 failures:
+    # - Subgroup-A roots (zero random draws yet) leave `ok_all[b] = False` so 1D computes true rank.
+    # - Subgroup-B roots (already randomized in Step 2!) MUST finish here from their exact
+    #   current martingale state via 1D `_compress_core_1d` so selection bias stays strictly zero.
+    for li in np.flatnonzero(~c_ok).tolist():
+        b = int(s3_roots[li])
+        if not bool(from_flight[b]):
+            continue
+        nc = int(ones_cnt[b])
+        k_left = max(r, k_tgt - nc)
+        nz = np.flatnonzero(rem_u[b] > _ZERO_SNAP_EPS)
+        r_sum = float(np.sum(rem_u[b, nz]))
+        M_loc = np.ascontiguousarray(M_b[b].T)
+        c_rel, c_pn = _compress_core_1d(
+            M_loc, nz, rem_u[b, nz] / max(r_sum, 1.0e-300), k_left, rng, tol
+        )
+        s_idx = np.concatenate([ones_total[b, :nc], c_rel.astype(np.int32)])
+        s_w = np.concatenate([np.full(nc, inv_k, dtype=np.float64), c_pn * (r_sum * inv_k)])
+        oi, ow = _pad_and_sort_output(s_idx, s_w, k_in, k_tgt)
+        assert int(oi.size) <= k_tgt
+        out_idx[b] = oi
+        out_w[b] = ow
+        ok_all[b] = True
 
     return out_idx, out_w, ok_all
 
@@ -1044,12 +2569,491 @@ def _prune_globally_collinear_cols(phi_3d: np.ndarray, tol: float) -> np.ndarray
     pred = d_mean + coef[0:1, :] + phi_k_n @ coef[1:, :]
     max_res = np.max(np.abs(phi_flat[:, drop_cand] - pred), axis=0)
     col_span = np.ptp(phi_flat[:, drop_cand], axis=0)
-    truly_drop = np.isfinite(max_res) & (max_res <= 1.0e-12 * np.maximum(col_span, 1.0e-30))
+    eps_tol = min(float(tol), 1.0e-12)
+    truly_drop = np.isfinite(max_res) & (
+        max_res <= eps_tol * np.minimum(np.maximum(col_span, 1.0e-30), 1.0)
+    )
     if not bool(np.any(truly_drop)):
         return phi_3d
     keep_mask = np.ones(d_in, dtype=bool)
     keep_mask[drop_cand[truly_drop]] = False
     return np.ascontiguousarray(phi_3d[:, :, keep_mask])
+
+
+def _compress_batch_box_split_hetero_band(
+    P_b: np.ndarray,
+    M_list: list[np.ndarray],
+    k_tgt: int,
+    rng: np.random.Generator,
+    tol: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized identity-padded Step 2 + rank-grouped Step 3 for heterogeneous `2 <= r_b < k_tgt`."""
+    b_sz = len(M_list)
+    k_in = int(P_b.shape[1])
+    r_vec = np.asarray([int(m.shape[0]) for m in M_list], dtype=np.intp)
+    r_max = int(np.max(r_vec))
+    M_pad = np.zeros((b_sz, k_in, r_max), dtype=np.float64)
+    for b, m_g in enumerate(M_list):
+        rb = int(m_g.shape[0])
+        M_pad[b, :, :rb] = m_g.T
+
+    if bool(np.all(r_vec == r_max)):
+        return _compress_batch_box_split_same_r(P_b, M_pad, k_tgt, rng, tol)
+
+    inv_k = 1.0 / float(k_tgt)
+    cap_vec = k_tgt - r_vec
+    out_idx = np.zeros((b_sz, k_tgt), dtype=np.int32)
+    out_w = np.zeros((b_sz, k_tgt), dtype=np.float64)
+    ok_all = np.zeros(b_sz, dtype=bool)
+
+    u_init = float(k_tgt) * P_b
+    m_raw = np.floor(u_init).astype(np.int64)
+    u_frac_raw = np.maximum(u_init - m_raw, 0.0)
+    m_tot = np.sum(m_raw, axis=1)
+    n_rem_nz = np.sum(u_frac_raw > _ZERO_SNAP_EPS, axis=1)
+
+    ones_total = np.zeros((b_sz, k_tgt), dtype=np.int32)
+    ones_cnt = np.zeros(b_sz, dtype=np.intp)
+    rem_u = np.zeros((b_sz, k_in), dtype=np.float64)
+    from_flight = np.zeros(b_sz, dtype=bool)
+    ready_s3 = np.zeros(b_sz, dtype=bool)
+    ar_k = np.arange(k_in, dtype=np.int32)
+
+    exact_fit = (m_tot + n_rem_nz) <= k_tgt
+    for b in np.flatnonzero(exact_fit).tolist():
+        mt = int(m_tot[b])
+        nz = np.flatnonzero(u_frac_raw[b] > _ZERO_SNAP_EPS)
+        o_b = np.repeat(ar_k, m_raw[b]) if mt > 0 else np.empty(0, dtype=np.int32)
+        s_idx = np.concatenate([o_b, nz.astype(np.int32)]) if mt > 0 else nz.astype(np.int32)
+        s_w = (
+            np.concatenate([np.full(mt, inv_k, dtype=np.float64), u_frac_raw[b, nz] * inv_k])
+            if mt > 0
+            else u_frac_raw[b, nz] * inv_k
+        )
+        oi, ow = _pad_and_sort_output(s_idx, s_w, k_in, k_tgt)
+        assert int(oi.size) <= k_tgt
+        out_idx[b] = oi
+        out_w[b] = ow
+        ok_all[b] = True
+
+    sub_a = (~exact_fit) & (m_tot >= cap_vec)
+    for b in np.flatnonzero(sub_a).tolist():
+        cap_b = int(cap_vec[b])
+        m_cap = _cap_integer_splits_1d(u_init[b], cap_b)
+        m_u = int(np.sum(m_cap))
+        if m_u > 0:
+            ones_total[b, :m_u] = np.repeat(ar_k, m_cap)
+            ones_cnt[b] = m_u
+        rem_u[b] = np.maximum(u_init[b] - m_cap, 0.0)
+        ready_s3[b] = True
+
+    sub_b_idx = np.flatnonzero((~exact_fit) & (m_tot < cap_vec))
+    if int(sub_b_idx.size) > 0:
+        cap_need = (cap_vec[sub_b_idx] - m_tot[sub_b_idx]).astype(np.intp)
+        f_ones, f_cnt, f_rem, f_ok = _batch_box_flight_np(
+            M_pad[sub_b_idx],
+            u_frac_raw[sub_b_idx],
+            cap_need,
+            rng,
+            tol,
+            r_per_root=r_vec[sub_b_idx],
+        )
+        for li in np.flatnonzero(f_ok).tolist():
+            b = int(sub_b_idx[li])
+            mt = int(m_tot[b])
+            if mt > 0:
+                ones_total[b, :mt] = np.repeat(ar_k, m_raw[b])
+            fc = int(f_cnt[li])
+            if fc > 0:
+                ones_total[b, mt : mt + fc] = f_ones[li, :fc].astype(np.int32)
+            ones_cnt[b] = mt + fc
+            rem_u[b] = f_rem[li]
+            from_flight[b] = True
+            ready_s3[b] = True
+
+    s3_cand = np.flatnonzero(ready_s3)
+    if int(s3_cand.size) == 0:
+        return out_idx, out_w, ok_all
+
+    rem_sums = np.sum(rem_u[s3_cand], axis=1)
+    rem_nz_cnt = np.sum(rem_u[s3_cand] > _ZERO_SNAP_EPS, axis=1)
+    direct_done = (rem_sums <= _ZERO_SNAP_EPS) | ((ones_cnt[s3_cand] + rem_nz_cnt) <= k_tgt)
+    for li in np.flatnonzero(direct_done).tolist():
+        b = int(s3_cand[li])
+        nc = int(ones_cnt[b])
+        nz = np.flatnonzero(rem_u[b] > _ZERO_SNAP_EPS)
+        if int(nz.size) == 0:
+            s_idx = ones_total[b, :nc]
+            s_w = np.full(nc, inv_k, dtype=np.float64)
+        else:
+            s_idx = np.concatenate([ones_total[b, :nc], nz.astype(np.int32)])
+            s_w = np.concatenate([np.full(nc, inv_k, dtype=np.float64), rem_u[b, nz] * inv_k])
+        oi, ow = _pad_and_sort_output(s_idx, s_w, k_in, k_tgt)
+        assert int(oi.size) <= k_tgt
+        out_idx[b] = oi
+        out_w[b] = ow
+        ok_all[b] = True
+
+    # Run Step 3 across the ENTIRE band in ONE identity-padded batched tree call!
+    s3_roots_all = s3_cand[~direct_done]
+    if int(s3_roots_all.size) == 0:
+        return out_idx, out_w, ok_all
+
+    assert bool(np.all(ones_cnt[s3_roots_all] <= cap_vec[s3_roots_all]))
+    short_cap = ones_cnt[s3_roots_all] < cap_vec[s3_roots_all]
+    for b in s3_roots_all[short_cap].tolist():
+        nc = int(ones_cnt[b])
+        k_left = k_tgt - nc
+        nz = np.flatnonzero(rem_u[b] > _ZERO_SNAP_EPS)
+        r_sum = float(np.sum(rem_u[b, nz]))
+        c_rel, c_pn = _compress_core_1d(
+            M_list[b], nz, rem_u[b, nz] / max(r_sum, 1.0e-300), k_left, rng, tol
+        )
+        s_idx = (
+            np.concatenate([ones_total[b, :nc], c_rel.astype(np.int32)])
+            if nc > 0
+            else c_rel.astype(np.int32)
+        )
+        s_w = (
+            np.concatenate([np.full(nc, inv_k, dtype=np.float64), c_pn * (r_sum * inv_k)])
+            if nc > 0
+            else c_pn * (r_sum * inv_k)
+        )
+        oi, ow = _pad_and_sort_output(s_idx, s_w, k_in, k_tgt)
+        assert int(oi.size) <= k_tgt
+        out_idx[b] = oi
+        out_w[b] = ow
+        ok_all[b] = True
+
+    s3_roots = s3_roots_all[~short_cap]
+    if int(s3_roots.size) == 0:
+        return out_idx, out_w, ok_all
+
+    s3_sums = np.sum(rem_u[s3_roots], axis=1)
+    s3_p = rem_u[s3_roots] / np.maximum(s3_sums[:, None], 1.0e-300)
+    c_idx, c_w_norm, c_ok = _compress_batch_tree_on_M(
+        M_pad[s3_roots],
+        s3_p,
+        r_max,
+        rng,
+        tol,
+        allow_interleaved_zeros=True,
+        r_per_root=r_vec[s3_roots],
+    )
+
+    for li in np.flatnonzero(c_ok).tolist():
+        b = int(s3_roots[li])
+        rb = int(r_vec[b])
+        cap_b = k_tgt - rb
+        s_idx = np.empty(k_tgt, dtype=np.int32)
+        s_w = np.empty(k_tgt, dtype=np.float64)
+        s_idx[:cap_b] = ones_total[b, :cap_b]
+        s_w[:cap_b] = inv_k
+        s_idx[cap_b:] = c_idx[li, :rb]
+        s_w[cap_b:] = c_w_norm[li, :rb] * (float(s3_sums[li]) * inv_k)
+        w_sum = float(np.sum(s_w))
+        if w_sum > 0.0:
+            s_w /= w_sum
+        ord_f = np.argsort(-s_w, kind="stable")
+        out_idx[b] = s_idx[ord_f]
+        out_w[b] = s_w[ord_f]
+        ok_all[b] = True
+
+    for li in np.flatnonzero(~c_ok).tolist():
+        b = int(s3_roots[li])
+        if not bool(from_flight[b]):
+            continue
+        rb = int(r_vec[b])
+        nc = int(ones_cnt[b])
+        k_left = max(rb, k_tgt - nc)
+        nz = np.flatnonzero(rem_u[b] > _ZERO_SNAP_EPS)
+        r_sum = float(np.sum(rem_u[b, nz]))
+        c_rel, c_pn = _compress_core_1d(
+            M_list[b], nz, rem_u[b, nz] / max(r_sum, 1.0e-300), k_left, rng, tol
+        )
+        s_idx = np.concatenate([ones_total[b, :nc], c_rel.astype(np.int32)])
+        s_w = np.concatenate([np.full(nc, inv_k, dtype=np.float64), c_pn * (r_sum * inv_k)])
+        oi, ow = _pad_and_sort_output(s_idx, s_w, k_in, k_tgt)
+        assert int(oi.size) <= k_tgt
+        out_idx[b] = oi
+        out_w[b] = ow
+        ok_all[b] = True
+
+    return out_idx, out_w, ok_all
+
+
+def _prepare_batch_phi(
+    phi_arr: np.ndarray,
+    vm: np.ndarray | None,
+    tol: float,
+) -> np.ndarray:
+    """Validate finiteness on valid entries and prune globally constant/collinear columns."""
+    d_in = int(phi_arr.shape[2])
+    if d_in == 0:
+        return phi_arr
+    if vm is not None and not bool(np.all(vm)):
+        if not bool(np.all(np.isfinite(phi_arr[vm]))):
+            raise ValueError("phi must contain only finite values")
+        phi_clean = np.where(vm[:, :, None], phi_arr, 0.0)
+    else:
+        if not bool(np.all(np.isfinite(phi_arr))):
+            raise ValueError("phi must contain only finite values")
+        phi_clean = phi_arr
+    col_varying = np.any(np.ptp(phi_clean, axis=1) > _CONST_FEATURE_EPS, axis=0)
+    phi_eff = phi_clean[:, :, col_varying] if not bool(np.all(col_varying)) else phi_clean
+    return _prune_globally_collinear_cols(phi_eff, tol)
+
+
+def _randomized_moment_compress_batch_prepared(
+    p_norm: np.ndarray,
+    has_mass: np.ndarray,
+    n_act: np.ndarray,
+    phi_eff: np.ndarray,
+    k_tgt: int,
+    gen: np.random.Generator,
+    ret_m: int,
+    tol: float,
+    vm: np.ndarray | None,
+    box_split: bool,
+    *,
+    het_cache: dict[int, np.ndarray] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Execute batched moment compression on pre-validated `(p_norm, phi_eff)`."""
+    g_sz, k_in, d_eff = int(phi_eff.shape[0]), int(phi_eff.shape[1]), int(phi_eff.shape[2])
+    out_idx = np.zeros((g_sz, k_tgt), dtype=np.int32)
+    out_w = np.zeros((g_sz, k_tgt), dtype=np.float64)
+    done = ~has_mass
+
+    # Fast path for roots already within target support.
+    small_g = np.flatnonzero(has_mass & (n_act <= k_tgt))
+    for g in small_g.tolist():
+        act = np.flatnonzero(p_norm[g] > _ZERO_SNAP_EPS)
+        pool = np.flatnonzero(vm[g]) if vm is not None else None
+        oi, ow = _pad_and_sort_output(act, p_norm[g, act], k_in, k_tgt, valid_pool=pool)
+        assert int(oi.size) <= k_tgt
+        out_idx[g] = oi
+        out_w[g] = ow
+        done[g] = True
+
+    if box_split and ret_m == 0 and k_in > k_tgt:
+        # 1. Quiet (`r_eff == 1`) roots: vectorized parallel pairwise pivotal sampling.
+        if d_eff == 0:
+            quiet_full = np.flatnonzero((~done) & (n_act == k_in))
+            if int(quiet_full.size) > 0:
+                q_idx, q_w = _pivotal_sample_batch_np(p_norm[quiet_full], k_tgt, gen)
+                out_idx[quiet_full] = q_idx
+                out_w[quiet_full] = q_w
+                done[quiet_full] = True
+            quiet_part = np.flatnonzero(~done)
+            if int(quiet_part.size) > 0:
+                M_one = np.ones((1, k_in), dtype=np.float64)
+                ar_k = np.arange(k_in, dtype=np.intp)
+                for g in quiet_part.tolist():
+                    act = np.flatnonzero(p_norm[g] > _ZERO_SNAP_EPS)
+                    s_loc, s_w = _compress_box_split_1d(
+                        M_one[:, : int(act.size)],
+                        ar_k[: int(act.size)],
+                        p_norm[g, act],
+                        k_tgt,
+                        gen,
+                        tol,
+                    )
+                    pool = np.flatnonzero(vm[g]) if vm is not None else None
+                    oi, ow = _pad_and_sort_output(act[s_loc], s_w, k_in, k_tgt, valid_pool=pool)
+                    assert int(oi.size) <= k_tgt
+                    out_idx[g] = oi
+                    out_w[g] = ow
+                    done[g] = True
+        else:
+            # 2. Full-support, full-rank fast paths.
+            batch_g = np.flatnonzero((~done) & (n_act == k_in))
+            if int(batch_g.size) > 0:
+                lo_b = phi_eff[batch_g].min(axis=1, keepdims=True)
+                hi_b = phi_eff[batch_g].max(axis=1, keepdims=True)
+                span_b = hi_b - lo_b
+                col_var_b = span_b[:, 0, :] > _CONST_FEATURE_EPS
+                any_var_b = np.any(col_var_b, axis=1)
+                all_var_b = np.all(col_var_b, axis=1)
+
+                # Per-root quiet (`r_eff == 1`) inside a multi-feature batch.
+                if not bool(np.all(any_var_b)):
+                    quiet_g = batch_g[~any_var_b]
+                    q_idx, q_w = _pivotal_sample_batch_np(p_norm[quiet_g], k_tgt, gen)
+                    out_idx[quiet_g] = q_idx
+                    out_w[quiet_g] = q_w
+                    done[quiet_g] = True
+
+                # Full-varying roots (`all_var_b`): batch directly at `r = d_eff + 1`.
+                if bool(np.any(all_var_b)):
+                    full_loc = np.flatnonzero(all_var_b)
+                    full_g = batch_g[full_loc]
+                    if d_eff + 1 == k_tgt:
+                        b_idx, b_w, b_ok = _compress_batch_tree_fast(
+                            p_norm[full_g], phi_eff[full_g], k_tgt, gen, tol
+                        )
+                        if bool(np.any(b_ok)):
+                            good_g = full_g[b_ok]
+                            out_idx[good_g] = b_idx[b_ok]
+                            out_w[good_g] = b_w[b_ok]
+                            done[good_g] = True
+                    elif d_eff + 1 < k_tgt:
+                        r_full = d_eff + 1
+                        M_full = np.empty((int(full_g.size), k_in, r_full), dtype=np.float64)
+                        M_full[:, :, 0] = 1.0
+                        mid_f = 0.5 * (hi_b[full_loc] + lo_b[full_loc])
+                        inv_h_f = 2.0 / span_b[full_loc]
+                        np.subtract(phi_eff[full_g], mid_f, out=M_full[:, :, 1:])
+                        M_full[:, :, 1:] *= inv_h_f
+                        b_idx, b_w, b_ok = _compress_batch_box_split_same_r(
+                            p_norm[full_g], M_full, k_tgt, gen, tol
+                        )
+                        if bool(np.any(b_ok)):
+                            good_g = full_g[b_ok]
+                            out_idx[good_g] = b_idx[b_ok]
+                            out_w[good_g] = b_w[b_ok]
+                            done[good_g] = True
+
+            # 3. Heterogeneous full-support roots: extract exact `r_eff`, band-pad Step 2.
+            het_g = np.flatnonzero((~done) & (n_act == k_in))
+            if int(het_g.size) > 0:
+                ar_k = np.arange(k_in, dtype=np.intp)
+                quiet_het: list[int] = []
+                band_lo: list[tuple[int, np.ndarray]] = []
+                band_hi: list[tuple[int, np.ndarray]] = []
+                r_split = min(12, max(2, k_tgt // 2))
+                for g in het_g.tolist():
+                    if het_cache is not None and g in het_cache:
+                        M_g = het_cache[g]
+                    else:
+                        phi_n = _normalize_features_1d(phi_eff[g])
+                        d_g = int(phi_n.shape[1])
+                        M_g = np.empty((d_g + 1, k_in), dtype=np.float64)
+                        M_g[0, :] = 1.0
+                        if d_g > 0:
+                            M_g[1:, :] = phi_n.T
+                            M_g = _extract_independent_rows(M_g, tol)
+                        if het_cache is not None:
+                            het_cache[g] = M_g
+                    r_g = int(M_g.shape[0])
+                    if r_g == 1:
+                        quiet_het.append(g)
+                    elif r_g < k_tgt:
+                        if r_g <= r_split:
+                            band_lo.append((g, M_g))
+                        else:
+                            band_hi.append((g, M_g))
+                    elif r_g == k_tgt:
+                        s_loc, s_w = _compress_core_1d(M_g, ar_k, p_norm[g], k_tgt, gen, tol)
+                        oi, ow = _pad_and_sort_output(s_loc, s_w, k_in, k_tgt)
+                        assert int(oi.size) <= k_tgt
+                        out_idx[g] = oi
+                        out_w[g] = ow
+                        done[g] = True
+
+                if quiet_het:
+                    qg = np.asarray(quiet_het, dtype=np.intp)
+                    q_idx, q_w = _pivotal_sample_batch_np(p_norm[qg], k_tgt, gen)
+                    out_idx[qg] = q_idx
+                    out_w[qg] = q_w
+                    done[qg] = True
+
+                for band in (band_lo, band_hi):
+                    if not band:
+                        continue
+                    if len(band) >= 4:
+                        g_ids = np.asarray([it[0] for it in band], dtype=np.intp)
+                        m_list = [it[1] for it in band]
+                        b_idx, b_w, b_ok = _compress_batch_box_split_hetero_band(
+                            p_norm[g_ids], m_list, k_tgt, gen, tol
+                        )
+                        if bool(np.any(b_ok)):
+                            good_g = g_ids[b_ok]
+                            out_idx[good_g] = b_idx[b_ok]
+                            out_w[good_g] = b_w[b_ok]
+                            done[good_g] = True
+                        for li in np.flatnonzero(~b_ok).tolist():
+                            g_f, M_f = band[li]
+                            s_loc, s_w = _compress_box_split_1d(
+                                M_f, ar_k, p_norm[g_f], k_tgt, gen, tol
+                            )
+                            oi, ow = _pad_and_sort_output(s_loc, s_w, k_in, k_tgt)
+                            assert int(oi.size) <= k_tgt
+                            out_idx[g_f] = oi
+                            out_w[g_f] = ow
+                            done[g_f] = True
+                    else:
+                        for g_f, M_f in band:
+                            s_loc, s_w = _compress_box_split_1d(
+                                M_f, ar_k, p_norm[g_f], k_tgt, gen, tol
+                            )
+                            oi, ow = _pad_and_sort_output(s_loc, s_w, k_in, k_tgt)
+                            assert int(oi.size) <= k_tgt
+                            out_idx[g_f] = oi
+                            out_w[g_f] = ow
+                            done[g_f] = True
+    elif (not box_split) and ret_m == 0 and d_eff >= 1 and (d_eff + 1) <= k_tgt and k_in > k_tgt:
+        # Legacy unbounded vectorized Hayakawa tree batch path.
+        batch_g = np.flatnonzero((~done) & (n_act == k_in))
+        if int(batch_g.size) > 0:
+            b_idx, b_w, b_ok = _compress_batch_tree_fast(
+                p_norm[batch_g], phi_eff[batch_g], k_tgt, gen, tol
+            )
+            if bool(np.any(b_ok)):
+                good_g = batch_g[b_ok]
+                out_idx[good_g] = b_idx[b_ok]
+                out_w[good_g] = b_w[b_ok]
+                done[good_g] = True
+
+    # Exact per-root 1D compression for remaining roots (masked, rank-overflow, retain_top_m).
+    rem_g = np.flatnonzero(~done)
+    if int(rem_g.size) == 0:
+        return out_idx, out_w
+
+    overflow_results: list[tuple[int, np.ndarray, np.ndarray]] = []
+    max_len = k_tgt
+    for g in rem_g.tolist():
+        oi, ow = randomized_moment_compress_1d(
+            p_norm[g],
+            phi_eff[g],
+            k_tgt,
+            gen,
+            retain_top_m=ret_m,
+            tol=tol,
+            box_split=box_split,
+        )
+        if vm is not None and int(oi.size) == k_tgt:
+            pool = np.flatnonzero(vm[g])
+            if int(pool.size) > 0 and bool(np.any(~vm[g, oi])):
+                nz = ow > _ZERO_SNAP_EPS
+                oi, ow = _pad_and_sort_output(oi[nz], ow[nz], k_in, k_tgt, valid_pool=pool)
+        max_len = max(max_len, int(oi.size))
+        if int(oi.size) == k_tgt and max_len == k_tgt:
+            out_idx[g] = oi
+            out_w[g] = ow
+        else:
+            overflow_results.append((g, oi, ow))
+
+    if max_len == k_tgt:
+        for g, oi, ow in overflow_results:
+            out_idx[g] = oi
+            out_w[g] = ow
+        return out_idx, out_w
+
+    wide_idx = np.zeros((g_sz, max_len), dtype=np.int32)
+    wide_w = np.zeros((g_sz, max_len), dtype=np.float64)
+    wide_idx[:, :k_tgt] = out_idx
+    wide_w[:, :k_tgt] = out_w
+    for g in range(g_sz):
+        if has_mass[g]:
+            wide_idx[g, k_tgt:] = wide_idx[g, 0]
+    for g, oi, ow in overflow_results:
+        n_s = int(oi.size)
+        wide_idx[g, :n_s] = oi
+        wide_w[g, :n_s] = ow
+        if n_s < max_len:
+            wide_idx[g, n_s:] = int(oi[0]) if n_s > 0 else 0
+            wide_w[g, n_s:] = 0.0
+    return wide_idx, wide_w
 
 
 def randomized_moment_compress_batch(
@@ -1062,12 +3066,15 @@ def randomized_moment_compress_batch(
     retain_top_m: int = 0,
     tol: float = 1.0e-12,
     valid_mask: np.ndarray | None = None,
+    box_split: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Batched randomized moment-preserving compression over `[G, K]` distributions.
 
-    Uses the vectorized Hayakawa tree fast path (`~0.13 ms/root` at `K=192 -> 32, D=31`)
-    for full-rank roots and exact per-root pivoted-QR compression for rank-deficient,
-    sparse-support, or `retain_top_m > 0` roots.
+    When `box_split=True` (default), uses integer copy splitting + vectorized
+    chunked `[0, 1/k]` Tillé Cube box flight phase + Hayakawa tree core compression
+    (plus exact `O(log K)`-round pivotal sampling for `r_eff == 1` quiet roots and
+    identity-padded banding for heterogeneous Mahjong batches). Pass `box_split=False`
+    for legacy unbounded simplex-cone compression.
 
     Returns:
         `(indices, weights)` with shapes `([G, k_out], [G, k_out])` and dtypes
@@ -1079,7 +3086,7 @@ def randomized_moment_compress_batch(
         raise ValueError(f"p must be 2D [G, K], got shape {p_arr.shape}")
     if phi_arr.ndim != 3 or phi_arr.shape[:2] != p_arr.shape:
         raise ValueError(f"phi must have shape ({p_arr.shape[0]}, {p_arr.shape[1]}, D)")
-    g_sz, k_in, d_in = int(phi_arr.shape[0]), int(phi_arr.shape[1]), int(phi_arr.shape[2])
+    g_sz, k_in = int(phi_arr.shape[0]), int(phi_arr.shape[1])
     k_tgt = int(k_target)
     if k_tgt < 1:
         raise ValueError(f"k_target must be >= 1, got {k_target}")
@@ -1106,102 +3113,10 @@ def randomized_moment_compress_batch(
     has_mass = row_sums > 0.0
     p_norm = np.where(has_mass[:, None], p_pos / np.maximum(row_sums[:, None], 1.0e-300), 0.0)
     n_act = np.sum(p_norm > _ZERO_SNAP_EPS, axis=1)
-
-    # Validate phi finiteness on valid entries and zero invalid slots before pruning.
-    if d_in > 0:
-        if vm is not None and not bool(np.all(vm)):
-            if not bool(np.all(np.isfinite(phi_arr[vm]))):
-                raise ValueError("phi must contain only finite values")
-            phi_clean = np.where(vm[:, :, None], phi_arr, 0.0)
-        else:
-            if not bool(np.all(np.isfinite(phi_arr))):
-                raise ValueError("phi must contain only finite values")
-            phi_clean = phi_arr
-        col_varying = np.any(np.ptp(phi_clean, axis=1) > _CONST_FEATURE_EPS, axis=0)
-        phi_eff = phi_clean[:, :, col_varying] if not bool(np.all(col_varying)) else phi_clean
-        phi_eff = _prune_globally_collinear_cols(phi_eff, tol)
-    else:
-        phi_eff = phi_arr
-    d_eff = int(phi_eff.shape[2])
-
-    out_idx = np.zeros((g_sz, k_tgt), dtype=np.int32)
-    out_w = np.zeros((g_sz, k_tgt), dtype=np.float64)
-    done = ~has_mass
-
-    # Fast path for roots already within target support.
-    small_g = np.flatnonzero(has_mass & (n_act <= k_tgt))
-    for g in small_g.tolist():
-        act = np.flatnonzero(p_norm[g] > _ZERO_SNAP_EPS)
-        pool = np.flatnonzero(vm[g]) if vm is not None else None
-        oi, ow = _pad_and_sort_output(act, p_norm[g, act], k_in, k_tgt, valid_pool=pool)
-        out_idx[g] = oi[:k_tgt]
-        out_w[g] = ow[:k_tgt]
-        done[g] = True
-
-    # Vectorized Hayakawa tree batch path for full-support, full-rank roots.
-    if ret_m == 0 and d_eff >= 1 and (d_eff + 1) <= k_tgt and k_in > k_tgt:
-        batch_g = np.flatnonzero((~done) & (n_act == k_in))
-        if int(batch_g.size) > 0:
-            b_idx, b_w, b_ok = _compress_batch_tree_fast(
-                p_norm[batch_g], phi_eff[batch_g], k_tgt, gen, tol
-            )
-            if bool(np.any(b_ok)):
-                good_g = batch_g[b_ok]
-                out_idx[good_g] = b_idx[b_ok]
-                out_w[good_g] = b_w[b_ok]
-                done[good_g] = True
-
-    # Exact per-root 1D compression for remaining roots (rank-deficient, masked, retain_top_m).
-    rem_g = np.flatnonzero(~done)
-    if int(rem_g.size) == 0:
-        return out_idx, out_w
-
-    overflow_results: list[tuple[int, np.ndarray, np.ndarray]] = []
-    max_len = k_tgt
-    for g in rem_g.tolist():
-        oi, ow = randomized_moment_compress_1d(
-            p_norm[g],
-            phi_eff[g],
-            k_tgt,
-            gen,
-            retain_top_m=ret_m,
-            tol=tol,
-        )
-        if vm is not None and int(oi.size) == k_tgt:
-            # Ensure zero-weight padded slots point to valid worlds whenever available.
-            pool = np.flatnonzero(vm[g])
-            if int(pool.size) > 0 and bool(np.any(~vm[g, oi])):
-                nz = ow > _ZERO_SNAP_EPS
-                oi, ow = _pad_and_sort_output(oi[nz], ow[nz], k_in, k_tgt, valid_pool=pool)
-        max_len = max(max_len, int(oi.size))
-        if int(oi.size) == k_tgt and max_len == k_tgt:
-            out_idx[g] = oi
-            out_w[g] = ow
-        else:
-            overflow_results.append((g, oi, ow))
-
-    if max_len == k_tgt:
-        for g, oi, ow in overflow_results:
-            out_idx[g] = oi
-            out_w[g] = ow
-        return out_idx, out_w
-
-    # Handle rare `D >= k_target` rank-overflow by widening the batch container cleanly.
-    wide_idx = np.zeros((g_sz, max_len), dtype=np.int32)
-    wide_w = np.zeros((g_sz, max_len), dtype=np.float64)
-    wide_idx[:, :k_tgt] = out_idx
-    wide_w[:, :k_tgt] = out_w
-    for g in range(g_sz):
-        if has_mass[g]:
-            wide_idx[g, k_tgt:] = wide_idx[g, 0]
-    for g, oi, ow in overflow_results:
-        n_s = int(oi.size)
-        wide_idx[g, :n_s] = oi
-        wide_w[g, :n_s] = ow
-        if n_s < max_len:
-            wide_idx[g, n_s:] = int(oi[0]) if n_s > 0 else 0
-            wide_w[g, n_s:] = 0.0
-    return wide_idx, wide_w
+    phi_eff = _prepare_batch_phi(phi_arr, vm, tol)
+    return _randomized_moment_compress_batch_prepared(
+        p_norm, has_mass, n_act, phi_eff, k_tgt, gen, ret_m, tol, vm, box_split
+    )
 
 
 def _coerce_shortlist_faces(
@@ -1426,6 +3341,7 @@ def compress_worlds_two_stage_np(
     retain_top_m: int = 0,
     tol: float = 1.0e-12,
     extra_arrays: Sequence[np.ndarray] | None = None,
+    box_split: bool = True,
 ) -> TwoStageCompressionResult:
     """Produce two independent randomized moment-preserving compressions (`Stage 0` + `Stage 1`).
 
@@ -1510,23 +3426,42 @@ def compress_worlds_two_stage_np(
     ss0, ss1 = np.random.SeedSequence(int(seed) & ((1 << 64) - 1)).spawn(2)
     rng0, rng1 = np.random.default_rng(ss0), np.random.default_rng(ss1)
 
-    idx0, w0 = randomized_moment_compress_batch(
-        p_eff,
-        phi_in,
+    ret_m = int(retain_top_m)
+    if ret_m < 0:
+        raise ValueError(f"retain_top_m must be >= 0, got {retain_top_m}")
+    # Pre-validate and prune `phi` once for both stages (saves ~50% feature overhead).
+    row_sums = np.sum(p_eff, axis=1)
+    has_mass = row_sums > 0.0
+    p_norm = np.where(has_mass[:, None], p_eff / np.maximum(row_sums[:, None], 1.0e-300), 0.0)
+    n_act = np.sum(p_norm > _ZERO_SNAP_EPS, axis=1)
+    phi_eff = _prepare_batch_phi(phi_in, valid, tol)
+
+    het_cache: dict[int, np.ndarray] = {}
+    idx0, w0 = _randomized_moment_compress_batch_prepared(
+        p_norm,
+        has_mass,
+        n_act,
+        phi_eff,
         k0,
-        rng=rng0,
-        retain_top_m=retain_top_m,
-        tol=tol,
-        valid_mask=valid,
+        rng0,
+        ret_m,
+        tol,
+        valid,
+        box_split,
+        het_cache=het_cache,
     )
-    idx1, w1 = randomized_moment_compress_batch(
-        p_eff,
-        phi_in,
+    idx1, w1 = _randomized_moment_compress_batch_prepared(
+        p_norm,
+        has_mass,
+        n_act,
+        phi_eff,
         k1,
-        rng=rng1,
-        retain_top_m=retain_top_m,
-        tol=tol,
-        valid_mask=valid,
+        rng1,
+        ret_m,
+        tol,
+        valid,
+        box_split,
+        het_cache=het_cache,
     )
 
     g_ar = np.arange(g_sz, dtype=np.intp)[:, None]

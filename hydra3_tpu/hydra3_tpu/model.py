@@ -503,25 +503,57 @@ def _tile37_to_face(tile37: jax.Array) -> jax.Array:
     return face
 
 
-def _select_event_gru_fused_40_op(ops: Mapping[str, Any], *, want_retro: bool) -> Any:
-    """Select a padded-40 fused Event-GRU op matching `want_retro` strictly, or None."""
+def _select_event_gru_fused_40_op(
+    ops: Mapping[str, Any],
+    *,
+    want_retro: bool,
+    want_retro_residual: bool = False,
+) -> Any:
+    """Select a padded-40 fused Event-GRU op matching `(want_retro, want_retro_residual)` strictly."""
+    want_res = bool(want_retro_residual)
+    want_rep = bool(want_retro) and (not want_res)
+
+    def _matches(op_obj: Any) -> bool:
+        return (bool(getattr(op_obj, "retro_residual", False)) == want_res) and (
+            want_res or (bool(getattr(op_obj, "retro_event_pool", False)) == want_rep)
+        )
+
     eg_op_40: Any = None
     if "event_gru_fused_40" in ops:
         cand_40 = ops["event_gru_fused_40"]
-        if bool(getattr(cand_40, "retro_event_pool", False)) == want_retro:
+        if _matches(cand_40):
             eg_op_40 = cand_40
-        elif want_retro and hasattr(cand_40, "retro"):
+        elif want_res and hasattr(cand_40, "retro_res"):
+            cand_rr = cand_40.retro_res
+            if _matches(cand_rr):
+                eg_op_40 = cand_rr
+        elif want_rep and hasattr(cand_40, "retro"):
             cand_r = cand_40.retro
-            if bool(getattr(cand_r, "retro_event_pool", False)) == want_retro:
+            if _matches(cand_r):
                 eg_op_40 = cand_r
     if eg_op_40 is None and ops.get("event_gru_fused") is not None:
         cand_f = ops["event_gru_fused"]
-        eg_op = cand_f.retro if (want_retro and hasattr(cand_f, "retro")) else cand_f
-        if bool(getattr(eg_op, "retro_event_pool", False)) == want_retro:
+        if (
+            want_res
+            and (not bool(getattr(cand_f, "retro_residual", False)))
+            and hasattr(cand_f, "retro_res")
+        ):
+            eg_op = cand_f.retro_res
+        elif (
+            want_rep
+            and (not bool(getattr(cand_f, "retro_event_pool", False)))
+            and hasattr(cand_f, "retro")
+        ):
+            eg_op = cand_f.retro
+        else:
+            eg_op = cand_f
+        if _matches(eg_op):
             cand_p40 = getattr(eg_op, "padded_40", None)
-            if (
-                cand_p40 is not None
-                and bool(getattr(cand_p40, "retro_event_pool", want_retro)) == want_retro
+            if cand_p40 is not None and (
+                bool(getattr(cand_p40, "retro_residual", want_res)) == want_res
+                and (
+                    want_res or (bool(getattr(cand_p40, "retro_event_pool", want_rep)) == want_rep)
+                )
             ):
                 eg_op_40 = cand_p40
     return eg_op_40
@@ -537,19 +569,33 @@ def event_gru_forward(
     custom_gru_tb_fn: Any = None,
     custom_gru_fused_fn: Any = None,
     retro_event_pool: bool = False,
+    retro_event_residual: bool = False,
 ) -> jax.Array:
     """Exact bit-faithful Hydra3 v7.2 Event-GRU front-end -> [B, 39, W] BF16."""
+    want_res = bool(retro_event_residual)
+    want_retro = bool(retro_event_pool) and (not want_res)
     if custom_gru_fused_fn is not None and (not gru_fp32_matmul):
-        want_retro = bool(retro_event_pool)
         fused_fn: Any = None
-        if bool(getattr(custom_gru_fused_fn, "retro_event_pool", False)) == want_retro:
-            fused_fn = custom_gru_fused_fn
-        elif want_retro and hasattr(custom_gru_fused_fn, "retro"):
-            cand_r = custom_gru_fused_fn.retro
-            if bool(getattr(cand_r, "retro_event_pool", False)) == want_retro:
-                fused_fn = cand_r
+        if want_res:
+            if bool(getattr(custom_gru_fused_fn, "retro_residual", False)):
+                fused_fn = custom_gru_fused_fn
+            elif hasattr(custom_gru_fused_fn, "retro_res"):
+                cand_rr = custom_gru_fused_fn.retro_res
+                if bool(getattr(cand_rr, "retro_residual", False)):
+                    fused_fn = cand_rr
+        else:
+            if (not bool(getattr(custom_gru_fused_fn, "retro_residual", False))) and (
+                bool(getattr(custom_gru_fused_fn, "retro_event_pool", False)) == want_retro
+            ):
+                fused_fn = custom_gru_fused_fn
+            elif want_retro and hasattr(custom_gru_fused_fn, "retro"):
+                cand_r = custom_gru_fused_fn.retro
+                if (not bool(getattr(cand_r, "retro_residual", False))) and (
+                    bool(getattr(cand_r, "retro_event_pool", False)) == want_retro
+                ):
+                    fused_fn = cand_r
         if fused_fn is not None:
-            return fused_fn(
+            base_args = (
                 events_u32,
                 event_lens,
                 params["event_gru.emb_table"],
@@ -563,6 +609,13 @@ def event_gru_forward(
                 params["event_gru.gru_bh"],
                 params["event_gru.w_out_proj"],
             )
+            if want_res:
+                return fused_fn(
+                    *base_args,
+                    params["event_gru.retro_alpha"],
+                    params["event_gru.w_censor"],
+                )
+            return fused_fn(*base_args)
     B, T = events_u32.shape
     lens = jnp.clip(event_lens.astype(jnp.int32), 0, T)
     emb = _f32(params["event_gru.emb_table"])
@@ -650,7 +703,53 @@ def event_gru_forward(
         A_f = A_tb.astype(jnp.float32)
         cnt = jnp.sum(A_f, axis=0, keepdims=True)
         M_mean_tb = A_f / jnp.maximum(cnt, 1.0)
-        if retro_event_pool:
+        t_pos = jnp.arange(T, dtype=jnp.int32)[:, None, None]
+        t_last = jnp.max(jnp.where(A_tb, t_pos, -1), axis=0, keepdims=True)
+        M_last_tb = (A_tb & (t_pos == t_last)).astype(jnp.float32)
+        if want_res:
+            next_info, has_next = compute_next_info(events_u32, lens, return_has_next=True)
+            has_next_tb = jnp.swapaxes(has_next, 0, 1)  # [T, B] bool
+            a_obs_tb = a_tiles & has_next_tb[:, :, None]  # [T, B, 34]
+            cnt_obs_tb = jnp.sum(a_obs_tb.astype(jnp.float32), axis=0, keepdims=True)  # [1, B, 34]
+            m_obs_tb = a_obs_tb.astype(jnp.float32) / jnp.maximum(cnt_obs_tb, 1.0)  # [T, B, 34]
+            cnt_tiles = cnt[0, :, :34]  # [B, 34]
+            c_rate = (cnt_tiles - cnt_obs_tb[0]) / jnp.maximum(cnt_tiles, 1.0)  # [B, 34]
+            c_bt = has_next.astype(jnp.float32)  # [B, T]
+            u_idx = jnp.arange(T, dtype=jnp.int32)[None, None, :]
+            t_idx_bt = jnp.arange(T, dtype=jnp.int32)[None, :, None]
+            s_diff_obs = (
+                (u_idx == next_info[:, :, None]).astype(jnp.float32)
+                - (u_idx == t_idx_bt).astype(jnp.float32)
+            ) * c_bt[:, :, None]  # [B, T, T] f32
+            w_retro_obs_tb = jnp.einsum(
+                "btu,tbf->ubf",
+                _bf16(s_diff_obs),
+                _bf16(m_obs_tb),
+                preferred_element_type=jnp.float32,
+            )  # [T, B, 34]
+            M_both_tb = _bf16(jnp.concatenate([M_mean_tb, M_last_tb], axis=-1))  # [T, B, 78]
+            tok_both = lax.dot_general(
+                M_both_tb,
+                _bf16(H_tb),
+                (((0,), (0,)), ((1,), (1,))),
+                preferred_element_type=jnp.float32,
+            )
+            tok_retro = lax.dot_general(
+                _bf16(w_retro_obs_tb),
+                _bf16(H_tb),
+                (((0,), (0,)), ((1,), (1,))),
+                preferred_element_type=jnp.float32,
+            )  # [B, 34, 128] f32
+            retro_alpha = _f32(params["event_gru.retro_alpha"])  # [128]
+            w_censor = _f32(params["event_gru.w_censor"])  # [W]
+            tok_slot0 = (
+                tok_both[:, :39, :].at[:, :34, :].add(tok_retro * retro_alpha[None, None, :])
+            )
+            eg_tokens_2d = _bf16(jnp.concatenate([tok_slot0, tok_both[:, 39:, :]], axis=-1))
+            proj_f32 = _gemm_bf16_to_f32(eg_tokens_2d, params["event_gru.w_out_proj"])
+            proj_f32 = proj_f32.at[:, :34, :].add(c_rate[:, :, None] * w_censor[None, None, :])
+            return _bf16(proj_f32)
+        if want_retro:
             next_info = compute_next_info(events_u32, lens)  # [B, T] i32
             t_v = (jnp.arange(T, dtype=jnp.int32)[None, :] < lens[:, None]).astype(jnp.float32)
             u_idx = jnp.arange(T, dtype=jnp.int32)[None, None, :]
@@ -668,9 +767,6 @@ def event_gru_forward(
             M_slot0_tb = jnp.concatenate([w_retro_tiles_tb, M_mean_tb[:, :, 34:]], axis=-1)
         else:
             M_slot0_tb = M_mean_tb
-        t_pos = jnp.arange(T, dtype=jnp.int32)[:, None, None]
-        t_last = jnp.max(jnp.where(A_tb, t_pos, -1), axis=0, keepdims=True)
-        M_last_tb = (A_tb & (t_pos == t_last)).astype(jnp.float32)
 
         M_both_tb = _bf16(jnp.concatenate([M_slot0_tb, M_last_tb], axis=-1))  # [T, B, 78] bf16
         # Direct batched contraction over T (axis 0) with batch B (axis 1) -> [B, 78, 128] f32!
@@ -797,7 +893,57 @@ def event_gru_forward(
     cnt = jnp.sum(A_f, axis=-1, keepdims=True)
     M_mean = A_f / jnp.maximum(cnt, 1.0)  # [B, 39, T]
 
-    if retro_event_pool:
+    t_pos = jnp.arange(T, dtype=jnp.int32)[None, None, :]
+    t_masked = jnp.where(A, t_pos, -1)
+    t_last = jnp.max(t_masked, axis=-1, keepdims=True)
+    M_last = (A & (t_pos == t_last)).astype(jnp.float32)  # [B, 39, T]
+
+    if want_res:
+        next_info, has_next = compute_next_info(packed, lens, return_has_next=True)  # [B, T]
+        a_obs = a_tiles & has_next[:, None, :]  # [B, 34, T]
+        cnt_obs = jnp.sum(a_obs.astype(jnp.float32), axis=-1, keepdims=True)  # [B, 34, 1]
+        m_obs = a_obs.astype(jnp.float32) / jnp.maximum(cnt_obs, 1.0)  # [B, 34, T]
+        cnt_tiles = cnt[:, :34, 0]  # [B, 34]
+        c_rate = (cnt_tiles - cnt_obs[:, :, 0]) / jnp.maximum(cnt_tiles, 1.0)  # [B, 34]
+        c_bt = has_next.astype(jnp.float32)  # [B, T]
+        u_idx = jnp.arange(T, dtype=jnp.int32)[None, None, :]
+        t_idx_bt = jnp.arange(T, dtype=jnp.int32)[None, :, None]
+        s_diff_obs = (
+            (u_idx == next_info[:, :, None]).astype(jnp.float32)
+            - (u_idx == t_idx_bt).astype(jnp.float32)
+        ) * c_bt[:, :, None]  # [B, T, T] f32
+        retro_alpha = _f32(params["event_gru.retro_alpha"])  # [128]
+        w_censor = _f32(params["event_gru.w_censor"])  # [W]
+        if gru_fp32_matmul:
+            w_retro_obs = jnp.einsum(
+                "bft,btu->bfu", m_obs, s_diff_obs, precision=lax.Precision.HIGHEST
+            )
+            tok_mean = jnp.einsum("bkt,btd->bkd", M_mean, H, precision=lax.Precision.HIGHEST)
+            tok_last = jnp.einsum("bkt,btd->bkd", M_last, H, precision=lax.Precision.HIGHEST)
+            tok_retro = jnp.einsum("bft,btd->bfd", w_retro_obs, H, precision=lax.Precision.HIGHEST)
+        else:
+            w_retro_obs = jnp.einsum(
+                "bft,btu->bfu",
+                _bf16(m_obs),
+                _bf16(s_diff_obs),
+                preferred_element_type=jnp.float32,
+            )
+            M_both = _bf16(jnp.concatenate([M_mean, M_last], axis=1))  # [B, 78, T] bf16
+            tok_both = jnp.einsum(
+                "bkt,btd->bkd", M_both, _bf16(H), preferred_element_type=jnp.float32
+            )
+            tok_mean = tok_both[:, :39, :]
+            tok_last = tok_both[:, 39:, :]
+            tok_retro = jnp.einsum(
+                "bft,btd->bfd", _bf16(w_retro_obs), _bf16(H), preferred_element_type=jnp.float32
+            )
+        tok_slot0 = tok_mean.at[:, :34, :].add(tok_retro * retro_alpha[None, None, :])
+        eg_tokens_2d = _bf16(jnp.concatenate([tok_slot0, tok_last], axis=-1))
+        proj_f32 = _gemm_bf16_to_f32(eg_tokens_2d, params["event_gru.w_out_proj"])
+        proj_f32 = proj_f32.at[:, :34, :].add(c_rate[:, :, None] * w_censor[None, None, :])
+        return _bf16(proj_f32)
+
+    if want_retro:
         next_info = compute_next_info(packed, lens)  # [B, T] i32
         t_v = t_active.astype(jnp.float32)  # [B, T]
         u_idx = jnp.arange(T, dtype=jnp.int32)[None, None, :]
@@ -820,11 +966,6 @@ def event_gru_forward(
         M_slot0 = jnp.concatenate([w_retro_tiles, M_mean[:, 34:, :]], axis=1)  # [B, 39, T]
     else:
         M_slot0 = M_mean
-
-    t_pos = jnp.arange(T, dtype=jnp.int32)[None, None, :]
-    t_masked = jnp.where(A, t_pos, -1)
-    t_last = jnp.max(t_masked, axis=-1, keepdims=True)
-    M_last = (A & (t_pos == t_last)).astype(jnp.float32)  # [B, 39, T]
 
     if gru_fp32_matmul:
         tok_mean = jnp.einsum("bkt,btd->bkd", M_slot0, H, precision=lax.Precision.HIGHEST)
@@ -1019,6 +1160,7 @@ def backbone_forward(
             custom_gru_tb_fn=ops.get("event_gru_tb"),
             custom_gru_fused_fn=ops.get("event_gru_fused"),
             retro_event_pool=cfg.retro_event_pool,
+            retro_event_residual=cfg.retro_event_residual,
         )
 
     # 2. Stem: spatial proj + pos_emb + optional Event-GRU + optional BoardMix + stem.gamma
@@ -1453,7 +1595,11 @@ def privq_tql_attn_entropy_probe(
     eg_proj = None
     if cfg.enable_event_gru and events_u32 is not None and event_lens is not None:
         eg_proj = event_gru_forward(
-            params, events_u32, event_lens, retro_event_pool=cfg.retro_event_pool
+            params,
+            events_u32,
+            event_lens,
+            retro_event_pool=cfg.retro_event_pool,
+            retro_event_residual=cfg.retro_event_residual,
         )
 
     res_0 = _compute_stem_r0(
@@ -4061,7 +4207,9 @@ def forward_model(
         # 1. Event-GRU directly in [B_pad, 40, W] (ZERO 40->39 slice in Fwd, ZERO 39->40 pad in Bwd!)
         eg_40 = None
         if cfg.enable_event_gru and events_u32 is not None and event_lens is not None:
-            eg_args = (
+            want_res = bool(cfg.retro_event_residual)
+            want_retro = bool(cfg.retro_event_pool) and (not want_res)
+            eg_args: tuple[Any, ...] = (
                 events_u32,
                 event_lens,
                 params["event_gru.emb_table"],
@@ -4075,11 +4223,18 @@ def forward_model(
                 params["event_gru.gru_bh"],
                 params["event_gru.w_out_proj"],
             )
-            want_retro = bool(cfg.retro_event_pool)
+            if want_res:
+                eg_args = (
+                    *eg_args,
+                    params["event_gru.retro_alpha"],
+                    params["event_gru.w_censor"],
+                )
             eg_op_40 = (
                 None
                 if gru_fp32_matmul
-                else _select_event_gru_fused_40_op(ops, want_retro=want_retro)
+                else _select_event_gru_fused_40_op(
+                    ops, want_retro=want_retro, want_retro_residual=want_res
+                )
             )
             if eg_op_40 is not None:
                 eg_40 = eg_op_40(*eg_args)
@@ -4094,6 +4249,7 @@ def forward_model(
                     interpret=bool(ops.get("_interpret", False)),
                     return_padded_40=True,
                     retro_event_pool=want_retro,
+                    retro_residual=want_res,
                 )
 
         # 2. Fused Stem + 3-Game Pack -> r0_sb [n_sb, 128, W]

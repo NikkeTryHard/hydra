@@ -15,6 +15,11 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from hydra3_v8.balanced_compress import (  # noqa: E402
+    _batch_box_flight_np,
+    _batch_reduce_groups_np,
+    _box_flight_tableau_window_1d,
+    _compress_batch_box_split_hetero_band,
+    _compress_batch_box_split_same_r,
     _compress_batch_tree_fast,
     _extract_independent_rows,
     _prune_globally_collinear_cols,
@@ -198,7 +203,7 @@ def test_martingale_unbiasedness_5000_trials() -> None:
     exact_mom = p @ phi
 
     for t in range(n_trials):
-        idx, w = randomized_moment_compress_1d(p, phi, k_target, rng)
+        idx, w = randomized_moment_compress_1d(p, phi, k_target, rng, box_split=False)
         mom_err = float(np.max(np.abs(w @ phi[idx] - exact_mom)))
         max_mom_err = max(max_mom_err, mom_err)
         u_draws[t] = float(w @ u_orth[idx])
@@ -222,11 +227,16 @@ def test_martingale_unbiasedness_5000_trials() -> None:
     assert float(np.sqrt(np.mean(z_scores * z_scores))) < 1.35
     assert float(np.max(z_scores)) < 4.5
 
-    # Verify retain_top_m=4 (both protected and unfreeze regimes) is also an exact martingale.
+    # Verify box_split=True orthogonal nonlinear payoff expectation & retain_top_m=6 martingale.
+    u_box = np.empty(1500, dtype=np.float64)
     u_ret = np.empty(1500, dtype=np.float64)
     for t in range(1500):
+        idx_b, w_b = randomized_moment_compress_1d(p, phi, k_target, rng, box_split=True)
+        u_box[t] = float(w_b @ u_orth[idx_b])
         idx_r, w_r = randomized_moment_compress_1d(p, phi, 16, rng, retain_top_m=6)
         u_ret[t] = float(w_r @ u_orth[idx_r])
+    box_se = float(np.std(u_box, ddof=1)) / math.sqrt(u_box.size)
+    assert abs(float(np.mean(u_box)) - exact_u) < 3.0 * box_se
     ret_se = float(np.std(u_ret, ddof=1)) / math.sqrt(u_ret.size)
     assert abs(float(np.mean(u_ret)) - exact_u) < 3.0 * ret_se
 
@@ -829,3 +839,560 @@ def test_wave32a_p2_small_scale_cols_and_non_divisible_k_fast_path(
         _assert_compression_invariants(
             p_odd[g], phi_odd[g], idx_f[g], w_f[g], k_tgt, tol_moment=1.0e-12
         )
+
+
+def _skewed_infonce_p_with_heavy_world(
+    rng: np.random.Generator,
+    k_in: int = 192,
+    p0: float = 0.25,
+    target_ess: float = 13.7,
+) -> np.ndarray:
+    """Construct `[K]` skewed InfoNCE-like weights with exact `p[0] = p0` and `ESS ≈ target_ess`."""
+    z = rng.standard_normal(k_in - 1)
+    lo, hi = 0.0, 5.0
+    target_sum_sq = (1.0 / target_ess) - p0 * p0
+    for _ in range(50):
+        mid = 0.5 * (lo + hi)
+        logits = mid * z
+        logits -= float(np.max(logits))
+        q = np.exp(logits)
+        q *= (1.0 - p0) / float(np.sum(q))
+        if float(np.sum(q * q)) < target_sum_sq:
+            lo = mid
+        else:
+            hi = mid
+    logits = 0.5 * (lo + hi) * z
+    logits -= float(np.max(logits))
+    q = np.exp(logits)
+    q *= (1.0 - p0) / float(np.sum(q))
+    p = np.empty(k_in, dtype=np.float64)
+    p[0] = p0
+    p[1:] = q
+    p /= float(np.sum(p))
+    return p
+
+
+def test_wave38b_quiet_turn_ess_recovery_and_heavy_world_splitting() -> None:
+    """Test A: quiet (`r_eff=1`) & light-threat (`r_eff=6`) ESS recovery + heavy-world splitting."""
+    rng = np.random.default_rng(3801)
+    k_in, k_tgt = 192, 32
+    p = _skewed_infonce_p_with_heavy_world(rng, k_in=k_in, p0=0.25, target_ess=13.7)
+    ess_192 = 1.0 / float(np.sum(p * p))
+    assert abs(ess_192 - 13.7) < 0.05
+    assert abs(float(p[0]) - 0.25) < 1.0e-12
+
+    inv_k = 1.0 / float(k_tgt)
+
+    # 1. r_eff = 1 (quiet turn: both D=0 and constant-column D=6).
+    for phi_q in (np.empty((k_in, 0), dtype=np.float64), np.full((k_in, 6), 3.0, dtype=np.float64)):
+        idx_new, w_new = randomized_moment_compress_1d(p, phi_q, k_tgt, rng, box_split=True)
+        _assert_compression_invariants(p, phi_q, idx_new, w_new, k_tgt, tol_moment=1.0e-12)
+        ess_new = 1.0 / float(np.sum(w_new * w_new))
+        assert abs(ess_new - float(k_tgt)) < 1.0e-12, f"Expected ESS==32.0, got {ess_new:.4f}"
+        p0_mask = (idx_new == 0) & (w_new > 0.0)
+        assert int(np.sum(p0_mask)) >= 7
+        assert bool(np.all(w_new[p0_mask] <= inv_k + 1.0e-12))
+
+        idx_old, w_old = randomized_moment_compress_1d(p, phi_q, k_tgt, rng, box_split=False)
+        ess_old = 1.0 / float(np.sum(w_old * w_old))
+        assert ess_old < 12.0, f"Expected legacy ESS < 12, got {ess_old:.2f}"
+        # Legacy unbounded Cube never splits heavy worlds (at most 1 slot, can even drop p_0!).
+        assert int(np.sum((idx_old == 0) & (w_old > 0.0))) <= 1
+
+    # Also verify batched r_eff = 1 (vectorized pivotal sampling).
+    p_b = np.broadcast_to(p, (16, k_in)).copy()
+    phi_q_b = np.zeros((16, k_in, 4), dtype=np.float64)
+    idx_qb, w_qb = randomized_moment_compress_batch(p_b, phi_q_b, k_tgt, seed=3802, box_split=True)
+    for g in range(16):
+        ess_g = 1.0 / float(np.sum(w_qb[g] * w_qb[g]))
+        assert abs(ess_g - float(k_tgt)) < 1.0e-12
+        p0_g = (idx_qb[g] == 0) & (w_qb[g] > 0.0)
+        assert int(np.sum(p0_g)) >= 7
+        assert bool(np.all(w_qb[g, p0_g] <= inv_k + 1.0e-12))
+
+    # 2. r_eff = 6 (light threat: D=5 full rank AND rank-6 embedded in D=18 collinear cols).
+    phi_5 = rng.standard_normal((k_in, 5))
+    phi_18_rank6 = np.column_stack([phi_5, phi_5 @ rng.standard_normal((5, 13)) + 2.0])
+    for phi_lt in (phi_5, phi_18_rank6):
+        ess_old_list: list[float] = []
+        for _ in range(12):
+            idx_new, w_new = randomized_moment_compress_1d(p, phi_lt, k_tgt, rng, box_split=True)
+            _assert_compression_invariants(p, phi_lt, idx_new, w_new, k_tgt, tol_moment=1.0e-12)
+            ess_new = 1.0 / float(np.sum(w_new * w_new))
+            assert ess_new >= 24.0, f"Expected box_split ESS >= 24.0, got {ess_new:.2f}"
+            p0_mask = (idx_new == 0) & (w_new > 0.0)
+            assert int(np.sum(p0_mask)) >= 7
+            assert bool(np.all(w_new[p0_mask] <= inv_k + 1.0e-12))
+
+            idx_old, w_old = randomized_moment_compress_1d(p, phi_lt, k_tgt, rng, box_split=False)
+            ess_old_list.append(1.0 / float(np.sum(w_old * w_old)))
+            assert int(np.sum((idx_old == 0) & (w_old > 0.0))) <= 1
+        assert float(np.mean(ess_old_list)) < 12.0
+
+    # Batched r_eff = 6 verification.
+    phi_5_b = np.broadcast_to(phi_5, (16, k_in, 5)).copy()
+    idx_ltb, w_ltb = randomized_moment_compress_batch(
+        p_b, phi_5_b, k_tgt, seed=3803, box_split=True
+    )
+    for g in range(16):
+        _assert_compression_invariants(p, phi_5, idx_ltb[g], w_ltb[g], k_tgt, tol_moment=1.0e-12)
+        ess_g = 1.0 / float(np.sum(w_ltb[g] * w_ltb[g]))
+        assert ess_g >= 24.0
+        p0_g = (idx_ltb[g] == 0) & (w_ltb[g] > 0.0)
+        assert int(np.sum(p0_g)) >= 7
+        assert bool(np.all(w_ltb[g, p0_g] <= inv_k + 1.0e-12))
+
+
+def test_wave38b_exact_pathwise_moments_across_ranks() -> None:
+    """Test B: exact pathwise moment preservation < 1e-12 and slots <= k_target for r_eff in {1,4,12,24,31}."""
+    rng = np.random.default_rng(3804)
+    k_in, k_tgt = 192, 32
+
+    for r_eff in (1, 4, 12, 24, 31):
+        d_in = r_eff - 1
+        phi = (
+            rng.standard_normal((k_in, d_in)) if d_in > 0 else np.empty((k_in, 0), dtype=np.float64)
+        )
+        # Test uniform, skewed Case A (`m_tot < cap`), and super-skewed Case B (`m_tot >= cap`).
+        p_cases = (
+            np.full(k_in, 1.0 / k_in, dtype=np.float64),
+            _skewed_infonce_p_with_heavy_world(rng, k_in=k_in, p0=0.20, target_ess=18.0),
+            _sharp_weights(rng, k_in, scale=3.2),
+        )
+        for p in p_cases:
+            for _ in range(4):
+                idx, w = randomized_moment_compress_1d(p, phi, k_tgt, rng, box_split=True)
+                _assert_compression_invariants(p, phi, idx, w, k_tgt, tol_moment=1.0e-12)
+                assert int(np.sum(w > 0.0)) <= k_tgt
+
+        # Also verify batch path for this exact r_eff.
+        g_b = 12
+        p_b = np.stack(
+            [p_cases[g % len(p_cases)] for g in range(g_b)],
+            axis=0,
+        )
+        phi_b = rng.standard_normal((g_b, k_in, d_in)) if d_in > 0 else np.empty((g_b, k_in, 0))
+        idx_b, w_b = randomized_moment_compress_batch(p_b, phi_b, k_tgt, seed=3810 + r_eff)
+        for g in range(g_b):
+            _assert_compression_invariants(
+                p_b[g], phi_b[g], idx_b[g], w_b[g], k_tgt, tol_moment=1.0e-12
+            )
+            assert int(np.sum(w_b[g] > 0.0)) <= k_tgt
+
+    # Heterogeneous batch mixing r_eff in {1, 4, 12, 24, 31} in a single batch call.
+    r_mix = (1, 4, 12, 24, 31)
+    g_mix = 25
+    phi_mix = np.zeros((g_mix, k_in, 30), dtype=np.float64)
+    p_mix = np.empty((g_mix, k_in), dtype=np.float64)
+    for g in range(g_mix):
+        rg = r_mix[g % len(r_mix)]
+        if rg > 1:
+            phi_mix[g, :, : rg - 1] = rng.standard_normal((k_in, rg - 1))
+        p_mix[g] = _sharp_weights(rng, k_in, scale=2.0) if g % 2 == 0 else np.full(k_in, 1.0 / k_in)
+    idx_m, w_m = randomized_moment_compress_batch(p_mix, phi_mix, k_tgt, seed=3850, box_split=True)
+    for g in range(g_mix):
+        _assert_compression_invariants(
+            p_mix[g], phi_mix[g], idx_m[g], w_m[g], k_tgt, tol_moment=1.0e-12
+        )
+        assert int(np.sum(w_m[g] > 0.0)) <= k_tgt
+
+
+def test_wave38b_box_split_martingale_unbiasedness_4000_trials() -> None:
+    """Test C: exact martingale unbiasedness across 4,000 draws (heavy split + rare tail worlds)."""
+    rng = np.random.default_rng(3805)
+    k_in, d_in, k_tgt = 64, 5, 32
+    n_trials = 4000
+
+    phi = rng.standard_normal((k_in, d_in))
+    # Mix heavy fractional split worlds (`p0=0.23`, `p1=0.085`), exact-integer world (`p2=0.125`),
+    # moderate interior worlds, and rare tail worlds (`p61=1/64`, `p62=0.008`, `p63=0.005`).
+    p = np.empty(k_in, dtype=np.float64)
+    p[0] = 0.23
+    p[1] = 0.085
+    p[2] = 0.125
+    p[61] = 1.0 / 64.0
+    p[62] = 0.008
+    p[63] = 0.005
+    p[3:61] = (1.0 - float(p[0] + p[1] + p[2] + p[61] + p[62] + p[63])) / 58.0
+    p /= float(np.sum(p))
+
+    m_mat = np.column_stack([np.ones(k_in, dtype=np.float64), phi])
+    q_mat, _ = np.linalg.qr(m_mat, mode="reduced")
+    u_raw = np.sin(2.1 * phi[:, 0]) * np.cos(1.9 * phi[:, 1]) + 0.4 * (phi[:, 2] ** 3)
+    u_orth = u_raw - q_mat @ (q_mat.T @ u_raw)
+    u_orth /= float(np.linalg.norm(u_orth))
+    exact_u = float(p @ u_orth)
+    exact_mom = p @ phi
+
+    # 1. 1D box_split=True across 4,000 independent draws via np.bincount.
+    p_acc = np.zeros(k_in, dtype=np.float64)
+    p_sq = np.zeros(k_in, dtype=np.float64)
+    u_draws = np.empty(n_trials, dtype=np.float64)
+    max_mom_err = 0.0
+    for t in range(n_trials):
+        idx, w = randomized_moment_compress_1d(p, phi, k_tgt, rng, box_split=True)
+        max_mom_err = max(max_mom_err, float(np.max(np.abs(w @ phi[idx] - exact_mom))))
+        u_draws[t] = float(w @ u_orth[idx])
+        p_t = np.bincount(idx, weights=w, minlength=k_in)
+        p_acc += p_t
+        p_sq += p_t * p_t
+
+    assert max_mom_err < 1.0e-12
+    u_se = float(np.std(u_draws, ddof=1)) / math.sqrt(n_trials)
+    assert abs(float(np.mean(u_draws)) - exact_u) < 3.5 * u_se
+
+    p_mean = p_acc / n_trials
+    p_var = np.maximum(p_sq / n_trials - p_mean * p_mean, 0.0)
+    p_se = np.sqrt(p_var / n_trials)
+    err_vec = np.abs(p_mean - p)
+    assert bool(np.all(err_vec < 4.0 * p_se + 1.0e-13)), (
+        f"1D unbiasedness exceeded 4*SE: max ratio {float(np.max(err_vec / np.maximum(p_se, 1e-13))):.2f}"
+    )
+
+    # 2. Batched box_split=True across 4,000 independent draws (both r_eff=6 and r_eff=1).
+    for d_test in (d_in, 0):
+        phi_t = phi if d_test > 0 else np.empty((k_in, 0), dtype=np.float64)
+        p_b = np.broadcast_to(p, (2000, k_in)).copy()
+        phi_b = np.broadcast_to(phi_t, (2000, k_in, d_test)).copy()
+        acc_b = np.zeros(k_in, dtype=np.float64)
+        sq_b = np.zeros(k_in, dtype=np.float64)
+        for rep in range(2):
+            idx_b, w_b = randomized_moment_compress_batch(
+                p_b, phi_b, k_tgt, seed=3860 + 10 * d_test + rep, box_split=True
+            )
+            for g in range(2000):
+                p_t = np.bincount(idx_b[g], weights=w_b[g], minlength=k_in)
+                acc_b += p_t
+                sq_b += p_t * p_t
+        pm_b = acc_b / n_trials
+        pse_b = np.sqrt(np.maximum(sq_b / n_trials - pm_b * pm_b, 0.0) / n_trials)
+        assert bool(np.all(np.abs(pm_b - p) < 4.0 * pse_b + 1.0e-13)), (
+            f"Batch D={d_test} unbiasedness exceeded 4*SE"
+        )
+
+
+def test_wave38b_rare_ron_survival_and_two_stage_latency() -> None:
+    """Test D: 1,000/1,000 rare 1/64 Ron survival + high ESS + G=64 192->32+32 < 0.5 ms/root."""
+    # Part 1: SeqHalving rare 1/64 event counterexample with box_split=True.
+    k_in, k_stage0 = 64, 32
+    n_trials = 1000
+    p = np.full(k_in, 1.0 / k_in, dtype=np.float64)
+    phi_e = np.zeros((k_in, 1), dtype=np.float64)
+    phi_e[0, 0] = 1.0
+
+    u_mat = np.zeros((4, k_in), dtype=np.float64)
+    u_mat[1, :] = 0.012
+    u_mat[2, :] = 0.010
+    u_mat[3, :] = -0.020
+    u_mat[1, 0] -= 1.0
+    u_mat[2, 0] -= 1.0
+
+    rng = np.random.default_rng(3806)
+    a_selected = 0
+    ess_vals = np.empty(n_trials, dtype=np.float64)
+    for t in range(n_trials):
+        idx, w = randomized_moment_compress_1d(p, phi_e, k_stage0, rng, box_split=True)
+        w0 = float(np.sum(w[idx == 0]))
+        assert abs(w0 - 1.0 / 64.0) < 1.0e-13
+        scores = u_mat[:, idx] @ w
+        if int(np.argmax(scores)) == 0:
+            a_selected += 1
+        ess_vals[t] = 1.0 / float(np.sum(w * w))
+    assert a_selected == n_trials
+    assert float(np.mean(ess_vals)) > 30.0
+
+    # Part 2: Benchmark G=64, K=192 -> 32+32 latency (< 0.5 ms/root) across r_eff={1, 6, 12}.
+    g_sz, k_prop = 64, 192
+    worlds = rng.integers(0, 4, size=(g_sz, k_prop, 4, 37), dtype=np.uint8)
+    wv = np.ones((g_sz, k_prop), dtype=np.uint8)
+    log_w = rng.standard_normal((g_sz, k_prop)) * 2.1
+    p_true = np.exp(log_w - np.max(log_w, axis=1, keepdims=True))
+    p_true /= np.sum(p_true, axis=1, keepdims=True)
+    g_ar = np.arange(g_sz, dtype=np.intp)[:, None]
+
+    for r_eff in (1, 6, 12):
+        d_in = r_eff - 1
+        phi_b = (
+            rng.standard_normal((g_sz, k_prop, d_in))
+            if d_in > 0
+            else np.empty((g_sz, k_prop, 0), dtype=np.float64)
+        )
+        # Warmup once.
+        res = compress_worlds_two_stage_np(
+            worlds, wv, log_w, phi_b, k_stage0=32, k_stage1=32, seed=1
+        )
+        t0 = time.perf_counter()
+        n_rep = 5
+        for rep in range(n_rep):
+            res = compress_worlds_two_stage_np(
+                worlds, wv, log_w, phi_b, k_stage0=32, k_stage1=32, seed=3890 + rep
+            )
+        ms_total = (time.perf_counter() - t0) * 1000.0 / float(n_rep)
+        ms_per_root = ms_total / float(g_sz)
+        mean_ess = float(np.mean(1.0 / np.sum(res.w_stage0 * res.w_stage0, axis=1)))
+        if d_in > 0:
+            err0 = float(
+                np.max(
+                    np.abs(
+                        np.einsum("gk,gkd->gd", res.w_stage0, phi_b[g_ar, res.idx_stage0])
+                        - np.einsum("gk,gkd->gd", p_true, phi_b)
+                    )
+                )
+            )
+            err1 = float(
+                np.max(
+                    np.abs(
+                        np.einsum("gk,gkd->gd", res.w_stage1, phi_b[g_ar, res.idx_stage1])
+                        - np.einsum("gk,gkd->gd", p_true, phi_b)
+                    )
+                )
+            )
+            max_err = max(err0, err1)
+        else:
+            max_err = 0.0
+        print(
+            f"[BENCH Wave-38B G=64 K=192->32+32 r_eff={r_eff:2d}] "
+            f"{ms_total:.2f}ms ({ms_per_root:.3f}ms/root, ESS={mean_ess:.2f}/32, err={max_err:.2e})"
+        )
+        assert max_err < 1.0e-12
+        assert ms_per_root < 0.5, f"r_eff={r_eff}: {ms_per_root:.3f}ms/root >= 0.5ms/root"
+
+
+def test_wave44b_box_flight_window_cap_ones_and_chunk_boundary_support() -> None:
+    """Wave-44B P0: window `_refactor_window` strictly obeys `cap_ones`, no chunk support overflow."""
+    # 1. Direct window counterexample: on step 0, a small pivot (2^-16) forces `_refactor_window()`
+    # when 3 window items hit 1.0 simultaneously and 0 fractional items remain in the local window.
+    # Pre-fix, the local `not any(is_f)` shortcut appended all 3 ones, violating `cap_ones=1`.
+    m_b = np.array(
+        [
+            [1.0, 1.0, 1.0, 1.0, 1.0],
+            [1.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    eps = 2.0**-16
+    t6 = np.array([-1.0, -1.0, 1.0, 2.0 - eps, eps], dtype=np.float64)
+    t5 = np.full(5, 0.2, dtype=np.float64)
+    m_sub = np.column_stack([m_b, m_b @ t5, m_b @ t6])
+    a_step = 0.25 - 2.0e-16
+    u_init = np.array(
+        [
+            0.75 - 1.0e-16,
+            0.75 - 1.0e-16,
+            0.25 + 1.0e-16,
+            (2.0 - eps) * 0.25 + 2.0e-16,
+            eps * a_step,
+            0.0,
+            0.75,
+        ],
+        dtype=np.float64,
+    )
+    u_work = u_init.copy()
+    ones_loc, surv = _box_flight_tableau_window_1d(
+        m_sub, np.arange(7, dtype=np.intp), u_work, 1, np.random.default_rng(2), 1.0e-12
+    )
+    assert len(ones_loc) == 1
+    assert int(surv.size) == 2
+    assert bool(np.all(u_work[surv] >= 1.0 - 1.0e-12))
+    u_after = np.zeros(7, dtype=np.float64)
+    u_after[ones_loc] = 1.0
+    u_after[surv] = u_work[surv]
+    assert float(np.max(np.abs(m_sub @ u_after - m_sub @ u_init))) < 1.0e-12
+
+    # 2. End-to-end 1D & Batch chunk-boundary `k_target=64` regression: chunk 0 hits the exact
+    # `_refactor_window` 3-ones state with `cap_need=1` while chunk 1+ still hold fractional mass.
+    t_s0 = np.array([0.5, 0.5, 0.0, 0.25, -0.25], dtype=np.float64)
+    beta0 = 0.8
+    u_basis = np.array(
+        [
+            0.75 - 1.0e-16 - 0.5 * beta0,
+            0.75 - 1.0e-16 - 0.5 * beta0,
+            0.25 + 1.0e-16,
+            (2.0 - eps) * 0.25 + 2.0e-16 - 0.25 * beta0,
+            0.25 * beta0 + eps * a_step,
+        ],
+        dtype=np.float64,
+    )
+    u_win = np.concatenate([u_basis, [beta0, 0.75]])
+    rem_mass = 6.0 - float(np.sum(u_win))
+    n_tail = 80
+    u_all = np.concatenate([[58.0], u_win, np.full(n_tail, rem_mass / n_tail, dtype=np.float64)])
+    p = u_all / 64.0
+
+    rng_phi = np.random.default_rng(4401)
+    m_tail = np.vstack([np.ones(n_tail), rng_phi.uniform(0.0, 1.0, size=(4, n_tail))])
+    m_0 = np.array([[1.0], [0.25], [0.25], [0.25], [0.25]], dtype=np.float64)
+    m_full = np.column_stack([m_0, m_b, m_b @ t_s0, m_b @ t6, m_tail])
+    phi = m_full[1:, :].T
+
+    for seed in range(20):
+        idx_1d, w_1d = randomized_moment_compress_1d(
+            p, phi, 64, np.random.default_rng(seed), box_split=True
+        )
+        _assert_compression_invariants(p, phi, idx_1d, w_1d, 64, tol_moment=1.0e-11)
+
+    p_batch = np.broadcast_to(p, (8, int(p.size))).copy()
+    phi_batch = np.broadcast_to(phi, (8, int(p.size), 4)).copy()
+    idx_b, w_b = randomized_moment_compress_batch(p_batch, phi_batch, 64, seed=4401, box_split=True)
+    for g in range(8):
+        _assert_compression_invariants(p, phi, idx_b[g], w_b[g], 64, tol_moment=1.0e-11)
+
+
+def test_wave44b_peeled_root_inf_tableau_no_nan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wave-44B P1: peeled root with `t_j = +-inf` must not poison `u_B` or `p_B` with NaN."""
+    import hydra3_v8.balanced_compress as bc_mod
+
+    # Disable tiny-pivot peel on step 1 so a 1e-302 pivot literally overflows step 2 `t_j` to +-inf
+    # on root 0 while root 1 stays live and executes `u_B[step_live]` / `p_B[live_ok]`.
+    monkeypatch.setattr(bc_mod, "_PIVOT_REL_TOL", 0.0)
+
+    m_b = np.array(
+        [
+            [1.0, 1.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    t_piv = np.array([5000.0, -4999.0, 1.0e-302], dtype=np.float64)
+    t_inf = np.array([-5000.0, 1.0, 5000.0], dtype=np.float64)
+
+    # 1. `_batch_box_flight_np`: step 0 zeros `u_B[0, 2]`, step 1 pivots on 1e-302 -> step 2 +-inf.
+    m_bf = np.zeros((2, 6, 3), dtype=np.float64)
+    m_bf[0, :3, :] = m_b.T
+    m_bf[0, 3, :] = m_b @ np.array([-0.25, 0.0, 1.25], dtype=np.float64)
+    m_bf[0, 4, :] = m_b @ t_piv
+    m_bf[0, 5, :] = m_b @ t_inf
+    u_bf = np.zeros((2, 6), dtype=np.float64)
+    u_bf[0] = [0.5, 0.5, 0.25, 0.8, 0.15, 0.10]
+
+    rng = np.random.default_rng(4402)
+    m_bf[1, :, 0] = 1.0
+    m_bf[1, :, 1:] = rng.uniform(0.0, 1.0, size=(6, 2))
+    u_bf[1] = [0.5, 0.45, 0.4, 0.3, 0.2, 0.15]
+    cap_ones = np.array([3, 3], dtype=np.intp)
+
+    for seed in range(4):
+        o_idx, o_cnt, rem_u, ok = _batch_box_flight_np(
+            m_bf, u_bf, cap_ones, np.random.default_rng(seed), 1.0e-305
+        )
+        assert bool(np.all(ok))
+        assert bool(np.all(np.isfinite(rem_u)))
+        for g in range(2):
+            u_tot = rem_u[g].copy()
+            for idx in o_idx[g, : int(o_cnt[g])]:
+                u_tot[idx] += 1.0
+            assert float(np.max(np.abs(u_tot @ m_bf[g] - u_bf[g] @ m_bf[g]))) < 1.0e-11
+
+    # 2. `_batch_reduce_groups_np`: step 0 zeros `p_B[0, 2]`, step 1 pivots on 1e-302 -> step 2 +-inf.
+    m_rg = np.zeros((2, 6, 3), dtype=np.float64)
+    m_rg[0, :3, :] = m_b.T
+    m_rg[0, 3, :] = m_b @ t_inf
+    m_rg[0, 4, :] = m_b @ t_piv
+    m_rg[0, 5, :] = m_b @ np.array([4.75, 0.0, -3.75], dtype=np.float64)
+    p_rg = np.zeros((2, 6), dtype=np.float64)
+    p_rg[0] = [0.40, 0.30, 0.15, 0.06, 0.05, 0.04]
+    m_rg[1] = m_bf[1]
+    p_rg[1] = np.full(6, 1.0 / 6.0, dtype=np.float64)
+
+    for seed in range(6):
+        idx_res, w_res, ok_res = _batch_reduce_groups_np(
+            m_rg, p_rg, 3, np.random.default_rng(seed), 1.0e-305
+        )
+        assert bool(np.all(ok_res))
+        assert bool(np.all(np.isfinite(w_res)))
+        for g in range(2):
+            assert abs(float(np.sum(w_res[g])) - 1.0) < 1.0e-12
+            assert (
+                float(np.max(np.abs(w_res[g] @ m_rg[g, idx_res[g]] - p_rg[g] @ m_rg[g]))) < 1.0e-11
+            )
+
+
+def test_wave44b_step3_short_cap_ones_cnt_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wave-44B P1: Step 3 routes `ones_cnt < cap` roots through 1D core, never reading zero slots."""
+    import hydra3_v8.balanced_compress as bc_mod
+
+    rng = np.random.default_rng(4403)
+    b_sz, k_in, k_tgt = 4, 48, 16
+    p_b = np.full((b_sz, k_in), 1.0 / k_in, dtype=np.float64)
+    # Place distinctive feature spike at index 0 so reading uninitialized `ones_total[0, nc:cap]=0`
+    # would immediately blow up moment error and `sum(w)`.
+    orig_flight = bc_mod._batch_box_flight_np
+
+    def _short_cap_flight(
+        M_b: np.ndarray,
+        u_frac: np.ndarray,
+        cap_ones: np.ndarray,
+        rng_arg: np.random.Generator,
+        tol: float,
+        *,
+        r_per_root: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        # Force root 0 to finish flight early with `f_cnt < cap_ones[0]` and all mass in `rem_u`.
+        cap_mod = cap_ones.copy()
+        cap_mod[0] = max(0, int(cap_ones[0]) - 4)
+        return orig_flight(M_b, u_frac, cap_mod, rng_arg, tol, r_per_root=r_per_root)
+
+    monkeypatch.setattr(bc_mod, "_batch_box_flight_np", _short_cap_flight)
+
+    # 1. `_compress_batch_box_split_same_r` (shared rank r=4, cap=12; root 0 has ones_cnt=8 < 12).
+    phi_same = rng.standard_normal((b_sz, k_in, 3))
+    phi_same[:, 0, :] = 10.0
+    m_same = np.empty((b_sz, k_in, 4), dtype=np.float64)
+    m_same[:, :, 0] = 1.0
+    m_same[:, :, 1:] = phi_same
+    idx_s, w_s, ok_s = _compress_batch_box_split_same_r(
+        p_b, m_same, k_tgt, np.random.default_rng(4403), 1.0e-12
+    )
+    assert bool(np.all(ok_s))
+    for g in range(b_sz):
+        _assert_compression_invariants(
+            p_b[g], phi_same[g], idx_s[g], w_s[g], k_tgt, tol_moment=1.0e-11
+        )
+
+    # 2. `_compress_batch_box_split_hetero_band` (ranks [3, 4, 5, 6]; root 0 has ones_cnt < cap_vec[0]).
+    r_list = [3, 4, 5, 6]
+    m_list: list[np.ndarray] = []
+    phi_het: list[np.ndarray] = []
+    for rb in r_list:
+        ph = rng.standard_normal((k_in, rb - 1))
+        ph[0, :] = 10.0
+        phi_het.append(ph)
+        mg = np.vstack([np.ones(k_in, dtype=np.float64), ph.T])
+        m_list.append(mg)
+    idx_h, w_h, ok_h = _compress_batch_box_split_hetero_band(
+        p_b, m_list, k_tgt, np.random.default_rng(4404), 1.0e-12
+    )
+    assert bool(np.all(ok_h))
+    for g in range(b_sz):
+        _assert_compression_invariants(
+            p_b[g], phi_het[g], idx_h[g], w_h[g], k_tgt, tol_moment=1.0e-11
+        )
+
+
+def test_wave44b_large_span_collinear_feature_moment_preservation() -> None:
+    """Wave-44B P2: large-span (1e6) features with 5e-7 perturbation are not dropped, err < 1e-11."""
+    rng = np.random.default_rng(4405)
+    g_sz, k_in, k_tgt = 16, 96, 32
+
+    # Root 0 establishes global col_span ~ 1e6; roots 1..15 carry independent 5e-7 signal in col 1.
+    # Pre-fix, `max_res <= 1e-12 * 1e6 = 1e-6` falsely dropped col 1, causing ~1e-7 moment error.
+    phi = np.zeros((g_sz, k_in, 2), dtype=np.float64)
+    base_hi = rng.uniform(-5.0e5, 5.0e5, size=k_in)
+    phi[0, :, 0] = base_hi
+    phi[0, :, 1] = base_hi
+    phi[1:, :, 1] = rng.uniform(-5.0e-7, 5.0e-7, size=(g_sz - 1, k_in))
+
+    pruned = _prune_globally_collinear_cols(phi, 1.0e-12)
+    assert pruned.shape == (g_sz, k_in, 2)
+
+    p = np.full((g_sz, k_in), 1.0 / k_in, dtype=np.float64)
+    idx, w = randomized_moment_compress_batch(p, phi, k_tgt, seed=4405)
+    for g in range(g_sz):
+        _assert_compression_invariants(p[g], phi[g], idx[g], w[g], k_tgt, tol_moment=1.0e-11)
+        if g >= 1:
+            col1_err = abs(float(w[g] @ phi[g, idx[g], 1] - p[g] @ phi[g, :, 1]))
+            assert col1_err < 1.0e-18

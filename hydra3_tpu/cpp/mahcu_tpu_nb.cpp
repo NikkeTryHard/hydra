@@ -114,7 +114,8 @@ nb::dict bc_slot_to_dict(const BcTpuPrefetcher& pf, int slot_id) {
     const auto B = static_cast<std::size_t>(pf.batch_size());
     const auto E = static_cast<std::size_t>(pf.max_events());
     const auto K = static_cast<std::size_t>(pf.max_cands());
-    const bool has_v73 = (pf.wire_version() >= mahcu::kWireVersionV73);
+    const bool has_ext = hydra3::tpu_host::wire_has_tok_ext(pf.wire_version());
+    const bool has_cf = hydra3::tpu_host::wire_has_cand_feat(pf.wire_version());
 
     nb::dict d;
     d["slot_id"] = nb::int_(slot_id);
@@ -129,13 +130,16 @@ nb::dict bc_slot_to_dict(const BcTpuPrefetcher& pf, int slot_id) {
     } else {
         d["priv_extra_u16"] = nb::none();
     }
-    if (has_v73) {
+    if (has_ext) {
         d["tok_ext_u16"] =
             view_nd(sl.tok_ext_u16, {B, 39U, static_cast<std::size_t>(mahcu::kTokExtColsV73)});
+    } else {
+        d["tok_ext_u16"] = nb::none();
+    }
+    if (has_cf) {
         d["cand_feat_u16"] =
             view_nd(sl.cand_feat_u16, {B, K, static_cast<std::size_t>(mahcu::kCandFeatColsV73)});
     } else {
-        d["tok_ext_u16"] = nb::none();
         d["cand_feat_u16"] = nb::none();
     }
     d["events_u32"] = view_nd(sl.events_u32, {B, E});
@@ -159,7 +163,8 @@ nb::dict bc_privq_slot_to_dict(const BcTpuPrefetcher& pf, int slot_id) {
     const auto B = static_cast<std::size_t>(pf.privq_batch_size());
     const auto E = static_cast<std::size_t>(pf.max_events());
     const auto K = static_cast<std::size_t>(pf.max_cands());
-    const bool has_v73 = (pf.wire_version() >= mahcu::kWireVersionV73);
+    const bool has_ext = hydra3::tpu_host::wire_has_tok_ext(pf.wire_version());
+    const bool has_cf = hydra3::tpu_host::wire_has_cand_feat(pf.wire_version());
 
     nb::dict d;
     d["slot_id"] = nb::int_(slot_id);
@@ -168,13 +173,16 @@ nb::dict bc_privq_slot_to_dict(const BcTpuPrefetcher& pf, int slot_id) {
     d["encode_ms"] = nb::float_(sl.encode_ms);
     d["tok_pub_u16"] = view_nd(sl.tok_pub_u16, {B, 39U, 128U});
     d["priv_extra_u16"] = view_nd(sl.priv_extra_u16, {B, 39U, 16U});
-    if (has_v73) {
+    if (has_ext) {
         d["tok_ext_u16"] =
             view_nd(sl.tok_ext_u16, {B, 39U, static_cast<std::size_t>(mahcu::kTokExtColsV73)});
+    } else {
+        d["tok_ext_u16"] = nb::none();
+    }
+    if (has_cf) {
         d["cand_feat_u16"] =
             view_nd(sl.cand_feat_u16, {B, K, static_cast<std::size_t>(mahcu::kCandFeatColsV73)});
     } else {
-        d["tok_ext_u16"] = nb::none();
         d["cand_feat_u16"] = nb::none();
     }
     d["events_u32"] = view_nd(sl.events_u32, {B, E});
@@ -240,7 +248,7 @@ nb::dict imag_deal_batch_to_dict(const ImagDealBatch& ib) {
         ib.priv_extra_u16,
         {N, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuPrivExtraColsV72)}
     );
-    if (ib.wire_version >= mahcu::kWireVersionV73) {
+    if (hydra3::tpu_host::wire_has_tok_ext(ib.wire_version)) {
         d["tok_ext_u16"] =
             view_nd(ib.tok_ext_u16, {N, 39U, static_cast<std::size_t>(mahcu::kTokExtColsV73)});
     }
@@ -318,9 +326,11 @@ nb::dict flat_part_slices_py(int b_maj, int b_min, int wire_version) {
     nb::dict d;
     d["maj_tok_u16"] = slice_tuple(L.maj_tok_u16);
     d["min_tok_u16"] = slice_tuple(L.min_tok_u16);
-    if (L.wire_version >= mahcu::kWireVersionV73) {
+    if (hydra3::tpu_host::wire_has_tok_ext(L.wire_version)) {
         d["maj_tok_ext_u16"] = slice_tuple(L.maj_tok_ext_u16);
         d["min_tok_ext_u16"] = slice_tuple(L.min_tok_ext_u16);
+    }
+    if (hydra3::tpu_host::wire_has_cand_feat(L.wire_version)) {
         d["maj_cand_feat_u16"] = slice_tuple(L.maj_cand_feat_u16);
         d["min_cand_feat_u16"] = slice_tuple(L.min_cand_feat_u16);
     }
@@ -348,11 +358,13 @@ nb::dict flat_part4_slices_py(int b_h, int b_o0, int b_o1, int b_o2, int wire_ve
     d["o2_tok"] = slice_tuple(L.tok_u16[3]);
     d["o2_ev"] = slice_tuple(L.ev_u32[3]);
     d["o2_desc"] = slice_tuple(L.desc_bk_i8[3]);
-    if (L.wire_version >= mahcu::kWireVersionV73) {
+    if (hydra3::tpu_host::wire_has_tok_ext(L.wire_version)) {
         d["h_tok_ext"] = slice_tuple(L.tok_ext_u16[0]);
         d["o0_tok_ext"] = slice_tuple(L.tok_ext_u16[1]);
         d["o1_tok_ext"] = slice_tuple(L.tok_ext_u16[2]);
         d["o2_tok_ext"] = slice_tuple(L.tok_ext_u16[3]);
+    }
+    if (hydra3::tpu_host::wire_has_cand_feat(L.wire_version)) {
         d["h_cand_feat"] = slice_tuple(L.cand_feat_u16[0]);
         d["o0_cand_feat"] = slice_tuple(L.cand_feat_u16[1]);
         d["o1_cand_feat"] = slice_tuple(L.cand_feat_u16[2]);
@@ -368,7 +380,7 @@ nb::dict flat_boot_slices_py(int bsz, int wire_version) {
     nb::dict d;
     d["tok_pub_u16"] = slice_tuple(L.tok_pub_u16);
     d["priv_extra_u16"] = slice_tuple(L.priv_extra_u16);
-    if (L.wire_version >= mahcu::kWireVersionV73) {
+    if (hydra3::tpu_host::wire_has_tok_ext(L.wire_version)) {
         d["tok_ext_u16"] = slice_tuple(L.tok_ext_u16);
     }
     d["ev_u32"] = slice_tuple(L.ev_u32);
@@ -382,8 +394,10 @@ nb::dict flat_raw_k_slices_py(int k_steps, int bc, int wire_version) {
     nb::dict d;
     d["tok_pub_pad128_u16"] = slice_tuple(L.tok_pub_pad128_u16);
     d["priv_extra_u16"] = slice_tuple(L.priv_extra_u16);
-    if (L.wire_version >= mahcu::kWireVersionV73) {
+    if (hydra3::tpu_host::wire_has_tok_ext(L.wire_version)) {
         d["tok_ext_u16"] = slice_tuple(L.tok_ext_u16);
+    }
+    if (hydra3::tpu_host::wire_has_cand_feat(L.wire_version)) {
         d["cand_feat_u16"] = slice_tuple(L.cand_feat_u16);
     }
     d["events_u32"] = slice_tuple(L.events_u32);
@@ -412,9 +426,11 @@ nb::dict get_cohort_views(MahCuTpuPool& pool, int cohort) {
         bf.priv_extra,
         {B, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuPrivExtraColsV72)}
     );
-    if (bf.wire_version >= mahcu::kWireVersionV73) {
+    if (hydra3::tpu_host::wire_has_tok_ext(bf.wire_version)) {
         d["tok_ext_u16"] =
             view_nd(bf.tok_ext, {B, 39U, static_cast<std::size_t>(mahcu::kTokExtColsV73)});
+    }
+    if (hydra3::tpu_host::wire_has_cand_feat(bf.wire_version)) {
         d["cand_feat_u16"] =
             view_nd(bf.cand_feat, {B, 32U, static_cast<std::size_t>(mahcu::kCandFeatColsV73)});
     }
@@ -498,9 +514,11 @@ nb::dict get_partition_views(MahCuTpuPool& pool, int cohort) {
         {BM, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuTokenWidthV72)}
     );
     d["maj_tok_pad128_u16"] = view_nd(pt.maj_tok_pad128_u16, {BM, 39U, 128U});
-    if (pt.wire_version >= mahcu::kWireVersionV73) {
+    if (hydra3::tpu_host::wire_has_tok_ext(pt.wire_version)) {
         d["maj_tok_ext_u16"] =
             view_nd(pt.maj_tok_ext_u16, {BM, 39U, static_cast<std::size_t>(mahcu::kTokExtColsV73)});
+    }
+    if (hydra3::tpu_host::wire_has_cand_feat(pt.wire_version)) {
         d["maj_cand_feat_u16"] = view_nd(
             pt.maj_cand_feat_u16,
             {BM, 32U, static_cast<std::size_t>(mahcu::kCandFeatColsV73)}
@@ -518,9 +536,11 @@ nb::dict get_partition_views(MahCuTpuPool& pool, int cohort) {
         {BN, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuTokenWidthV72)}
     );
     d["min_tok_pad128_u16"] = view_nd(pt.min_tok_pad128_u16, {BN, 39U, 128U});
-    if (pt.wire_version >= mahcu::kWireVersionV73) {
+    if (hydra3::tpu_host::wire_has_tok_ext(pt.wire_version)) {
         d["min_tok_ext_u16"] =
             view_nd(pt.min_tok_ext_u16, {BN, 39U, static_cast<std::size_t>(mahcu::kTokExtColsV73)});
+    }
+    if (hydra3::tpu_host::wire_has_cand_feat(pt.wire_version)) {
         d["min_cand_feat_u16"] = view_nd(
             pt.min_cand_feat_u16,
             {BN, 32U, static_cast<std::size_t>(mahcu::kCandFeatColsV73)}
@@ -814,11 +834,13 @@ nb::dict ext_cohort_prep_to_dict(const ExtEvalPool& pool, int cohort_idx) {
     if (coh.n_hero > 0 && coh.b_hero > 0) {
         const auto bh = static_cast<std::size_t>(coh.b_hero);
         d["hero_tok_pad128_u16"] = view_nd(coh.hero_tok_pad128, {bh, 39U, 128U});
-        if (coh.hero_wire_version >= mahcu::kWireVersionV73) {
+        if (hydra3::tpu_host::wire_has_tok_ext(coh.hero_wire_version)) {
             d["hero_tok_ext_u16"] = view_nd(
                 coh.hero_tok_ext,
                 {bh, 39U, static_cast<std::size_t>(mahcu::kTokExtColsV73)}
             );
+        }
+        if (hydra3::tpu_host::wire_has_cand_feat(coh.hero_wire_version)) {
             d["hero_cand_feat_u16"] = view_nd(
                 coh.hero_cand_feat,
                 {bh, 32U, static_cast<std::size_t>(mahcu::kCandFeatColsV73)}
@@ -915,11 +937,13 @@ nb::dict ext_cohort_prep_to_dict(const ExtEvalPool& pool, int cohort_idx) {
             d["opp_n_legal"] = view_nd(coh.v71_n_legal, {bo});
         } else {
             d["opp_tok_pad128_u16"] = view_nd(coh.opp_v72_tok_pad128, {bo, 39U, 128U});
-            if (coh.opp_wire_version >= mahcu::kWireVersionV73) {
+            if (hydra3::tpu_host::wire_has_tok_ext(coh.opp_wire_version)) {
                 d["opp_tok_ext_u16"] = view_nd(
                     coh.opp_v72_tok_ext,
                     {bo, 39U, static_cast<std::size_t>(mahcu::kTokExtColsV73)}
                 );
+            }
+            if (hydra3::tpu_host::wire_has_cand_feat(coh.opp_wire_version)) {
                 d["opp_cand_feat_u16"] = view_nd(
                     coh.opp_v72_cand_feat,
                     {bo, 32U, static_cast<std::size_t>(mahcu::kCandFeatColsV73)}
@@ -1398,11 +1422,13 @@ inline nb::dict safebayes_riichi_batch_to_dict(const SafeBayesRiichiBatchResult&
     d["event_lens"] = view_nd_or_empty(r.event_lens, {nu});
     d["desc_bk"] = view_nd_or_empty(r.desc_bk, {nu, 32U, 16U});
     d["legal_counts"] = view_nd_or_empty(r.legal_counts, {nu});
-    if (r.wire_version >= mahcu::kWireVersionV73) {
+    if (hydra3::tpu_host::wire_has_tok_ext(r.wire_version)) {
         d["tok_ext_u16"] = view_nd_or_empty(
             r.tok_ext_u16,
             {nu, 39U, static_cast<std::size_t>(mahcu::kTokExtColsV73)}
         );
+    }
+    if (hydra3::tpu_host::wire_has_cand_feat(r.wire_version)) {
         d["cand_feat_u16"] = view_nd_or_empty(
             r.cand_feat_u16,
             {nu, 32U, static_cast<std::size_t>(mahcu::kCandFeatColsV73)}
@@ -1424,9 +1450,11 @@ inline nb::dict search_slot_views_to_dict(SearchSlotBank& bk) {
     d["flat_pub_u32"] = view_nd(bk.flat_pub.flat_u32, {bk.flat_pub.layout.total_words});
     d["tok_pub_u16"] = view_nd(bk.tok_pub_u16, {pub_bu, 39U, 128U});
     d["priv_extra_u16"] = view_nd(bk.priv_extra_u16, {bu, 39U, 16U});
-    if (bk.wire_version >= mahcu::kWireVersionV73) {
+    if (hydra3::tpu_host::wire_has_tok_ext(bk.wire_version)) {
         d["tok_ext_u16"] =
             view_nd(bk.tok_ext_u16, {pub_bu, 39U, static_cast<std::size_t>(mahcu::kTokExtColsV73)});
+    }
+    if (hydra3::tpu_host::wire_has_cand_feat(bk.wire_version)) {
         d["cand_feat_u16"] = view_nd(
             bk.cand_feat_u16,
             {pub_bu, 32U, static_cast<std::size_t>(mahcu::kCandFeatColsV73)}
@@ -1471,6 +1499,9 @@ NB_MODULE(_mahcu_tpu_ext, m) {
     m.attr("MAX_EVENTS_V73") = nb::int_(mahcu::kMaxEventsV73);
     m.attr("TOK_EXT_COLS_V73") = nb::int_(mahcu::kTokExtColsV73);
     m.attr("CAND_FEAT_COLS_V73") = nb::int_(mahcu::kCandFeatColsV73);
+    m.attr("WIRE_VERSION_V8") = nb::int_(hydra3::tpu_host::kTpuWireVersionV8);
+    m.attr("MAX_EVENTS_V8") = nb::int_(hydra3::tpu_host::kTpuMaxEventsV8);
+    m.attr("TOK_EXT_COLS_V8") = nb::int_(hydra3::tpu_host::kTpuV8ExtWidth);
     m.attr("PUBLIC_WIRE_WIDTH") = nb::int_(hydra3::tpu_host::kTpuTokenWidthV72);
     m.attr("PRIV_EXTRA_COLS") = nb::int_(hydra3::tpu_host::kTpuPrivExtraColsV72);
     m.attr("PRIV_WIRE_WIDTH") = nb::int_(hydra3::tpu_host::kTpuPrivTokenWidthV72);

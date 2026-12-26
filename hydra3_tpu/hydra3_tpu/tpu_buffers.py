@@ -25,14 +25,14 @@ from jax.experimental.layout import Format, Layout
 
 from .config import (
     CAND_FEAT_COLS_V73,
-    MAX_EVENTS_V72,
-    MAX_EVENTS_V73,
     PRIV_EXTRA_COLS,
     PUBLIC_WIRE_WIDTH,
     SEQ_LEN,
     TOK_EXT_COLS_V73,
     VR2_AIVAT_CHANNELS,
-    WIRE_VERSION_V73,
+    default_max_events_for_wire,
+    wire_has_cand_feat,
+    wire_has_tok_ext,
 )
 
 _DEFAULT_REPLAY_MAX_HBM_BYTES: int = 12 * 1024**3  # 12 GiB safety guard on 31.25 GiB v6e HBM
@@ -135,16 +135,10 @@ def _tv_ring_update_chunk_jit(
         chunk_raw[4],
         chunk_raw[5],
         chunk_raw[6],
+    ) + tuple(
+        lax.bitcast_convert_type(c, jnp.bfloat16) if c.dtype == jnp.uint16 else c
+        for c in chunk_raw[7:]
     )
-    if len(chunk_raw) >= 9:
-        c_items = c_items + (
-            lax.bitcast_convert_type(chunk_raw[7], jnp.bfloat16),
-            lax.bitcast_convert_type(chunk_raw[8], jnp.bfloat16),
-        )
-        if len(chunk_raw) >= 10:
-            c_items = c_items + (chunk_raw[9],)
-    elif len(chunk_raw) == 8:
-        c_items = c_items + (chunk_raw[7],)
     return tuple(
         lax.dynamic_update_slice_in_dim(r, c, start_idx, axis=0) for r, c in zip(ring, c_items)
     )
@@ -368,10 +362,12 @@ class TerminalVerifiedRing:
         self.c_tv = float(max(c_tv, 0.0))
         self.crn_group = int(crn_group)
         self.wire_version = int(wire_version)
-        self.has_v73_wire = self.wire_version >= WIRE_VERSION_V73
+        self.has_tok_ext = wire_has_tok_ext(self.wire_version)
+        self.has_cand_feat = wire_has_cand_feat(self.wire_version)
+        self.has_v73_wire = self.has_cand_feat
         self.has_multi_utility = bool(multi_utility)
         self.uniform_train = bool(uniform_train)
-        self.max_events = MAX_EVENTS_V73 if self.has_v73_wire else MAX_EVENTS_V72
+        self.max_events = default_max_events_for_wire(self.wire_version)
 
         # Dynamic growable flat pending slab pool (zero per-lane cap truncation, zero overflow!)
         init_pool = max(8 * self.L, 512)
@@ -384,12 +380,12 @@ class TerminalVerifiedRing:
         self._pool_seat = np.zeros((init_pool,), dtype=np.int8)
         self._pool_tok_ext: np.ndarray | None = (
             np.zeros((init_pool, SEQ_LEN, TOK_EXT_COLS_V73), dtype=np.uint16)
-            if self.has_v73_wire
+            if self.has_tok_ext
             else None
         )
         self._pool_ch_cf: np.ndarray | None = (
             np.zeros((init_pool, CAND_FEAT_COLS_V73), dtype=np.uint16)
-            if self.has_v73_wire
+            if self.has_cand_feat
             else None
         )
         self._pool_u4_act: np.ndarray | None = (
@@ -411,11 +407,13 @@ class TerminalVerifiedRing:
         self.v_rk4 = np.zeros((self.cap, 4, 4), dtype=np.float32)
         self.v_tok_ext: np.ndarray | None = (
             np.zeros((self.cap, SEQ_LEN, TOK_EXT_COLS_V73), dtype=np.uint16)
-            if self.has_v73_wire
+            if self.has_tok_ext
             else None
         )
         self.v_ch_cf: np.ndarray | None = (
-            np.zeros((self.cap, CAND_FEAT_COLS_V73), dtype=np.uint16) if self.has_v73_wire else None
+            np.zeros((self.cap, CAND_FEAT_COLS_V73), dtype=np.uint16)
+            if self.has_cand_feat
+            else None
         )
         self.v_u4_act: np.ndarray | None = (
             np.broadcast_to(self.u4[None, :], (self.cap, 4)).astype(np.float32, copy=True)
@@ -438,12 +436,12 @@ class TerminalVerifiedRing:
         self.u_rk4 = np.zeros((self.unif_cap, 4, 4), dtype=np.float32)
         self.u_tok_ext: np.ndarray | None = (
             np.zeros((self.unif_cap, SEQ_LEN, TOK_EXT_COLS_V73), dtype=np.uint16)
-            if self.has_v73_wire
+            if self.has_tok_ext
             else None
         )
         self.u_ch_cf: np.ndarray | None = (
             np.zeros((self.unif_cap, CAND_FEAT_COLS_V73), dtype=np.uint16)
-            if self.has_v73_wire
+            if self.has_cand_feat
             else None
         )
         self.u_u4_act: np.ndarray | None = (
@@ -478,25 +476,20 @@ class TerminalVerifiedRing:
             self.u_ret,
             self.u_rk4,
         ]
-        if self.has_v73_wire:
+        if self.has_tok_ext:
             assert (
                 self._pool_tok_ext is not None
-                and self._pool_ch_cf is not None
                 and self.v_tok_ext is not None
-                and self.v_ch_cf is not None
                 and self.u_tok_ext is not None
+            )
+            prefault_arrs.extend([self._pool_tok_ext, self.v_tok_ext, self.u_tok_ext])
+        if self.has_cand_feat:
+            assert (
+                self._pool_ch_cf is not None
+                and self.v_ch_cf is not None
                 and self.u_ch_cf is not None
             )
-            prefault_arrs.extend(
-                [
-                    self._pool_tok_ext,
-                    self._pool_ch_cf,
-                    self.v_tok_ext,
-                    self.v_ch_cf,
-                    self.u_tok_ext,
-                    self.u_ch_cf,
-                ]
-            )
+            prefault_arrs.extend([self._pool_ch_cf, self.v_ch_cf, self.u_ch_cf])
         for arr in prefault_arrs:
             _prefault_zero(arr)
 
@@ -567,9 +560,11 @@ class TerminalVerifiedRing:
         self._pool_ev_lens = _extend(self._pool_ev_lens)
         self._pool_ch_desc = _extend(self._pool_ch_desc)
         self._pool_seat = _extend(self._pool_seat)
-        if self.has_v73_wire:
-            assert self._pool_tok_ext is not None and self._pool_ch_cf is not None
+        if self.has_tok_ext:
+            assert self._pool_tok_ext is not None
             self._pool_tok_ext = _extend(self._pool_tok_ext)
+        if self.has_cand_feat:
+            assert self._pool_ch_cf is not None
             self._pool_ch_cf = _extend(self._pool_ch_cf)
         if self.has_multi_utility:
             assert self._pool_u4_act is not None
@@ -771,12 +766,14 @@ class TerminalVerifiedRing:
         self._pool_ev_lens[slots] = el_sub
         self._pool_ch_desc[slots] = ch_desc_sub
         self._pool_seat[slots] = seat_sub.astype(np.int8, copy=False)
-        if self.has_v73_wire:
-            assert self._pool_tok_ext is not None and self._pool_ch_cf is not None
+        if self.has_tok_ext:
+            assert self._pool_tok_ext is not None
             if tok_ext_sub is not None:
                 self._pool_tok_ext[slots] = tok_ext_sub
             else:
                 self._pool_tok_ext[slots] = 0
+        if self.has_cand_feat:
+            assert self._pool_ch_cf is not None
             if ch_cand_feat_sub is not None:
                 self._pool_ch_cf[slots] = ch_cand_feat_sub
             else:
@@ -880,14 +877,11 @@ class TerminalVerifiedRing:
             dst_desc[sl] = self._pool_ch_desc[eff_slots]
             dst_ret[sl] = ret
             dst_rk4[sl] = rel_oh
-            if self.has_v73_wire:
-                assert (
-                    dst_tok_ext is not None
-                    and dst_ch_cf is not None
-                    and self._pool_tok_ext is not None
-                    and self._pool_ch_cf is not None
-                )
+            if self.has_tok_ext:
+                assert dst_tok_ext is not None and self._pool_tok_ext is not None
                 dst_tok_ext[sl] = self._pool_tok_ext[eff_slots]
+            if self.has_cand_feat:
+                assert dst_ch_cf is not None and self._pool_ch_cf is not None
                 dst_ch_cf[sl] = self._pool_ch_cf[eff_slots]
             if u4_eff is not None and dst_u4_act is not None:
                 dst_u4_act[sl] = u4_eff
@@ -911,16 +905,13 @@ class TerminalVerifiedRing:
             dst_desc[s2] = self._pool_ch_desc[f2]
             dst_ret[s2] = ret[n1:]
             dst_rk4[s2] = rel_oh[n1:]
-            if self.has_v73_wire:
-                assert (
-                    dst_tok_ext is not None
-                    and dst_ch_cf is not None
-                    and self._pool_tok_ext is not None
-                    and self._pool_ch_cf is not None
-                )
+            if self.has_tok_ext:
+                assert dst_tok_ext is not None and self._pool_tok_ext is not None
                 dst_tok_ext[s1] = self._pool_tok_ext[f1]
-                dst_ch_cf[s1] = self._pool_ch_cf[f1]
                 dst_tok_ext[s2] = self._pool_tok_ext[f2]
+            if self.has_cand_feat:
+                assert dst_ch_cf is not None and self._pool_ch_cf is not None
+                dst_ch_cf[s1] = self._pool_ch_cf[f1]
                 dst_ch_cf[s2] = self._pool_ch_cf[f2]
             if u4_eff is not None and dst_u4_act is not None:
                 dst_u4_act[s1] = u4_eff[:n1]
@@ -1052,16 +1043,13 @@ class TerminalVerifiedRing:
                         dtype=np.int64,
                     ),
                 }
-                if self.has_v73_wire:
-                    assert (
-                        self.v_tok_ext is not None
-                        and self.v_ch_cf is not None
-                        and self.u_tok_ext is not None
-                        and self.u_ch_cf is not None
-                    )
+                if self.has_tok_ext:
+                    assert self.v_tok_ext is not None and self.u_tok_ext is not None
                     save_kw["v_tok_ext"] = self.v_tok_ext[:vf]
-                    save_kw["v_ch_cf"] = self.v_ch_cf[:vf]
                     save_kw["u_tok_ext"] = self.u_tok_ext[:uf]
+                if self.has_cand_feat:
+                    assert self.v_ch_cf is not None and self.u_ch_cf is not None
+                    save_kw["v_ch_cf"] = self.v_ch_cf[:vf]
                     save_kw["u_ch_cf"] = self.u_ch_cf[:uf]
                 if self.has_multi_utility:
                     assert self.v_u4_act is not None and self.u_u4_act is not None
@@ -1110,18 +1098,19 @@ class TerminalVerifiedRing:
                 ("u_ch_desc", self.u_ch_desc.shape[1:], uf > 0),
                 ("u_rk4", self.u_rk4.shape[1:], uf > 0),
             ]
-            if self.has_v73_wire:
-                assert (
-                    self.v_tok_ext is not None
-                    and self.v_ch_cf is not None
-                    and self.u_tok_ext is not None
-                    and self.u_ch_cf is not None
-                )
+            if self.has_tok_ext:
+                assert self.v_tok_ext is not None and self.u_tok_ext is not None
                 exp_checks.extend(
                     [
                         ("v_tok_ext", self.v_tok_ext.shape[1:], vf > 0),
-                        ("v_ch_cf", self.v_ch_cf.shape[1:], vf > 0),
                         ("u_tok_ext", self.u_tok_ext.shape[1:], uf > 0),
+                    ]
+                )
+            if self.has_cand_feat:
+                assert self.v_ch_cf is not None and self.u_ch_cf is not None
+                exp_checks.extend(
+                    [
+                        ("v_ch_cf", self.v_ch_cf.shape[1:], vf > 0),
                         ("u_ch_cf", self.u_ch_cf.shape[1:], uf > 0),
                     ]
                 )
@@ -1177,9 +1166,11 @@ class TerminalVerifiedRing:
                 self.v_ch_desc[:vf] = z["v_ch_desc"][:vf]
                 self.v_ret[:vf] = z["v_ret"][:vf]
                 self.v_rk4[:vf] = z["v_rk4"][:vf]
-                if self.has_v73_wire:
-                    assert self.v_tok_ext is not None and self.v_ch_cf is not None
+                if self.has_tok_ext:
+                    assert self.v_tok_ext is not None
                     self.v_tok_ext[:vf] = z["v_tok_ext"][:vf]
+                if self.has_cand_feat:
+                    assert self.v_ch_cf is not None
                     self.v_ch_cf[:vf] = z["v_ch_cf"][:vf]
                 if self.has_multi_utility:
                     assert self.v_u4_act is not None
@@ -1212,9 +1203,11 @@ class TerminalVerifiedRing:
                 self.u_ch_desc[:uf] = z["u_ch_desc"][:uf]
                 self.u_ret[:uf] = z["u_ret"][:uf]
                 self.u_rk4[:uf] = z["u_rk4"][:uf]
-                if self.has_v73_wire:
-                    assert self.u_tok_ext is not None and self.u_ch_cf is not None
+                if self.has_tok_ext:
+                    assert self.u_tok_ext is not None
                     self.u_tok_ext[:uf] = z["u_tok_ext"][:uf]
+                if self.has_cand_feat:
+                    assert self.u_ch_cf is not None
                     self.u_ch_cf[:uf] = z["u_ch_cf"][:uf]
                 if self.has_multi_utility:
                     assert self.u_u4_act is not None
@@ -1281,10 +1274,14 @@ class TerminalVerifiedRing:
             ret_arr[idx],
             rk4_arr[idx],
         )
-        has_v73_pair = self.has_v73_wire and tok_ext_arr is not None and ch_cf_arr is not None
-        if has_v73_pair:
-            assert tok_ext_arr is not None and ch_cf_arr is not None
-            items = items + (tok_ext_arr[idx], ch_cf_arr[idx])
+        has_ext_item = self.has_tok_ext and tok_ext_arr is not None
+        has_cf_item = self.has_cand_feat and ch_cf_arr is not None
+        if has_ext_item:
+            assert tok_ext_arr is not None
+            items = items + (tok_ext_arr[idx],)
+        if has_cf_item:
+            assert ch_cf_arr is not None
+            items = items + (ch_cf_arr[idx],)
         has_u4_item = self.has_multi_utility and u4_act_arr is not None
         if has_u4_item:
             assert u4_act_arr is not None
@@ -1299,12 +1296,12 @@ class TerminalVerifiedRing:
         )
         out: tuple[jax.Array, ...] = (tok_priv, d[2], d[3], d[4], d[5], d[6])
         pos = 7
-        if has_v73_pair:
-            out = out + (
-                jax.lax.bitcast_convert_type(d[pos], jnp.bfloat16),
-                jax.lax.bitcast_convert_type(d[pos + 1], jnp.bfloat16),
-            )
-            pos += 2
+        if has_ext_item:
+            out = out + (jax.lax.bitcast_convert_type(d[pos], jnp.bfloat16),)
+            pos += 1
+        if has_cf_item:
+            out = out + (jax.lax.bitcast_convert_type(d[pos], jnp.bfloat16),)
+            pos += 1
         if has_u4_item:
             out = out + (d[pos],)
         return out
@@ -1334,11 +1331,10 @@ class TerminalVerifiedRing:
             ret_arr[idx],
             rk4_arr[idx],
         )
-        if self.has_v73_wire and tok_ext_arr is not None and ch_cf_arr is not None:
-            items = items + (
-                tok_ext_arr[idx].view(_BF16_NP_DTYPE),
-                ch_cf_arr[idx].view(_BF16_NP_DTYPE),
-            )
+        if self.has_tok_ext and tok_ext_arr is not None:
+            items = items + (tok_ext_arr[idx].view(_BF16_NP_DTYPE),)
+        if self.has_cand_feat and ch_cf_arr is not None:
+            items = items + (ch_cf_arr[idx].view(_BF16_NP_DTYPE),)
         if self.has_multi_utility and u4_act_arr is not None:
             items = items + (u4_act_arr[idx],)
         d = jax.device_put(items, device)
@@ -1375,12 +1371,12 @@ class TerminalVerifiedRing:
                 self.v_ret,
                 self.v_rk4,
             )
-            if self.has_v73_wire:
-                assert self.v_tok_ext is not None and self.v_ch_cf is not None
-                full_vals = full_vals + (
-                    self.v_tok_ext.view(_BF16_NP_DTYPE),
-                    self.v_ch_cf.view(_BF16_NP_DTYPE),
-                )
+            if self.has_tok_ext:
+                assert self.v_tok_ext is not None
+                full_vals = full_vals + (self.v_tok_ext.view(_BF16_NP_DTYPE),)
+            if self.has_cand_feat:
+                assert self.v_ch_cf is not None
+                full_vals = full_vals + (self.v_ch_cf.view(_BF16_NP_DTYPE),)
             if self.has_multi_utility:
                 assert self.v_u4_act is not None
                 full_vals = full_vals + (self.v_u4_act,)
@@ -1410,7 +1406,7 @@ class TerminalVerifiedRing:
                 spans.append((0, rem))
 
         ring = self._dev_cache
-        n_fields = (9 if self.has_v73_wire else 7) + (1 if self.has_multi_utility else 0)
+        n_fields = 7 + int(self.has_tok_ext) + int(self.has_cand_feat) + int(self.has_multi_utility)
         for s_lo, s_hi in spans:
             cur = s_lo
             while cur < s_hi:
@@ -1425,9 +1421,12 @@ class TerminalVerifiedRing:
                     self.v_ret[sl],
                     self.v_rk4[sl],
                 )
-                if self.has_v73_wire:
-                    assert self.v_tok_ext is not None and self.v_ch_cf is not None
-                    chunk_vals = chunk_vals + (self.v_tok_ext[sl], self.v_ch_cf[sl])
+                if self.has_tok_ext:
+                    assert self.v_tok_ext is not None
+                    chunk_vals = chunk_vals + (self.v_tok_ext[sl],)
+                if self.has_cand_feat:
+                    assert self.v_ch_cf is not None
+                    chunk_vals = chunk_vals + (self.v_ch_cf[sl],)
                 if self.has_multi_utility:
                     assert self.v_u4_act is not None
                     chunk_vals = chunk_vals + (self.v_u4_act[sl],)

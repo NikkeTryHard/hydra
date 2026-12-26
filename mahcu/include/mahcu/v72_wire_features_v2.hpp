@@ -85,6 +85,8 @@ struct DamaWaitV72Out {
     float riichi_stick_rank_risk = 0.0F;
     float hit_within_1_draw = 0.0F;
     float hit_within_3_draws = 0.0F;
+    float eff_ron_rank_gain_rel[3] = {};
+    float dama_ron_rank_gain_rel[3] = {};
 };
 
 struct RyukyokuV72In {
@@ -150,6 +152,9 @@ struct ClaimLookaheadV72Out {
     int best_chi_d = -1;
     u64 best_pon_mask = 0ULL;
     u64 best_chi_mask = 0ULL;
+    u64 slot_best_mask[4] = {};
+    float slot_opt_safety[4] = {};
+    float slot_min_exit_risk[4] = {};
 };
 
 MAHCU_HD inline float v72_clamp_f32(float x, float lo, float hi) noexcept {
@@ -354,6 +359,97 @@ open_wait_mask_13(const Tables& tables, const i8* hand37) noexcept {
         return 0ULL;
     }
     return swar::fast_can_win_mask(tables, hm, hp, hs, hz);
+}
+
+MAHCU_HD MAHCU_STAGE2B_INLINE int ron_rank_delta_for_tgt(
+    std::int32_t s0,
+    std::int32_t s1,
+    std::int32_t s2,
+    std::int32_t s3,
+    std::uint32_t iw_pack,
+    int hero,
+    int tgt,
+    int pre_rank,
+    std::int32_t pay,
+    std::int32_t gain
+) noexcept {
+    const std::int32_t ns0 = s0 + ((hero == 0) ? gain : ((tgt == 0) ? -pay : 0));
+    const std::int32_t ns1 = s1 + ((hero == 1) ? gain : ((tgt == 1) ? -pay : 0));
+    const std::int32_t ns2 = s2 + ((hero == 2) ? gain : ((tgt == 2) ? -pay : 0));
+    const std::int32_t ns3 = s3 + ((hero == 3) ? gain : ((tgt == 3) ? -pay : 0));
+    const int post_rk = agari_compute_rank(ns0, ns1, ns2, ns3, iw_pack, hero);
+    return pre_rank - post_rk;
+}
+
+// Compute exact integer rank deltas (pre_rank - post_rk) per relative opponent
+// o = (tgt - hero + 3) & 3 (0=shimo, 1=toimen, 2=kami) and return bit-identical
+// average rank gain sum_delta / 9.0F (scalar outputs -> zero CUDA stack spills).
+MAHCU_HD MAHCU_STAGE2B_INLINE float ron_rank_delta_per_opp(
+    std::int32_t s0,
+    std::int32_t s1,
+    std::int32_t s2,
+    std::int32_t s3,
+    std::uint32_t iw_pack,
+    int hero,
+    bool hero_is_dlr,
+    int pre_rank,
+    int bp,
+    std::int32_t honba_ron,
+    std::int32_t kyo_pts,
+    int& out_d0,
+    int& out_d1,
+    int& out_d2
+) noexcept {
+    const std::int32_t pay = agari_ceil100(bp * (hero_is_dlr ? 6 : 4)) + honba_ron;
+    const std::int32_t gain = pay + kyo_pts;
+    out_d0 =
+        ron_rank_delta_for_tgt(s0, s1, s2, s3, iw_pack, hero, (hero + 1) & 3, pre_rank, pay, gain);
+    out_d1 =
+        ron_rank_delta_for_tgt(s0, s1, s2, s3, iw_pack, hero, (hero + 2) & 3, pre_rank, pay, gain);
+    out_d2 =
+        ron_rank_delta_for_tgt(s0, s1, s2, s3, iw_pack, hero, (hero + 3) & 3, pre_rank, pay, gain);
+    return fdiv_rn(static_cast<float>(out_d0 + out_d1 + out_d2), 9.0F);
+}
+
+// Store exact payer-conditioned rank gain (pre_rank - post_rk) / 3.0F per relative opponent
+// o = (tgt - hero + 3) & 3 and return bit-identical average rank gain sum_delta / 9.0F.
+MAHCU_HD MAHCU_STAGE2B_INLINE float ron_rank_gain_per_opp(
+    std::int32_t s0,
+    std::int32_t s1,
+    std::int32_t s2,
+    std::int32_t s3,
+    std::uint32_t iw_pack,
+    int hero,
+    bool hero_is_dlr,
+    int pre_rank,
+    int bp,
+    std::int32_t honba_ron,
+    std::int32_t kyo_pts,
+    float out_rel[3]
+) noexcept {
+    int d0 = 0;
+    int d1 = 0;
+    int d2 = 0;
+    const float avg = ron_rank_delta_per_opp(
+        s0,
+        s1,
+        s2,
+        s3,
+        iw_pack,
+        hero,
+        hero_is_dlr,
+        pre_rank,
+        bp,
+        honba_ron,
+        kyo_pts,
+        d0,
+        d1,
+        d2
+    );
+    out_rel[0] = fdiv_rn(static_cast<float>(d0), 3.0F);
+    out_rel[1] = fdiv_rn(static_cast<float>(d1), 3.0F);
+    out_rel[2] = fdiv_rn(static_cast<float>(d2), 3.0F);
+    return avg;
 }
 
 MAHCU_HD MAHCU_STAGE2B_INLINE float ron_avg_rank_gain(
@@ -728,6 +824,12 @@ MAHCU_HD MAHCU_STAGE2B_INLINE DamaWaitV72Out compute_v72_dama_yaku_for_waits(
     float sum_rii_diff = 0.0F;
     float sum_d_ends = 0.0F;
     float sum_d_still_4th = 0.0F;
+    int sum_dama_num0 = 0;
+    int sum_dama_num1 = 0;
+    int sum_dama_num2 = 0;
+    int sum_eff_num0 = 0;
+    int sum_eff_num1 = 0;
+    int sum_eff_num2 = 0;
 
     const bool do_score = (sctx != nullptr);
     const int hero = do_score ? (sctx->actor & 3) : 0;
@@ -799,9 +901,12 @@ MAHCU_HD MAHCU_STAGE2B_INLINE DamaWaitV72Out compute_v72_dama_yaku_for_waits(
             const int safe_fu = is_yk ? 0 : ((yv.fu >= 20) ? yv.fu : 20);
 
             float d_ron_gain = 0.0F;
+            int d_d0 = 0;
+            int d_d1 = 0;
+            int d_d2 = 0;
             if (dama_ron_valid) {
                 const int dr_bp = is_yk ? (8000 * yv.fan) : yaku_score(yv.fan, safe_fu, kiriage);
-                d_ron_gain = stage2b_detail::ron_avg_rank_gain(
+                d_ron_gain = stage2b_detail::ron_rank_delta_per_opp(
                     b0,
                     b1,
                     b2,
@@ -812,7 +917,10 @@ MAHCU_HD MAHCU_STAGE2B_INLINE DamaWaitV72Out compute_v72_dama_yaku_for_waits(
                     pre_rank,
                     dr_bp,
                     honba_ron,
-                    kyo_pts
+                    kyo_pts,
+                    d_d0,
+                    d_d1,
+                    d_d2
                 );
             }
 
@@ -856,10 +964,13 @@ MAHCU_HD MAHCU_STAGE2B_INLINE DamaWaitV72Out compute_v72_dama_yaku_for_waits(
                 sum_d_still_4th = stage2b_detail::fadd_rn(sum_d_still_4th, lw);
             }
 
+            int r_d0 = 0;
+            int r_d1 = 0;
+            int r_d2 = 0;
             if (is_concealed) {
                 const int rr_han = is_yk ? yv.fan : (yv.fan + 1);
                 const int rr_bp = is_yk ? (8000 * rr_han) : yaku_score(rr_han, safe_fu, kiriage);
-                const float r_ron_gain = stage2b_detail::ron_avg_rank_gain(
+                const float r_ron_gain = stage2b_detail::ron_rank_delta_per_opp(
                     r0,
                     r1,
                     r2,
@@ -870,7 +981,10 @@ MAHCU_HD MAHCU_STAGE2B_INLINE DamaWaitV72Out compute_v72_dama_yaku_for_waits(
                     pre_rank,
                     rr_bp,
                     honba_ron,
-                    r_kyo_pts
+                    r_kyo_pts,
+                    r_d0,
+                    r_d1,
+                    r_d2
                 );
                 const int rt_han = is_yk ? yv.fan : (yv.fan + 2);
                 const int rt_fu = is_yk ? 0 : ((yv.fu == 30) ? 20 : safe_fu);
@@ -909,6 +1023,15 @@ MAHCU_HD MAHCU_STAGE2B_INLINE DamaWaitV72Out compute_v72_dama_yaku_for_waits(
                     stage2b_detail::fmul_rn(lw, stage2b_detail::fsub_rn(r_avg, d_avg))
                 );
             }
+            sum_dama_num0 += lw_i * d_d0;
+            sum_dama_num1 += lw_i * d_d1;
+            sum_dama_num2 += lw_i * d_d2;
+            const int eff_d0 = dama_ron_valid ? d_d0 : (is_concealed ? r_d0 : 0);
+            const int eff_d1 = dama_ron_valid ? d_d1 : (is_concealed ? r_d1 : 0);
+            const int eff_d2 = dama_ron_valid ? d_d2 : (is_concealed ? r_d2 : 0);
+            sum_eff_num0 += lw_i * eff_d0;
+            sum_eff_num1 += lw_i * eff_d1;
+            sum_eff_num2 += lw_i * eff_d2;
         }
     }
 
@@ -938,6 +1061,37 @@ MAHCU_HD MAHCU_STAGE2B_INLINE DamaWaitV72Out compute_v72_dama_yaku_for_waits(
         if (do_score) {
             out.dama_ron_avg_rank_gain =
                 v72_clamp_f32(stage2b_detail::fdiv_rn(sum_d_ron_gain, sum_lw_all), -1.0F, 1.0F);
+            const float denom_rel = stage2b_detail::fmul_rn(3.0F, sum_lw_all);
+            out.dama_ron_rank_gain_rel[0] = v72_clamp_f32(
+                stage2b_detail::fdiv_rn(static_cast<float>(sum_dama_num0), denom_rel),
+                -1.0F,
+                1.0F
+            );
+            out.dama_ron_rank_gain_rel[1] = v72_clamp_f32(
+                stage2b_detail::fdiv_rn(static_cast<float>(sum_dama_num1), denom_rel),
+                -1.0F,
+                1.0F
+            );
+            out.dama_ron_rank_gain_rel[2] = v72_clamp_f32(
+                stage2b_detail::fdiv_rn(static_cast<float>(sum_dama_num2), denom_rel),
+                -1.0F,
+                1.0F
+            );
+            out.eff_ron_rank_gain_rel[0] = v72_clamp_f32(
+                stage2b_detail::fdiv_rn(static_cast<float>(sum_eff_num0), denom_rel),
+                -1.0F,
+                1.0F
+            );
+            out.eff_ron_rank_gain_rel[1] = v72_clamp_f32(
+                stage2b_detail::fdiv_rn(static_cast<float>(sum_eff_num1), denom_rel),
+                -1.0F,
+                1.0F
+            );
+            out.eff_ron_rank_gain_rel[2] = v72_clamp_f32(
+                stage2b_detail::fdiv_rn(static_cast<float>(sum_eff_num2), denom_rel),
+                -1.0F,
+                1.0F
+            );
             out.dama_tsumo_avg_rank_gain =
                 v72_clamp_f32(stage2b_detail::fdiv_rn(sum_d_tsumo_gain, sum_lw_all), -1.0F, 1.0F);
             if (is_concealed) {
@@ -1145,7 +1299,8 @@ MAHCU_HD MAHCU_STAGE2B_INLINE ClaimLookaheadV72Out compute_v72_claim_lookahead(
     u16* melds_scratch,
     const int* live_cnt,
     const i8* omote_dora,
-    u8* out_tile_uke34
+    u8* out_tile_uke34,
+    const float* tile_danger34 = nullptr
 ) noexcept {
     ClaimLookaheadV72Out out{};
     for (int f = 0; f < kTileTypes; ++f) {
@@ -1310,15 +1465,25 @@ MAHCU_HD MAHCU_STAGE2B_INLINE ClaimLookaheadV72Out compute_v72_claim_lookahead(
         const stage2b_detail::Stage2BShDp32 bm_no2 = stage2b_detail::merge_dp32(bd01, bd3);
         const stage2b_detail::Stage2BShDp32 bm_no3 = stage2b_detail::merge_dp32(bd01, bd2);
 
-        // Pass 1: exact minimum regular post-call shanten across all kuikae-legal discards.
+        // Pass 1: exact minimum regular post-call shanten across all kuikae-legal discards,
+        // plus minimum kuikae-legal exit risk R_a when tile_danger34 is provided.
         int min_post_sh = 99;
         u64 min_sh_mask = 0ULL;
+        bool has_legal_exit = false;
+        float min_exit_risk = 1.0F;
         for (int d = 0; d < kTileTypes; ++d) {
             if (((forbid >> static_cast<u32>(d)) & 1ULL) != 0ULL) {
                 continue;
             }
             if (stage2b_detail::h37_face_cnt(hand37_scratch, d) <= 0) {
                 continue;
+            }
+            if (tile_danger34 != nullptr) {
+                const float rd = v72_clamp_f32(tile_danger34[d], 0.0F, 1.0F);
+                if (!has_legal_exit || rd < min_exit_risk) {
+                    min_exit_risk = rd;
+                    has_legal_exit = true;
+                }
             }
             int sh_d = 99;
             if (d < 9) {
@@ -1489,6 +1654,25 @@ MAHCU_HD MAHCU_STAGE2B_INLINE ClaimLookaheadV72Out compute_v72_claim_lookahead(
             }
             best_d = stage2b_detail::ctz64(slot_best_mask);
 
+            float opt_safety = 0.0F;
+            if (tile_danger34 != nullptr) {
+                u64 srem = slot_best_mask & ((1ULL << 34U) - 1ULL);
+                while (srem != 0ULL) {
+                    const int sd = stage2b_detail::ctz64(srem);
+                    srem &= (srem - 1ULL);
+                    const float saf = v72_clamp_f32(
+                        stage2b_detail::fsub_rn(1.0F, v72_clamp_f32(tile_danger34[sd], 0.0F, 1.0F)),
+                        0.0F,
+                        1.0F
+                    );
+                    if (saf > opt_safety) {
+                        opt_safety = saf;
+                    }
+                }
+            }
+            const float slot_exit_risk =
+                (tile_danger34 != nullptr && has_legal_exit) ? min_exit_risk : 0.0F;
+
             ClaimSlotV72Out so{};
             so.shanten_gain = v72_clamp_f32(
                 stage2b_detail::fmul_rn(static_cast<float>(base_sh - min_post_sh), 0.5F),
@@ -1506,13 +1690,25 @@ MAHCU_HD MAHCU_STAGE2B_INLINE ClaimLookaheadV72Out compute_v72_claim_lookahead(
                 out.slot0 = so;
                 out.best_pon_d = best_d;
                 out.best_pon_mask = slot_best_mask;
+                out.slot_best_mask[0] = slot_best_mask;
+                out.slot_opt_safety[0] = opt_safety;
+                out.slot_min_exit_risk[0] = slot_exit_risk;
             } else {
                 if (slot == 1) {
                     out.slot1 = so;
+                    out.slot_best_mask[1] = slot_best_mask;
+                    out.slot_opt_safety[1] = opt_safety;
+                    out.slot_min_exit_risk[1] = slot_exit_risk;
                 } else if (slot == 2) {
                     out.slot2 = so;
+                    out.slot_best_mask[2] = slot_best_mask;
+                    out.slot_opt_safety[2] = opt_safety;
+                    out.slot_min_exit_risk[2] = slot_exit_risk;
                 } else {
                     out.slot3 = so;
+                    out.slot_best_mask[3] = slot_best_mask;
+                    out.slot_opt_safety[3] = opt_safety;
+                    out.slot_min_exit_risk[3] = slot_exit_risk;
                 }
                 const S3Cmp chi_cmp = compare_claim_slot_v72(
                     ClaimSlotKeyV72{min_post_sh, best_uke, yaku_ready},

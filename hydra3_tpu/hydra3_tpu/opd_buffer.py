@@ -17,13 +17,15 @@ import numpy as np
 
 from .config import (
     CAND_FEAT_COLS_V73,
-    MAX_EVENTS_V72,
-    MAX_EVENTS_V73,
     PUBLIC_WIRE_WIDTH,
     SEQ_LEN,
     TOK_EXT_COLS_V73,
+    WIRE_VERSION_V8,
     WIRE_VERSION_V72,
     WIRE_VERSION_V73,
+    default_max_events_for_wire,
+    wire_has_cand_feat,
+    wire_has_tok_ext,
 )
 
 OPD_SHARD_KEYS: tuple[str, ...] = (
@@ -46,16 +48,17 @@ OPD_SHARD_V73_EXTRA_KEYS: tuple[str, ...] = (
     "cand_feat_u16",
 )
 OPD_SHARD_V73_KEYS: tuple[str, ...] = OPD_SHARD_KEYS + OPD_SHARD_V73_EXTRA_KEYS
+OPD_SHARD_V8_KEYS: tuple[str, ...] = OPD_SHARD_KEYS + ("tok_ext_u16",)
 
 
 def opd_shard_specs(
     wire_version: int = WIRE_VERSION_V72,
 ) -> tuple[tuple[str, ...], dict[str, tuple[tuple[int, ...], np.dtype[Any]]]]:
-    """Return `(keys, specs)` for OPD `.npz` shards matching `wire_version` (`6` or `7`)."""
+    """Return `(keys, specs)` for OPD `.npz` shards matching `wire_version` (`6`, `7`, or `8`)."""
     wv = int(wire_version)
-    if wv not in (WIRE_VERSION_V72, WIRE_VERSION_V73):
-        raise ValueError(f"Unsupported wire_version={wire_version!r}; expected 6 or 7")
-    max_ev = MAX_EVENTS_V73 if wv >= WIRE_VERSION_V73 else MAX_EVENTS_V72
+    if wv not in (WIRE_VERSION_V72, WIRE_VERSION_V73, WIRE_VERSION_V8):
+        raise ValueError(f"Unsupported wire_version={wire_version!r}; expected 6, 7, or 8")
+    max_ev = default_max_events_for_wire(wv)
     specs: dict[str, tuple[tuple[int, ...], np.dtype[Any]]] = {
         "tok_pub_u16": ((SEQ_LEN, PUBLIC_WIRE_WIDTH), np.dtype(np.uint16)),
         "events_u32": ((max_ev,), np.dtype(np.uint32)),
@@ -70,10 +73,13 @@ def opd_shard_specs(
         "gamma_purif": ((), np.dtype(np.float32)),
         "delta_jensen": ((), np.dtype(np.float32)),
     }
-    if wv >= WIRE_VERSION_V73:
+    if wire_has_tok_ext(wv):
         specs["tok_ext_u16"] = ((SEQ_LEN, TOK_EXT_COLS_V73), np.dtype(np.uint16))
+    if wire_has_cand_feat(wv):
         specs["cand_feat_u16"] = ((32, CAND_FEAT_COLS_V73), np.dtype(np.uint16))
         return OPD_SHARD_V73_KEYS, specs
+    if wire_has_tok_ext(wv):
+        return OPD_SHARD_V8_KEYS, specs
     return OPD_SHARD_KEYS, specs
 
 
@@ -178,9 +184,7 @@ class OpdShardBuffer:
             raise ValueError(f"override_frac must be in [0, 1], got {override_frac}")
         self.wire_version = int(wire_version)
         self._shard_keys, self._shard_specs = opd_shard_specs(self.wire_version)
-        self.max_events = (
-            MAX_EVENTS_V73 if self.wire_version >= WIRE_VERSION_V73 else MAX_EVENTS_V72
-        )
+        self.max_events = default_max_events_for_wire(self.wire_version)
         self.shard_dir = Path(shard_dir)
         self.max_passes = float(max_passes)
         self.max_ov_passes = float(max_ov_passes)

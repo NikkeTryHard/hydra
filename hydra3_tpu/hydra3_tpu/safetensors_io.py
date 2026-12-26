@@ -33,8 +33,6 @@ from .config import (
     LEGACY_V5_PRIV_WIRE_WIDTH,
     LEGACY_V5_PUBLIC_WIRE_WIDTH,
     MAX_ATTNRES_SOURCES,
-    MAX_EVENTS_V72,
-    MAX_EVENTS_V73,
     PMA_SEEDS,
     PRIV_WIRE_WIDTH,
     PUBLIC_WIRE_WIDTH,
@@ -42,9 +40,11 @@ from .config import (
     READOUT_MODE_PER_TILE,
     SCALAR_FLAG_COUNT,
     SEQ_LEN,
+    WIRE_VERSION_V8,
     WIRE_VERSION_V72,
     WIRE_VERSION_V73,
     V72ModelConfig,
+    default_max_events_for_wire,
 )
 from .s3_symmetry import project_s3_equiv_params
 
@@ -81,6 +81,9 @@ def _initial_reading_head_array(key: str, shape: tuple[int, ...]) -> np.ndarray:
     return np.zeros(shape, dtype=np.float32)
 
 
+TOK_EXT_WIRE_KEYS: tuple[str, ...] = ("stem.w_ext",)
+_OPTIONAL_TOK_EXT_WIRE_KEYS: frozenset[str] = frozenset(TOK_EXT_WIRE_KEYS)
+
 V73_WIRE_KEYS: tuple[str, ...] = (
     "stem.w_ext",
     "scorer.w_hero_seat",
@@ -88,6 +91,22 @@ V73_WIRE_KEYS: tuple[str, ...] = (
     "scorer.w_cand_feat",
 )
 _OPTIONAL_V73_WIRE_KEYS: frozenset[str] = frozenset(V73_WIRE_KEYS)
+
+
+def _optional_wire_ext_keys(cfg: V72ModelConfig) -> frozenset[str]:
+    """Return optional zero-init wire extension keys allowed when upgrading a v6 checkpoint."""
+    if cfg.uses_v73_scorer:
+        return _OPTIONAL_V73_WIRE_KEYS
+    if cfg.has_tok_ext:
+        return _OPTIONAL_TOK_EXT_WIRE_KEYS
+    return frozenset()
+
+
+RETRO_RESIDUAL_KEYS: tuple[str, ...] = (
+    "event_gru.retro_alpha",
+    "event_gru.w_censor",
+)
+_OPTIONAL_RETRO_RESIDUAL_KEYS: frozenset[str] = frozenset(RETRO_RESIDUAL_KEYS)
 
 READOUT_PER_TILE_KEYS: tuple[str, ...] = (
     "readout.w_tile",
@@ -185,7 +204,7 @@ def boardmix_param_specs(cfg: V72ModelConfig) -> dict[str, tuple[int, ...]]:
     C = BOARDMIX_CHANNELS
     W = cfg.width
     specs: dict[str, tuple[int, ...]] = {"stem.bm_in": (C, cfg.wire_width)}
-    if cfg.wire_version >= WIRE_VERSION_V73:
+    if cfg.has_tok_ext:
         specs["stem.bm_ext"] = (C, cfg.tok_ext_cols)
     for i in range(4):
         specs[f"stem.bm_dw{i}"] = (3, C)
@@ -208,12 +227,12 @@ def cand_target_param_specs(cfg: V72ModelConfig) -> dict[str, tuple[int, ...]]:
 
 
 def v73_wire_param_specs(cfg: V72ModelConfig) -> dict[str, tuple[int, ...]]:
-    """Return ordered {safetensors_key: shape} for Stage S4 Zero-Init v7.3 parameters (Actor & PrivQ)."""
-    if cfg.wire_version < WIRE_VERSION_V73:
+    """Return ordered {safetensors_key: shape} for zero-init wire extension params (v7.3 & v8)."""
+    if not cfg.has_tok_ext:
         return {}
     W = cfg.width
     specs: dict[str, tuple[int, ...]] = {"stem.w_ext": (W, cfg.tok_ext_cols)}
-    if not cfg.uses_per_tile_readout:
+    if cfg.uses_v73_scorer and (not cfg.uses_per_tile_readout):
         specs["scorer.w_hero_seat"] = (W, W)
         specs["scorer.chi_geom_emb"] = (3, W)
         specs["scorer.w_cand_feat"] = (W, cfg.cand_feat_cols)
@@ -257,7 +276,7 @@ def expected_param_specs(
         specs["scorer.w_tile_edit"] = (W, W)
         specs["scorer.w_seat"] = (W, W)
         specs["scorer.w_glob"] = (W, W)
-        if cfg.wire_version >= WIRE_VERSION_V73:
+        if cfg.uses_v73_scorer:
             specs["scorer.w_hero_seat"] = (W, W)
         specs["scorer.w_mid"] = (W, W)
     specs["critic.w_in"] = (W, 4 * W)
@@ -266,7 +285,7 @@ def expected_param_specs(
 
     # Region B — Stem, Event-GRU, Norms, AttnRes, Scorer/Critic/Belief heads
     specs["stem.w"] = (W, cfg.wire_width)
-    if cfg.wire_version >= WIRE_VERSION_V73:
+    if cfg.has_tok_ext:
         specs["stem.w_ext"] = (W, cfg.tok_ext_cols)
     specs["stem.pos_emb"] = (SEQ_LEN, W)
     specs["stem.gamma"] = (W,)
@@ -284,6 +303,9 @@ def expected_param_specs(
         specs["event_gru.gru_bx"] = (3 * EVENT_DIM,)
         specs["event_gru.gru_bh"] = (3 * EVENT_DIM,)
         specs["event_gru.w_out_proj"] = (W, 2 * EVENT_DIM)
+        if cfg.retro_event_residual:
+            specs["event_gru.retro_alpha"] = (EVENT_DIM,)
+            specs["event_gru.w_censor"] = (W,)
 
     for l in range(D):
         specs[f"layers.{l}.gamma_pre_attn"] = (W,)
@@ -323,7 +345,7 @@ def expected_param_specs(
         specs["scorer.null_seat"] = (W,)
         specs["scorer.edit_cnt_emb"] = (4, W)
         specs["scorer.edit_red_emb"] = (W,)
-        if cfg.wire_version >= WIRE_VERSION_V73:
+        if cfg.uses_v73_scorer:
             specs["scorer.chi_geom_emb"] = (3, W)
             specs["scorer.w_cand_feat"] = (W, cfg.cand_feat_cols)
             if cfg.enable_cand_direct and (not cfg.is_priv_qcritic):
@@ -392,7 +414,7 @@ def muon_slice_map(cfg: V72ModelConfig) -> dict[str, int]:
             "scorer.w_mid",
         ):
             slices[k] = 1
-        if cfg.wire_version >= WIRE_VERSION_V73:
+        if cfg.uses_v73_scorer:
             slices["scorer.w_hero_seat"] = 1
     for k in (
         "critic.w_in",
@@ -476,6 +498,8 @@ def init_model_params(
                 CAND_DIRECT_KEY,
                 "cand_target.w",
                 "cand_target.b",
+                "event_gru.retro_alpha",
+                "event_gru.w_censor",
             )
             or (zero_init_v73 and key in _OPTIONAL_V73_WIRE_KEYS)
             or (key == "scorer.w_out" and cfg.is_priv_qcritic)
@@ -644,6 +668,32 @@ def ensure_v73_wire_params(params: ParamsDict, cfg: V72ModelConfig) -> ParamsDic
     """
     out: ParamsDict = dict(params)
     for key, expected_shape in v73_wire_param_specs(cfg).items():
+        if key in out:
+            if tuple(out[key].shape) != expected_shape:
+                raise ValueError(
+                    f"Shape mismatch for {key}: got {out[key].shape}, expected {expected_shape}"
+                )
+        else:
+            out[key] = jnp.zeros(expected_shape, dtype=jnp.float32)
+    return out
+
+
+def ensure_retro_residual_params(params: ParamsDict, cfg: V72ModelConfig) -> ParamsDict:
+    """Return a shallow copy of params with zero-init `retro_alpha` / `w_censor` ensured.
+
+    Existing `event_gru.retro_alpha` / `event_gru.w_censor` tensors are shape-verified and
+    preserved untouched; missing tensors are initialized to exact float32 zeros so upgrading a
+    non-residual checkpoint gives exact `max|Delta logit| == 0.0` at step 0. No-op when
+    `not (cfg.enable_event_gru and cfg.retro_event_residual)`.
+    """
+    out: ParamsDict = dict(params)
+    if not (cfg.enable_event_gru and cfg.retro_event_residual):
+        return out
+    expected = {
+        "event_gru.retro_alpha": (EVENT_DIM,),
+        "event_gru.w_censor": (cfg.width,),
+    }
+    for key, expected_shape in expected.items():
         if key in out:
             if tuple(out[key].shape) != expected_shape:
                 raise ValueError(
@@ -914,8 +964,11 @@ def load_safetensors_params(
         elif include_cand_target_head is False:
             extra = [k for k in extra if k not in _OPTIONAL_CAND_TARGET_KEYS]
         extra = [k for k in extra if k not in _OPTIONAL_BELIEF_B2_TIER_KEYS]
-    if cfg.wire_version >= WIRE_VERSION_V73:
-        missing = [k for k in missing if k not in _OPTIONAL_V73_WIRE_KEYS]
+    opt_wire_keys = _optional_wire_ext_keys(cfg)
+    if opt_wire_keys:
+        missing = [k for k in missing if k not in opt_wire_keys]
+    if cfg.enable_event_gru and cfg.retro_event_residual:
+        missing = [k for k in missing if k not in _OPTIONAL_RETRO_RESIDUAL_KEYS]
     if strict and (missing or extra):
         raise KeyError(
             f"Safetensors key mismatch for {path}: missing={missing[:8]} ({len(missing)}), "
@@ -958,7 +1011,12 @@ def load_safetensors_params(
                     and cfg.enable_qboost_4seat
                     and key in _OPTIONAL_QBOOST_4SEAT_KEYS
                 )
-                or (cfg.wire_version >= WIRE_VERSION_V73 and key in _OPTIONAL_V73_WIRE_KEYS)
+                or (key in opt_wire_keys)
+                or (
+                    cfg.enable_event_gru
+                    and cfg.retro_event_residual
+                    and key in _OPTIONAL_RETRO_RESIDUAL_KEYS
+                )
             ):
                 params[key] = jnp.zeros(expected_shape, dtype=jnp.float32)
             continue
@@ -1066,6 +1124,8 @@ def save_safetensors_numpy(
             meta_out["critic_perm24"] = "true"
         if cfg.retro_event_pool:
             meta_out["retro_event_pool"] = "true"
+        if cfg.retro_event_residual:
+            meta_out["retro_event_residual"] = "true"
         if cfg.rec_core_len > 0 or cfg.rec_loops > 1 or cfg.rec_core_start != 0:
             meta_out["rec_core_start"] = str(int(cfg.rec_core_start))
             meta_out["rec_core_len"] = str(int(cfg.rec_core_len))
@@ -1077,14 +1137,25 @@ def save_safetensors_numpy(
         if cfg.pin_prelude_attnres:
             meta_out["pin_prelude_attnres"] = "true"
     else:
-        has_v73 = any(k in c_dict for k in _OPTIONAL_V73_WIRE_KEYS)
-        meta_out.setdefault("wire_version", str(WIRE_VERSION_V73 if has_v73 else WIRE_VERSION_V72))
-        meta_out.setdefault("max_events", str(MAX_EVENTS_V73 if has_v73 else MAX_EVENTS_V72))
+        has_v73_scorer = any(
+            k in c_dict for k in ("scorer.w_hero_seat", "scorer.chi_geom_emb", "scorer.w_cand_feat")
+        )
+        has_stem_ext = "stem.w_ext" in c_dict
+        if has_v73_scorer:
+            inferred_wv = WIRE_VERSION_V73
+        elif has_stem_ext:
+            inferred_wv = WIRE_VERSION_V8
+        else:
+            inferred_wv = WIRE_VERSION_V72
+        meta_out.setdefault("wire_version", str(inferred_wv))
+        meta_out.setdefault("max_events", str(default_max_events_for_wire(inferred_wv)))
         if "readout.w_tile" in c_dict:
             meta_out.setdefault("readout_mode", READOUT_MODE_PER_TILE)
             meta_out.setdefault("readout_tile_slots", str(int(c_dict["readout.w_tile"].shape[0])))
         if "critic.w_perm24" in c_dict:
             meta_out.setdefault("critic_perm24", "true")
+        if ("event_gru.retro_alpha" in c_dict) or ("event_gru.w_censor" in c_dict):
+            meta_out.setdefault("retro_event_residual", "true")
     if privq_factorization_a is not None:
         meta_out["privq_factorization_a"] = "true" if privq_factorization_a else "false"
     _atomic_save_safetensors(path, c_dict, metadata=meta_out)
@@ -1127,11 +1198,12 @@ def compute_canary_logit_hash(
     )
     tok_ext: jax.Array | None = None
     cand_feat: jax.Array | None = None
-    if cfg.wire_version >= WIRE_VERSION_V73:
+    if cfg.has_tok_ext:
         tok_ext = jnp.asarray(
             rng.normal(0.0, 0.25, (1, SEQ_LEN, cfg.tok_ext_cols)).astype(np.float32),
             dtype=jnp.bfloat16,
         )
+    if cfg.has_cand_feat:
         cand_feat = jnp.asarray(
             rng.normal(0.0, 0.25, (1, 32, cfg.cand_feat_cols)).astype(np.float32),
             dtype=jnp.bfloat16,
@@ -1334,7 +1406,14 @@ def load_opt_state_safetensors(
                 ):
                     res[k] = v_tmpl
                     continue
-                if cfg.wire_version >= WIRE_VERSION_V73 and (k in _OPTIONAL_V73_WIRE_KEYS):
+                if k in _optional_wire_ext_keys(cfg):
+                    res[k] = v_tmpl
+                    continue
+                if (
+                    cfg.enable_event_gru
+                    and cfg.retro_event_residual
+                    and (k in _OPTIONAL_RETRO_RESIDUAL_KEYS)
+                ):
                     res[k] = v_tmpl
                     continue
                 if allow_missing_ra and (k in slices_cfg):

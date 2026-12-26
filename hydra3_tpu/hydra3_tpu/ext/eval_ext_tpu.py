@@ -45,6 +45,7 @@ from safetensors import safe_open as st_safe_open
 from ..config import (
     CAND_FEAT_COLS_V73,
     TOK_EXT_COLS_V73,
+    WIRE_VERSION_V8,
     WIRE_VERSION_V72,
     WIRE_VERSION_V73,
     KernelBackend,
@@ -52,6 +53,8 @@ from ..config import (
     detect_tpu_kernel_config,
     infer_model_cfg_from_ckpt,
     supports_vertical_vmem_backbone,
+    wire_has_cand_feat,
+    wire_has_tok_ext,
 )
 from ..eval_tpu import (
     EvalInferParams,
@@ -345,15 +348,15 @@ class ExtEvalConfig:
             raise ValueError(
                 f"cand_rec_loops must be >= 0 (0=checkpoint K_train), got {self.cand_rec_loops}"
             )
-        if int(self.cand_wire_version) not in (WIRE_VERSION_V72, WIRE_VERSION_V73):
+        if int(self.cand_wire_version) not in (WIRE_VERSION_V72, WIRE_VERSION_V73, WIRE_VERSION_V8):
             raise ValueError(
-                f"cand_wire_version must be {WIRE_VERSION_V72} or {WIRE_VERSION_V73}, "
-                f"got {self.cand_wire_version}"
+                f"cand_wire_version must be {WIRE_VERSION_V72}, {WIRE_VERSION_V73}, or "
+                f"{WIRE_VERSION_V8}, got {self.cand_wire_version}"
             )
-        if int(self.opp_wire_version) not in (WIRE_VERSION_V72, WIRE_VERSION_V73):
+        if int(self.opp_wire_version) not in (WIRE_VERSION_V72, WIRE_VERSION_V73, WIRE_VERSION_V8):
             raise ValueError(
-                f"opp_wire_version must be {WIRE_VERSION_V72} or {WIRE_VERSION_V73}, "
-                f"got {self.opp_wire_version}"
+                f"opp_wire_version must be {WIRE_VERSION_V72}, {WIRE_VERSION_V73}, or "
+                f"{WIRE_VERSION_V8}, got {self.opp_wire_version}"
             )
         um = str(self.utility_mode).strip().lower()
         if um not in ("arena", "tenhou", "mean_rank"):
@@ -1512,7 +1515,7 @@ def _resolve_v72_cfg_from_ckpt(
         eff_arch = "14m" if str(arch).strip().lower() == "auto" else str(arch)
         return V72ModelConfig.from_preset(eff_arch, wire_version=wv_i)
     keys, shapes, metadata = _inspect_safetensors_header(ckpt_path)
-    wv_override = wv_i if wv_i >= WIRE_VERSION_V73 else None
+    wv_override = wv_i if wv_i != WIRE_VERSION_V72 else None
     return infer_model_cfg_from_ckpt(
         keys,
         shapes,
@@ -1608,7 +1611,7 @@ def _run_ktest_diagnostics(
     sh = jax.sharding.SingleDeviceSharding(device)
     cohort_b = int(eval_pool.batch_per_cohort)
     probe_games = max(4, min(cohort_b, 256))
-    reset_need_v73 = eff_cand_wv >= WIRE_VERSION_V73 or eff_opp_wv >= WIRE_VERSION_V73
+    reset_need_v73 = eff_cand_wv != WIRE_VERSION_V72 or eff_opp_wv != WIRE_VERSION_V72
     if reset_need_v73:
         try:
             eval_pool.reset_ext_eval(
@@ -1648,7 +1651,8 @@ def _run_ktest_diagnostics(
     ext_chunks: list[np.ndarray] = []
     cf_chunks: list[np.ndarray] = []
     collected = 0
-    has_v73 = hero_ckpt_cfg.is_v73_wire
+    has_tok_ext = hero_ckpt_cfg.has_tok_ext
+    has_cand_feat = hero_ckpt_cfg.has_cand_feat
     max_per_tick = 128
 
     prep = eval_pool.prepare_cohort_initial(0, buckets, buckets)
@@ -1681,10 +1685,11 @@ def _run_ktest_diagnostics(
                 el_chunks.append(np.array(el_h[pick], copy=True))
                 db_chunks.append(np.array(db_h[pick], copy=True))
                 lc_chunks.append(np.array(lc_h[pick], copy=True))
-                if has_v73 and ("hero_tok_ext_u16" in prep) and ("hero_cand_feat_u16" in prep):
+                if has_tok_ext and ("hero_tok_ext_u16" in prep):
                     ext_chunks.append(
                         np.array(np.asarray(prep["hero_tok_ext_u16"])[pick], copy=True)
                     )
+                if has_cand_feat and ("hero_cand_feat_u16" in prep):
                     cf_chunks.append(
                         np.array(np.asarray(prep["hero_cand_feat_u16"])[pick], copy=True)
                     )
@@ -1696,13 +1701,16 @@ def _run_ktest_diagnostics(
                 np.array(db_h, copy=True) if is_cpu else db_h,
                 np.array(lc_h, copy=True) if is_cpu else lc_h,
             )
-            if has_v73 and ("hero_tok_ext_u16" in prep) and ("hero_cand_feat_u16" in prep):
+            if has_tok_ext and ("hero_tok_ext_u16" in prep):
                 te_h = np.asarray(prep["hero_tok_ext_u16"])
-                cf_h = np.asarray(prep["hero_cand_feat_u16"])
                 h_host = h_host + (
                     np.array(te_h, copy=True).reshape(-1) if is_cpu else te_h.reshape(-1),
-                    np.array(cf_h, copy=True).reshape(-1) if is_cpu else cf_h.reshape(-1),
                 )
+                if has_cand_feat and ("hero_cand_feat_u16" in prep):
+                    cf_h = np.asarray(prep["hero_cand_feat_u16"])
+                    h_host = h_host + (
+                        np.array(cf_h, copy=True).reshape(-1) if is_cpu else cf_h.reshape(-1),
+                    )
             h_out = hero_jit(hero_inf, *jax.device_put(h_host, sh))
             h_best_d = h_out[0] if isinstance(h_out, tuple) else h_out
             h_np = np.asarray(jax.device_get(h_best_d), dtype=np.int32)
@@ -1811,8 +1819,10 @@ def _run_ktest_diagnostics(
                 ext_c = ext_all[s_idx:e_idx] if ext_all is not None else None
                 cf_c = cf_all[s_idx:e_idx] if cf_all is not None else None
             c_in: tuple[np.ndarray, ...] = (t_c.reshape(-1), ev_c, el_c, db_c, lc_c)
-            if ext_c is not None and cf_c is not None:
-                c_in = c_in + (ext_c.reshape(-1), cf_c.reshape(-1))
+            if ext_c is not None:
+                c_in = c_in + (ext_c.reshape(-1),)
+                if cf_c is not None:
+                    c_in = c_in + (cf_c.reshape(-1),)
             _, lg_d = jit_k(inf_k, *jax.device_put(c_in, sh))
             lg_parts.append(np.asarray(jax.device_get(lg_d), dtype=np.float32)[:cur_n])
         logits_by_k[k_val] = np.concatenate(lg_parts, axis=0)
@@ -2340,15 +2350,11 @@ def _merge_opp_preps(
             prep0["opp_legal_counts"], n0, prep1["opp_legal_counts"], n1, b_o, 1
         ),
     }
-    if (
-        "opp_tok_ext_u16" in prep0
-        and "opp_tok_ext_u16" in prep1
-        and "opp_cand_feat_u16" in prep0
-        and "opp_cand_feat_u16" in prep1
-    ):
+    if "opp_tok_ext_u16" in prep0 and "opp_tok_ext_u16" in prep1:
         merged_v72["opp_tok_ext_u16"] = _concat_pad_axis0(
             prep0["opp_tok_ext_u16"], n0, prep1["opp_tok_ext_u16"], n1, b_o, 0
         )
+    if "opp_cand_feat_u16" in prep0 and "opp_cand_feat_u16" in prep1:
         merged_v72["opp_cand_feat_u16"] = _concat_pad_axis0(
             prep0["opp_cand_feat_u16"], n0, prep1["opp_cand_feat_u16"], n1, b_o, 0
         )
@@ -2957,15 +2963,14 @@ class _OpponentAdapter:
             self._prep_host_arr(prep["opp_desc_bk"], is_cpu),
             self._prep_host_arr(prep["opp_legal_counts"], is_cpu),
         )
-        if (
-            self.opp_wire_version >= WIRE_VERSION_V73
-            and ("opp_tok_ext_u16" in prep)
-            and ("opp_cand_feat_u16" in prep)
-        ):
+        if wire_has_tok_ext(self.opp_wire_version) and ("opp_tok_ext_u16" in prep):
             host_v72 = host_v72 + (
                 self._prep_host_arr(prep["opp_tok_ext_u16"], is_cpu, flatten=True),
-                self._prep_host_arr(prep["opp_cand_feat_u16"], is_cpu, flatten=True),
             )
+            if wire_has_cand_feat(self.opp_wire_version) and ("opp_cand_feat_u16" in prep):
+                host_v72 = host_v72 + (
+                    self._prep_host_arr(prep["opp_cand_feat_u16"], is_cpu, flatten=True),
+                )
         return jax.device_put(host_v72, self.sharding)
 
     def launch_staged(self, staged: Any) -> Any:
@@ -3134,11 +3139,14 @@ class _OpponentAdapter:
                     np.full((bi, 32, 16), -1, dtype=np.int8),
                     np.ones((bi,), dtype=np.int32),
                 )
-                if self.opp_wire_version >= WIRE_VERSION_V73:
+                if wire_has_tok_ext(self.opp_wire_version):
                     opp_w_raw = opp_w_raw + (
                         np.zeros((bi * 39 * TOK_EXT_COLS_V73,), dtype=np.uint16),
-                        np.zeros((bi * 32 * CAND_FEAT_COLS_V73,), dtype=np.uint16),
                     )
+                    if wire_has_cand_feat(self.opp_wire_version):
+                        opp_w_raw = opp_w_raw + (
+                            np.zeros((bi * 32 * CAND_FEAT_COLS_V73,), dtype=np.uint16),
+                        )
                 opp_w_dev = jax.device_put(opp_w_raw, self.sharding)
                 self.jit_fn(self.params, *opp_w_dev).block_until_ready()
             # Note: epsilon760 warmup is performed on the first live prepared batch schema
@@ -3197,8 +3205,8 @@ def create_ext_eval_pool(cfg: ExtEvalConfig, *, is_cpu: bool = False) -> ExtEval
         "opp_wire_version": int(cfg.opp_wire_version),
     }
     need_v73 = (
-        int(cfg.cand_wire_version) >= WIRE_VERSION_V73
-        or int(cfg.opp_wire_version) >= WIRE_VERSION_V73
+        int(cfg.cand_wire_version) != WIRE_VERSION_V72
+        or int(cfg.opp_wire_version) != WIRE_VERSION_V72
     )
     if opp_norm == "mortal0308":
         try:
@@ -3279,7 +3287,7 @@ def evaluate_ext_tpu(
             }
             cand_wv_override = (
                 int(cfg.cand_wire_version)
-                if int(cfg.cand_wire_version) >= WIRE_VERSION_V73
+                if int(cfg.cand_wire_version) != WIRE_VERSION_V72
                 else None
             )
             hero_ckpt_cfg = infer_model_cfg_from_ckpt(
@@ -3293,7 +3301,7 @@ def evaluate_ext_tpu(
         hero_rkops = _get_rkops(hero_cfg.directed_graph_bias)
         hero_src = (
             ensure_v73_wire_params(hero_params_override, hero_ckpt_cfg)
-            if hero_ckpt_cfg.is_v73_wire
+            if hero_ckpt_cfg.has_tok_ext
             else hero_params_override
         )
         if want_ktest_diag and hero_ckpt_cfg.rec_core_len > 0:
@@ -3481,7 +3489,7 @@ def evaluate_ext_tpu(
     if isinstance(opp_adapter, _OpponentAdapter):
         opp_adapter.use_packed_mortal = use_packed_mortal
 
-    reset_need_v73 = eff_cand_wv >= WIRE_VERSION_V73 or eff_opp_wv >= WIRE_VERSION_V73
+    reset_need_v73 = eff_cand_wv != WIRE_VERSION_V72 or eff_opp_wv != WIRE_VERSION_V72
     opp_warmed = False
     eps_warmed = False
     warmed_hero_jits: set[int] = set()
@@ -3538,11 +3546,14 @@ def evaluate_ext_tpu(
                         np.full((bi, 32, 16), -1, dtype=np.int8),
                         np.ones((bi,), dtype=np.int32),
                     )
-                    if hero_cfg.is_v73_wire:
+                    if hero_cfg.has_tok_ext:
                         hero_w_raw = hero_w_raw + (
                             np.zeros((bi * 39 * TOK_EXT_COLS_V73,), dtype=np.uint16),
-                            np.zeros((bi * 32 * CAND_FEAT_COLS_V73,), dtype=np.uint16),
                         )
+                        if hero_cfg.has_cand_feat:
+                            hero_w_raw = hero_w_raw + (
+                                np.zeros((bi * 32 * CAND_FEAT_COLS_V73,), dtype=np.uint16),
+                            )
                     hero_w_dev = jax.device_put(hero_w_raw, sh)
                     jax.block_until_ready(pass_hero_jit(pass_hero_inf, *hero_w_dev))
                 warmed_hero_jits.add(id(pass_hero_jit))
@@ -3842,25 +3853,30 @@ def evaluate_ext_tpu(
                             ),
                         )
                         if (
-                            hero_cfg.is_v73_wire
+                            hero_cfg.has_tok_ext
                             and ("hero_tok_ext_u16" in p0)
                             and ("hero_tok_ext_u16" in p1)
-                            and ("hero_cand_feat_u16" in p0)
-                            and ("hero_cand_feat_u16" in p1)
                         ):
                             hero_host = hero_host + (
                                 _concat_pad_axis0(
                                     p0["hero_tok_ext_u16"], n0, p1["hero_tok_ext_u16"], n1, b_h, 0
                                 ).reshape(-1),
-                                _concat_pad_axis0(
-                                    p0["hero_cand_feat_u16"],
-                                    n0,
-                                    p1["hero_cand_feat_u16"],
-                                    n1,
-                                    b_h,
-                                    0,
-                                ).reshape(-1),
                             )
+                            if (
+                                hero_cfg.has_cand_feat
+                                and ("hero_cand_feat_u16" in p0)
+                                and ("hero_cand_feat_u16" in p1)
+                            ):
+                                hero_host = hero_host + (
+                                    _concat_pad_axis0(
+                                        p0["hero_cand_feat_u16"],
+                                        n0,
+                                        p1["hero_cand_feat_u16"],
+                                        n1,
+                                        b_h,
+                                        0,
+                                    ).reshape(-1),
+                                )
                         return jax.device_put(hero_host, sh)
 
                     def _publish_2stage(prep: dict[str, Any], handle: _TwoStageHandle) -> None:
@@ -4820,11 +4836,10 @@ def evaluate_ext_tpu(
             _copy_if_cpu(prep["hero_desc_bk"]),
             _copy_if_cpu(prep["hero_legal_counts"]),
         )
-        if hero_cfg.is_v73_wire and ("hero_tok_ext_u16" in prep) and ("hero_cand_feat_u16" in prep):
-            hero_host = hero_host + (
-                _copy_if_cpu(prep["hero_tok_ext_u16"], flatten=True),
-                _copy_if_cpu(prep["hero_cand_feat_u16"], flatten=True),
-            )
+        if hero_cfg.has_tok_ext and ("hero_tok_ext_u16" in prep):
+            hero_host = hero_host + (_copy_if_cpu(prep["hero_tok_ext_u16"], flatten=True),)
+            if hero_cfg.has_cand_feat and ("hero_cand_feat_u16" in prep):
+                hero_host = hero_host + (_copy_if_cpu(prep["hero_cand_feat_u16"], flatten=True),)
         return jax.device_put(hero_host, sh)
 
     def _launch_opp_staged(staged: _StagedCohort) -> Any:

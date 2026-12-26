@@ -51,12 +51,27 @@ inline constexpr int kTpuTokExtColsV73 = kTokExtColsV73;
 inline constexpr int kTpuCandFeatColsV73 = kCandFeatColsV73;
 inline constexpr int kTpuTokExtFloatsV73 = kTokenCountV72 * kTokExtColsV73;
 inline constexpr int kTpuCandFeatFloatsV73 = 32 * kCandFeatColsV73;
+inline constexpr int kTpuWireVersionV8 = 8;
+inline constexpr int kTpuMaxEventsV8 = kMaxEventsV72;
+inline constexpr int kTpuV8ExtWidth = kTokExtColsV73;
+inline constexpr int kTpuTokExtFloatsV8 = kTokenCountV72 * kTpuV8ExtWidth;
 
 static_assert(kTpuTokenWidthV72 == 128, "Hydra3 v7.2 public wire must be 128 cols");
 static_assert(kTpuPrivExtraColsV72 == 16, "Hydra3 v7.2 priv extra wire must be 16 cols");
 static_assert(kTpuPrivTokenWidthV72 == 144, "Hydra3 v7.2 full priv wire must be 144 cols");
 static_assert(kTpuTokExtColsV73 == 16, "Hydra3 v7.3 tok_ext wire must be 16 cols");
 static_assert(kTpuCandFeatColsV73 == 16, "Hydra3 v7.3 cand_feat wire must be 16 cols");
+static_assert(kTpuWireVersionV8 == 8, "Hydra3 v8 (v6_ext16) wire_version must be 8");
+static_assert(kTpuMaxEventsV8 == 72, "Hydra3 v8 (v6_ext16) max_events must be 72");
+static_assert(kTpuV8ExtWidth == 16, "Hydra3 v8 (v6_ext16) tok_ext width must be 16");
+
+inline constexpr bool wire_has_tok_ext(int wire_version) noexcept {
+    return wire_version == kWireVersionV73 || wire_version == kTpuWireVersionV8;
+}
+
+inline constexpr bool wire_has_cand_feat(int wire_version) noexcept {
+    return wire_version == kWireVersionV73;
+}
 
 inline constexpr u64 kMask34 = (1ULL << 34U) - 1ULL;
 inline constexpr u64 kOrphanMask34 = (1ULL << 0U) | (1ULL << 8U) | (1ULL << 9U) | (1ULL << 17U) |
@@ -772,6 +787,129 @@ inline void compute_shanten_v71_fast_cpu(
         ((out.riichi_tenpai_mask & ~out.disc_tenpai_furiten_mask) != 0ULL) ? 1U : 0U;
 }
 
+inline void v8_put_ext_bf16(u16* dst, int row, int col, float v) noexcept {
+    dst[static_cast<std::size_t>(row) * kTpuV8ExtWidth + static_cast<std::size_t>(col)] =
+        token_wire_detail::float_to_bfloat16_bits(v);
+}
+
+inline float v8_opp_tile_suji_danger(int f, u64 gm, int seen_f) noexcept {
+    const u64 fbit = 1ULL << static_cast<u32>(f);
+    if ((gm & fbit) != 0ULL) {
+        return 0.0F;
+    }
+    if (f >= 27) {
+        return (seen_f >= 4) ? 0.0F : ((seen_f == 3) ? 0.15F : ((seen_f == 2) ? 0.5F : 1.0F));
+    }
+    const int r = f % 9;
+    const int b = f - r;
+    if (r <= 2) {
+        return ((gm >> static_cast<u32>(b + r + 3)) & 1ULL) != 0ULL ? 0.25F : 1.0F;
+    }
+    if (r >= 6) {
+        return ((gm >> static_cast<u32>(b + r - 3)) & 1ULL) != 0ULL ? 0.25F : 1.0F;
+    }
+    const bool lo = ((gm >> static_cast<u32>(b + r - 3)) & 1ULL) != 0ULL;
+    const bool hi = ((gm >> static_cast<u32>(b + r + 3)) & 1ULL) != 0ULL;
+    return (lo && hi) ? 0.25F : ((lo || hi) ? 0.5F : 1.0F);
+}
+
+// Breakthrough C (wire_version=8): 7-subset retained future safe exit & leave-one-out
+// reversibility D_J(d) for held faces + Seat[34] baseline min1[1..7] and active-threat min1.
+inline void encode_v8_ext16_reversibility(
+    const State& state,
+    int actor,
+    const float opp_danger[3][kTileTypes],
+    u32 active_threat_mask,
+    u16* out_v8_ext_bf16
+) noexcept {
+    using namespace v71_detail;
+
+    float min1[8] = {0.0F, 2.0F, 2.0F, 2.0F, 2.0F, 2.0F, 2.0F, 2.0F};
+    float min2[8] = {0.0F, 2.0F, 2.0F, 2.0F, 2.0F, 2.0F, 2.0F, 2.0F};
+    int min1_face[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    int gen_cnt[3] = {0, 0, 0};
+    u64 held_mask = 0ULL;
+
+    for (int f = 0; f < kTileTypes; ++f) {
+        const int hc = static_cast<int>(state.players.hand[actor][f]);
+        if (hc <= 0) {
+            continue;
+        }
+        held_mask |= 1ULL << static_cast<u32>(f);
+        const float d0 = opp_danger[0][f];
+        const float d1 = opp_danger[1][f];
+        const float d2 = opp_danger[2][f];
+        if (d0 == 0.0F) {
+            gen_cnt[0] += hc;
+        }
+        if (d1 == 0.0F) {
+            gen_cnt[1] += hc;
+        }
+        if (d2 == 0.0F) {
+            gen_cnt[2] += hc;
+        }
+        const float d01 = (d0 > d1) ? d0 : d1;
+        const float d02 = (d0 > d2) ? d0 : d2;
+        const float d12 = (d1 > d2) ? d1 : d2;
+        const float d012 = (d01 > d2) ? d01 : d2;
+        const float r[8] = {0.0F, d0, d1, d01, d2, d02, d12, d012};
+        for (int j = 1; j <= 7; ++j) {
+            const float rj = r[j];
+            if (rj < min1[j]) {
+                min2[j] = (hc >= 2) ? rj : min1[j];
+                min1[j] = rj;
+                min1_face[j] = f;
+            } else if (rj < min2[j]) {
+                min2[j] = rj;
+            }
+        }
+    }
+
+    if (held_mask == 0ULL) {
+        return;
+    }
+    for (int j = 1; j <= 7; ++j) {
+        if (min1[j] > 1.0F) {
+            min1[j] = 0.0F;
+            min2[j] = 0.0F;
+        } else if (min2[j] > 1.0F) {
+            min2[j] = min1[j];
+        }
+    }
+
+    for (int j = 1; j <= 7; ++j) {
+        v8_put_ext_bf16(out_v8_ext_bf16, 34, 7 + j, clampf(min1[j], 0.0F, 1.0F));
+    }
+    const u32 j_act = active_threat_mask & 7U;
+    v8_put_ext_bf16(
+        out_v8_ext_bf16,
+        34,
+        15,
+        (j_act != 0U) ? clampf(min1[j_act], 0.0F, 1.0F) : 0.0F
+    );
+
+    u64 rem = held_mask;
+    while (rem != 0ULL) {
+        const int d = std::countr_zero(rem);
+        rem &= (rem - 1ULL);
+        const int hc = static_cast<int>(state.players.hand[actor][d]);
+        for (int j = 1; j <= 7; ++j) {
+            const float ret_j = (d == min1_face[j] && hc == 1) ? min2[j] : min1[j];
+            const float deg_j = clampf(ret_j - min1[j], 0.0F, 1.0F);
+            v8_put_ext_bf16(out_v8_ext_bf16, d, 2 + j, deg_j);
+        }
+        for (int o = 0; o < 3; ++o) {
+            const int ret_g = gen_cnt[o] - ((opp_danger[o][d] == 0.0F) ? 1 : 0);
+            v8_put_ext_bf16(
+                out_v8_ext_bf16,
+                d,
+                10 + o,
+                clampf(fdiv_exact(static_cast<float>(ret_g), 14.0F), 0.0F, 1.0F)
+            );
+        }
+    }
+}
+
 inline void encode_actor_tokens_v72_fast(
     const Tables& tables,
     const State& state,
@@ -780,7 +918,8 @@ inline void encode_actor_tokens_v72_fast(
     bool public_view,
     u16* out_bf16,
     ShantenOutV71* shanten_out_opt = nullptr,
-    V72SharedForV73* v73_shared_opt = nullptr
+    V72SharedForV73* v73_shared_opt = nullptr,
+    u16* out_v8_ext_bf16 = nullptr
 ) noexcept {
     using namespace token_wire_detail;
     using namespace v71_detail;
@@ -794,6 +933,9 @@ inline void encode_actor_tokens_v72_fast(
     }
 
     std::memset(out_bf16, 0, static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16));
+    if (out_v8_ext_bf16 != nullptr) {
+        std::memset(out_v8_ext_bf16, 0, static_cast<std::size_t>(kTpuTokExtFloatsV8) * sizeof(u16));
+    }
     auto put = [&](int row, int col, float v) {
         out_bf16[row * kTpuTokenWidthV72 + col] = float_to_bfloat16_bits(v);
     };
@@ -1631,11 +1773,20 @@ inline void encode_actor_tokens_v72_fast(
     }
 
     u64 genbutsu_full[3] = {};
+    u32 active_threat_mask = 0U;
     for (int o = 0; o < 3; ++o) {
         const int op = (actor + 1 + o) & 3;
         genbutsu_full[o] = own_disc_mask[op] |
             (state.players.riichi[op] ? post_riichi_disc[op] : 0ULL) | passed_mask[o];
+        if (state.players.riichi[op] || open_mc[op] >= 2) {
+            active_threat_mask |= 1U << static_cast<u32>(o);
+        }
     }
+
+    float tile_danger34[kTileTypes] = {};
+    float opp_danger[3][kTileTypes] = {};
+    const bool want_v8_opp_danger =
+        (out_v8_ext_bf16 != nullptr) && !public_view && ctx.active && ctx.is_discard_node;
 
     for (int f = 0; f < kTileTypes; ++f) {
         const u64 fbit = 1ULL << static_cast<u32>(f);
@@ -1756,35 +1907,21 @@ inline void encode_actor_tokens_v72_fast(
         put(f, 107, dora_prox);
 
         float max_suji_d = 0.0F;
+        const bool stash_v8_opp = want_v8_opp_danger && (state.players.hand[actor][f] > 0);
         for (int o = 0; o < 3; ++o) {
-            const int op = (actor + 1 + o) & 3;
-            if (!state.players.riichi[op] && open_mc[op] < 2) {
+            const bool opp_active = ((active_threat_mask >> static_cast<u32>(o)) & 1U) != 0U;
+            if (!opp_active && !stash_v8_opp) {
                 continue;
             }
-            const u64 gm = genbutsu_full[o];
-            float d = 0.0F;
-            if ((gm & fbit) != 0ULL) {
-                d = 0.0F;
-            } else if (f >= 27) {
-                const int sf = seen[f];
-                d = (sf >= 4) ? 0.0F : ((sf == 3) ? 0.15F : ((sf == 2) ? 0.5F : 1.0F));
-            } else {
-                const int r = f % 9;
-                const int b = f - r;
-                if (r <= 2) {
-                    d = ((gm >> static_cast<u32>(b + r + 3)) & 1ULL) != 0ULL ? 0.25F : 1.0F;
-                } else if (r >= 6) {
-                    d = ((gm >> static_cast<u32>(b + r - 3)) & 1ULL) != 0ULL ? 0.25F : 1.0F;
-                } else {
-                    const bool lo = ((gm >> static_cast<u32>(b + r - 3)) & 1ULL) != 0ULL;
-                    const bool hi = ((gm >> static_cast<u32>(b + r + 3)) & 1ULL) != 0ULL;
-                    d = (lo && hi) ? 0.25F : ((lo || hi) ? 0.5F : 1.0F);
-                }
+            const float d = v8_opp_tile_suji_danger(f, genbutsu_full[o], seen[f]);
+            if (stash_v8_opp) {
+                opp_danger[o][f] = d;
             }
-            if (d > max_suji_d) {
+            if (opp_active && d > max_suji_d) {
                 max_suji_d = d;
             }
         }
+        tile_danger34[f] = max_suji_d;
         put(f, 108, max_suji_d);
     }
 
@@ -2071,6 +2208,15 @@ inline void encode_actor_tokens_v72_fast(
     // placement utility, Ryukyoku tenpai-vs-noten swing, and 13-tile post-call lookahead.
     // Bit-exact mirror of mahcu::encode_actor_tokens_v72; strictly zeroed on public_view or terminal.
     if (!public_view && ctx.active) {
+        if (want_v8_opp_danger) {
+            encode_v8_ext16_reversibility(
+                state,
+                actor,
+                opp_danger,
+                active_threat_mask,
+                out_v8_ext_bf16
+            );
+        }
         const bool can_tsumo = (state.legal_action_mask[kActionTsumo] != 0U);
         const bool can_ron = (state.legal_action_mask[kActionRon] != 0U);
         const AgariCertRuleParams cert_rules = agari_cert_rules_from_rule_config(
@@ -2273,12 +2419,18 @@ inline void encode_actor_tokens_v72_fast(
                     put(row_idx, 120, dw.riichi_stick_rank_risk);
                     put(row_idx, 121, dw.hit_within_1_draw);
                     put(row_idx, 122, dw.hit_within_3_draws);
+                    if (out_v8_ext_bf16 != nullptr) {
+                        v8_put_ext_bf16(out_v8_ext_bf16, row_idx, 0, dw.eff_ron_rank_gain_rel[0]);
+                        v8_put_ext_bf16(out_v8_ext_bf16, row_idx, 1, dw.eff_ron_rank_gain_rel[1]);
+                        v8_put_ext_bf16(out_v8_ext_bf16, row_idx, 2, dw.eff_ron_rank_gain_rel[2]);
+                    }
                 };
 
                 float best_dama_han = 0.0F;
                 if (tenpai_disc_mask != 0ULL) {
-                    const bool fuse_v73 = (v73_shared_opt != nullptr) && dora_match_v73 &&
-                        actor_concealed && (state.players.riichi[actor] == 0);
+                    const bool fuse_v73 = (v73_shared_opt != nullptr) &&
+                        (out_v8_ext_bf16 == nullptr) && dora_match_v73 && actor_concealed &&
+                        (state.players.riichi[actor] == 0);
                     int n_opp_threat_v73 = 0;
                     if (fuse_v73) {
                         for (int o = 0; o < 3; ++o) {
@@ -2410,7 +2562,8 @@ inline void encode_actor_tokens_v72_fast(
                     cl_melds,
                     live_or_unseen,
                     omote_dora,
-                    cl_tile_uke
+                    cl_tile_uke,
+                    (out_v8_ext_bf16 != nullptr) ? tile_danger34 : nullptr
                 );
                 put(34, 116, cl.slot0.shanten_gain);
                 put(34, 117, cl.slot0.best_ukeire_norm);
@@ -2424,6 +2577,22 @@ inline void encode_actor_tokens_v72_fast(
                 put(34, 125, cl.slot3.shanten_gain);
                 put(34, 126, cl.slot3.best_ukeire_norm);
                 put(34, 127, cl.slot3.yaku_ready);
+                if (out_v8_ext_bf16 != nullptr) {
+                    for (int s = 0; s < 4; ++s) {
+                        v8_put_ext_bf16(out_v8_ext_bf16, 34, s, cl.slot_opt_safety[s]);
+                        v8_put_ext_bf16(out_v8_ext_bf16, 34, 4 + s, cl.slot_min_exit_risk[s]);
+                    }
+                    for (int ci = 0; ci < 3; ++ci) {
+                        u64 sm = cl.slot_best_mask[1 + ci];
+                        while (sm != 0ULL) {
+                            const int f = std::countr_zero(sm);
+                            sm &= (sm - 1ULL);
+                            if (f < kTileTypes) {
+                                v8_put_ext_bf16(out_v8_ext_bf16, f, 13 + ci, 1.0F);
+                            }
+                        }
+                    }
+                }
                 u64 pm = cl.best_pon_mask;
                 while (pm != 0ULL) {
                     const int f = std::countr_zero(pm);
@@ -2454,6 +2623,31 @@ inline void encode_actor_tokens_v72_fast(
             }
         }
     }
+}
+
+// Convenience wrapper encoding wire_version=8 (v6_ext16): exact v6 [39, 128] tok_pub +
+// 16-col S_3-equivariant tok_ext [39, 16] (Breakthroughs A+B+C, strictly zeroed on public_view).
+inline void encode_v8_ext16_tokens(
+    const Tables& tables,
+    const State& state,
+    const RuleConfig& rules,
+    const V72EncodeMeta& meta,
+    bool public_view,
+    u16* out_tok_pub_bf16,
+    u16* out_tok_ext_39x16,
+    ShantenOutV71* shanten_out_opt = nullptr
+) noexcept {
+    encode_actor_tokens_v72_fast(
+        tables,
+        state,
+        rules,
+        meta,
+        public_view,
+        out_tok_pub_bf16,
+        shanten_out_opt,
+        nullptr,
+        out_tok_ext_39x16
+    );
 }
 
 inline void encode_priv_extra_v72(

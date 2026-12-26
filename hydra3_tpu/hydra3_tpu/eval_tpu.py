@@ -21,12 +21,12 @@ from jax import lax
 
 from .config import (
     CAND_FEAT_COLS_V73,
-    MAX_EVENTS_V72,
-    MAX_EVENTS_V73,
     TOK_EXT_COLS_V73,
-    WIRE_VERSION_V73,
+    WIRE_VERSION_V72,
     V72ModelConfig,
+    default_max_events_for_wire,
     supports_vertical_vmem_backbone,
+    wire_has_tok_ext,
 )
 from .model import ParamsDict, forward_model
 from .safetensors_io import BOARDMIX_BASE_KEYS, CAND_DIRECT_KEY, ensure_v73_wire_params
@@ -150,6 +150,8 @@ class EvalInferParams(NamedTuple):
     readout_b_tile: jax.Array | None = None
     readout_w_glob: jax.Array | None = None
     readout_b_glob: jax.Array | None = None
+    retro_alpha: jax.Array | None = None
+    w_censor: jax.Array | None = None
 
 
 def pack_eval_infer_params(
@@ -167,6 +169,16 @@ def pack_eval_infer_params(
     eg: tuple[jax.Array, ...] | None = (
         tuple(params[k] for k in _EVENT_GRU_KEYS)
         if (cfg.enable_event_gru and ("event_gru.emb_table" in params))
+        else None
+    )
+    eg_retro_alpha: jax.Array | None = (
+        params.get("event_gru.retro_alpha")
+        if (cfg.enable_event_gru and cfg.retro_event_residual)
+        else None
+    )
+    eg_w_censor: jax.Array | None = (
+        params.get("event_gru.w_censor")
+        if (cfg.enable_event_gru and cfg.retro_event_residual)
         else None
     )
     bm: tuple[jax.Array, ...] | None = (
@@ -192,6 +204,8 @@ def pack_eval_infer_params(
             readout_b_tile=params["readout.b_tile"],
             readout_w_glob=params["readout.w_glob"],
             readout_b_glob=params["readout.b_glob"],
+            retro_alpha=eg_retro_alpha,
+            w_censor=eg_w_censor,
         )
     shared_35 = jnp.concatenate(
         [
@@ -234,6 +248,8 @@ def pack_eval_infer_params(
         stem_boardmix=bm,
         stem_bm_ext=bm_ext,
         scorer_w_cand_direct=w_cand_direct,
+        retro_alpha=eg_retro_alpha,
+        w_censor=eg_w_censor,
     )
 
 
@@ -257,6 +273,10 @@ def eval_infer_params_to_dict(inf: EvalInferParams) -> ParamsDict:
     if inf.event_gru is not None:
         for k, arr in zip(_EVENT_GRU_KEYS, inf.event_gru):
             d[k] = arr
+    if inf.retro_alpha is not None:
+        d["event_gru.retro_alpha"] = inf.retro_alpha
+    if inf.w_censor is not None:
+        d["event_gru.w_censor"] = inf.w_censor
     if inf.readout_w_tile is not None:
         d["readout.w_tile"] = inf.readout_w_tile
     if inf.readout_b_tile is not None:
@@ -345,7 +365,7 @@ def _flat_slices_cache_key(slices: dict[str, Any]) -> tuple[tuple[str, Any], ...
 def _call_slices_fn(fn: Any, *args: Any, wire_version: int = 6) -> dict[str, Any]:
     """Call C++ `flat_*_slices` helper with `wire_version` when supported (backward-compat for v6)."""
     wv = int(wire_version)
-    if wv >= WIRE_VERSION_V73:
+    if wv != WIRE_VERSION_V72:
         return fn(*args, wire_version=wv)
     try:
         return fn(*args, wire_version=wv)
@@ -364,8 +384,8 @@ def _flat_slice_max_events(slices: dict[str, Any], wire_version: int = 6) -> int
     if "max_events" in slices:
         return int(slices["max_events"])
     if "wire_version" in slices:
-        return MAX_EVENTS_V73 if int(slices["wire_version"]) >= WIRE_VERSION_V73 else MAX_EVENTS_V72
-    return MAX_EVENTS_V73 if int(wire_version) >= WIRE_VERSION_V73 else MAX_EVENTS_V72
+        return default_max_events_for_wire(int(slices["wire_version"]))
+    return default_max_events_for_wire(int(wire_version))
 
 
 def unpack_flat_part_u32(
@@ -958,7 +978,7 @@ def _get_dual_greedy_step_flat_u32_fn(
         ) = unpack_flat_part_u32(flat_u32, BM, BN, slices_frozen, wire_version=pool_wire_v)
         maj_ext, min_ext, maj_cf, min_cf = (
             unpack_flat_part_v73_u32(flat_u32, BM, BN, slices_frozen)
-            if pool_wire_v >= WIRE_VERSION_V73
+            if wire_has_tok_ext(pool_wire_v)
             else (None, None, None, None)
         )
         major_p = eval_infer_params_to_dict(major_inf)
@@ -968,13 +988,13 @@ def _get_dual_greedy_step_flat_u32_fn(
             major_p,
             maj_cfg,
             maj_tok,
-            tokens_ext_bf16=maj_ext if maj_cfg.is_v73_wire else None,
+            tokens_ext_bf16=maj_ext if maj_cfg.has_tok_ext else None,
             events_u32=(
                 maj_ev[:, : maj_cfg.max_events] if maj_ev.shape[1] != maj_cfg.max_events else maj_ev
             ),
             event_lens=maj_el,
             desc_bk=maj_desc,
-            cand_feat_bf16=maj_cf if maj_cfg.is_v73_wire else None,
+            cand_feat_bf16=maj_cf if maj_cfg.has_cand_feat else None,
             legal_counts=maj_lc,
             return_dense_bk=True,
             skip_value_head=True,
@@ -986,13 +1006,13 @@ def _get_dual_greedy_step_flat_u32_fn(
             minor_p,
             min_cfg,
             min_tok,
-            tokens_ext_bf16=min_ext if min_cfg.is_v73_wire else None,
+            tokens_ext_bf16=min_ext if min_cfg.has_tok_ext else None,
             events_u32=(
                 min_ev[:, : min_cfg.max_events] if min_ev.shape[1] != min_cfg.max_events else min_ev
             ),
             event_lens=min_el,
             desc_bk=min_desc,
-            cand_feat_bf16=min_cf if min_cfg.is_v73_wire else None,
+            cand_feat_bf16=min_cf if min_cfg.has_cand_feat else None,
             legal_counts=min_lc,
             return_dense_bk=True,
             skip_value_head=True,
@@ -1399,13 +1419,13 @@ def _get_dual_greedy_step_full_fn(
                 major_p,
                 maj_cfg,
                 tok_pad128_u16,
-                tokens_ext_bf16=tok_ext_u16 if maj_cfg.is_v73_wire else None,
+                tokens_ext_bf16=tok_ext_u16 if maj_cfg.has_tok_ext else None,
                 events_u32=(
                     ev[:, : maj_cfg.max_events] if ev.shape[1] != maj_cfg.max_events else ev
                 ),
                 event_lens=el,
                 desc_bk=desc_bk,
-                cand_feat_bf16=cand_feat_u16 if maj_cfg.is_v73_wire else None,
+                cand_feat_bf16=cand_feat_u16 if maj_cfg.has_cand_feat else None,
                 legal_counts=lcs,
                 return_dense_bk=True,
                 skip_value_head=True,
@@ -1417,13 +1437,13 @@ def _get_dual_greedy_step_full_fn(
                 minor_p,
                 min_cfg,
                 tok_pad128_u16,
-                tokens_ext_bf16=tok_ext_u16 if min_cfg.is_v73_wire else None,
+                tokens_ext_bf16=tok_ext_u16 if min_cfg.has_tok_ext else None,
                 events_u32=(
                     ev[:, : min_cfg.max_events] if ev.shape[1] != min_cfg.max_events else ev
                 ),
                 event_lens=el,
                 desc_bk=desc_bk,
-                cand_feat_bf16=cand_feat_u16 if min_cfg.is_v73_wire else None,
+                cand_feat_bf16=cand_feat_u16 if min_cfg.has_cand_feat else None,
                 legal_counts=lcs,
                 return_dense_bk=True,
                 skip_value_head=True,
@@ -1610,11 +1630,13 @@ def evaluate_h2h_tpu(
     # DrawCV-37, ReadingTarget, CandTarget) so 0-ply eval never allocates or runs them (0.0 ms).
     hero_params = strip_train_only_aux_params(hero_params)
     opp_params = strip_train_only_aux_params(opp_params)
-    # Auto zero-init upgrade `wire_v6` checkpoints (e.g. s1_ref) when evaluating under `wire_v7`.
-    if actor_cfg.is_v73_wire:
+    # Auto zero-init upgrade `wire_v6` checkpoints (e.g. s1_ref) when evaluating under `wire_v7`/`wire_v8`.
+    if actor_cfg.has_tok_ext:
         hero_params = ensure_v73_wire_params(hero_params, actor_cfg)
-        if not eff_opp_cfg.is_v73_wire:
+        if not eff_opp_cfg.has_tok_ext:
             eff_opp_cfg = replace(eff_opp_cfg, wire_version=actor_cfg.wire_version)
+        opp_params = ensure_v73_wire_params(opp_params, eff_opp_cfg)
+    elif eff_opp_cfg.has_tok_ext:
         opp_params = ensure_v73_wire_params(opp_params, eff_opp_cfg)
     hero_p = jax.device_put(hero_params, sh)
     opp_p = jax.device_put(opp_params, sh)
@@ -1637,7 +1659,10 @@ def evaluate_h2h_tpu(
     fps_fn = _get_flat_part_slices_fn(pool)
     has_flat_eval = (fps_fn is not None) and hasattr(pool, "pack_eval_step_flat_u32") and (B >= 64)
     has_host_part = has_flat_eval or (
-        (not actor_cfg.is_v73_wire) and hasattr(pool, "pack_partitioned_step") and (B >= 64)
+        (not actor_cfg.has_tok_ext)
+        and (not eff_opp_cfg.has_tok_ext)
+        and hasattr(pool, "pack_partitioned_step")
+        and (B >= 64)
     )
 
     hero_inf: EvalInferParams | None = None
@@ -2077,7 +2102,9 @@ def evaluate_h2h_tpu(
                 np.asarray(v["legal_counts"], dtype=np.int32),
                 use_minor,
             ]
-            if actor_cfg.is_v73_wire and ("tok_ext_u16" in v or "cand_feat_u16" in v):
+            if (actor_cfg.has_tok_ext or eff_opp_cfg.has_tok_ext) and (
+                "tok_ext_u16" in v or "cand_feat_u16" in v
+            ):
                 raw_in_list.append(v.get("tok_ext_u16"))
                 raw_in_list.append(v.get("cand_feat_u16"))
             return "full_bk", major_p, minor_p, _put_tuple(tuple(raw_in_list)), is_hero, None

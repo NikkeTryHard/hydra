@@ -1917,6 +1917,63 @@ def _same_infer_pytree_sig(a: Any, b: Any) -> bool:
     )
 
 
+def resolve_sb_buckets(hero_buckets: Sequence[int]) -> tuple[int, ...]:
+    """Resolve static SafeBayes actor buckets, adding 1024/2048 when `max >= 512`."""
+    base = sorted({int(b) for b in hero_buckets if int(b) > 0})
+    if not base:
+        return ()
+    if base[-1] >= 512:
+        for extra in (1024, 2048):
+            if extra not in base:
+                base.append(extra)
+        base.sort()
+    return tuple(base)
+
+
+def make_infonce_score_jit(ic_cfg: Any, *, use_physics: bool) -> Callable[..., Any]:
+    """Compile static-bucket InfoNCE rescorer JIT over pre-gathered `[b_ic, 39, W]` encodings."""
+    import jax
+    from hydra3_tpu.infonce_rescorer import score_worlds
+
+    if use_physics:
+        return jax.jit(lambda p, e, w, ph: score_worlds(p, ic_cfg, e, w, ph, dropout_rate=0.0))
+    return jax.jit(lambda p, e, w: score_worlds(p, ic_cfg, e, w, dropout_rate=0.0))
+
+
+def make_infonce_score_indexed_jit(ic_cfg: Any, *, use_physics: bool) -> Callable[..., Any]:
+    """Compile ONE static-bucket InfoNCE JIT gathering `enc_full[h_idx]` inside XLA."""
+    import jax
+    from hydra3_tpu.infonce_rescorer import score_worlds
+
+    if use_physics:
+        return jax.jit(
+            lambda p, e_full, h_idx, w, ph: score_worlds(
+                p, ic_cfg, e_full[h_idx], w, ph, dropout_rate=0.0
+            )
+        )
+    return jax.jit(
+        lambda p, e_full, h_idx, w: score_worlds(p, ic_cfg, e_full[h_idx], w, dropout_rate=0.0)
+    )
+
+
+_GATHER_ENC_JIT_CACHE: dict[int, Callable[[Any, Any], Any]] = {}
+
+
+def _gather_encoded_static(enc_dev: Any, h_idx_d: Any) -> Any:
+    """Gather `[b_ic, 39, W]` rows from TPU `enc_dev` via a cached static-shape JIT."""
+    import jax
+
+    jit_fn = getattr(jax, "jit", None)
+    if jit_fn is None:
+        return enc_dev[h_idx_d]
+    key = id(jit_fn)
+    fn = _GATHER_ENC_JIT_CACHE.get(key)
+    if fn is None:
+        fn = jit_fn(lambda enc, idx: enc[idx])
+        _GATHER_ENC_JIT_CACHE[key] = fn
+    return fn(enc_dev, h_idx_d)
+
+
 def warmup_v8_tpu_buckets(
     *,
     root_jit: Callable[..., Any],
@@ -1935,6 +1992,8 @@ def warmup_v8_tpu_buckets(
     k_prop: int,
     sh: Any,
     sb_actor_jit: Callable[..., Any] | None = None,
+    infonce_indexed_jit: Callable[..., Any] | None = None,
+    sb_buckets: Sequence[int] | None = None,
 ) -> None:
     """Pre-compile every static root, rollout, SafeBayes, and InfoNCE bucket before tick 1."""
     import jax
@@ -1944,7 +2003,8 @@ def warmup_v8_tpu_buckets(
     bf16_dt = np.dtype(jnp.bfloat16)
     is_v73 = int(wire_v) >= 7
     max_ev = 96 if is_v73 else 72
-    for bi in hero_buckets:
+
+    def _make_root_dummy(bi: int) -> tuple[Any, ...]:
         raw: tuple[np.ndarray, ...] = (
             np.zeros((bi, 39, 128), dtype=np.uint16),
             np.zeros((bi, max_ev), dtype=np.uint32),
@@ -1956,9 +2016,24 @@ def warmup_v8_tpu_buckets(
             e_wu = np.zeros((bi, 39, TOK_EXT_COLS_V73), dtype=np.uint16)
             c_wu = np.zeros((bi, 32, CAND_FEAT_COLS_V73), dtype=np.uint16)
             raw = (*raw, e_wu, c_wu)
-        d_raw = jax.device_put(raw, sh)
+        return jax.device_put(raw, sh)
+
+    hero_b_set = {int(bi) for bi in hero_buckets}
+    for bi in hero_buckets:
+        d_raw = _make_root_dummy(int(bi))
         jax.block_until_ready(root_jit(hero_fwd_p, *d_raw))
         if sb_actor_jit is not None and sb_actor_jit is not root_jit:
+            jax.block_until_ready(sb_actor_jit(hero_fwd_p, *d_raw))
+    if sb_actor_jit is not None:
+        sb_b_all = (
+            resolve_sb_buckets(hero_buckets)
+            if sb_buckets is None
+            else tuple(sorted({int(b) for b in sb_buckets if int(b) > 0}))
+        )
+        for bi in sb_b_all:
+            if bi in hero_b_set:
+                continue
+            d_raw = _make_root_dummy(int(bi))
             jax.block_until_ready(sb_actor_jit(hero_fwd_p, *d_raw))
     for pc, j_map in jits_by_cfg.items():
         infs_pc = [inf for c_i, inf in zip(portfolio_cfgs, portfolio_infs) if c_i == pc]
@@ -1976,7 +2051,28 @@ def warmup_v8_tpu_buckets(
                 j_map[b_sz] = compiled_fn
             else:
                 jax.block_until_ready(fn(ref_inf, *d_pair))
-    if infonce_jit is not None and infonce_params is not None:
+    if infonce_indexed_jit is not None and infonce_params is not None and hero_buckets:
+        ed_by_b = {
+            int(bi): jax.device_put(np.zeros((int(bi), 39, hero_width), dtype=bf16_dt), sh)
+            for bi in hero_buckets
+        }
+        for g_b in INFONCE_G_BUCKETS:
+            idx_d = jax.device_put(np.zeros((g_b,), dtype=np.int32), sh)
+            wd = jax.device_put(np.zeros((g_b, k_prop, 4, 37), dtype=np.uint8), sh)
+            pd = (
+                jax.device_put(np.zeros((g_b, k_prop, 3, 4), dtype=np.uint32), sh)
+                if infonce_use_physics
+                else None
+            )
+            for bi in hero_buckets:
+                if g_b > pick_bucket(int(bi), INFONCE_G_BUCKETS):
+                    continue
+                ed = ed_by_b[int(bi)]
+                if infonce_use_physics:
+                    jax.block_until_ready(infonce_indexed_jit(infonce_params, ed, idx_d, wd, pd))
+                else:
+                    jax.block_until_ready(infonce_indexed_jit(infonce_params, ed, idx_d, wd))
+    elif infonce_jit is not None and infonce_params is not None:
         for g_b in INFONCE_G_BUCKETS:
             ed = jax.device_put(np.zeros((g_b, 39, hero_width), dtype=bf16_dt), sh)
             wd = jax.device_put(np.zeros((g_b, k_prop, 4, 37), dtype=np.uint8), sh)
@@ -2012,6 +2108,7 @@ class LoadedTpuSearchModels:
     infonce_meta: dict[str, str] | None
     b2_is_nwm: bool = False
     sb_actor_jit: Callable[..., Any] | None = None
+    infonce_indexed_jit: Callable[..., Any] | None = None
 
 
 def load_tpu_search_models(
@@ -2078,10 +2175,11 @@ def load_tpu_search_models(
     use_ic = bool(ic_ckpt) and (not oracle_belief)
     ic_params: Any = None
     ic_jit: Any = None
+    ic_idx_jit: Any = None
     ic_phys = False
     ic_meta: dict[str, str] | None = None
     if use_ic:
-        from hydra3_tpu.infonce_rescorer import load_infonce_rescorer, score_worlds
+        from hydra3_tpu.infonce_rescorer import load_infonce_rescorer
 
         ic_raw, ic_cfg, ic_meta = load_infonce_rescorer(ic_ckpt)
         if int(ic_cfg.actor_width) != int(hero_cfg.width):
@@ -2090,11 +2188,8 @@ def load_tpu_search_models(
             )
         ic_phys = bool(ic_cfg.use_physics_feats)
         ic_params = jax.device_put(ic_raw, sh)
-        ic_jit = (
-            jax.jit(lambda p, e, w, ph: score_worlds(p, ic_cfg, e, w, ph, dropout_rate=0.0))
-            if ic_phys
-            else jax.jit(lambda p, e, w: score_worlds(p, ic_cfg, e, w, dropout_rate=0.0))
-        )
+        ic_jit = make_infonce_score_jit(ic_cfg, use_physics=ic_phys)
+        ic_idx_jit = make_infonce_score_indexed_jit(ic_cfg, use_physics=ic_phys)
 
     min_w = int(k_worlds) * int(shortlist_m)
     wave_cap = max(6144, min_w) if (not is_cpu) else max(256, min_w)
@@ -2150,11 +2245,12 @@ def load_tpu_search_models(
         infonce_meta=ic_meta,
         b2_is_nwm=b2_is_nwm,
         sb_actor_jit=sb_actor_jit,
+        infonce_indexed_jit=ic_idx_jit,
     )
 
 
 def score_worlds_infonce_batched(
-    infonce_score_fn: Callable[..., Any],
+    infonce_score_fn: Callable[..., Any] | None,
     infonce_params: Any,
     enc_dev: Any,
     worlds_prop: np.ndarray,
@@ -2162,32 +2258,126 @@ def score_worlds_infonce_batched(
     *,
     use_physics: bool,
     sharding: Any,
+    enc_indices: np.ndarray | None = None,
+    infonce_indexed_fn: Callable[..., Any] | None = None,
 ) -> np.ndarray:
-    """Score `[G, K_prop, 4, 37]` proposal worlds via fixed static G-buckets on TPU."""
+    """Score `[G, K_prop, 4, 37]` proposal worlds via fixed static G-buckets on TPU.
+
+    Eliminates all dynamic-shape eager TPU ops (`slice`/`gather`/`repeat`/`concatenate`):
+    - When `infonce_indexed_fn` is provided, keeps `enc_dev [B_enc, 39, W]` untouched on TPU and
+      gathers `enc_dev[h_idx_pad]` inside ONE static-bucket XLA JIT.
+    - When `infonce_indexed_fn` is None and `enc_dev` is a CPU `np.ndarray`, gathers/pads to
+      static `(b_ic, 39, W)` on CPU before one `device_put`.
+    - When `infonce_indexed_fn` is None and `enc_dev` is already on device, uses exact match or
+      a cached static-shape gather JIT (never calling `jnp.repeat` or `jnp.concatenate`).
+    """
     import jax
-    import jax.numpy as jnp
 
     g_tot, k_p = int(worlds_prop.shape[0]), int(worlds_prop.shape[1])
     scores = np.zeros((g_tot, k_p), dtype=np.float32)
+    if g_tot == 0:
+        return scores
+    idx_arr: np.ndarray | None = None
+    if enc_indices is not None:
+        idx_arr = np.asarray(enc_indices, dtype=np.int32).reshape(-1)
+        if int(idx_arr.shape[0]) != g_tot:
+            raise ValueError(f"enc_indices length {int(idx_arr.shape[0])} != G={g_tot}")
+    if infonce_indexed_fn is None and infonce_score_fn is None:
+        raise ValueError("Either infonce_score_fn or infonce_indexed_fn must be provided")
+
+    enc_is_np = isinstance(enc_dev, np.ndarray)
+    enc_in = (
+        jax.device_put(enc_dev, sharding)
+        if (infonce_indexed_fn is not None and enc_is_np and sharding is not None)
+        else enc_dev
+    )
+
     for off in range(0, g_tot, INFONCE_G_BUCKETS[-1]):
         end = min(g_tot, off + INFONCE_G_BUCKETS[-1])
         m_n, b_ic = end - off, pick_bucket(end - off, INFONCE_G_BUCKETS)
-        w_pad = np.ascontiguousarray(worlds_prop[off:end], dtype=np.uint8)
-        e_pad = enc_dev[off:end]
-        if m_n < b_ic:
-            w_pad = np.ascontiguousarray(
-                np.concatenate([w_pad, np.repeat(w_pad[:1], b_ic - m_n, axis=0)])
-            )
-            e_pad = jnp.concatenate([e_pad, jnp.repeat(e_pad[:1], b_ic - m_n, axis=0)], axis=0)
+        if m_n == b_ic:
+            w_pad = np.ascontiguousarray(worlds_prop[off:end], dtype=np.uint8)
+        else:
+            w_pad = np.empty((b_ic, *worlds_prop.shape[1:]), dtype=np.uint8)
+            w_pad[:m_n] = worlds_prop[off:end]
+            w_pad[m_n:] = worlds_prop[off : off + 1]
+        p_pad: np.ndarray | None = None
         if use_physics:
             assert phys is not None
             p_pad = np.zeros((b_ic, k_p, 3, 4), dtype=np.uint32)
             p_pad[:m_n] = phys[off:end]
-            dev_in = jax.device_put((w_pad, p_pad), sharding)
-            sc_d = infonce_score_fn(infonce_params, e_pad, *dev_in)
+
+        if infonce_indexed_fn is not None:
+            h_idx_pad = np.empty((b_ic,), dtype=np.int32)
+            if idx_arr is not None:
+                h_idx_pad[:m_n] = idx_arr[off:end]
+                if m_n < b_ic:
+                    h_idx_pad[m_n:] = idx_arr[off]
+            else:
+                h_idx_pad[:m_n] = np.arange(off, end, dtype=np.int32)
+                if m_n < b_ic:
+                    h_idx_pad[m_n:] = np.int32(off)
+            if use_physics:
+                assert p_pad is not None
+                h_idx_d, w_d, p_d = jax.device_put((h_idx_pad, w_pad, p_pad), sharding)
+                sc_d = infonce_indexed_fn(infonce_params, enc_in, h_idx_d, w_d, p_d)
+            else:
+                h_idx_d, w_d = jax.device_put((h_idx_pad, w_pad), sharding)
+                sc_d = infonce_indexed_fn(infonce_params, enc_in, h_idx_d, w_d)
         else:
-            w_d = jax.device_put(w_pad, sharding)
-            sc_d = infonce_score_fn(infonce_params, e_pad, w_d)
+            assert infonce_score_fn is not None
+            if enc_is_np:
+                if idx_arr is not None:
+                    h_idx_pad = np.empty((b_ic,), dtype=np.int32)
+                    h_idx_pad[:m_n] = idx_arr[off:end]
+                    if m_n < b_ic:
+                        h_idx_pad[m_n:] = idx_arr[off]
+                    e_cpu = np.ascontiguousarray(enc_dev[h_idx_pad])
+                elif m_n == b_ic:
+                    e_cpu = np.ascontiguousarray(enc_dev[off:end])
+                else:
+                    e_cpu = np.empty((b_ic, *enc_dev.shape[1:]), dtype=enc_dev.dtype)
+                    e_cpu[:m_n] = enc_dev[off:end]
+                    e_cpu[m_n:] = enc_dev[off : off + 1]
+                if use_physics:
+                    assert p_pad is not None
+                    e_pad, w_d, p_d = jax.device_put((e_cpu, w_pad, p_pad), sharding)
+                    sc_d = infonce_score_fn(infonce_params, e_pad, w_d, p_d)
+                else:
+                    e_pad, w_d = jax.device_put((e_cpu, w_pad), sharding)
+                    sc_d = infonce_score_fn(infonce_params, e_pad, w_d)
+            else:
+                exact_match = (
+                    idx_arr is None and off == 0 and m_n == b_ic and int(enc_dev.shape[0]) == b_ic
+                )
+                if exact_match:
+                    e_pad = enc_dev
+                    if use_physics:
+                        assert p_pad is not None
+                        w_d, p_d = jax.device_put((w_pad, p_pad), sharding)
+                        sc_d = infonce_score_fn(infonce_params, e_pad, w_d, p_d)
+                    else:
+                        w_d = jax.device_put(w_pad, sharding)
+                        sc_d = infonce_score_fn(infonce_params, e_pad, w_d)
+                else:
+                    h_idx_pad = np.empty((b_ic,), dtype=np.int32)
+                    if idx_arr is not None:
+                        h_idx_pad[:m_n] = idx_arr[off:end]
+                        if m_n < b_ic:
+                            h_idx_pad[m_n:] = idx_arr[off]
+                    else:
+                        h_idx_pad[:m_n] = np.arange(off, end, dtype=np.int32)
+                        if m_n < b_ic:
+                            h_idx_pad[m_n:] = np.int32(off)
+                    if use_physics:
+                        assert p_pad is not None
+                        h_idx_d, w_d, p_d = jax.device_put((h_idx_pad, w_pad, p_pad), sharding)
+                        e_pad = _gather_encoded_static(enc_dev, h_idx_d)
+                        sc_d = infonce_score_fn(infonce_params, e_pad, w_d, p_d)
+                    else:
+                        h_idx_d, w_d = jax.device_put((h_idx_pad, w_pad), sharding)
+                        e_pad = _gather_encoded_static(enc_dev, h_idx_d)
+                        sc_d = infonce_score_fn(infonce_params, e_pad, w_d)
         prefetch_d2h(sc_d)
         scores[off:end] = np.asarray(jax.device_get(sc_d), dtype=np.float32)[:m_n]
     return scores
@@ -2481,7 +2671,7 @@ def score_safebayes_riichi_batched(
         te_v = None if te_raw is None else np.asarray(te_raw, dtype=np.uint16)[:n_items][valid_it]
         cf_v = None if cf_raw is None else np.asarray(cf_raw, dtype=np.uint16)[:n_items][valid_it]
 
-    b_tup = tuple(sorted({int(b) for b in hero_buckets if int(b) > 0}))
+    b_tup = resolve_sb_buckets(hero_buckets)
     if not b_tup:
         b_tup = (n_valid,)
     max_b = b_tup[-1]
@@ -2608,6 +2798,8 @@ def sample_hard_worlds(
     sb_actor_fn: Callable[..., dict[str, Any]] | None = None,
     phys_exec: ThreadPoolExecutor | None = None,
     shortlist_tile_faces: np.ndarray | None = None,
+    enc_indices: np.ndarray | None = None,
+    infonce_indexed_fn: Callable[..., Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Sample `[G, K, 4, 37]` opponent worlds via oracle, SWAR b1+b2, SQMC, Cube, SafeBayes, or InfoNCE."""
     g_cnt, k_w = len(sb_list), int(cfg.k_worlds)
@@ -2621,7 +2813,11 @@ def sample_hard_worlds(
         wv_o = np.ascontiguousarray(np.broadcast_to(wvt2, (g_cnt, k_w)).copy())
         return w_o, wv_o, wv_o.astype(np.float64)
 
-    use_ic = infonce_score_fn is not None and infonce_params is not None and enc_h is not None
+    use_ic = (
+        (infonce_score_fn is not None or infonce_indexed_fn is not None)
+        and infonce_params is not None
+        and enc_h is not None
+    )
     use_cube = bool(getattr(cfg, "cube_compress", False))
     use_sqmc_s0 = (not use_ic) and bool(getattr(cfg, "sqmc_stage0", False))
     k_sample = (
@@ -2707,7 +2903,9 @@ def sample_hard_worlds(
         if (infonce_use_physics or has_dep_gamma or use_cube) and phys is None:
             raw_p = mext.compute_world_physics_batch(sp, sb_list, w_raw, wv_raw, True)
             phys = np.ascontiguousarray(raw_p, dtype=np.uint32)
-        assert infonce_score_fn is not None and infonce_params is not None
+        assert (infonce_score_fn is not None or infonce_indexed_fn is not None) and (
+            infonce_params is not None
+        )
         phys_ic = phys if infonce_use_physics else None
         sc_ic = score_worlds_infonce_batched(
             infonce_score_fn,
@@ -2717,6 +2915,8 @@ def sample_hard_worlds(
             phys_ic,
             use_physics=infonce_use_physics,
             sharding=sharding,
+            enc_indices=enc_indices,
+            infonce_indexed_fn=infonce_indexed_fn,
         )
         if sb_res is not None and bool(np.any(sb_res[1])):
             log_l_sum, hrm, _, _ = sb_res
@@ -2953,7 +3153,7 @@ def create_belief_search_pool(
     batch_size: int,
     num_threads: int,
     wire_version: int,
-    num_slots: int = 4,
+    num_slots: int = 6,
 ) -> Any:
     """Construct `BeliefSearchPool` with `num_slots` and graceful fallback for older pools."""
     try:
@@ -3117,6 +3317,7 @@ def warmup_loaded_tpu_models(models: LoadedTpuSearchModels, ext_cfg: Any, cfg: A
         k_prop=int(cfg.k_prop),
         sh=models.sharding,
         sb_actor_jit=models.sb_actor_jit if use_sb_jit else None,
+        infonce_indexed_jit=models.infonce_indexed_jit,
     )
 
 

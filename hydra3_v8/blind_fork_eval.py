@@ -2606,9 +2606,7 @@ def _eval_config_on_bank(
             b2d_c = actor_out["b2_danger_probs"][sl] if "b2_danger_probs" in actor_out else None
             enc_c = None
             if mod.infonce_jit is not None and "encoded" in actor_out:
-                import jax
-
-                enc_c = jax.device_put(actor_out["encoded"][sl], mod.sharding)
+                enc_c = np.ascontiguousarray(actor_out["encoded"][sl])
             seed_c = (int(cfg.seed) ^ ((ch_i + 1) * 0x9E3779B97F4A7C15)) & ((1 << 64) - 1)
             sb_sn = bank["snaps_bytes"][sl] if cfg.safebayes_eta > 0.0 else None
             sb_mk = bank["snap_mask"][sl] if cfg.safebayes_eta > 0.0 else None
@@ -3040,7 +3038,7 @@ def run_compare(args: argparse.Namespace) -> dict[str, Any]:
         batch_size=max(mod_a.wave_cap, mod_b.wave_cap, mod_eval.wave_cap),
         num_threads=int(args.num_threads),
         wire_version=wv,
-        num_slots=4,
+        num_slots=6,
     )
     sp.load_vgrp(str(vgrp_path))
     u4 = np.asarray(payoff_vector("arena"), dtype=np.float32)
@@ -3200,7 +3198,6 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
     if k_prop < 2:
         raise ValueError(f"--k-prop must be >= 2, got {k_prop}")
     mext, t0, bank = _tpu_ext(), time.monotonic(), _load_bank(args.bank)
-    import jax
     from hydra3_tpu.ext.eval_ext_tpu import atomic_write_json
 
     rii_idx = np.flatnonzero((bank["snap_mask"] != 0) & (bank["w_true_valid"] > 0))
@@ -3268,7 +3265,7 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
             mext.compute_world_physics_batch(sp, sb_c, w_all, wv_all, True), np.uint32
         )
         phys_ic = phys_all if models.infonce_use_physics else None
-        enc_d = jax.device_put(act["encoded"][off:end], models.sharding)
+        enc_d = np.ascontiguousarray(act["encoded"][off:end])
         sc = rt.score_worlds_infonce_batched(
             models.infonce_jit,
             models.infonce_params,
@@ -3579,7 +3576,7 @@ def run_diagnose_gap(args: argparse.Namespace) -> dict[str, Any]:
         batch_size=max(mod.wave_cap, mod_eval.wave_cap),
         num_threads=int(args.num_threads),
         wire_version=wv,
-        num_slots=4 if run_tele else 1,
+        num_slots=6 if run_tele else 1,
     )
     sp.load_vgrp(str(vgrp_path))
     u4 = np.asarray(payoff_vector("arena"), dtype=np.float32)
@@ -3660,9 +3657,7 @@ def run_diagnose_gap(args: argparse.Namespace) -> dict[str, Any]:
             b2d_c = actor_out["b2_danger_probs"][sl] if "b2_danger_probs" in actor_out else None
             enc_c = None
             if mod.infonce_jit is not None and "encoded" in actor_out:
-                import jax
-
-                enc_c = jax.device_put(actor_out["encoded"][sl], mod.sharding)
+                enc_c = np.ascontiguousarray(actor_out["encoded"][sl])
             seed_c = (int(cfg.seed) ^ ((ch_i + 1) * 0x9E3779B97F4A7C15)) & ((1 << 64) - 1)
             sb_sn = bank["snaps_bytes"][sl] if cfg.safebayes_eta > 0.0 else None
             sb_mk = bank["snap_mask"][sl] if cfg.safebayes_eta > 0.0 else None

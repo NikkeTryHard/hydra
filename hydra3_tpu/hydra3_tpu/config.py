@@ -29,10 +29,30 @@ LEGACY_PRIV_WIRE_WIDTH: int = LEGACY_PUBLIC_WIRE_WIDTH + LEGACY_PRIV_EXTRA_COLS 
 MAX_EVENTS: int = 72
 WIRE_VERSION_V72: int = 6
 WIRE_VERSION_V73: int = 7
+WIRE_VERSION_V8: int = 8
 MAX_EVENTS_V72: int = 72
 MAX_EVENTS_V73: int = 96
+MAX_EVENTS_V8: int = MAX_EVENTS_V72
 TOK_EXT_COLS_V73: int = 16
+TOK_EXT_COLS_V8: int = 16
 CAND_FEAT_COLS_V73: int = 16
+
+
+def wire_has_tok_ext(wire_version: int) -> bool:
+    """Return True iff `wire_version` carries the 16-col `[39, 16]` `tok_ext` split-stem slab."""
+    return int(wire_version) in (WIRE_VERSION_V73, WIRE_VERSION_V8)
+
+
+def wire_has_cand_feat(wire_version: int) -> bool:
+    """Return True iff `wire_version` carries v7.3 per-candidate `[32, 16]` `cand_feat`."""
+    return int(wire_version) == WIRE_VERSION_V73
+
+
+def default_max_events_for_wire(wire_version: int) -> int:
+    """Return default Event-GRU sequence length (`96` for v7.3, `72` for v7.2 and v8)."""
+    return MAX_EVENTS_V73 if int(wire_version) == WIRE_VERSION_V73 else MAX_EVENTS_V72
+
+
 EVENT_DIM: int = 128
 EVENT_CONV_KERNEL: int = 5
 EVENT_EMB_ROWS: int = 66
@@ -191,14 +211,20 @@ class V72ModelConfig:
     retro_event_pool: bool = (
         False  # Breakthrough #4: Retrospective Event Pooling on tile tokens 0..33
     )
+    retro_event_residual: bool = (
+        False  # Report #5 §7.1-7.2: Residual retro_alpha + right-censoring C_f * w_censor
+    )
     readout_mode: str = READOUT_MODE_EDIT  # "edit_scorer" or "per_tile" (Mikiri shared readout)
     readout_tile_slots: int = 20  # Supported values: 16 or 20
 
     def __post_init__(self) -> None:
-        if int(self.wire_version) not in (WIRE_VERSION_V72, WIRE_VERSION_V73):
+        if int(self.wire_version) not in (WIRE_VERSION_V72, WIRE_VERSION_V73, WIRE_VERSION_V8):
             raise ValueError(
-                f"Unsupported wire_version={self.wire_version!r}; expected 6 (v7.2) or 7 (v7.3)"
+                f"Unsupported wire_version={self.wire_version!r}; "
+                "expected 6 (v7.2), 7 (v7.3), or 8 (v6_ext16)"
             )
+        if self.retro_event_residual and (not self.enable_event_gru):
+            raise ValueError("retro_event_residual=True requires enable_event_gru=True")
         if int(self.attnres_max_sources) < 2:
             raise ValueError(f"attnres_max_sources must be >= 2, got {self.attnres_max_sources!r}")
         rm = str(self.readout_mode).strip().lower()
@@ -231,20 +257,36 @@ class V72ModelConfig:
         return PRIV_WIRE_WIDTH if self.is_priv_qcritic else PUBLIC_WIRE_WIDTH
 
     @property
+    def has_tok_ext(self) -> bool:
+        return self.wire_version in (WIRE_VERSION_V73, WIRE_VERSION_V8)
+
+    @property
+    def has_cand_feat(self) -> bool:
+        return self.wire_version == WIRE_VERSION_V73
+
+    @property
+    def uses_v73_scorer(self) -> bool:
+        return self.wire_version == WIRE_VERSION_V73
+
+    @property
+    def default_max_events(self) -> int:
+        return MAX_EVENTS_V73 if self.wire_version == WIRE_VERSION_V73 else MAX_EVENTS_V72
+
+    @property
     def max_events(self) -> int:
-        return MAX_EVENTS_V73 if self.wire_version >= WIRE_VERSION_V73 else MAX_EVENTS_V72
+        return self.default_max_events
 
     @property
     def tok_ext_cols(self) -> int:
-        return TOK_EXT_COLS_V73 if self.wire_version >= WIRE_VERSION_V73 else 0
+        return TOK_EXT_COLS_V8 if self.has_tok_ext else 0
 
     @property
     def cand_feat_cols(self) -> int:
-        return CAND_FEAT_COLS_V73 if self.wire_version >= WIRE_VERSION_V73 else 0
+        return CAND_FEAT_COLS_V73 if self.has_cand_feat else 0
 
     @property
     def is_v73_wire(self) -> bool:
-        return self.wire_version >= WIRE_VERSION_V73
+        return self.wire_version == WIRE_VERSION_V73
 
     @property
     def head_dim(self) -> int:
@@ -393,6 +435,7 @@ class V72ModelConfig:
         enable_draw_cv37_head: bool = False,
         critic_perm24: bool = False,
         retro_event_pool: bool | None = None,
+        retro_event_residual: bool | None = None,
         untie_loop_norms: bool | None = None,
         attnres_max_sources: int | None = None,
         pin_prelude_attnres: bool | None = None,
@@ -430,6 +473,8 @@ class V72ModelConfig:
             spec["pin_prelude_attnres"] = bool(pin_prelude_attnres)
         if retro_event_pool is not None:
             spec["retro_event_pool"] = bool(retro_event_pool)
+        if retro_event_residual is not None:
+            spec["retro_event_residual"] = bool(retro_event_residual)
         return cls(
             preset=name,
             is_priv_qcritic=is_priv_qcritic,
@@ -698,6 +743,7 @@ def infer_model_cfg_from_ckpt(
     enable_qboost_4seat: bool | None = None,
     critic_perm24: bool | None = None,
     retro_event_pool: bool | None = None,
+    retro_event_residual: bool | None = None,
     enable_graph_bias: bool = True,
     metadata: Mapping[str, Any] | None = None,
 ) -> V72ModelConfig:
@@ -726,11 +772,30 @@ def infer_model_cfg_from_ckpt(
 
     has_gru = "event_gru.emb_table" in key_set
     has_ar = "attnres.q.0" in key_set
-    wire_v = (
-        int(wire_version)
-        if wire_version is not None
-        else (WIRE_VERSION_V73 if "stem.w_ext" in key_set else WIRE_VERSION_V72)
-    )
+    if wire_version is not None:
+        wire_v = int(wire_version)
+    else:
+        meta_wv_raw = (
+            str(metadata.get("wire_version", "") or "").strip() if metadata is not None else ""
+        )
+        has_v73_scorer_keys = (
+            ("scorer.w_cand_feat" in key_set)
+            or ("scorer.w_hero_seat" in key_set)
+            or ("scorer.chi_geom_emb" in key_set)
+        )
+        has_stem_ext = "stem.w_ext" in key_set
+        if has_v73_scorer_keys:
+            wire_v = WIRE_VERSION_V73
+        elif has_stem_ext:
+            wire_v = WIRE_VERSION_V73 if meta_wv_raw == str(WIRE_VERSION_V73) else WIRE_VERSION_V8
+        elif meta_wv_raw.isdigit() and int(meta_wv_raw) in (
+            WIRE_VERSION_V72,
+            WIRE_VERSION_V73,
+            WIRE_VERSION_V8,
+        ):
+            wire_v = int(meta_wv_raw)
+        else:
+            wire_v = WIRE_VERSION_V72
     bg_sh = shapes.get("layers.0.b_graph")
     directed_gb = bool(
         bg_sh is not None and len(bg_sh) >= 2 and int(bg_sh[-1]) == GRAPH_EDGE_TYPES_DIRECTED
@@ -775,6 +840,21 @@ def infer_model_cfg_from_ckpt(
     else:
         retro_override = None
 
+    has_retro_res_keys = ("event_gru.retro_alpha" in key_set) or ("event_gru.w_censor" in key_set)
+    retro_res_override: bool | None
+    if retro_event_residual is not None:
+        retro_res_override = bool(retro_event_residual)
+    elif has_retro_res_keys:
+        retro_res_override = True
+    elif metadata is not None and "retro_event_residual" in metadata:
+        retro_res_override = str(metadata.get("retro_event_residual", "")).strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+    else:
+        retro_res_override = None
+
     base = V72ModelConfig.from_preset(
         preset_eff,
         is_priv_qcritic=is_priv_qcritic,
@@ -792,6 +872,8 @@ def infer_model_cfg_from_ckpt(
         overrides["enable_s3_equiv"] = s3_eq_override
     if retro_override is not None and base.retro_event_pool != retro_override:
         overrides["retro_event_pool"] = retro_override
+    if retro_res_override is not None and base.retro_event_residual != retro_res_override:
+        overrides["retro_event_residual"] = retro_res_override
     if base.directed_graph_bias != directed_gb:
         overrides["directed_graph_bias"] = directed_gb
     if base.enable_boardmix != has_bm:
@@ -1273,9 +1355,10 @@ class V72RlConfig:
     kickstart_suppress_kl_ema: bool = True
 
     def __post_init__(self) -> None:
-        if int(self.wire_version) not in (WIRE_VERSION_V72, WIRE_VERSION_V73):
+        if int(self.wire_version) not in (WIRE_VERSION_V72, WIRE_VERSION_V73, WIRE_VERSION_V8):
             raise ValueError(
-                f"Unsupported wire_version={self.wire_version!r}; expected 6 (v7.2) or 7 (v7.3)"
+                f"Unsupported wire_version={self.wire_version!r}; "
+                "expected 6 (v7.2), 7 (v7.3), or 8 (v6_ext16)"
             )
         if self.enable_hyperball and int(self.wire_version) >= WIRE_VERSION_V73:
             raise ValueError(

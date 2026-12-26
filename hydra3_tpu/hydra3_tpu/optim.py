@@ -112,6 +112,8 @@ def param_allows_wd(key: str) -> bool:
         "dw2_b",
         "gru_bx",
         "gru_bh",
+        "retro_alpha",
+        "w_censor",
         "b1_bias",
         "alpha_sb1",
         "alpha_sb2",

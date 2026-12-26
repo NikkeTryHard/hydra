@@ -4591,7 +4591,7 @@ inline FlatBootLayout compute_flat_boot_layout(int bsz, int wire_version = kWire
     };
     L.tok_pub_u16 = take(bu * 39U * 64U);
     L.priv_extra_u16 = take(bu * 39U * 8U);
-    if (wv >= kWireVersionV73) {
+    if (wire_has_tok_ext(wv)) {
         L.tok_ext_u16 = take(bu * 39U * static_cast<std::size_t>(kTpuTokExtColsV73 / 2));
     } else {
         L.tok_ext_u16 = SliceU32{cur, cur};
@@ -4651,19 +4651,24 @@ struct SearchSlotBank {
             reinterpret_cast<u16*>(base + L.maj_tok_u16.start),
             bu * 39U * 128U
         );
-        if (wire_version >= kWireVersionV73) {
+        const bool has_ext = wire_has_tok_ext(wire_version);
+        const bool has_cf = wire_has_cand_feat(wire_version);
+        if (has_ext) {
             tok_ext_u16.alias(
                 flat_pub.flat_u32.owner,
                 reinterpret_cast<u16*>(base + L.maj_tok_ext_u16.start),
                 bu * static_cast<std::size_t>(kTpuTokExtFloatsV73)
             );
+        } else {
+            tok_ext_u16.reset();
+        }
+        if (has_cf) {
             cand_feat_u16.alias(
                 flat_pub.flat_u32.owner,
                 reinterpret_cast<u16*>(base + L.maj_cand_feat_u16.start),
                 bu * static_cast<std::size_t>(kTpuCandFeatFloatsV73)
             );
         } else {
-            tok_ext_u16.reset();
             cand_feat_u16.reset();
         }
         events_u32.alias(flat_pub.flat_u32.owner, base + L.maj_ev_u32.start, bu * evu);
@@ -4689,8 +4694,10 @@ struct SearchSlotBank {
             }
         };
         zero_pad(L.maj_tok_u16, bu * 39U * 64U);
-        if (wire_version >= kWireVersionV73) {
+        if (has_ext) {
             zero_pad(L.maj_tok_ext_u16, bu * 39U * static_cast<std::size_t>(kTpuTokExtColsV73 / 2));
+        }
+        if (has_cf) {
             zero_pad(
                 L.maj_cand_feat_u16,
                 bu * 32U * static_cast<std::size_t>(kTpuCandFeatColsV73 / 2)
@@ -5259,10 +5266,11 @@ public:
         u32* base = dst.flat_u32.ptr;
         const auto bu = static_cast<std::size_t>(bucket);
         const auto evu = static_cast<std::size_t>(L.max_events);
-        const bool is_v73 = (L.wire_version >= kWireVersionV73);
+        const bool has_ext = wire_has_tok_ext(L.wire_version);
+        const bool has_cf = wire_has_cand_feat(L.wire_version);
         auto* tok_d = reinterpret_cast<u16*>(base + L.maj_tok_u16.start);
-        auto* ext_d = is_v73 ? reinterpret_cast<u16*>(base + L.maj_tok_ext_u16.start) : nullptr;
-        auto* cf_d = is_v73 ? reinterpret_cast<u16*>(base + L.maj_cand_feat_u16.start) : nullptr;
+        auto* ext_d = has_ext ? reinterpret_cast<u16*>(base + L.maj_tok_ext_u16.start) : nullptr;
+        auto* cf_d = has_cf ? reinterpret_cast<u16*>(base + L.maj_cand_feat_u16.start) : nullptr;
         u32* ev_d = base + L.maj_ev_u32.start;
         auto* db_d = reinterpret_cast<i8*>(base + L.maj_desc_bk_i8.start);
         auto* el_d = reinterpret_cast<i32*>(base + L.meta_i32.start);
@@ -5278,12 +5286,14 @@ public:
                     bk.tok_pub_u16.ptr + lo_u * 39U * 128U,
                     cnt * 39U * 128U * sizeof(u16)
                 );
-                if (is_v73) {
+                if (has_ext) {
                     std::memcpy(
                         ext_d + lo_u * static_cast<std::size_t>(kTpuTokExtFloatsV73),
                         bk.tok_ext_u16.ptr + lo_u * static_cast<std::size_t>(kTpuTokExtFloatsV73),
                         cnt * static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(u16)
                     );
+                }
+                if (has_cf) {
                     std::memcpy(
                         cf_d + lo_u * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
                         bk.cand_feat_u16.ptr +
@@ -5309,12 +5319,14 @@ public:
                 const auto plo = static_cast<std::size_t>(pad_lo);
                 const auto pcnt = static_cast<std::size_t>(hi - pad_lo);
                 std::memset(tok_d + plo * 39U * 128U, 0, pcnt * 39U * 128U * sizeof(u16));
-                if (is_v73) {
+                if (has_ext) {
                     std::memset(
                         ext_d + plo * static_cast<std::size_t>(kTpuTokExtFloatsV73),
                         0,
                         pcnt * static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(u16)
                     );
+                }
+                if (has_cf) {
                     std::memset(
                         cf_d + plo * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
                         0,
@@ -5377,10 +5389,11 @@ public:
         u32* base = dst.flat_u32.ptr;
         const auto bu = static_cast<std::size_t>(bucket);
         const auto evu = static_cast<std::size_t>(L.max_events);
-        const bool is_v73 = (L.wire_version >= kWireVersionV73);
+        const bool has_ext = wire_has_tok_ext(L.wire_version);
+        const bool has_cf = wire_has_cand_feat(L.wire_version);
         auto* tok_d = reinterpret_cast<u16*>(base + L.maj_tok_u16.start);
-        auto* ext_d = is_v73 ? reinterpret_cast<u16*>(base + L.maj_tok_ext_u16.start) : nullptr;
-        auto* cf_d = is_v73 ? reinterpret_cast<u16*>(base + L.maj_cand_feat_u16.start) : nullptr;
+        auto* ext_d = has_ext ? reinterpret_cast<u16*>(base + L.maj_tok_ext_u16.start) : nullptr;
+        auto* cf_d = has_cf ? reinterpret_cast<u16*>(base + L.maj_cand_feat_u16.start) : nullptr;
         u32* ev_d = base + L.maj_ev_u32.start;
         auto* db_d = reinterpret_cast<i8*>(base + L.maj_desc_bk_i8.start);
         auto* el_d = reinterpret_cast<i32*>(base + L.meta_i32.start);
@@ -5396,12 +5409,14 @@ public:
                     bk.tok_pub_u16.ptr + su * 39U * 128U,
                     39U * 128U * sizeof(u16)
                 );
-                if (is_v73) {
+                if (has_ext) {
                     std::memcpy(
                         ext_d + iu * static_cast<std::size_t>(kTpuTokExtFloatsV73),
                         bk.tok_ext_u16.ptr + su * static_cast<std::size_t>(kTpuTokExtFloatsV73),
                         static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(u16)
                     );
+                }
+                if (has_cf) {
                     std::memcpy(
                         cf_d + iu * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
                         bk.cand_feat_u16.ptr + su * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
@@ -5418,12 +5433,14 @@ public:
                 const auto plo = static_cast<std::size_t>(pad_lo);
                 const auto pcnt = static_cast<std::size_t>(hi - pad_lo);
                 std::memset(tok_d + plo * 39U * 128U, 0, pcnt * 39U * 128U * sizeof(u16));
-                if (is_v73) {
+                if (has_ext) {
                     std::memset(
                         ext_d + plo * static_cast<std::size_t>(kTpuTokExtFloatsV73),
                         0,
                         pcnt * static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(u16)
                     );
+                }
+                if (has_cf) {
                     std::memset(
                         cf_d + plo * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
                         0,
@@ -5602,7 +5619,8 @@ public:
         FlatPartBuffer& dst = bk.get_bucket_pub_buf(b_s);
         const PubBufPtrs dst_pub = PubBufPtrs::from(dst);
         const auto evu = dst_pub.evu;
-        const bool is_v73 = dst_pub.is_v73;
+        const bool has_ext = dst_pub.has_ext;
+        const bool has_cf = dst_pub.has_cf;
         auto copy_range = [&](int lo, int hi) {
             const int copy_hi = std::min(hi, w);
             for (int i = lo; i < copy_hi; ++i) {
@@ -5613,12 +5631,14 @@ public:
                     cur_pub.tok + su * 39U * 128U,
                     39U * 128U * sizeof(u16)
                 );
-                if (is_v73) {
+                if (has_ext) {
                     std::memcpy(
                         dst_pub.ext + iu * static_cast<std::size_t>(kTpuTokExtFloatsV73),
                         cur_pub.ext + su * static_cast<std::size_t>(kTpuTokExtFloatsV73),
                         static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(u16)
                     );
+                }
+                if (has_cf) {
                     std::memcpy(
                         dst_pub.cf + iu * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
                         cur_pub.cf + su * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
@@ -5635,12 +5655,14 @@ public:
                 const auto plo = static_cast<std::size_t>(pad_lo);
                 const auto pcnt = static_cast<std::size_t>(hi - pad_lo);
                 std::memset(dst_pub.tok + plo * 39U * 128U, 0, pcnt * 39U * 128U * sizeof(u16));
-                if (is_v73) {
+                if (has_ext) {
                     std::memset(
                         dst_pub.ext + plo * static_cast<std::size_t>(kTpuTokExtFloatsV73),
                         0,
                         pcnt * static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(u16)
                     );
+                }
+                if (has_cf) {
                     std::memset(
                         dst_pub.cf + plo * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
                         0,
@@ -5694,10 +5716,10 @@ public:
         u32* base = dst.flat_u32.ptr;
         const auto bu = static_cast<std::size_t>(bucket);
         const auto evu = static_cast<std::size_t>(L.max_events);
-        const bool is_v73 = (L.wire_version >= kWireVersionV73);
+        const bool has_ext = wire_has_tok_ext(L.wire_version);
         auto* tok_d = reinterpret_cast<u16*>(base + L.tok_pub_u16.start);
         auto* priv_d = reinterpret_cast<u16*>(base + L.priv_extra_u16.start);
-        auto* ext_d = is_v73 ? reinterpret_cast<u16*>(base + L.tok_ext_u16.start) : nullptr;
+        auto* ext_d = has_ext ? reinterpret_cast<u16*>(base + L.tok_ext_u16.start) : nullptr;
         u32* ev_d = base + L.ev_u32.start;
         auto* el_d = reinterpret_cast<i32*>(base + L.meta_i32.start);
         auto* rh_d = reinterpret_cast<i32*>(base + L.meta_i32.start + bu);
@@ -5717,7 +5739,7 @@ public:
                     bk.priv_extra_u16.ptr + lo_u * 39U * 16U,
                     cnt * 39U * 16U * sizeof(u16)
                 );
-                if (is_v73) {
+                if (has_ext) {
                     std::memcpy(
                         ext_d + lo_u * static_cast<std::size_t>(kTpuTokExtFloatsV73),
                         bk.tok_ext_u16.ptr + lo_u * static_cast<std::size_t>(kTpuTokExtFloatsV73),
@@ -5741,7 +5763,7 @@ public:
                 const auto pcnt = static_cast<std::size_t>(hi - pad_lo);
                 std::memset(tok_d + plo * 39U * 128U, 0, pcnt * 39U * 128U * sizeof(u16));
                 std::memset(priv_d + plo * 39U * 16U, 0, pcnt * 39U * 16U * sizeof(u16));
-                if (is_v73) {
+                if (has_ext) {
                     std::memset(
                         ext_d + plo * static_cast<std::size_t>(kTpuTokExtFloatsV73),
                         0,
@@ -5797,10 +5819,10 @@ public:
         u32* base = dst.flat_u32.ptr;
         const auto bu = static_cast<std::size_t>(bucket);
         const auto evu = static_cast<std::size_t>(L.max_events);
-        const bool is_v73 = (L.wire_version >= kWireVersionV73);
+        const bool has_ext = wire_has_tok_ext(L.wire_version);
         auto* tok_d = reinterpret_cast<u16*>(base + L.tok_pub_u16.start);
         auto* priv_d = reinterpret_cast<u16*>(base + L.priv_extra_u16.start);
-        auto* ext_d = is_v73 ? reinterpret_cast<u16*>(base + L.tok_ext_u16.start) : nullptr;
+        auto* ext_d = has_ext ? reinterpret_cast<u16*>(base + L.tok_ext_u16.start) : nullptr;
         u32* ev_d = base + L.ev_u32.start;
         auto* el_d = reinterpret_cast<i32*>(base + L.meta_i32.start);
         auto* rh_d = reinterpret_cast<i32*>(base + L.meta_i32.start + bu);
@@ -5820,7 +5842,7 @@ public:
                     bk.priv_extra_u16.ptr + su * 39U * 16U,
                     39U * 16U * sizeof(u16)
                 );
-                if (is_v73) {
+                if (has_ext) {
                     std::memcpy(
                         ext_d + iu * static_cast<std::size_t>(kTpuTokExtFloatsV73),
                         bk.tok_ext_u16.ptr + su * static_cast<std::size_t>(kTpuTokExtFloatsV73),
@@ -5837,7 +5859,7 @@ public:
                 const auto pcnt = static_cast<std::size_t>(hi - pad_lo);
                 std::memset(tok_d + plo * 39U * 128U, 0, pcnt * 39U * 128U * sizeof(u16));
                 std::memset(priv_d + plo * 39U * 16U, 0, pcnt * 39U * 16U * sizeof(u16));
-                if (is_v73) {
+                if (has_ext) {
                     std::memset(
                         ext_d + plo * static_cast<std::size_t>(kTpuTokExtFloatsV73),
                         0,
@@ -6356,23 +6378,28 @@ private:
         i32* el = nullptr;
         i32* lc = nullptr;
         std::size_t evu = 0;
-        bool is_v73 = false;
+        int wire_version = kWireVersionV72;
+        bool has_ext = false;
+        bool has_cf = false;
 
         static PubBufPtrs from(FlatPartBuffer& fb) noexcept {
             const auto& L = fb.layout;
             u32* base = fb.flat_u32.ptr;
             const auto bu = static_cast<std::size_t>(L.b_maj);
-            const bool v73 = (L.wire_version >= kWireVersionV73);
+            const bool he = wire_has_tok_ext(L.wire_version);
+            const bool hcf = wire_has_cand_feat(L.wire_version);
             PubBufPtrs p{};
             p.tok = reinterpret_cast<u16*>(base + L.maj_tok_u16.start);
-            p.ext = v73 ? reinterpret_cast<u16*>(base + L.maj_tok_ext_u16.start) : nullptr;
-            p.cf = v73 ? reinterpret_cast<u16*>(base + L.maj_cand_feat_u16.start) : nullptr;
+            p.ext = he ? reinterpret_cast<u16*>(base + L.maj_tok_ext_u16.start) : nullptr;
+            p.cf = hcf ? reinterpret_cast<u16*>(base + L.maj_cand_feat_u16.start) : nullptr;
             p.ev = base + L.maj_ev_u32.start;
             p.db = reinterpret_cast<i8*>(base + L.maj_desc_bk_i8.start);
             p.el = reinterpret_cast<i32*>(base + L.meta_i32.start);
             p.lc = reinterpret_cast<i32*>(base + L.meta_i32.start + bu);
             p.evu = static_cast<std::size_t>(L.max_events);
-            p.is_v73 = v73;
+            p.wire_version = L.wire_version;
+            p.has_ext = he;
+            p.has_cf = hcf;
             return p;
         }
     };
@@ -6527,12 +6554,14 @@ private:
         const auto pu = static_cast<std::size_t>(pub_slot);
         if (zero_payload) {
             std::memset(pub.tok + pu * 39U * 128U, 0, 39U * 128U * sizeof(u16));
-            if (pub.is_v73) {
+            if (pub.has_ext) {
                 std::memset(
                     pub.ext + pu * static_cast<std::size_t>(kTpuTokExtFloatsV73),
                     0,
                     static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(u16)
                 );
+            }
+            if (pub.has_cf) {
                 std::memset(
                     pub.cf + pu * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
                     0,
@@ -6564,9 +6593,14 @@ private:
         const auto pu = static_cast<std::size_t>(pub_slot);
         const State& s = bk.states[lu];
         bk.actor_seat.ptr[lu] = s.current_player & 3;
+        const bool is_v73 = (pub.wire_version == kWireVersionV73);
+        const bool is_v8 = (pub.wire_version == kTpuWireVersionV8);
         ShantenOutV71 sh{};
         V72SharedForV73 v73_shared{};
-        V72SharedForV73* v73_shared_ptr = pub.is_v73 ? &v73_shared : nullptr;
+        V72SharedForV73* v73_shared_ptr = is_v73 ? &v73_shared : nullptr;
+        u16* v8_ext_dst = (is_v8 && pub.ext != nullptr)
+            ? (pub.ext + pu * static_cast<std::size_t>(kTpuTokExtFloatsV8))
+            : nullptr;
         encode_actor_tokens_v72_fast(
             tables_,
             s,
@@ -6575,12 +6609,13 @@ private:
             false,
             pub.tok + pu * 39U * 128U,
             &sh,
-            v73_shared_ptr
+            v73_shared_ptr,
+            v8_ext_dst
         );
         u32* ev_dst = pub.ev + pu * pub.evu;
         int el = 0;
         static_assert(sizeof(PublicEventV72) == sizeof(u32), "PublicEventV72 must be 4 bytes");
-        if (pub.is_v73) {
+        if (is_v73) {
             PublicEventV72 ev_tmp[kMaxEventsV73];
             el = encode_public_events_v73(s, ev_tmp);
             if (el > 0) {
@@ -6640,7 +6675,7 @@ private:
             std::memset(bk_d, 0, 32U * 16U);
             std::fill_n(aids, 32U, -1);
         }
-        if (pub.is_v73) {
+        if (is_v73) {
             encode_v73_ext_and_cand_feat(
                 tables_,
                 s,
@@ -9862,8 +9897,8 @@ struct SafeBayesRiichiBatchResult {
     AlignedSlab<i32> event_lens;  // [n_items]
     AlignedSlab<i8> desc_bk;  // [n_items, 32, 16]
     AlignedSlab<i32> legal_counts;  // [n_items]
-    AlignedSlab<u16> tok_ext_u16;  // [n_items, 39, 16] if wire_version >= 7 else empty
-    AlignedSlab<u16> cand_feat_u16;  // [n_items, 32, 16] if wire_version >= 7 else empty
+    AlignedSlab<u16> tok_ext_u16;  // [n_items, 39, 16] if wire_has_tok_ext else empty
+    AlignedSlab<u16> cand_feat_u16;  // [n_items, 32, 16] if wire_has_cand_feat else empty
     AlignedSlab<i32> item_g;  // [n_items]
     AlignedSlab<i32> item_k;  // [n_items]
     AlignedSlab<i32> target_c_idx;  // [n_items] (-1 if invalid or not found)
@@ -9908,7 +9943,10 @@ inline SafeBayesRiichiBatchResult encode_safebayes_riichi_batch(
     out.K = K;
     out.wire_version = sp.wire_version();
     out.max_events = sp.max_events();
-    const bool is_v73 = (out.wire_version >= kWireVersionV73);
+    const bool is_v73 = (out.wire_version == kWireVersionV73);
+    const bool is_v8 = (out.wire_version == kTpuWireVersionV8);
+    const bool has_ext = wire_has_tok_ext(out.wire_version);
+    const bool has_cf = wire_has_cand_feat(out.wire_version);
     const int max_ev = out.max_events;
     const auto evu = static_cast<std::size_t>(max_ev);
     if (G == 0) {
@@ -10148,8 +10186,10 @@ inline SafeBayesRiichiBatchResult encode_safebayes_riichi_batch(
     out.event_lens.allocate(nu);
     out.desc_bk.allocate(nu * 32U * 16U);
     out.legal_counts.allocate(nu);
-    if (is_v73) {
+    if (has_ext) {
         out.tok_ext_u16.allocate(nu * static_cast<std::size_t>(kTpuTokExtFloatsV73));
+    }
+    if (has_cf) {
         out.cand_feat_u16.allocate(nu * static_cast<std::size_t>(kTpuCandFeatFloatsV73));
     }
     out.item_g.allocate(nu);
@@ -10214,12 +10254,14 @@ inline SafeBayesRiichiBatchResult encode_safebayes_riichi_batch(
                 std::memset(tok_dst, 0, 39U * 128U * sizeof(u16));
                 std::memset(ev_dst, 0, evu * sizeof(u32));
                 std::memset(desc_dst, 0, 32U * 16U);
-                if (is_v73) {
+                if (has_ext) {
                     std::memset(
                         out.tok_ext_u16.ptr + iu * static_cast<std::size_t>(kTpuTokExtFloatsV73),
                         0,
                         static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(u16)
                     );
+                }
+                if (has_cf) {
                     std::memset(
                         out.cand_feat_u16.ptr +
                             iu * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
@@ -10428,6 +10470,9 @@ inline SafeBayesRiichiBatchResult encode_safebayes_riichi_batch(
             ShantenOutV71 sh{};
             V72SharedForV73 v73_shared{};
             V72SharedForV73* v73_shared_ptr = is_v73 ? &v73_shared : nullptr;
+            u16* v8_ext_dst = (is_v8 && out.tok_ext_u16.ptr != nullptr)
+                ? (out.tok_ext_u16.ptr + iu * static_cast<std::size_t>(kTpuTokExtFloatsV8))
+                : nullptr;
             encode_actor_tokens_v72_fast(
                 tables,
                 cand,
@@ -10436,7 +10481,8 @@ inline SafeBayesRiichiBatchResult encode_safebayes_riichi_batch(
                 false,
                 tok_dst,
                 &sh,
-                v73_shared_ptr
+                v73_shared_ptr,
+                v8_ext_dst
             );
 
             if (pair.ev_len > 0) {

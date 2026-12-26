@@ -107,11 +107,14 @@ struct BcTpuSlotBuffers {
         } else {
             priv_extra_u16.reset();
         }
-        if (wire_version >= mahcu::kWireVersionV73) {
+        if (wire_has_tok_ext(wire_version)) {
             tok_ext_u16.allocate(b * static_cast<std::size_t>(kTpuTokExtFloatsV73));
-            cand_feat_u16.allocate(b * kc * static_cast<std::size_t>(kTpuCandFeatColsV73));
         } else {
             tok_ext_u16.reset();
+        }
+        if (wire_has_cand_feat(wire_version)) {
+            cand_feat_u16.allocate(b * kc * static_cast<std::size_t>(kTpuCandFeatColsV73));
+        } else {
             cand_feat_u16.reset();
         }
         events_u32.allocate(b * ev);
@@ -163,11 +166,14 @@ struct BcTpuPrivqSlotBuffers {
         priv_extra_u16.allocate(
             b * static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72)
         );
-        if (wire_version >= mahcu::kWireVersionV73) {
+        if (wire_has_tok_ext(wire_version)) {
             tok_ext_u16.allocate(b * static_cast<std::size_t>(kTpuTokExtFloatsV73));
-            cand_feat_u16.allocate(b * kc * static_cast<std::size_t>(kTpuCandFeatColsV73));
         } else {
             tok_ext_u16.reset();
+        }
+        if (wire_has_cand_feat(wire_version)) {
+            cand_feat_u16.allocate(b * kc * static_cast<std::size_t>(kTpuCandFeatColsV73));
+        } else {
             cand_feat_u16.reset();
         }
         events_u32.allocate(b * ev);
@@ -370,8 +376,11 @@ public:
         if (batch_size_ <= 0) {
             throw std::invalid_argument("BcTpuPrefetcher: batch_size must be > 0");
         }
-        if (wire_version_ < mahcu::kWireVersionV72) {
-            throw std::invalid_argument("BcTpuPrefetcher: wire_version must be >= 6");
+        if (wire_version_ != mahcu::kWireVersionV72 && wire_version_ != mahcu::kWireVersionV73 &&
+            wire_version_ != kTpuWireVersionV8) {
+            throw std::invalid_argument(
+                "BcTpuPrefetcher: wire_version must be 6 (v7.2), 7 (v7.3), or 8 (v6_ext16)"
+            );
         }
         if (max_events_ <= 0) {
             throw std::invalid_argument("BcTpuPrefetcher: max_events must be > 0");
@@ -833,7 +842,7 @@ private:
         std::int32_t& ev_len_out
     ) const noexcept {
         int raw_ev_len = 0;
-        if (wire_version_ >= mahcu::kWireVersionV73) {
+        if (wire_version_ == mahcu::kWireVersionV73) {
             mahcu::PublicEventV72 ev_tmp[mahcu::kMaxEventsV73];
             raw_ev_len = mahcu::encode_public_events_v73(st, ev_tmp);
             const int start = (raw_ev_len > max_events_) ? (raw_ev_len - max_events_) : 0;
@@ -909,7 +918,7 @@ private:
             mask_dst[0] = 1U;
         }
 
-        if (wire_version_ >= mahcu::kWireVersionV73) {
+        if (wire_version_ == mahcu::kWireVersionV73) {
             if (max_cands_ == 32) {
                 encode_v73_ext_and_cand_feat(
                     tables_,
@@ -1007,7 +1016,11 @@ private:
         mahcu::ShantenOutV71 sh{};
         V72SharedForV73 v73_shared{};
         V72SharedForV73* v73_shared_ptr =
-            (wire_version_ >= mahcu::kWireVersionV73) ? &v73_shared : nullptr;
+            (wire_version_ == mahcu::kWireVersionV73) ? &v73_shared : nullptr;
+        mahcu::u16* ext_dst = wire_has_tok_ext(wire_version_)
+            ? (sl.tok_ext_u16.ptr + ru * static_cast<std::size_t>(kTpuTokExtFloatsV73))
+            : nullptr;
+        mahcu::u16* v8_ext_dst = (wire_version_ == kTpuWireVersionV8) ? ext_dst : nullptr;
 
         mahcu::u16* pub_dst =
             sl.tok_pub_u16.ptr + ru * static_cast<std::size_t>(kTpuTokenFloatsV72);
@@ -1019,7 +1032,8 @@ private:
             false,
             pub_dst,
             &sh,
-            v73_shared_ptr
+            v73_shared_ptr,
+            v8_ext_dst
         );
 
         // Always compute B1 [4, 37] and B2 wait/danger [3, 34] belief targets for Actor slots.
@@ -1074,10 +1088,7 @@ private:
         const auto kcu = static_cast<std::size_t>(max_cands_);
         std::int8_t* desc_dst = sl.cand_desc_i8.ptr + ru * kcu * 16U;
         std::uint8_t* mask_dst = sl.cand_mask_u8.ptr + ru * kcu;
-        mahcu::u16* ext_dst = (wire_version_ >= mahcu::kWireVersionV73)
-            ? (sl.tok_ext_u16.ptr + ru * static_cast<std::size_t>(kTpuTokExtFloatsV73))
-            : nullptr;
-        mahcu::u16* cf_dst = (wire_version_ >= mahcu::kWireVersionV73)
+        mahcu::u16* cf_dst = wire_has_cand_feat(wire_version_)
             ? (sl.cand_feat_u16.ptr + ru * kcu * static_cast<std::size_t>(kTpuCandFeatColsV73))
             : nullptr;
 
@@ -1134,7 +1145,11 @@ private:
         mahcu::ShantenOutV71 sh{};
         V72SharedForV73 v73_shared{};
         V72SharedForV73* v73_shared_ptr =
-            (wire_version_ >= mahcu::kWireVersionV73) ? &v73_shared : nullptr;
+            (wire_version_ == mahcu::kWireVersionV73) ? &v73_shared : nullptr;
+        mahcu::u16* ext_dst = wire_has_tok_ext(wire_version_)
+            ? (sl.tok_ext_u16.ptr + ru * static_cast<std::size_t>(kTpuTokExtFloatsV73))
+            : nullptr;
+        mahcu::u16* v8_ext_dst = (wire_version_ == kTpuWireVersionV8) ? ext_dst : nullptr;
 
         mahcu::u16* pub_dst =
             sl.tok_pub_u16.ptr + ru * static_cast<std::size_t>(kTpuTokenFloatsV72);
@@ -1146,7 +1161,8 @@ private:
             false,
             pub_dst,
             &sh,
-            v73_shared_ptr
+            v73_shared_ptr,
+            v8_ext_dst
         );
 
         // PrivQ does not use B1 or B2 auxiliary targets: pass nullptr to skip them.
@@ -1169,10 +1185,7 @@ private:
         const auto kcu = static_cast<std::size_t>(max_cands_);
         std::int8_t* desc_dst = sl.cand_desc_i8.ptr + ru * kcu * 16U;
         std::uint8_t* mask_dst = sl.cand_mask_u8.ptr + ru * kcu;
-        mahcu::u16* ext_dst = (wire_version_ >= mahcu::kWireVersionV73)
-            ? (sl.tok_ext_u16.ptr + ru * static_cast<std::size_t>(kTpuTokExtFloatsV73))
-            : nullptr;
-        mahcu::u16* cf_dst = (wire_version_ >= mahcu::kWireVersionV73)
+        mahcu::u16* cf_dst = wire_has_cand_feat(wire_version_)
             ? (sl.cand_feat_u16.ptr + ru * kcu * static_cast<std::size_t>(kTpuCandFeatColsV73))
             : nullptr;
 
@@ -1272,12 +1285,14 @@ private:
                     sizeof(std::uint16_t)
             );
         }
-        if (wire_version_ >= mahcu::kWireVersionV73) {
+        if (wire_has_tok_ext(wire_version_)) {
             std::memset(
                 sl.tok_ext_u16.ptr + v * static_cast<std::size_t>(kTpuTokExtFloatsV73),
                 0,
                 tail * static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(std::uint16_t)
             );
+        }
+        if (wire_has_cand_feat(wire_version_)) {
             std::memset(
                 sl.cand_feat_u16.ptr + v * kcu * static_cast<std::size_t>(kTpuCandFeatColsV73),
                 0,
@@ -1329,12 +1344,14 @@ private:
             tail * static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72) *
                 sizeof(std::uint16_t)
         );
-        if (wire_version_ >= mahcu::kWireVersionV73) {
+        if (wire_has_tok_ext(wire_version_)) {
             std::memset(
                 sl.tok_ext_u16.ptr + v * static_cast<std::size_t>(kTpuTokExtFloatsV73),
                 0,
                 tail * static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(std::uint16_t)
             );
+        }
+        if (wire_has_cand_feat(wire_version_)) {
             std::memset(
                 sl.cand_feat_u16.ptr + v * kcu * static_cast<std::size_t>(kTpuCandFeatColsV73),
                 0,

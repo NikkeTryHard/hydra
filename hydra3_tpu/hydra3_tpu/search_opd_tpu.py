@@ -24,7 +24,7 @@ from jax import lax
 
 from .config import PRIV_EXTRA_COLS, PUBLIC_WIRE_WIDTH, SEQ_LEN, V72ModelConfig
 from .eval_tpu import _EVENT_GRU_KEYS, EvalInferParams, eval_infer_params_to_dict
-from .model import ParamsDict, event_gru_forward, forward_model
+from .model import ParamsDict, _select_event_gru_fused_40_op, event_gru_forward, forward_model
 
 RolloutInferParams = EvalInferParams
 
@@ -50,19 +50,21 @@ TOK_MATCH_COL_STILL_4TH_ENDS = 116
 
 
 class _CachedEventGruOp:
-    """Typed callable wrapper for cached broadcast Event-GRU outputs with `retro_event_pool` tag."""
+    """Typed callable wrapper for cached broadcast Event-GRU outputs with retro mode tags."""
 
-    __slots__ = ("_out", "padded_40", "retro_event_pool")
+    __slots__ = ("_out", "padded_40", "retro_event_pool", "retro_residual")
 
     def __init__(
         self,
         out: jax.Array,
         *,
-        retro_event_pool: bool,
+        retro_event_pool: bool = False,
+        retro_residual: bool = False,
         padded_40: Any = None,
     ) -> None:
         self._out = out
         self.retro_event_pool = bool(retro_event_pool)
+        self.retro_residual = bool(retro_residual)
         if padded_40 is not None:
             self.padded_40 = padded_40
 
@@ -438,55 +440,45 @@ def make_stage1_privq_broadcast_fn(
         ops_bcast = dict(ops_base)
         ev_pass, el_pass = None, None
         if privq_cfg.enable_event_gru:
-            eg_args = (events_u32_g, event_lens_g) + tuple(p_dict[k] for k in _EVENT_GRU_KEYS)
-            want_retro = bool(privq_cfg.retro_event_pool)
-            eg_f = ops_base.get("event_gru_fused")
-            eg_f_eff = (
-                eg_f.retro if (want_retro and eg_f is not None and hasattr(eg_f, "retro")) else eg_f
+            want_res = bool(privq_cfg.retro_event_residual)
+            want_retro = bool(privq_cfg.retro_event_pool) and (not want_res)
+            eg_args: tuple[Any, ...] = (events_u32_g, event_lens_g) + tuple(
+                p_dict[k] for k in _EVENT_GRU_KEYS
             )
-            eg_op_40: Any = None
-            if "event_gru_fused_40" in ops_base:
-                cand_40 = ops_base["event_gru_fused_40"]
-                if bool(getattr(cand_40, "retro_event_pool", False)) == want_retro:
-                    eg_op_40 = cand_40
-                elif want_retro and hasattr(cand_40, "retro"):
-                    cand_r = cand_40.retro
-                    if bool(getattr(cand_r, "retro_event_pool", False)) == want_retro:
-                        eg_op_40 = cand_r
-            if (
-                eg_op_40 is None
-                and eg_f_eff is not None
-                and bool(getattr(eg_f_eff, "retro_event_pool", False)) == want_retro
-                and hasattr(eg_f_eff, "padded_40")
-            ):
-                eg_op_40 = eg_f_eff.padded_40
+            if want_res:
+                eg_args = (
+                    *eg_args,
+                    p_dict["event_gru.retro_alpha"],
+                    p_dict["event_gru.w_censor"],
+                )
+            eg_op_40 = _select_event_gru_fused_40_op(
+                ops_base, want_retro=want_retro, want_retro_residual=want_res
+            )
             if eg_op_40 is not None:
                 eg_g_40 = eg_op_40(*eg_args)[:g_roots]
             else:
-                eg_f_fwd = (
-                    eg_f_eff
-                    if (
-                        eg_f_eff is not None
-                        and bool(getattr(eg_f_eff, "retro_event_pool", False)) == want_retro
-                    )
-                    else None
-                )
                 eg_g_39 = event_gru_forward(
                     p_dict,
                     events_u32_g,
                     event_lens_g,
                     custom_gru_fn=ops_base.get("event_gru_recurrence"),
                     custom_gru_tb_fn=ops_base.get("event_gru_tb"),
-                    custom_gru_fused_fn=eg_f_fwd,
+                    custom_gru_fused_fn=ops_base.get("event_gru_fused"),
                     retro_event_pool=want_retro,
+                    retro_event_residual=want_res,
                 )
                 z0 = jnp.zeros((), dtype=eg_g_39.dtype)
                 eg_g_40 = jnp.pad(eg_g_39, ((0, 0), (0, 1), (0, 0)), constant_values=z0)
             eg_wave_40 = jnp.repeat(eg_g_40, k_worlds, axis=0)
             eg_wave_39 = eg_wave_40[:, :SEQ_LEN, :]
-            bcast_40 = _CachedEventGruOp(eg_wave_40, retro_event_pool=want_retro)
+            bcast_40 = _CachedEventGruOp(
+                eg_wave_40, retro_event_pool=want_retro, retro_residual=want_res
+            )
             bcast_39 = _CachedEventGruOp(
-                eg_wave_39, retro_event_pool=want_retro, padded_40=bcast_40
+                eg_wave_39,
+                retro_event_pool=want_retro,
+                retro_residual=want_res,
+                padded_40=bcast_40,
             )
             ops_bcast["event_gru_fused_40"] = bcast_40
             ops_bcast["event_gru_fused"] = bcast_39

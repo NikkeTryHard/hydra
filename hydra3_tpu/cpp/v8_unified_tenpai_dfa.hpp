@@ -822,7 +822,9 @@ struct LayeredDfaTable {
                         fu_e += static_cast<double>(c) * wb;
                     }
                 }
-                e_face += fu * fu_e;
+                if (fu_e > 0.0) {
+                    e_face += fu * fu_e;
+                }
                 if (r > 0) {
                     b_prev[u] = bu;
                 }

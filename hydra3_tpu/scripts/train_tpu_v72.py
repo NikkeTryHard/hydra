@@ -57,11 +57,13 @@ from hydra3_tpu.config import (
     GRAPH_EDGE_TYPES_DIRECTED,
     READOUT_MODE_EDIT,
     READOUT_MODE_PER_TILE,
+    WIRE_VERSION_V8,
     WIRE_VERSION_V72,
     WIRE_VERSION_V73,
     KernelBackend,
     V72ModelConfig,
     V72RlConfig,
+    default_max_events_for_wire,
     detect_tpu_kernel_config,
     edm2_key_for_sigma,
     infer_model_cfg_from_ckpt,
@@ -1487,8 +1489,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--wire-version",
         type=int,
         default=None,
-        choices=(6, 7),
-        help="Override preset observation/event wire version: 6=v7.2 (72 events) or 7=v7.3 (96 events + tok_ext/cand_feat).",
+        choices=(6, 7, 8),
+        help=(
+            "Override preset observation/event wire version: 6=v7.2 (72 events), "
+            "7=v7.3 (96 events + tok_ext/cand_feat), or 8=v6_ext16 (72 events + 16-col S3-equiv tok_ext)."
+        ),
     )
     p.add_argument(
         "--v73-new-layer-lr-mult",
@@ -2654,7 +2659,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         if args.wire_version is not None
         else int(V72ModelConfig.from_preset(args.preset).wire_version)
     )
-    if bool(args.cand_direct) and eff_wire_v_parse < 7:
+    if bool(args.cand_direct) and eff_wire_v_parse != WIRE_VERSION_V73:
         raise ValueError(
             "--cand-direct requires --wire-version 7 (cand_feat is a wire_version=7 feature)."
         )
@@ -3366,7 +3371,7 @@ def _build_ckpt_metadata(
     b2_danger_pos_weight: float | None = None,
 ) -> dict[str, str]:
     wv_i = int(wire_version)
-    max_ev_i = 96 if wv_i >= 7 else 72
+    max_ev_i = default_max_events_for_wire(wv_i)
     meta = {
         "git_sha": git_sha,
         "arch": preset,
@@ -3517,10 +3522,21 @@ def resolve_rl_model_configs(
         if wv_arg is None and "wire_version" not in explicit:
             raw_wv = str(actor_meta.get("wire_version", "") or "").strip()
             meta_wv: int | None = None
-            if raw_wv.isdigit() and int(raw_wv) in (WIRE_VERSION_V72, WIRE_VERSION_V73):
-                meta_wv = int(raw_wv)
-            elif has_real_weights and ("stem.w_ext" in key_set):
+            has_v73_scorer_keys = (
+                ("scorer.w_cand_feat" in key_set)
+                or ("scorer.w_hero_seat" in key_set)
+                or ("scorer.chi_geom_emb" in key_set)
+            )
+            if has_real_weights and has_v73_scorer_keys:
                 meta_wv = WIRE_VERSION_V73
+            elif has_real_weights and ("stem.w_ext" in key_set):
+                meta_wv = WIRE_VERSION_V73 if raw_wv == str(WIRE_VERSION_V73) else WIRE_VERSION_V8
+            elif raw_wv.isdigit() and int(raw_wv) in (
+                WIRE_VERSION_V72,
+                WIRE_VERSION_V73,
+                WIRE_VERSION_V8,
+            ):
+                meta_wv = int(raw_wv)
             if meta_wv is not None:
                 wv_arg = meta_wv
                 if meta_wv != int(preset_defaults.wire_version):
@@ -3565,7 +3581,7 @@ def resolve_rl_model_configs(
         eff_wv_sync = wv_arg if wv_arg is not None else int(preset_defaults.wire_version)
         if (
             eff_readout_mode != READOUT_MODE_PER_TILE
-            and eff_wv_sync >= WIRE_VERSION_V73
+            and eff_wv_sync == WIRE_VERSION_V73
             and cd_arg is None
             and "cand_direct" not in explicit
         ):
@@ -3606,7 +3622,7 @@ def resolve_rl_model_configs(
     )
     eff_cd = bool(
         actor_base.enable_cand_direct
-        and actor_base.is_v73_wire
+        and actor_base.has_cand_feat
         and (eff_readout_mode != READOUT_MODE_PER_TILE)
     )
     actor_cfg = (
@@ -4221,7 +4237,7 @@ def main() -> None:
             f"opd_buf=(B={rl_cfg.opd_buffer_batch_size},ov={rl_cfg.opd_buffer_override_frac:g},"
             f"p={rl_cfg.opd_buffer_max_passes:g})"
         )
-    if actor_cfg.is_v73_wire:
+    if actor_cfg.has_tok_ext:
         extra_flags.append(f"wire=v{actor_cfg.wire_version}(ev={actor_cfg.max_events})")
         if abs(float(rl_cfg.v73_new_layer_lr_mult) - 1.0) > 1.0e-7:
             extra_flags.append(

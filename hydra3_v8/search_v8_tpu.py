@@ -73,6 +73,14 @@ _XPROF_STOP_TICK: int = 45
 _MASK64: int = (1 << 64) - 1
 
 
+def _resolve_progress_log_every(cohort_batch: int, log_every: int = 50) -> int:
+    """Adjust default 50-tick progress cadence to 25 ticks at `cohort_batch >= 1024`."""
+    le = max(1, int(log_every))
+    if int(cohort_batch) >= 1024 and le == 50:
+        return 25
+    return le
+
+
 def _make_root_copy_id(cohort_idx: int, lane_id: int, seq_c: int) -> int:
     """Deterministic collision-free 31-bit CRN `copy_idx` invariant to cohort merging."""
     return ((int(cohort_idx) & 1) << 30) | ((int(lane_id) & 0xFFF) << 18) | (int(seq_c) & 0x3FFFF)
@@ -361,7 +369,7 @@ def select_v8_seq_halving(
 
 @dataclass
 class V8SearchEngine:
-    """Mega-batched 4-slot lockstep God-Equation full-kyoku CRN search engine."""
+    """Mega-batched 6-slot lockstep God-Equation full-kyoku CRN search engine."""
 
     cfg: V8SearchConfig
     mext: Any
@@ -380,10 +388,11 @@ class V8SearchEngine:
     infonce_params: Any = None
     infonce_use_physics: bool = False
     is_cpu: bool = False
-    num_slots: int = 4
+    num_slots: int = 6
     hero_buckets: tuple[int, ...] = ()
     telemetry: V8SearchTelemetry = field(default_factory=V8SearchTelemetry)
     sb_actor_fn: Callable[..., dict[str, Any]] | None = None
+    infonce_indexed_fn: Callable[..., Any] | None = None
     _cohort_call_seq: dict[int, int] = field(default_factory=dict)
     _bf16_dtype: np.dtype[Any] | None = None
     _h2d_exec: ThreadPoolExecutor | None = field(default=None, init=False)
@@ -437,6 +446,7 @@ class V8SearchEngine:
         snaps_bytes: np.ndarray | None = None,
         snap_mask: np.ndarray | None = None,
         shortlist_tile_faces: np.ndarray | None = None,
+        enc_indices: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         return sample_hard_worlds(
             cfg=self.cfg,
@@ -462,6 +472,8 @@ class V8SearchEngine:
             sb_actor_fn=self.sb_actor_fn,
             phys_exec=self._phys_exec,
             shortlist_tile_faces=shortlist_tile_faces,
+            enc_indices=enc_indices,
+            infonce_indexed_fn=self.infonce_indexed_fn,
         )
 
     def _submit_flat(self, flat_np: np.ndarray, bucket: int, m_idx: int) -> Any:
@@ -764,6 +776,8 @@ class V8SearchEngine:
         b2_wait_all: np.ndarray | None,
         b2_danger_all: np.ndarray | None,
         enc_all: Any | None,
+        *,
+        enc_row_offset: int = 0,
     ) -> tuple[np.ndarray, dict[str, Any] | None]:
         eff_logits, chosen, has_ct, eff_cnt = apply_root_agari_and_twin_gate_np(
             logits,
@@ -821,7 +835,11 @@ class V8SearchEngine:
         sb_list, aids = [bytes(b) for b in sb_raw], np.asarray(aids_32, dtype=np.int32)
         b1_h = b1_all[h_slots] if b1_all is not None else None
         b2_h = b2_wait_all[h_slots] if b2_wait_all is not None else None
-        enc_h = enc_all[h_slots] if enc_all is not None else None
+        enc_idx = (
+            (h_slots + np.int32(enc_row_offset))
+            if (enc_all is not None and int(enc_row_offset) != 0)
+            else (h_slots if enc_all is not None else None)
+        )
 
         seq_c, seed_c = self._next_cohort_seed(cohort_idx)
         cand_mask = extract_top2_cand_tile_mask_np(desc_h[h_slots], h_cands)
@@ -834,12 +852,13 @@ class V8SearchEngine:
             tok_h[h_slots],
             b1_h,
             b2_h,
-            enc_h,
+            enc_all,
             seed_c,
             cand_tile_mask=cand_mask,
             snaps_bytes=snaps_bytes,
             snap_mask=snap_mask,
             shortlist_tile_faces=sl_faces,
+            enc_indices=enc_idx,
         )
         copy_ids = np.asarray(
             [_make_root_copy_id(cohort_idx, int(si), seq_c) for si in h_slots_l], dtype=np.int32
@@ -955,7 +974,7 @@ class V8SearchEngine:
                     )
                 return _plan_group_stage(grp, r_i + 1)
 
-            init_waves = _plan_group_stage(0, 0) + _plan_group_stage(1, 0)
+            init_waves = _plan_group_stage(1, 0) + _plan_group_stage(0, 0)
             self._run_wave_scheduler(
                 sb_list,
                 worlds,
@@ -1124,7 +1143,7 @@ class V8SearchEngine:
             if "b2_danger_probs" in host
             else None
         )
-        enc_all = fwd["encoded"][:n_hero] if "encoded" in fwd else None
+        enc_full = fwd.get("encoded")
 
         chosen, bundle = self._prepare_cohort_hard_roots(
             cohort_idx,
@@ -1136,7 +1155,8 @@ class V8SearchEngine:
             b1_all,
             b2_w_all,
             b2_d_all,
-            enc_all,
+            enc_full,
+            enc_row_offset=0,
         )
         if bundle is None:
             return chosen
@@ -1256,7 +1276,7 @@ class V8SearchEngine:
             if "b2_danger_probs" in host
             else None
         )
-        enc_m = fwd["encoded"][:n_h_tot] if "encoded" in fwd else None
+        enc_full = fwd.get("encoded")
 
         sb_all: list[bytes] = []
         h_cands_all: list[np.ndarray] = []
@@ -1282,7 +1302,8 @@ class V8SearchEngine:
                 b1_m[off:end] if b1_m is not None else None,
                 b2_w_m[off:end] if b2_w_m is not None else None,
                 b2_d_m[off:end] if b2_d_m is not None else None,
-                enc_m[off:end] if enc_m is not None else None,
+                enc_full,
+                enc_row_offset=off,
             )
             results[out_idx] = chosen_c
             if bundle is not None:
@@ -1371,7 +1392,7 @@ def evaluate_search_v8_tpu(
             batch_size=models.wave_cap,
             num_threads=cfg.num_threads,
             wire_version=wire_v,
-            num_slots=4,
+            num_slots=6,
         )
     )
     sp_cpp.load_vgrp(str(vgrp_path))
@@ -1414,9 +1435,11 @@ def evaluate_search_v8_tpu(
         is_cpu=models.is_cpu,
         hero_buckets=ext_cfg.resolve_buckets(cfg.cohort_batch),
         sb_actor_fn=make_sb_actor_wrapper(models),
+        infonce_indexed_fn=models.infonce_indexed_jit,
     )
 
     xprof_dir = cfg.profile_xprof_dir.strip()
+    log_every = _resolve_progress_log_every(cfg.cohort_batch, int(getattr(cfg, "log_every", 50)))
     state = {"tick": 0, "xprof": False, "t0": time.monotonic()}
 
     class _HeroSelectorAdapter:
@@ -1433,7 +1456,7 @@ def evaluate_search_v8_tpu(
             if state["xprof"] and tick == _XPROF_STOP_TICK:
                 jax.profiler.stop_trace()
                 state["xprof"] = False
-            if tick == 1 or (tick % 50) == 0:
+            if tick == 1 or (tick % log_every) == 0:
                 el = max(time.monotonic() - float(state["t0"]), 1.0e-3)
                 print_tick_progress(tick, el, engine.telemetry.to_dict())
 

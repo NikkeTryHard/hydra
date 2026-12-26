@@ -46,6 +46,124 @@ bool expect_throws(Fn&& fn, const char* label) {
     return false;
 }
 
+int t34_perm_face(int f, const int pi[3]) noexcept {
+    return (f >= 0 && f < 27) ? (pi[f / 9] * 9 + (f % 9)) : f;
+}
+
+int t34_perm_t37(int t, const int pi[3]) noexcept {
+    if (t >= 0 && t < 27) {
+        return t34_perm_face(t, pi);
+    }
+    if (t >= 34 && t < 37) {
+        return 34 + pi[t - 34];
+    }
+    return t;
+}
+
+int t34_perm_act(int a, const int pi[3]) noexcept {
+    if (a >= 0 && a < 37) {
+        return t34_perm_t37(a, pi);
+    }
+    if (a >= 37 && a < 71) {
+        return 37 + t34_perm_face(a - 37, pi);
+    }
+    if (a >= 87 && a < 124) {
+        return 87 + t34_perm_t37(a - 87, pi);
+    }
+    return a;
+}
+
+u16 t34_perm_meld(u16 mw, const int pi[3]) noexcept {
+    if (meld_is_empty(mw)) {
+        return mw;
+    }
+    const int act = meld_action(mw);
+    const int tgt = meld_target_tile(mw);
+    const int src = meld_src(mw);
+    return meld_make(t34_perm_act(act, pi), t34_perm_t37(tgt, pi), src);
+}
+
+u16 t34_perm_river(u16 rv, const int pi[3]) noexcept {
+    if (rv == kEmptyRiver) {
+        return rv;
+    }
+    const int t = static_cast<int>(rv & kRiverTileMask);
+    return static_cast<u16>((rv & ~kRiverTileMask) | static_cast<u16>(t34_perm_t37(t, pi)));
+}
+
+State t34_perm_state_full(const State& src, const int pi[3]) noexcept {
+    State dst = src;
+    std::memset(dst.legal_action_mask, 0, sizeof(dst.legal_action_mask));
+    for (int a = 0; a < kMaxActions; ++a) {
+        if (src.legal_action_mask[a] != 0U) {
+            dst.legal_action_mask[t34_perm_act(a, pi)] = src.legal_action_mask[a];
+        }
+    }
+    for (int p = 0; p < kPlayers; ++p) {
+        i8 h37[kTileTypesWithRed] = {};
+        for (int t = 0; t < kTileTypesWithRed; ++t) {
+            h37[t34_perm_t37(t, pi)] = src.players.hand_with_red[p][t];
+        }
+        set_player_hand(dst.players, p, h37);
+        std::memset(dst.players.legal_action_mask[p], 0, kMaxActions);
+        for (int a = 0; a < kMaxActions; ++a) {
+            if (src.players.legal_action_mask[p][a] != 0U) {
+                dst.players.legal_action_mask[p][t34_perm_act(a, pi)] =
+                    src.players.legal_action_mask[p][a];
+            }
+        }
+        for (int f = 0; f < kTileTypes; ++f) {
+            dst.players.can_win[p][t34_perm_face(f, pi)] = src.players.can_win[p][f];
+            dst.players.pon[p][t34_perm_face(f, pi)] = src.players.pon[p][f];
+        }
+        for (int m = 0; m < kMaxMelds; ++m) {
+            dst.players.melds[p][m] = t34_perm_meld(src.players.melds[p][m], pi);
+        }
+        for (int s = 0; s < kMaxRiverTiles; ++s) {
+            dst.players.river[p][s] = t34_perm_river(src.players.river[p][s], pi);
+        }
+    }
+    const int rstep = std::min<int>(src.round.round_step, kActionHistoryLength);
+    for (int hi = 0; hi < rstep; ++hi) {
+        if (src.round.action_history[0][hi] >= 0) {
+            const int ea = static_cast<int>(src.round.action_history[1][hi]) & 0x7F;
+            dst.round.action_history[1][hi] = static_cast<i8>(t34_perm_act(ea, pi));
+        }
+    }
+    for (int ix = 0; ix < kPhysicalTiles; ++ix) {
+        const int t = static_cast<int>(src.round.deck[ix]);
+        if (t >= 0 && t < kTileTypesWithRed) {
+            dst.round.deck[ix] = static_cast<i8>(t34_perm_t37(t, pi));
+        }
+    }
+    if (src.round.last_draw >= 0 && src.round.last_draw < kTileTypesWithRed) {
+        dst.round.last_draw = static_cast<i8>(t34_perm_t37(src.round.last_draw, pi));
+    }
+    if (src.round.target >= 0 && src.round.target < kTileTypesWithRed) {
+        dst.round.target = static_cast<i8>(t34_perm_t37(src.round.target, pi));
+    }
+    for (int d = 0; d < kMaxDoraIndicators; ++d) {
+        if (src.round.dora_indicators[d] >= 0 && src.round.dora_indicators[d] < kTileTypesWithRed) {
+            dst.round.dora_indicators[d] =
+                static_cast<i8>(t34_perm_t37(src.round.dora_indicators[d], pi));
+        }
+        if (src.round.ura_dora_indicators[d] >= 0 &&
+            src.round.ura_dora_indicators[d] < kTileTypesWithRed) {
+            dst.round.ura_dora_indicators[d] =
+                static_cast<i8>(t34_perm_t37(src.round.ura_dora_indicators[d], pi));
+        }
+    }
+    return dst;
+}
+
+void t34_set_hand_tiles(State& st, int p, const std::vector<int>& tiles) noexcept {
+    i8 h[kTileTypesWithRed] = {};
+    for (const int t : tiles) {
+        ++h[t];
+    }
+    set_player_hand(st.players, p, h);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) try {
@@ -7713,6 +7831,700 @@ int main(int argc, char** argv) try {
         if (total_mm33 != 0 || total_b_nonzero33 != 0 ||
             total_a_b1_nonzero33 < 2 * (kSteps33 + 1)) {
             std::fprintf(stderr, "FAIL: TEST 33 encode_belief=false parity check failed!\n");
+            return 1;
+        }
+    }
+
+    // 34. Deep Report #5 Breakthroughs A+B+C (wire_version=8 / v6_ext16):
+    //   (a) v6 & v7 0-byte bit-exact parity + ron_rank_gain_per_opp bit-exactness,
+    //   (b) v8 == v6 on tok_pub & events (max_events=72, cand_feat=0) + non-zero tok_ext [39,16],
+    //   (c) Breakthrough A: 4th-place 20,000 vs 3rd-place 27,000 3,900-pt Ron X_{d,third} > X_{d,first},
+    //   (d) Breakthrough B: equal-efficiency Chi-L vs Chi-R tie split via S_a, R_a & cols 13..15,
+    //   (e) Breakthrough C: singleton vs pair safe-exit reversibility D_J(d) & retained genbutsu,
+    //   (f) Gate(a) public-view & hidden-state zero-leak + Gate(c) S_3 6-perm equivariance on v8.
+    {
+        static_assert(kTpuWireVersionV8 == 8 && kTpuMaxEventsV8 == 72 && kTpuV8ExtWidth == 16);
+        TableSet ts34;
+        std::string err34;
+        if (!load_tables(tables_dir, ts34, err34)) {
+            std::fprintf(stderr, "FAIL: TEST 34 load_tables failed: %s\n", err34.c_str());
+            return 1;
+        }
+        const Tables& tbl34 = ts34.view;
+        const RuleConfig rules34 = RuleConfig::tenhou_houou();
+        V72EncodeMeta meta34{};
+        meta34.privq_factorization_a = true;
+
+        // (a) Verify ron_rank_gain_per_opp bit-exactness vs ron_avg_rank_gain + v6/v7 parity.
+        {
+            const std::uint8_t iw_arr[4] = {0U, 1U, 2U, 3U};
+            const std::uint32_t iw_p = agari_pack_init_wind(iw_arr);
+            const std::int32_t sc_cases[4][4] = {
+                {20000, 27000, 29000, 34000},
+                {25000, 25000, 25000, 25000},
+                {12000, 19800, 31000, 37200},
+                {38000, 32000, 21000, 9000},
+            };
+            for (int ci = 0; ci < 4; ++ci) {
+                for (int hero = 0; hero < 4; ++hero) {
+                    const int pre_rk = agari_compute_rank(
+                        sc_cases[ci][0],
+                        sc_cases[ci][1],
+                        sc_cases[ci][2],
+                        sc_cases[ci][3],
+                        iw_p,
+                        hero
+                    );
+                    for (const int bp : {240, 480, 960, 2000}) {
+                        float rel3[3] = {};
+                        const float avg_new = stage2b_detail::ron_rank_gain_per_opp(
+                            sc_cases[ci][0],
+                            sc_cases[ci][1],
+                            sc_cases[ci][2],
+                            sc_cases[ci][3],
+                            iw_p,
+                            hero,
+                            hero == 0,
+                            pre_rk,
+                            bp,
+                            300,
+                            1000,
+                            rel3
+                        );
+                        const float avg_old = stage2b_detail::ron_avg_rank_gain(
+                            sc_cases[ci][0],
+                            sc_cases[ci][1],
+                            sc_cases[ci][2],
+                            sc_cases[ci][3],
+                            iw_p,
+                            hero,
+                            hero == 0,
+                            pre_rk,
+                            bp,
+                            300,
+                            1000
+                        );
+                        if (std::memcmp(&avg_new, &avg_old, sizeof(float)) != 0) {
+                            std::fprintf(
+                                stderr,
+                                "FAIL: TEST 34a ron_rank_gain_per_opp avg mismatch!\n"
+                            );
+                            return 1;
+                        }
+                    }
+                }
+            }
+            if (!expect_throws<std::invalid_argument>(
+                    [&]() {
+                        (void)validate_wire_version(5);
+                    },
+                    "validate_wire_version(5)"
+                ) ||
+                !expect_throws<std::invalid_argument>(
+                    [&]() {
+                        (void)validate_wire_version(9);
+                    },
+                    "validate_wire_version(9)"
+                )) {
+                return 1;
+            }
+            if (validate_wire_version(kTpuWireVersionV8) != 8 ||
+                max_events_for_wire(kWireVersionV72) != 72 ||
+                max_events_for_wire(kWireVersionV73) != 96 ||
+                max_events_for_wire(kTpuWireVersionV8) != 72) {
+                std::fprintf(stderr, "FAIL: TEST 34a wire version/max_events contract failed!\n");
+                return 1;
+            }
+        }
+
+        // (a)+(b) Multi-step pool parity across v6, v7, and v8 (v6_ext16).
+        constexpr int B34 = 64;
+        constexpr int kSteps34 = 40;
+        const u64 seed34 = 20264040ULL;
+        MahCuTpuPool
+            p6(tables_dir, B34, 1, 4, seed34, 0, 16, true, 1, true, false, kWireVersionV72);
+        MahCuTpuPool
+            p7(tables_dir, B34, 1, 4, seed34, 0, 16, true, 1, true, false, kWireVersionV73);
+        MahCuTpuPool
+            p8(tables_dir, B34, 1, 4, seed34, 0, 16, true, 1, true, false, kTpuWireVersionV8);
+        if (p6.wire_version() != 6 || p6.max_events() != 72 ||
+            p6.buffers(0).tok_ext.ptr != nullptr || p6.buffers(0).cand_feat.ptr != nullptr ||
+            p7.wire_version() != 7 || p7.max_events() != 96 ||
+            p7.buffers(0).tok_ext.ptr == nullptr || p7.buffers(0).cand_feat.ptr == nullptr ||
+            p8.wire_version() != 8 || p8.max_events() != 72 ||
+            p8.buffers(0).tok_ext.ptr == nullptr || p8.buffers(0).cand_feat.ptr != nullptr) {
+            std::fprintf(stderr, "FAIL: TEST 34b pool wire_version/slab allocation mismatch!\n");
+            return 1;
+        }
+        {
+            const FlatPartLayout lp8 = compute_flat_part_layout(48, 16, kTpuWireVersionV8);
+            const FlatPart4Layout lp48 =
+                compute_flat_part4_layout(16, 16, 16, 16, kTpuWireVersionV8);
+            const FlatRawKLayout lrk8 = compute_flat_raw_k_layout(4, B34, kTpuWireVersionV8);
+            if (lp8.max_events != 72 || lp8.maj_tok_ext_u16.end <= lp8.maj_tok_ext_u16.start ||
+                lp8.min_tok_ext_u16.end <= lp8.min_tok_ext_u16.start ||
+                lp8.maj_cand_feat_u16.end != lp8.maj_cand_feat_u16.start ||
+                lp8.min_cand_feat_u16.end != lp8.min_cand_feat_u16.start || lp48.max_events != 72 ||
+                lp48.tok_ext_u16[0].end <= lp48.tok_ext_u16[0].start ||
+                lp48.cand_feat_u16[0].end != lp48.cand_feat_u16[0].start || lrk8.max_events != 72 ||
+                lrk8.tok_ext_u16.end <= lrk8.tok_ext_u16.start ||
+                lrk8.tok_ext_u16.end > lrk8.events_u32.start ||
+                lrk8.cand_feat_u16.end != lrk8.cand_feat_u16.start) {
+                std::fprintf(stderr, "FAIL: TEST 34b flat layout contract for v8 failed!\n");
+                return 1;
+            }
+        }
+
+        p6.reset_cohort(0, true);
+        p7.reset_cohort(0, true);
+        p8.reset_cohort(0, true);
+        p8.init_raw_k_staging(4, 1);
+
+        int v6_v8_mm = 0;
+        int v6_v7_pub_mm = 0;
+        int v7_ext_ref_mm = 0;
+        int v8_ext_nonzero = 0;
+        int v8_tail_row_nz = 0;
+        std::mt19937_64 rng34(0x80804040ULL);
+        std::vector<i32> acts34(static_cast<std::size_t>(B34), 0);
+        std::vector<State> live_v8_states;
+        live_v8_states.reserve(200U);
+        const std::size_t bu34 = static_cast<std::size_t>(B34);
+
+        for (int stp = 0; stp <= kSteps34; ++stp) {
+            const auto& b6 = p6.buffers(0);
+            const auto& b7 = p7.buffers(0);
+            const auto& b8 = p8.buffers(0);
+            if (std::memcmp(
+                    b6.tok_pub.ptr,
+                    b8.tok_pub.ptr,
+                    bu34 * static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16)
+                ) != 0 ||
+                std::memcmp(
+                    b6.events_u32.ptr,
+                    b8.events_u32.ptr,
+                    bu34 * static_cast<std::size_t>(kMaxEventsV72) * sizeof(u32)
+                ) != 0 ||
+                std::memcmp(b6.event_lens.ptr, b8.event_lens.ptr, bu34 * sizeof(i32)) != 0 ||
+                std::memcmp(b6.desc_bk.ptr, b8.desc_bk.ptr, bu34 * 32U * 16U) != 0 ||
+                std::memcmp(b6.legal_counts.ptr, b8.legal_counts.ptr, bu34 * sizeof(i32)) != 0 ||
+                std::memcmp(
+                    b6.priv_extra.ptr,
+                    b8.priv_extra.ptr,
+                    bu34 * static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72) *
+                        sizeof(u16)
+                ) != 0) {
+                ++v6_v8_mm;
+            }
+            if (std::memcmp(
+                    b6.tok_pub.ptr,
+                    b7.tok_pub.ptr,
+                    bu34 * static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16)
+                ) != 0 ||
+                std::memcmp(b6.desc_bk.ptr, b7.desc_bk.ptr, bu34 * 32U * 16U) != 0) {
+                ++v6_v7_pub_mm;
+            }
+            if (stp == 10 || stp == 25) {
+                std::vector<u16> ref_pub34(static_cast<std::size_t>(kTokenFloatsV72), 0U);
+                std::vector<u16> ref_ext34(static_cast<std::size_t>(kTpuTokExtFloatsV73), 0U);
+                std::vector<u16> ref_cf34(static_cast<std::size_t>(kTpuCandFeatFloatsV73), 0U);
+                for (int g = 0; g < 8; ++g) {
+                    const State& stg = p7.state(0, g);
+                    ShantenOutV71 shg{};
+                    V72SharedForV73 shv73{};
+                    encode_actor_tokens_v72_fast(
+                        tbl34,
+                        stg,
+                        rules34,
+                        meta34,
+                        false,
+                        ref_pub34.data(),
+                        &shg,
+                        &shv73
+                    );
+                    encode_v73_ext_and_cand_feat(
+                        tbl34,
+                        stg,
+                        rules34,
+                        meta34,
+                        shg,
+                        b7.desc_bk.ptr + static_cast<std::size_t>(g) * 32U * 16U,
+                        std::min(std::max(b7.legal_counts.ptr[g], 0), 32),
+                        b7.event_lens.ptr[g],
+                        false,
+                        ref_ext34.data(),
+                        ref_cf34.data(),
+                        &shv73
+                    );
+                    if (std::memcmp(
+                            ref_ext34.data(),
+                            b7.tok_ext.ptr +
+                                static_cast<std::size_t>(g) *
+                                    static_cast<std::size_t>(kTpuTokExtFloatsV73),
+                            static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(u16)
+                        ) != 0 ||
+                        std::memcmp(
+                            ref_cf34.data(),
+                            b7.cand_feat.ptr +
+                                static_cast<std::size_t>(g) *
+                                    static_cast<std::size_t>(kTpuCandFeatFloatsV73),
+                            static_cast<std::size_t>(kTpuCandFeatFloatsV73) * sizeof(u16)
+                        ) != 0) {
+                        ++v7_ext_ref_mm;
+                    }
+                }
+            }
+            for (int g = 0; g < B34; ++g) {
+                const u16* ext_g = b8.tok_ext.ptr +
+                    static_cast<std::size_t>(g) * static_cast<std::size_t>(kTpuTokExtFloatsV8);
+                for (int r = 0; r < 35; ++r) {
+                    for (int c = 0; c < kTpuV8ExtWidth; ++c) {
+                        if (ext_g[r * kTpuV8ExtWidth + c] != 0U) {
+                            ++v8_ext_nonzero;
+                        }
+                    }
+                }
+                for (int r = 35; r < kTpuTokenCountV72; ++r) {
+                    for (int c = 0; c < kTpuV8ExtWidth; ++c) {
+                        if (ext_g[r * kTpuV8ExtWidth + c] != 0U) {
+                            ++v8_tail_row_nz;
+                        }
+                    }
+                }
+                if (stp >= 8 && live_v8_states.size() < 160U && !p8.state(0, g).terminated &&
+                    (p8.state(0, g).round.target >= 0 || ((stp * 13 + g) % 17) == 0)) {
+                    live_v8_states.push_back(p8.state(0, g));
+                }
+            }
+            if (stp < 4) {
+                p8.stage_raw_tick(0, 0, stp, 4);
+            }
+            if (stp == 12) {
+                std::vector<u8> um(bu34, 0U);
+                std::vector<u8> bid(bu34, 0U);
+                for (int g = 0; g < B34; ++g) {
+                    um[static_cast<std::size_t>(g)] = ((g & 3) == 0) ? 1U : 0U;
+                    bid[static_cast<std::size_t>(g)] = static_cast<u8>(g & 3);
+                }
+                const bool fits_p8 = p8.pack_partitioned_step(0, um.data(), 48, 16);
+                const FlatPartBuffer& fb8 = p8.pack_rollout_step_flat_u32(0, um.data(), 48, 16);
+                const FlatPart4Buffer& fb48 =
+                    p8.pack_rollout_step_flat_3opp_u32(0, bid.data(), 16, 16, 16, 16);
+                auto ib8 = p8.materialize_imag_deals(0, 2, 3434ULL, true, false, false);
+                if (!fits_p8 || fb8.last_overflow || fb48.last_overflow ||
+                    ib8->wire_version != kTpuWireVersionV8 || ib8->max_events != 72 ||
+                    ib8->tok_ext_u16.ptr == nullptr) {
+                    std::fprintf(stderr, "FAIL: TEST 34b v8 pack/flat/imag path failed!\n");
+                    return 1;
+                }
+            }
+            if (stp == kSteps34) {
+                break;
+            }
+            for (int g = 0; g < B34; ++g) {
+                const int lc = std::min(b6.legal_counts.ptr[g], 32);
+                const int pick = (lc > 0) ? static_cast<int>(rng34() % static_cast<u64>(lc)) : 0;
+                acts34[static_cast<std::size_t>(g)] =
+                    (lc > 0) ? b6.cand_action_id_bk.ptr[g * 32 + pick] : 0;
+            }
+            p6.step_and_encode(0, acts34.data(), true, true, false, false, true);
+            p7.step_and_encode(0, acts34.data(), true, true, false, false, true);
+            p8.step_and_encode(0, acts34.data(), true, true, false, false, true);
+        }
+
+        if (v6_v8_mm != 0 || v6_v7_pub_mm != 0 || v7_ext_ref_mm != 0 || v8_ext_nonzero <= 0 ||
+            v8_tail_row_nz != 0) {
+            std::fprintf(
+                stderr,
+                "FAIL: TEST 34b parity check failed: v6_v8_mm=%d v6_v7_pub_mm=%d "
+                "v7_ext_ref_mm=%d v8_ext_nz=%d tail_nz=%d\n",
+                v6_v8_mm,
+                v6_v7_pub_mm,
+                v7_ext_ref_mm,
+                v8_ext_nonzero,
+                v8_tail_row_nz
+            );
+            return 1;
+        }
+
+        // (c) Breakthrough A unit check: 4th-place 20,000 vs 3rd-place 27,000 3,900-pt Ron
+        // proves X_{d, third} > X_{d, first} (escaping 4th vs staying 4th).
+        State st_a{};
+        reset_state(st_a);
+        st_a.current_player = 0;
+        st_a.round.dealer = 1;
+        st_a.round.round = 7;
+        st_a.round.round_limit = 8;
+        st_a.round.honba = 0;
+        st_a.round.kyotaku = 0;
+        for (int p = 0; p < kPlayers; ++p) {
+            st_a.round.init_wind[p] = static_cast<i8>(p);
+            st_a.players.is_hand_concealed[p] = 1;
+        }
+        calc_wind(1, st_a.round.seat_wind);
+        st_a.round.score[0] = 200;  // Hero: 20,000 (4th)
+        st_a.round.score[1] = 270;  // Shimo (o=0): 27,000 (3rd)
+        st_a.round.score[2] = 290;  // Toimen (o=1): 29,000 (2nd)
+        st_a.round.score[3] = 340;  // Kami (o=2): 34,000 (1st)
+        st_a.round.next_deck_ix = kDeadWallTiles + 32;
+        st_a.round.last_deck_ix = kDeadWallTiles;
+        st_a.round.target = -1;
+        st_a.round.last_draw = 26;
+        st_a.round.dora_indicators[0] = 0;  // 1m -> 2m (1) is dora
+        // 234m 567p 678p 34s 66s + 9s -> discard 9s(26): waits 2s(19)/5s(22) are both strictly
+        // Pinfu+Tanyao+1dora = 3 han 30 fu = 3900 (no Sanshoku on 2s).
+        const std::vector<int> hand_a = {1, 2, 3, 13, 14, 15, 14, 15, 16, 20, 21, 23, 23, 26};
+        t34_set_hand_tiles(st_a, 0, hand_a);
+        for (const int t : hand_a) {
+            st_a.legal_action_mask[t] = 1U;
+            st_a.players.legal_action_mask[0][t] = 1U;
+        }
+        for (int ix = 0; ix < kPhysicalTiles; ++ix) {
+            st_a.round.deck[ix] = static_cast<i8>(ix % 34);
+        }
+        std::vector<u16> tok_a(static_cast<std::size_t>(kTpuTokenFloatsV72), 0U);
+        std::vector<u16> ext_a(static_cast<std::size_t>(kTpuTokExtFloatsV8), 0U);
+        encode_v8_ext16_tokens(tbl34, st_a, rules34, meta34, false, tok_a.data(), ext_a.data());
+        const float x_third = v72_detail::bf16_bits_to_float(ext_a[26 * kTpuV8ExtWidth + 0]);
+        const float x_second = v72_detail::bf16_bits_to_float(ext_a[26 * kTpuV8ExtWidth + 1]);
+        const float x_first = v72_detail::bf16_bits_to_float(ext_a[26 * kTpuV8ExtWidth + 2]);
+        if (!(x_third > 0.30F && x_second == 0.0F && x_first == 0.0F && x_third > x_first)) {
+            std::fprintf(
+                stderr,
+                "FAIL: TEST 34c Breakthrough A payer-conditioned check failed: "
+                "x_third=%.4f x_second=%.4f x_first=%.4f\n",
+                static_cast<double>(x_third),
+                static_cast<double>(x_second),
+                static_cast<double>(x_first)
+            );
+            return 1;
+        }
+        // Also check Riichi-only tenpai (no Dama yaku) gets non-zero eff_ron_rank_gain_rel via
+        // Riichi fallback while dama_ron_rank_gain_rel stays 0.
+        {
+            State st_ar = st_a;
+            // 123m 234p 678p 34s 99s + 9p -> discard 9p(17): kanchan/ryanmen? 123m 234p 678p
+            // 13s 99s (no pinfu, no tanyao, no yakuhai) waiting on 2s(19) with 2 dora (2m=1?
+            // Use 2p=10 dora ind 1p=9 -> 2p is dora, plus 6p? 2 han Riichi+dora=2000? Use
+            // 2 dora on 2p+2p or 3 han Riichi+2dora=3900: ind 1p(9) & 1p(9) -> 2 dora on 2p).
+            st_ar.round.dora_indicators[0] = 9;
+            st_ar.round.dora_indicators[1] = 9;
+            st_ar.round.n_kan_doras = 1;
+            const std::vector<int> hand_ar = {0, 1, 2, 10, 11, 12, 14, 15, 16, 18, 20, 26, 26, 17};
+            t34_set_hand_tiles(st_ar, 0, hand_ar);
+            std::memset(st_ar.legal_action_mask, 0, sizeof(st_ar.legal_action_mask));
+            std::memset(st_ar.players.legal_action_mask[0], 0, kMaxActions);
+            for (const int t : hand_ar) {
+                st_ar.legal_action_mask[t] = 1U;
+                st_ar.players.legal_action_mask[0][t] = 1U;
+            }
+            std::vector<u16> tok_ar(static_cast<std::size_t>(kTpuTokenFloatsV72), 0U);
+            std::vector<u16> ext_ar(static_cast<std::size_t>(kTpuTokExtFloatsV8), 0U);
+            encode_v8_ext16_tokens(
+                tbl34,
+                st_ar,
+                rules34,
+                meta34,
+                false,
+                tok_ar.data(),
+                ext_ar.data()
+            );
+            const float xr_third = v72_detail::bf16_bits_to_float(ext_ar[17 * kTpuV8ExtWidth + 0]);
+            const float xr_first = v72_detail::bf16_bits_to_float(ext_ar[17 * kTpuV8ExtWidth + 2]);
+            const float dama_avg =
+                v72_detail::bf16_bits_to_float(tok_ar[17 * kTpuTokenWidthV72 + 115]);
+            if (!(dama_avg == 0.0F && xr_third > 0.30F && xr_first == 0.0F)) {
+                std::fprintf(
+                    stderr,
+                    "FAIL: TEST 34c Riichi-only Breakthrough A fallback failed: "
+                    "dama_avg=%.4f xr_third=%.4f xr_first=%.4f\n",
+                    static_cast<double>(dama_avg),
+                    static_cast<double>(xr_third),
+                    static_cast<double>(xr_first)
+                );
+                return 1;
+            }
+        }
+
+        // (d) Breakthrough B unit check: equal-efficiency Chi-L vs Chi-R tie on 4m(3) where
+        // Chi-L optimal discard is genbutsu 2m(1) (S_1=1.0, R_1=0.0) while Chi-R optimal discard
+        // is musuji 6m(5) (S_3=0.0, R_3=0.15 > R_1), and un-unioned cols 13 vs 15 distinguish them.
+        State st_b{};
+        reset_state(st_b);
+        st_b.current_player = 0;
+        st_b.round.dealer = 0;
+        st_b.round.last_player = 3;
+        st_b.round.target = 3;  // 4m discarded by Kamicha (seat 3)
+        st_b.round.dora_indicators[0] = 27;
+        st_b.round.next_deck_ix = kDeadWallTiles + 40;
+        st_b.round.last_deck_ix = kDeadWallTiles;
+        for (int p = 0; p < kPlayers; ++p) {
+            st_b.round.init_wind[p] = static_cast<i8>(p);
+            st_b.players.is_hand_concealed[p] = 1;
+        }
+        calc_wind(0, st_b.round.seat_wind);
+        // Toimen (seat 2, o=1) is in Riichi with 2m(1) in river -> 2m is genbutsu, 6m is musuji.
+        st_b.players.riichi[2] = 1;
+        st_b.players.river[2][0] = river_pack_discard(1, false, true);
+        st_b.players.discard_counts[2] = 1;
+        // Shimo (seat 1, not threatening) discarded 2m(1), 6m(5), 6m(5) so seen[2m]==2 and
+        // seen[6m]==2 -> after Chi-L(456m) throwing 2m(1) uniquely maximizes ukeire (3m tanki=3
+        // vs 2m tanki=1), and after Chi-R(234m) throwing 6m(5) uniquely maximizes ukeire (5m=3).
+        st_b.players.river[1][0] = river_pack_discard(1, false, false);
+        st_b.players.river[1][1] = river_pack_discard(5, false, false);
+        st_b.players.river[1][2] = river_pack_discard(5, false, false);
+        st_b.players.discard_counts[1] = 3;
+        // Kamicha (seat 3) discarded target 4m(3).
+        st_b.players.river[3][0] = river_pack_discard(3, false, false);
+        st_b.players.discard_counts[3] = 1;
+        // 2m 3m 5m 6m + 234p + 234s + 678s (Tanyao, 13 tiles; all 3 closed melds are sequences
+        // so neither orientation breaks a triplet -> strict 2m vs 6m tie on ClaimSlotKeyV72).
+        const std::vector<int> hand_b = {1, 2, 4, 5, 10, 11, 12, 19, 20, 21, 23, 24, 25};
+        t34_set_hand_tiles(st_b, 0, hand_b);
+        st_b.legal_action_mask[kActionChiL] = 1U;
+        st_b.legal_action_mask[kActionChiR] = 1U;
+        st_b.legal_action_mask[kActionPass] = 1U;
+        st_b.players.legal_action_mask[0][kActionChiL] = 1U;
+        st_b.players.legal_action_mask[0][kActionChiR] = 1U;
+        st_b.players.legal_action_mask[0][kActionPass] = 1U;
+        for (int ix = 0; ix < kPhysicalTiles; ++ix) {
+            st_b.round.deck[ix] = static_cast<i8>(ix % 34);
+        }
+        std::vector<u16> tok_b(static_cast<std::size_t>(kTpuTokenFloatsV72), 0U);
+        std::vector<u16> ext_b(static_cast<std::size_t>(kTpuTokExtFloatsV8), 0U);
+        encode_v8_ext16_tokens(tbl34, st_b, rules34, meta34, false, tok_b.data(), ext_b.data());
+        const float s_chil = v72_detail::bf16_bits_to_float(ext_b[34 * kTpuV8ExtWidth + 1]);
+        const float s_chir = v72_detail::bf16_bits_to_float(ext_b[34 * kTpuV8ExtWidth + 3]);
+        const float r_chil = v72_detail::bf16_bits_to_float(ext_b[34 * kTpuV8ExtWidth + 5]);
+        const float r_chir = v72_detail::bf16_bits_to_float(ext_b[34 * kTpuV8ExtWidth + 7]);
+        const u16 bf1_34 = token_wire_detail::float_to_bfloat16_bits(1.0F);
+        // Verify legacy v6 unioned col 124 has BOTH 2m(1) and 6m(5) set, while v8 un-unioned
+        // cols 13 (Chi-L) and 15 (Chi-R) separate them cleanly AND S_1 > S_3, R_1 < R_3!
+        if (tok_b[1 * kTpuTokenWidthV72 + 124] != bf1_34 ||
+            tok_b[5 * kTpuTokenWidthV72 + 124] != bf1_34 ||
+            ext_b[1 * kTpuV8ExtWidth + 13] != bf1_34 || ext_b[5 * kTpuV8ExtWidth + 13] != 0U ||
+            ext_b[5 * kTpuV8ExtWidth + 15] != bf1_34 || ext_b[1 * kTpuV8ExtWidth + 15] != 0U ||
+            !(s_chil > 0.99F && s_chir == 0.0F && r_chil == 0.0F && r_chir > 0.10F)) {
+            std::fprintf(
+                stderr,
+                "FAIL: TEST 34d Breakthrough B Chi-L vs Chi-R risk check failed: "
+                "s_chil=%.3f s_chir=%.3f r_chil=%.3f r_chir=%.3f\n",
+                static_cast<double>(s_chil),
+                static_cast<double>(s_chir),
+                static_cast<double>(r_chil),
+                static_cast<double>(r_chir)
+            );
+            return 1;
+        }
+
+        // (e) Breakthrough C unit check: singleton safe exit D_J(safe) > 0, D_J(other) == 0;
+        // pair of safe exits D_J(safe) == 0; retained exact-genbutsu count matches.
+        State st_c1{};
+        reset_state(st_c1);
+        st_c1.current_player = 0;
+        st_c1.round.dealer = 0;
+        st_c1.round.next_deck_ix = kDeadWallTiles + 36;
+        st_c1.round.last_deck_ix = kDeadWallTiles;
+        st_c1.round.target = -1;
+        st_c1.round.last_draw = 0;
+        st_c1.round.dora_indicators[0] = 27;
+        for (int p = 0; p < kPlayers; ++p) {
+            st_c1.round.init_wind[p] = static_cast<i8>(p);
+            st_c1.players.is_hand_concealed[p] = 1;
+        }
+        calc_wind(0, st_c1.round.seat_wind);
+        // Shimo (seat 1, o=0, J=1) in Riichi with 1m(0) in river (genbutsu); avoid 4m(3) suji.
+        st_c1.players.riichi[1] = 1;
+        st_c1.players.river[1][0] = river_pack_discard(0, false, true);
+        st_c1.players.discard_counts[1] = 1;
+        const std::vector<int> hand_c1 = {0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 15};
+        t34_set_hand_tiles(st_c1, 0, hand_c1);
+        for (const int t : hand_c1) {
+            st_c1.legal_action_mask[t] = 1U;
+            st_c1.players.legal_action_mask[0][t] = 1U;
+        }
+        for (int ix = 0; ix < kPhysicalTiles; ++ix) {
+            st_c1.round.deck[ix] = static_cast<i8>(ix % 34);
+        }
+        std::vector<u16> tok_c1(static_cast<std::size_t>(kTpuTokenFloatsV72), 0U);
+        std::vector<u16> ext_c1(static_cast<std::size_t>(kTpuTokExtFloatsV8), 0U);
+        encode_v8_ext16_tokens(tbl34, st_c1, rules34, meta34, false, tok_c1.data(), ext_c1.data());
+        const float d1_safe = v72_detail::bf16_bits_to_float(ext_c1[0 * kTpuV8ExtWidth + 3]);
+        const float d1_other = v72_detail::bf16_bits_to_float(ext_c1[1 * kTpuV8ExtWidth + 3]);
+        const float g_safe1 = v72_detail::bf16_bits_to_float(ext_c1[0 * kTpuV8ExtWidth + 10]);
+        const float g_other1 = v72_detail::bf16_bits_to_float(ext_c1[1 * kTpuV8ExtWidth + 10]);
+        const float min1_j1 = v72_detail::bf16_bits_to_float(ext_c1[34 * kTpuV8ExtWidth + 8]);
+        const float min1_act = v72_detail::bf16_bits_to_float(ext_c1[34 * kTpuV8ExtWidth + 15]);
+
+        State st_c2 = st_c1;
+        const std::vector<int> hand_c2 = {0, 0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 13, 14};
+        t34_set_hand_tiles(st_c2, 0, hand_c2);
+        std::memset(st_c2.legal_action_mask, 0, sizeof(st_c2.legal_action_mask));
+        std::memset(st_c2.players.legal_action_mask[0], 0, kMaxActions);
+        for (const int t : hand_c2) {
+            st_c2.legal_action_mask[t] = 1U;
+            st_c2.players.legal_action_mask[0][t] = 1U;
+        }
+        std::vector<u16> tok_c2(static_cast<std::size_t>(kTpuTokenFloatsV72), 0U);
+        std::vector<u16> ext_c2(static_cast<std::size_t>(kTpuTokExtFloatsV8), 0U);
+        encode_v8_ext16_tokens(tbl34, st_c2, rules34, meta34, false, tok_c2.data(), ext_c2.data());
+        const float d1_pair = v72_detail::bf16_bits_to_float(ext_c2[0 * kTpuV8ExtWidth + 3]);
+        const float g_safe2 = v72_detail::bf16_bits_to_float(ext_c2[0 * kTpuV8ExtWidth + 10]);
+        const float g_other2 = v72_detail::bf16_bits_to_float(ext_c2[1 * kTpuV8ExtWidth + 10]);
+        if (!(d1_safe > 0.99F && d1_other == 0.0F && g_safe1 == 0.0F && g_other1 > 0.05F &&
+              min1_j1 == 0.0F && min1_act == 0.0F && d1_pair == 0.0F && g_safe2 > 0.05F &&
+              g_other2 > g_safe2)) {
+            std::fprintf(
+                stderr,
+                "FAIL: TEST 34e Breakthrough C reversibility check failed: "
+                "d1_safe=%.3f d1_other=%.3f d1_pair=%.3f g1=(%.3f,%.3f) g2=(%.3f,%.3f)\n",
+                static_cast<double>(d1_safe),
+                static_cast<double>(d1_other),
+                static_cast<double>(d1_pair),
+                static_cast<double>(g_safe1),
+                static_cast<double>(g_other1),
+                static_cast<double>(g_safe2),
+                static_cast<double>(g_other2)
+            );
+            return 1;
+        }
+
+        // (f) Gate(a) Public-View & Hidden-State Zero-Leak + Gate(c) S_3 6-Perm Equivariance on v8.
+        live_v8_states.push_back(st_a);
+        live_v8_states.push_back(st_b);
+        live_v8_states.push_back(st_c1);
+        live_v8_states.push_back(st_c2);
+
+        static constexpr int kS3Perms34[6][3] = {
+            {0, 1, 2},
+            {1, 0, 2},
+            {0, 2, 1},
+            {2, 1, 0},
+            {1, 2, 0},
+            {2, 0, 1},
+        };
+        int v8_pub_leaks = 0;
+        int v8_hidden_leaks = 0;
+        int v8_s3_checked = 0;
+        int v8_s3_errs = 0;
+        std::vector<u16> tok_0(static_cast<std::size_t>(kTpuTokenFloatsV72), 0U);
+        std::vector<u16> ext_0(static_cast<std::size_t>(kTpuTokExtFloatsV8), 0U);
+        std::vector<u16> tok_mut(static_cast<std::size_t>(kTpuTokenFloatsV72), 0U);
+        std::vector<u16> ext_mut(static_cast<std::size_t>(kTpuTokExtFloatsV8), 0U);
+        std::vector<u16> tok_p(static_cast<std::size_t>(kTpuTokenFloatsV72), 0U);
+        std::vector<u16> ext_p(static_cast<std::size_t>(kTpuTokExtFloatsV8), 0U);
+
+        for (std::size_t si = 0; si < live_v8_states.size(); ++si) {
+            const State& st = live_v8_states[si];
+            // Public-view zero-leak check (fill ext_mut with non-zero sentinel before call).
+            std::fill(ext_mut.begin(), ext_mut.end(), static_cast<u16>(0x3F80U));
+            encode_v8_ext16_tokens(
+                tbl34,
+                st,
+                rules34,
+                meta34,
+                true,
+                tok_mut.data(),
+                ext_mut.data()
+            );
+            for (const u16 b : ext_mut) {
+                if (b != 0U) {
+                    ++v8_pub_leaks;
+                }
+            }
+
+            // Full actor encode + hidden-state mutation invariance check.
+            encode_v8_ext16_tokens(tbl34, st, rules34, meta34, false, tok_0.data(), ext_0.data());
+            State st_hid = st;
+            const int act_s = static_cast<int>(st_hid.current_player) & 3;
+            for (int p = 0; p < kPlayers; ++p) {
+                if (p != act_s) {
+                    i8 bogus[kTileTypesWithRed] = {};
+                    bogus[27] = 4;
+                    bogus[28] = 4;
+                    bogus[29] = 4;
+                    bogus[30] = 1;
+                    set_player_hand(st_hid.players, p, bogus);
+                }
+            }
+            for (int ix = 0; ix < kPhysicalTiles; ++ix) {
+                st_hid.round.deck[ix] = static_cast<i8>((ix * 7 + 3) % 34);
+            }
+            for (int d = 0; d < kMaxDoraIndicators; ++d) {
+                st_hid.round.ura_dora_indicators[d] = static_cast<i8>((d * 5 + 11) % 34);
+            }
+            encode_v8_ext16_tokens(
+                tbl34,
+                st_hid,
+                rules34,
+                meta34,
+                false,
+                tok_mut.data(),
+                ext_mut.data()
+            );
+            if (ext_0 != ext_mut) {
+                ++v8_hidden_leaks;
+            }
+
+            // Gate(c) S_3 6-permutation equivariance (skipping Ryuuiisou-restricted states).
+            if (!v72_s3_full_perm_allowed(st)) {
+                continue;
+            }
+            ++v8_s3_checked;
+            for (int pi = 1; pi < 6; ++pi) {
+                const State st_perm = t34_perm_state_full(st, kS3Perms34[pi]);
+                encode_v8_ext16_tokens(
+                    tbl34,
+                    st_perm,
+                    rules34,
+                    meta34,
+                    false,
+                    tok_p.data(),
+                    ext_p.data()
+                );
+                for (int r = 0; r < kTpuTokenCountV72; ++r) {
+                    const int pr = (r < 27) ? t34_perm_face(r, kS3Perms34[pi]) : r;
+                    if (std::memcmp(
+                            ext_0.data() + static_cast<std::size_t>(r * kTpuV8ExtWidth),
+                            ext_p.data() + static_cast<std::size_t>(pr * kTpuV8ExtWidth),
+                            static_cast<std::size_t>(kTpuV8ExtWidth) * sizeof(u16)
+                        ) != 0) {
+                        ++v8_s3_errs;
+                    }
+                }
+            }
+        }
+
+        std::printf(
+            "[TEST 34] wire_version=8 (v6_ext16 Breakthroughs A+B+C) OK: "
+            "v6_v8_mm=%d v8_ext_nz=%d A=(%.3f>%.3f) B=(S=%.2f/%.2f,R=%.2f/%.2f) "
+            "C=(D=%.2f/%.2f/%.2f) pub_leaks=%d hid_leaks=%d s3_checked=%d s3_errs=%d\n",
+            v6_v8_mm,
+            v8_ext_nonzero,
+            static_cast<double>(x_third),
+            static_cast<double>(x_first),
+            static_cast<double>(s_chil),
+            static_cast<double>(s_chir),
+            static_cast<double>(r_chil),
+            static_cast<double>(r_chir),
+            static_cast<double>(d1_safe),
+            static_cast<double>(d1_other),
+            static_cast<double>(d1_pair),
+            v8_pub_leaks,
+            v8_hidden_leaks,
+            v8_s3_checked,
+            v8_s3_errs
+        );
+        if (v8_pub_leaks != 0 || v8_hidden_leaks != 0 || v8_s3_checked < 128 || v8_s3_errs != 0) {
+            std::fprintf(
+                stderr,
+                "FAIL: TEST 34f Gate(a)/Gate(c) check failed: pub_leaks=%d hid_leaks=%d "
+                "s3_checked=%d s3_errs=%d\n",
+                v8_pub_leaks,
+                v8_hidden_leaks,
+                v8_s3_checked,
+                v8_s3_errs
+            );
             return 1;
         }
     }

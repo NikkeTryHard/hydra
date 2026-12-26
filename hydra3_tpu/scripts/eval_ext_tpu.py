@@ -59,8 +59,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--wire-version",
         type=int,
         default=6,
-        choices=(6, 7),
-        help="Hero wire version (6=Hydra 7.2 default, 7=Hydra 7.3 opt-in).",
+        choices=(6, 7, 8),
+        help="Hero wire version (6=Hydra 7.2 default, 7=Hydra 7.3, 8=v6_ext16).",
     )
     ap.add_argument(
         "--opp-type",
@@ -78,8 +78,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--opp-wire-version",
         type=int,
         default=6,
-        choices=(6, 7),
-        help="Opponent wire version when --opp-type v72 (6=Hydra 7.2 default, 7=Hydra 7.3 opt-in).",
+        choices=(6, 7, 8),
+        help="Opponent wire version when --opp-type v72 (6=Hydra 7.2 default, 7=Hydra 7.3, 8=v6_ext16).",
     )
     ap.add_argument(
         "--opp-prec",

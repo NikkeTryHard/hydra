@@ -4714,7 +4714,9 @@ def privq_fork_pair_loss(
         )
         eg_40 = None
         if cfg.enable_event_gru and events_u32 is not None and event_lens is not None:
-            eg_args = (
+            want_res = bool(cfg.retro_event_residual)
+            want_retro = bool(cfg.retro_event_pool) and (not want_res)
+            eg_args: tuple[Any, ...] = (
                 events_u32,
                 event_lens,
                 privq_params["event_gru.emb_table"],
@@ -4728,21 +4730,17 @@ def privq_fork_pair_loss(
                 privq_params["event_gru.gru_bh"],
                 privq_params["event_gru.w_out_proj"],
             )
-            want_retro = bool(cfg.retro_event_pool)
-            eg_op_40: Any = None
-            if "event_gru_fused_40" in ops:
-                cand_40 = ops["event_gru_fused_40"]
-                if bool(getattr(cand_40, "retro_event_pool", False)) == want_retro:
-                    eg_op_40 = cand_40
-                elif want_retro and hasattr(cand_40, "retro"):
-                    cand_r = cand_40.retro
-                    if bool(getattr(cand_r, "retro_event_pool", False)) == want_retro:
-                        eg_op_40 = cand_r
-            if eg_op_40 is None and ops.get("event_gru_fused") is not None:
-                eg_f = ops["event_gru_fused"]
-                eg_op = eg_f.retro if (want_retro and hasattr(eg_f, "retro")) else eg_f
-                if bool(getattr(eg_op, "retro_event_pool", False)) == want_retro:
-                    eg_op_40 = getattr(eg_op, "padded_40", None)
+            if want_res:
+                eg_args = (
+                    *eg_args,
+                    privq_params["event_gru.retro_alpha"],
+                    privq_params["event_gru.w_censor"],
+                )
+            from .model import _select_event_gru_fused_40_op
+
+            eg_op_40 = _select_event_gru_fused_40_op(
+                ops, want_retro=want_retro, want_retro_residual=want_res
+            )
             if eg_op_40 is not None:
                 eg_40 = eg_op_40(*eg_args)
             else:
@@ -4756,6 +4754,7 @@ def privq_fork_pair_loss(
                     interpret=use_interpret,
                     return_padded_40=True,
                     retro_event_pool=want_retro,
+                    retro_residual=want_res,
                 )
         stem_kw: dict[str, Any] = {"tokens_priv_extra_bf16": tok_priv}
         if tok_ext is not None and _fn_accepts_kwarg(stem_pack_3g, "tokens_ext_bf16"):

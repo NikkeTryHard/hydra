@@ -77,6 +77,7 @@ from hydra3_tpu.config import (
     READOUT_MODE_PER_TILE,
     SEQ_LEN,
     TOK_EXT_COLS_V73,
+    WIRE_VERSION_V8,
     WIRE_VERSION_V72,
     WIRE_VERSION_V73,
     KernelBackend,
@@ -86,6 +87,8 @@ from hydra3_tpu.config import (
     detect_tpu_kernel_config,
     payoff_vector,
     supports_vertical_vmem_backbone,
+    wire_has_cand_feat,
+    wire_has_tok_ext,
 )
 from hydra3_tpu.kernels.attn_s39_packed import unpack_games_3_3d
 from hydra3_tpu.kernels.dispatch import make_kernel_ops
@@ -172,8 +175,8 @@ class BcTrainConfig:
             raise ValueError(f"batch_size must be > 0, got {self.batch_size}")
         if self.grad_accum <= 0:
             raise ValueError(f"grad_accum must be > 0, got {self.grad_accum}")
-        if int(self.wire_version) not in (WIRE_VERSION_V72, WIRE_VERSION_V73):
-            raise ValueError(f"wire_version must be 6 or 7, got {self.wire_version}")
+        if int(self.wire_version) not in (WIRE_VERSION_V72, WIRE_VERSION_V73, WIRE_VERSION_V8):
+            raise ValueError(f"wire_version must be 6, 7, or 8, got {self.wire_version}")
         if self.max_events <= 0:
             raise ValueError(f"max_events must be > 0, got {self.max_events}")
         mode = str(self.opt_mode).strip().lower()
@@ -324,6 +327,7 @@ class _PrefetchedActorBatch(NamedTuple):
     encode_ms: float
     h2d_ms: float
     host_wait_ms: float
+    ev_trunc_count: int = 0
 
 
 def _resolve_git_sha() -> str:
@@ -447,7 +451,7 @@ def build_model_configs(
     )
     eff_cand_direct = bool(
         actor_base.enable_cand_direct
-        and actor_base.is_v73_wire
+        and actor_base.has_cand_feat
         and (not actor_base.uses_per_tile_readout)
     )
     actor_cfg = (
@@ -814,8 +818,8 @@ def actor_bc_microbatch_loss(
         mb.forced_u8,
     )
     tok_pub_bf16 = _as_bf16_u16(mb.tok_pub_u16)
-    tok_ext_bf16 = _as_bf16_opt(mb.tok_ext_u16) if actor_cfg.is_v73_wire else None
-    cand_feat_bf16 = _as_bf16_opt(mb.cand_feat_u16) if actor_cfg.is_v73_wire else None
+    tok_ext_bf16 = _as_bf16_opt(mb.tok_ext_u16) if actor_cfg.has_tok_ext else None
+    cand_feat_bf16 = _as_bf16_opt(mb.cand_feat_u16) if actor_cfg.has_cand_feat else None
     ev_u32 = mb.events_u32 if actor_cfg.enable_event_gru else None
     ev_lens = mb.event_lens_i32 if actor_cfg.enable_event_gru else None
 
@@ -1058,8 +1062,8 @@ def privq_bc_microbatch_loss(
 
     tok_pub_bf16 = _as_bf16_u16(mb.tok_pub_u16)
     priv_extra_bf16 = _as_bf16_opt(mb.priv_extra_u16)
-    tok_ext_bf16 = _as_bf16_opt(mb.tok_ext_u16) if privq_cfg.is_v73_wire else None
-    cand_feat_bf16 = _as_bf16_opt(mb.cand_feat_u16) if privq_cfg.is_v73_wire else None
+    tok_ext_bf16 = _as_bf16_opt(mb.tok_ext_u16) if privq_cfg.has_tok_ext else None
+    cand_feat_bf16 = _as_bf16_opt(mb.cand_feat_u16) if privq_cfg.has_cand_feat else None
     ev_u32 = mb.events_u32 if privq_cfg.enable_event_gru else None
     ev_lens = mb.event_lens_i32 if privq_cfg.enable_event_gru else None
 
@@ -1783,7 +1787,8 @@ def host_dict_to_device_batch(
             return None
         return jax.device_put(np.array(arr, copy=True) if is_cpu else arr, device)
 
-    need_v73 = actor_cfg.is_v73_wire
+    need_tok_ext = actor_cfg.has_tok_ext
+    need_cand_feat = actor_cfg.has_cand_feat
     need_ev = actor_cfg.enable_event_gru
     need_priv = bc_cfg.need_priv_extra
     need_b1 = (not for_eval) and bc_cfg.need_b1
@@ -1795,8 +1800,8 @@ def host_dict_to_device_batch(
     raw_tuple = (
         raw["tok_pub_u16"],
         raw.get("priv_extra_u16") if need_priv else None,
-        raw.get("tok_ext_u16") if need_v73 else None,
-        raw.get("cand_feat_u16") if need_v73 else None,
+        raw.get("tok_ext_u16") if need_tok_ext else None,
+        raw.get("cand_feat_u16") if need_cand_feat else None,
         raw.get("events_u32") if need_ev else None,
         raw.get("event_lens_i32") if need_ev else None,
         raw["cand_desc_i8"],
@@ -1830,15 +1835,16 @@ def host_privq_dict_to_device_batch(
             return None
         return jax.device_put(np.array(arr, copy=True) if is_cpu else arr, device)
 
-    need_v73 = privq_cfg.is_v73_wire
+    need_tok_ext = privq_cfg.has_tok_ext
+    need_cand_feat = privq_cfg.has_cand_feat
     need_ev = privq_cfg.enable_event_gru
     need_dpts = bc_cfg.critic_hlgauss_weight > 0.0
 
     raw_tuple = (
         raw["tok_pub_u16"],
         raw["priv_extra_u16"],
-        raw.get("tok_ext_u16") if need_v73 else None,
-        raw.get("cand_feat_u16") if need_v73 else None,
+        raw.get("tok_ext_u16") if need_tok_ext else None,
+        raw.get("cand_feat_u16") if need_cand_feat else None,
         raw.get("events_u32") if need_ev else None,
         raw.get("event_lens_i32") if need_ev else None,
         raw["cand_desc_i8"],
@@ -1873,9 +1879,10 @@ def make_synthetic_batch_np(
 
     tok_ext_u16: np.ndarray | None = None
     cand_feat_u16: np.ndarray | None = None
-    if wire_version >= WIRE_VERSION_V73:
+    if wire_has_tok_ext(wire_version):
         ext_f32 = rng.normal(0.0, 0.25, size=(G, SEQ_LEN, TOK_EXT_COLS_V73)).astype(np.float32)
         tok_ext_u16 = (ext_f32.view(np.uint32) >> np.uint32(16)).astype(np.uint16)
+    if wire_has_cand_feat(wire_version):
         cf_f32 = rng.normal(0.0, 0.25, size=(G, K_MAX, CAND_FEAT_COLS_V73)).astype(np.float32)
         cand_feat_u16 = (cf_f32.view(np.uint32) >> np.uint32(16)).astype(np.uint16)
 
@@ -2019,8 +2026,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     # Architecture
     p.add_argument("--preset", "--arch", dest="preset", default="5m_clean", choices=sorted(PRESETS))
     p.add_argument("--critic-preset", "--critic-arch", dest="critic_preset", default="auto")
-    p.add_argument("--wire-version", type=int, default=None, choices=(6, 7))
-    p.add_argument("--max-events", type=int, default=0, help="0=auto (72 v6, 96 v7)")
+    p.add_argument("--wire-version", type=int, default=None, choices=(6, 7, 8))
+    p.add_argument("--max-events", type=int, default=0, help="0=auto (72 v6/v8, 96 v7)")
     p.add_argument("--s3-equiv", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--directed-graph-bias", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--cand-direct", action=argparse.BooleanOptionalAction, default=None)
@@ -2669,6 +2676,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         # Prime first batch into device HBM (2-slot overlapped async H2D double buffer)
         synth_dev_slots: list[BcBatch] = []
+        synth_ev_trunc_counts: list[int] = []
         synth_pq_slots: list[BcPrivqDeviceBatch] = []
         if args.synthetic_bench:
             rng_s = np.random.default_rng(int(args.seed))
@@ -2678,6 +2686,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     bc_cfg.global_batch,
                     wire_version=bc_cfg.wire_version,
                     max_events=bc_cfg.max_events,
+                )
+                synth_ev_trunc_counts.append(
+                    int(np.count_nonzero(h_syn["event_lens_i32"] >= bc_cfg.max_events))
                 )
                 synth_dev_slots.append(
                     host_dict_to_device_batch(
@@ -2712,6 +2723,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     encode_ms=0.0,
                     h2d_ms=0.0,
                     host_wait_ms=0.0,
+                    ev_trunc_count=synth_ev_trunc_counts[step_idx_0 & 1],
                 )
             assert pf is not None
             t_wait0 = time.perf_counter()
@@ -2719,6 +2731,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             host_wait_ms = (time.perf_counter() - t_wait0) * 1.0e3
             if h_batch is None:
                 return None
+            valid_n = int(h_batch["valid_count"])
+            ev_lens_h = h_batch.get("event_lens_i32")
+            ev_trunc_count = (
+                int(np.count_nonzero(np.asarray(ev_lens_h)[:valid_n] >= bc_cfg.max_events))
+                if (ev_lens_h is not None and valid_n > 0)
+                else 0
+            )
             t_h2d0 = time.perf_counter()
             d_batch = host_dict_to_device_batch(
                 h_batch, device, actor_cfg, actor_bc_cfg, for_eval=False
@@ -2727,13 +2746,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _PrefetchedActorBatch(
                 batch=d_batch,
                 slot_id=int(h_batch["slot_id"]),
-                valid_count=int(h_batch["valid_count"]),
+                valid_count=valid_n,
                 dropped_forced=int(h_batch.get("dropped_forced", 0)),
                 mismatches=int(h_batch.get("mismatches", 0)),
                 rust_ms=float(h_batch.get("rust_ms", 0.0)),
                 encode_ms=float(h_batch.get("encode_ms", 0.0)),
                 h2d_ms=h2d_ms,
                 host_wait_ms=host_wait_ms,
+                ev_trunc_count=ev_trunc_count,
             )
 
         cur_pkt = _fetch_next_device_batch(0)
@@ -2747,6 +2767,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         window_decisions = 0
         window_raw_decisions = 0
         window_mismatches = 0
+        window_ev_trunc = 0
         window_rust_ms = 0.0
         window_encode_ms = 0.0
         window_h2d_ms = 0.0
@@ -2829,6 +2850,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if int(ctx["window_decisions"]) > 0
                 else 0.0
             )
+            ev_trunc_rate = (
+                float(ctx["window_ev_trunc"]) / float(ctx["window_decisions"])
+                if int(ctx["window_decisions"]) > 0
+                else 0.0
+            )
             val_str = ""
             if val_res is not None:
                 val_str = (
@@ -2877,6 +2903,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "train_v_hlg": m_host["v_hlg"],
                 "action_mismatches": int(ctx["total_mismatches"]),
                 "action_mismatch_rate": mm_rate,
+                "ev_trunc_rate": ev_trunc_rate,
                 "actor_grad_norm": m_host["actor_gn"],
                 "critic_grad_norm": m_host["critic_gn"],
                 "actor_nonfinite": m_host["actor_nf"],
@@ -2981,6 +3008,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             window_decisions += cur_pkt.valid_count
             window_raw_decisions += raw_cur
             window_mismatches += cur_pkt.mismatches
+            window_ev_trunc += cur_pkt.ev_trunc_count
             window_rust_ms += cur_pkt.rust_ms
             window_encode_ms += cur_pkt.encode_ms
             window_h2d_ms += cur_pkt.h2d_ms
@@ -3069,6 +3097,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "window_decisions": window_decisions,
                         "window_raw_decisions": window_raw_decisions,
                         "window_mismatches": window_mismatches,
+                        "window_ev_trunc": window_ev_trunc,
                         "window_rust_ms": window_rust_ms,
                         "window_encode_ms": window_encode_ms,
                         "window_h2d_ms": window_h2d_ms,
@@ -3084,6 +3113,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 window_decisions = 0
                 window_raw_decisions = 0
                 window_mismatches = 0
+                window_ev_trunc = 0
                 window_rust_ms = 0.0
                 window_encode_ms = 0.0
                 window_h2d_ms = 0.0
@@ -3214,6 +3244,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "window_decisions": window_decisions,
                         "window_raw_decisions": window_raw_decisions,
                         "window_mismatches": window_mismatches,
+                        "window_ev_trunc": window_ev_trunc,
                         "window_rust_ms": window_rust_ms,
                         "window_encode_ms": window_encode_ms,
                         "window_h2d_ms": window_h2d_ms,
@@ -3229,6 +3260,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 window_decisions = 0
                 window_raw_decisions = 0
                 window_mismatches = 0
+                window_ev_trunc = 0
                 window_rust_ms = 0.0
                 window_encode_ms = 0.0
                 window_h2d_ms = 0.0

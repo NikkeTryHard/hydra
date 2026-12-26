@@ -560,9 +560,11 @@ inline void encode_v72_single_slot(
         "encode_v72_single_slot expects 128-wide v7.2 public wire"
     );
     mahcu::ShantenOutV71 sh{};
+    const bool is_v73 = (wire_version == mahcu::kWireVersionV73);
+    const bool is_v8 = (wire_version == hydra3::tpu_host::kTpuWireVersionV8);
     hydra3::tpu_host::V72SharedForV73 v73_shared{};
-    hydra3::tpu_host::V72SharedForV73* v73_shared_ptr =
-        (wire_version >= mahcu::kWireVersionV73) ? &v73_shared : nullptr;
+    hydra3::tpu_host::V72SharedForV73* v73_shared_ptr = is_v73 ? &v73_shared : nullptr;
+    mahcu::u16* v8_ext_dst = is_v8 ? tok_ext_dst : nullptr;
     hydra3::tpu_host::encode_actor_tokens_v72_fast(
         tables,
         st,
@@ -571,11 +573,12 @@ inline void encode_v72_single_slot(
         false,
         tok_pad128_dst,
         &sh,
-        v73_shared_ptr
+        v73_shared_ptr,
+        v8_ext_dst
     );
 
     int ev_len = 0;
-    if (wire_version >= mahcu::kWireVersionV73) {
+    if (is_v73) {
         mahcu::PublicEventV72 ev_tmp[mahcu::kMaxEventsV73];
         ev_len = mahcu::encode_public_events_v73(st, ev_tmp);
         for (int i = 0; i < ev_len; ++i) {
@@ -623,7 +626,7 @@ inline void encode_v72_single_slot(
             static_cast<std::size_t>(kExtV72MaxCands - lc) * 16U
         );
     }
-    if (wire_version >= mahcu::kWireVersionV73) {
+    if (is_v73) {
         hydra3::tpu_host::encode_v73_ext_and_cand_feat(
             tables,
             st,
@@ -667,23 +670,21 @@ inline void pad_v72_tail(
     const std::size_t evu =
         static_cast<std::size_t>(hydra3::tpu_host::max_events_for_wire(wire_version));
     std::memset(tok_pad128 + off * 39U * 128U, 0, tail * 39U * 128U * sizeof(mahcu::u16));
-    if (wire_version >= mahcu::kWireVersionV73) {
-        if (tok_ext != nullptr) {
-            std::memset(
-                tok_ext + off * static_cast<std::size_t>(hydra3::tpu_host::kTpuTokExtFloatsV73),
-                0,
-                tail * static_cast<std::size_t>(hydra3::tpu_host::kTpuTokExtFloatsV73) *
-                    sizeof(mahcu::u16)
-            );
-        }
-        if (cand_feat != nullptr) {
-            std::memset(
-                cand_feat + off * static_cast<std::size_t>(hydra3::tpu_host::kTpuCandFeatFloatsV73),
-                0,
-                tail * static_cast<std::size_t>(hydra3::tpu_host::kTpuCandFeatFloatsV73) *
-                    sizeof(mahcu::u16)
-            );
-        }
+    if (hydra3::tpu_host::wire_has_tok_ext(wire_version) && tok_ext != nullptr) {
+        std::memset(
+            tok_ext + off * static_cast<std::size_t>(hydra3::tpu_host::kTpuTokExtFloatsV73),
+            0,
+            tail * static_cast<std::size_t>(hydra3::tpu_host::kTpuTokExtFloatsV73) *
+                sizeof(mahcu::u16)
+        );
+    }
+    if (hydra3::tpu_host::wire_has_cand_feat(wire_version) && cand_feat != nullptr) {
+        std::memset(
+            cand_feat + off * static_cast<std::size_t>(hydra3::tpu_host::kTpuCandFeatFloatsV73),
+            0,
+            tail * static_cast<std::size_t>(hydra3::tpu_host::kTpuCandFeatFloatsV73) *
+                sizeof(mahcu::u16)
+        );
     }
     std::memset(events_u32 + off * evu, 0, tail * evu * sizeof(mahcu::u32));
     std::memset(event_lens + off, 0, tail * sizeof(mahcu::i32));
@@ -1979,22 +1980,26 @@ struct ExtCohort {
         hero_cap = need;
         const std::size_t cu = static_cast<std::size_t>(need);
         const std::size_t evu = static_cast<std::size_t>(hero_max_events);
-        const bool is_v73 = (hero_wire_version >= mahcu::kWireVersionV73);
+        const bool has_ext = hydra3::tpu_host::wire_has_tok_ext(hero_wire_version);
+        const bool has_cf = hydra3::tpu_host::wire_has_cand_feat(hero_wire_version);
         if (ku > 0U) {
             grow_slab_preserve(hero_tok_pad128, cu * 39U * 128U, ku * 39U * 128U);
-            if (is_v73) {
+            if (has_ext) {
                 grow_slab_preserve(
                     hero_tok_ext,
                     cu * static_cast<std::size_t>(hydra3::tpu_host::kTpuTokExtFloatsV73),
                     ku * static_cast<std::size_t>(hydra3::tpu_host::kTpuTokExtFloatsV73)
                 );
+            } else {
+                hero_tok_ext.reset();
+            }
+            if (has_cf) {
                 grow_slab_preserve(
                     hero_cand_feat,
                     cu * static_cast<std::size_t>(hydra3::tpu_host::kTpuCandFeatFloatsV73),
                     ku * static_cast<std::size_t>(hydra3::tpu_host::kTpuCandFeatFloatsV73)
                 );
             } else {
-                hero_tok_ext.reset();
                 hero_cand_feat.reset();
             }
             grow_slab_preserve(hero_events_u32, cu * evu, ku * evu);
@@ -2004,15 +2009,18 @@ struct ExtCohort {
             hero_cand_actions.resize(cu * 32U, -1);
         } else {
             hero_tok_pad128.allocate(cu * 39U * 128U);
-            if (is_v73) {
+            if (has_ext) {
                 hero_tok_ext.allocate(
                     cu * static_cast<std::size_t>(hydra3::tpu_host::kTpuTokExtFloatsV73)
                 );
+            } else {
+                hero_tok_ext.reset();
+            }
+            if (has_cf) {
                 hero_cand_feat.allocate(
                     cu * static_cast<std::size_t>(hydra3::tpu_host::kTpuCandFeatFloatsV73)
                 );
             } else {
-                hero_tok_ext.reset();
                 hero_cand_feat.reset();
             }
             hero_events_u32.allocate(cu * evu);
@@ -2154,15 +2162,18 @@ struct ExtCohort {
         const std::size_t cu = static_cast<std::size_t>(need);
         const std::size_t evu = static_cast<std::size_t>(opp_max_events);
         opp_v72_tok_pad128.allocate(cu * 39U * 128U);
-        if (opp_wire_version >= mahcu::kWireVersionV73) {
+        if (hydra3::tpu_host::wire_has_tok_ext(opp_wire_version)) {
             opp_v72_tok_ext.allocate(
                 cu * static_cast<std::size_t>(hydra3::tpu_host::kTpuTokExtFloatsV73)
             );
+        } else {
+            opp_v72_tok_ext.reset();
+        }
+        if (hydra3::tpu_host::wire_has_cand_feat(opp_wire_version)) {
             opp_v72_cand_feat.allocate(
                 cu * static_cast<std::size_t>(hydra3::tpu_host::kTpuCandFeatFloatsV73)
             );
         } else {
-            opp_v72_tok_ext.reset();
             opp_v72_cand_feat.reset();
         }
         opp_v72_events_u32.allocate(cu * evu);
