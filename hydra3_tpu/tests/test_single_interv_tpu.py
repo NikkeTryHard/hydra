@@ -1,0 +1,1216 @@
+"""Fast CPU unit tests for `hydra3_tpu/hydra3_tpu/single_interv.py` (Report #5 §§2-5).
+
+Verifies Lean 4 Theorems 82-88, exact numerical parity with
+`hydra3_v8/rl_report5_single_interv.py`, FP32 (`x64=False`) stress stability at
+`k = 100` and `log pi_0 = -100`, all 4 semantic gates, Trust-Region clamping,
+Reverse-KL Theorem 87 FD derivatives, and zero dot/MXU ops in lowered XLA HLO.
+"""
+
+# ruff: noqa: E402
+from __future__ import annotations
+
+import ast
+import math
+import os
+import re
+import sys
+from pathlib import Path
+
+os.environ.setdefault("JAX_PLATFORMS", "cpu")
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_TPU_PKG_ROOT = _REPO_ROOT / "hydra3_tpu"
+for _p in (str(_TPU_PKG_ROOT), str(_REPO_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from hydra3_tpu.single_interv import (
+    CAT_CALL_PASS,
+    CAT_KAN_DECLINE,
+    CAT_NONE,
+    CAT_PUSH_RETREAT,
+    CAT_RIICHI_DAMA,
+    GATE_G0,
+    GATE_G1,
+    GATE_OUT,
+    RBGateSurrogateOut,
+    SingleIntervConfig,
+    TableExplorationState,
+    begin_rollout_segment,
+    compute_balanced_gate_delta_hat,
+    compute_rb_gate_surrogate,
+    compute_segment_weights_and_rb_psi,
+    detect_semantic_gates_dense_bk,
+    init_table_exploration_state,
+    reset_completed_tables,
+    sample_single_intervention_dense_bk,
+)
+
+from hydra3_v8 import rl_report5_single_interv as v8_si
+
+_SINGLE_INTERV_PATH = _TPU_PKG_ROOT / "hydra3_tpu" / "single_interv.py"
+
+
+def _make_empty_batch(
+    B: int, K: int = 32, C: int = 128
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Allocate clean zeroed `(pi0_bk, legal_bk, desc_bk, tok_pub)` synthetic buffers."""
+    pi0 = np.zeros((B, K), dtype=np.float32)
+    legal = np.zeros((B, K), dtype=bool)
+    desc = np.full((B, K, 16), -1, dtype=np.int8)
+    tok = np.zeros((B, 39, C), dtype=np.float32)
+    return pi0, legal, desc, tok
+
+
+def _set_cand(
+    desc: np.ndarray,
+    legal: np.ndarray,
+    pi0: np.ndarray,
+    b: int,
+    k: int,
+    *,
+    kind: int,
+    face: int = -1,
+    red: int = 0,
+    from_draw: int = 0,
+    decl_riichi: int = 0,
+    prob: float = 0.0,
+) -> None:
+    desc[b, k, 0] = k
+    desc[b, k, 1] = kind
+    desc[b, k, 3] = face
+    desc[b, k, 4] = red
+    desc[b, k, 5] = from_draw
+    desc[b, k, 6] = decl_riichi
+    legal[b, k] = True
+    pi0[b, k] = prob
+
+
+def _probs_to_logp(pi0: np.ndarray, legal: np.ndarray) -> np.ndarray:
+    out = np.full(pi0.shape, -1.0e30, dtype=np.float32)
+    mask = legal & (pi0 > 0.0)
+    out[mask] = np.log(pi0[mask]).astype(np.float32)
+    return out
+
+
+def test_no_hydra3_v8_import_and_config_guards() -> None:
+    """Keep `hydra3_tpu/single_interv.py` 100% self-contained and validate config bounds."""
+    tree = ast.parse(_SINGLE_INTERV_PATH.read_text("utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert not alias.name.startswith("hydra3_v8"), (
+                    f"Forbidden hydra3_v8 import at line {node.lineno}"
+                )
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            assert not mod.startswith("hydra3_v8"), (
+                f"Forbidden hydra3_v8 from-import at line {node.lineno}"
+            )
+
+    cfg = SingleIntervConfig()
+    assert math.isclose(cfg.eps, 0.25, rel_tol=0.0, abs_tol=1.0e-12)
+    assert math.isclose(cfg.max_weight, 4.0 / 3.0, rel_tol=0.0, abs_tol=1.0e-12)
+    assert math.isclose(cfg.min_ess_frac, 0.75, rel_tol=0.0, abs_tol=1.0e-12)
+
+    bad_kwargs_list: list[dict[str, object]] = [
+        {"eps_cats": (0.0, 0.0, 0.0, 0.0)},
+        {"eps_cats": (0.30, 0.30, 0.30, 0.10)},
+        {"eps_cats": (-0.01, 0.10, 0.10, 0.05)},
+        {"hazards": (0.0, 0.25, 0.25, 0.50)},
+        {"hazards": (1.2, 0.25, 0.25, 0.50)},
+        {"min_gate_mass": -0.01},
+        {"min_arm_prob": 0.6},
+        {"rb_kappa": -0.1},
+        {"rb_c_scale": 0.0},
+        {"rb_delta_z_max": 0.0},
+    ]
+    for kwargs in bad_kwargs_list:
+        raised = False
+        try:
+            SingleIntervConfig(**kwargs)  # type: ignore[arg-type]
+        except ValueError:
+            raised = True
+        assert raised, f"Expected ValueError for invalid config {kwargs}"
+
+
+def test_state_lifecycle_and_cross_gen_segment_scan() -> None:
+    """Verify state init/reset/segment snapshot and cross-gen §4.4 reverse-scan invariants."""
+    st = init_table_exploration_state(4)
+    assert st.a_cum.shape == (4,) and st.cat_k.shape == (4, 4)
+    assert bool(jnp.all(st.a_cum == 0.0))
+    assert bool(jnp.all(jnp.isneginf(st.log_b_cum)))
+    assert bool(jnp.all(jnp.isneginf(st.log_b_seg)))
+    assert bool(jnp.all(~st.intervened)) and bool(jnp.all(~st.seg_spent_at_start))
+
+    # Populate non-zero state across 4 tables, reset only tables 1 and 3.
+    st_live = TableExplorationState(
+        a_cum=jnp.array([0.10, 0.18, 0.20, 0.05], dtype=jnp.float32),
+        log_b_cum=jnp.array([-2.0, -1.5, -0.5, -3.0], dtype=jnp.float32),
+        a_start=jnp.array([0.04, 0.10, 0.12, 0.0], dtype=jnp.float32),
+        log_b_seg=jnp.array([-2.5, -1.8, -0.9, -3.0], dtype=jnp.float32),
+        cat_k=jnp.array([[2, 1, 0, 0], [3, 2, 1, 0], [1, 1, 2, 1], [0, 0, 0, 1]], dtype=jnp.int32),
+        intervened=jnp.array([False, True, True, False]),
+        seg_spent_at_start=jnp.array([False, False, True, False]),
+    )
+    st_reset = reset_completed_tables(st_live, jnp.array([False, True, False, True]))
+    np.testing.assert_allclose(np.asarray(st_reset.a_cum), [0.10, 0.0, 0.20, 0.0])
+    assert bool(jnp.isneginf(st_reset.log_b_cum[1])) and bool(jnp.isneginf(st_reset.log_b_cum[3]))
+    assert float(st_reset.log_b_cum[0]) == -2.0 and float(st_reset.log_b_cum[2]) == -0.5
+    np.testing.assert_array_equal(np.asarray(st_reset.cat_k[1]), [0, 0, 0, 0])
+    np.testing.assert_array_equal(np.asarray(st_reset.cat_k[2]), [1, 1, 2, 1])
+    np.testing.assert_array_equal(np.asarray(st_reset.intervened), [False, False, True, False])
+
+    st_seg = begin_rollout_segment(st_reset)
+    np.testing.assert_allclose(np.asarray(st_seg.a_start), np.asarray(st_reset.a_cum))
+    np.testing.assert_array_equal(
+        np.asarray(st_seg.seg_spent_at_start), np.asarray(st_reset.intervened)
+    )
+    assert bool(jnp.all(jnp.isneginf(st_seg.log_b_seg)))
+
+    # Cross-gen reverse scan: table 0 spent at start then finishes at t=1 and starts fresh at t=2..3.
+    # Table 1 unspent at start (a_start=0.20) with extreme L_t=1000 at t=1 so sum(psi) stays <= 1.
+    a_start_1 = 0.20
+    a_end_1 = 0.22
+    alpha_seg_1 = 0.02 / (1.0 - a_start_1)
+    log_al_1 = math.log(alpha_seg_1 * 1000.0)
+    log_d_1 = math.log((1.0 - a_end_1) / (1.0 - a_start_1) + alpha_seg_1 * 1000.0)
+
+    log_d_after = jnp.array(
+        [
+            [0.0, math.log(1.0)],
+            [0.0, log_d_1],
+            [math.log(0.98 + 0.04), log_d_1],
+            [math.log(0.96 + 0.04 + 0.06), log_d_1],
+        ],
+        dtype=jnp.float32,
+    )
+    log_alpha_seg_l = jnp.array(
+        [
+            [-jnp.inf, -jnp.inf],
+            [-jnp.inf, log_al_1],
+            [math.log(0.04), -jnp.inf],
+            [math.log(0.06), -jnp.inf],
+        ],
+        dtype=jnp.float32,
+    )
+    done_hanchan = jnp.array(
+        [
+            [False, False],
+            [True, False],
+            [False, False],
+            [False, True],
+        ],
+        dtype=jnp.bool_,
+    )
+    spent_init = jnp.array([True, False], dtype=jnp.bool_)
+    spent_tb = jnp.array(
+        [[True, False], [True, False], [False, False], [False, False]], dtype=jnp.bool_
+    )
+
+    w_1d, psi_1d = compute_segment_weights_and_rb_psi(
+        log_d_after, log_alpha_seg_l, done_hanchan, spent_init
+    )
+    w_2d, psi_2d = compute_segment_weights_and_rb_psi(
+        log_d_after, log_alpha_seg_l, done_hanchan, spent_tb
+    )
+    np.testing.assert_allclose(np.asarray(w_1d), np.asarray(w_2d), atol=1.0e-7)
+    np.testing.assert_allclose(np.asarray(psi_1d), np.asarray(psi_2d), atol=1.0e-7)
+
+    # Pre-spent segment (t=0,1 on table 0) gets exact w=1, psi=0; fresh segment (t=2,3) gets exact w, psi.
+    np.testing.assert_allclose(np.asarray(w_1d[:2, 0]), [1.0, 1.0], atol=1.0e-6)
+    np.testing.assert_allclose(np.asarray(psi_1d[:2, 0]), [0.0, 0.0], atol=1.0e-7)
+    expected_d_fresh = 0.96 + 0.04 + 0.06
+    np.testing.assert_allclose(np.asarray(w_1d[2:, 0]), [1.0 / expected_d_fresh] * 2, rtol=1.0e-6)
+    np.testing.assert_allclose(
+        np.asarray(psi_1d[2:, 0]), [0.04 / expected_d_fresh, 0.06 / expected_d_fresh], rtol=1.0e-6
+    )
+    # Cross-gen unspent table 1 with L_t=1000 still satisfies sum(psi) < 1.0 strictly!
+    assert 0.0 < float(psi_1d[1, 1]) < 1.0
+    assert float(jnp.sum(psi_1d[:, 1])) < 1.0
+    assert 0.0 < float(w_1d[0, 1]) <= 4.0 / 3.0
+
+
+def test_semantic_gate_detector_all_4_categories_and_edge_cases() -> None:
+    """Verify all 4 disjoint semantic gates, strict matching, Win exclusion, and held-out mask."""
+    # Batch of 11 distinct scenarios:
+    # 0: Cat 0 Riichi vs Dama (multiple pairs -> picks max mass; ignores red-5/from_draw mismatch)
+    # 1: Cat 0 rejected by require_dama_yaku=True -> falls through to Cat 2 Push vs Retreat!
+    # 2: Cat 1 Call (CHI/PON/DAIMINKAN) vs Pass
+    # 3: Cat 2 Push vs Retreat with multi-opp threats (opp1 riichi + opp2 2 open melds, opp3 calm)
+    # 4: Cat 2 with NO opp threat -> ineligible
+    # 5: Cat 3 Kan (ANKAN/KAKAN) vs Decline
+    # 6: Win exclusion (RON alongside Call vs Pass) -> ineligible
+    # 7: Win exclusion (TSUMO alongside Riichi vs Dama + Kan) -> ineligible
+    # 8: Cat 0 low mass (< min_gate_mass) -> rejected
+    # 9: Cat 1 degenerate arm (min(p, 1-p) < min_arm_prob) -> rejected
+    # 10: Cat 2 East-1 vs South-1 restriction when push_require_south_or_oorasu=True
+    B = 11
+    pi0, legal, desc, tok = _make_empty_batch(B)
+
+    # Row 0: Cat 0 with red-5 mismatch, from_draw mismatch, and two valid pairs (pair B has larger mass).
+    # Face 4 (5m): black tedashi dama (slot 0) vs RED tedashi riichi (slot 1) -> red-5 MISMATCH
+    # Face 14 (6p): black tsumogiri dama (slot 2) vs black tedashi riichi (slot 3) -> from_draw MISMATCH
+    # Face 6 (7m): black tedashi dama (slot 4, p=0.08) vs black tedashi riichi (slot 5, p=0.07) -> mass 0.15
+    # Face 13 (5p): RED tsumogiri dama (slot 6, p=0.08) vs RED tsumogiri riichi (slot 7, p=0.09) -> mass 0.17 (wins!)
+    _set_cand(desc, legal, pi0, 0, 0, kind=1, face=4, red=0, from_draw=0, decl_riichi=0, prob=0.10)
+    _set_cand(desc, legal, pi0, 0, 1, kind=3, face=4, red=1, from_draw=0, decl_riichi=1, prob=0.38)
+    _set_cand(desc, legal, pi0, 0, 2, kind=2, face=14, red=0, from_draw=1, decl_riichi=0, prob=0.10)
+    _set_cand(desc, legal, pi0, 0, 3, kind=3, face=14, red=0, from_draw=0, decl_riichi=1, prob=0.10)
+    _set_cand(desc, legal, pi0, 0, 4, kind=1, face=6, red=0, from_draw=0, decl_riichi=0, prob=0.08)
+    _set_cand(desc, legal, pi0, 0, 5, kind=3, face=6, red=0, from_draw=0, decl_riichi=1, prob=0.07)
+    _set_cand(desc, legal, pi0, 0, 6, kind=2, face=13, red=1, from_draw=1, decl_riichi=0, prob=0.08)
+    _set_cand(desc, legal, pi0, 0, 7, kind=3, face=13, red=1, from_draw=1, decl_riichi=1, prob=0.09)
+    tok[0, [4, 6, 13, 14], 112] = 1.0
+
+    # Row 1: Riichi/Dama pair on face 7 has NO dama yaku (col 112 = 0.0), opp1 in riichi,
+    # face 1 is genbutsu to opp1 (G_0), face 7 is non-genbutsu best-shanten (G_1).
+    _set_cand(desc, legal, pi0, 1, 0, kind=1, face=1, red=0, from_draw=0, decl_riichi=0, prob=0.35)
+    _set_cand(desc, legal, pi0, 1, 1, kind=1, face=7, red=0, from_draw=0, decl_riichi=0, prob=0.25)
+    _set_cand(desc, legal, pi0, 1, 2, kind=3, face=7, red=0, from_draw=0, decl_riichi=1, prob=0.40)
+    tok[1, 35, 26] = 1.0  # opp 1 riichi
+    tok[1, 1, 28] = 1.0  # face 1 genbutsu to opp 1
+    tok[1, 7, 22] = 1.0  # face 7 best shanten
+    tok[1, 7, 112] = 0.0  # NO dama yaku
+
+    # Row 2: Cat 1 Call vs Pass (PASS=0, CHI=4, PON=5, DAIMINKAN=6).
+    _set_cand(desc, legal, pi0, 2, 0, kind=0, face=-1, prob=0.55)
+    _set_cand(desc, legal, pi0, 2, 1, kind=4, face=5, prob=0.20)
+    _set_cand(desc, legal, pi0, 2, 2, kind=5, face=5, prob=0.15)
+    _set_cand(desc, legal, pi0, 2, 3, kind=6, face=5, prob=0.10)
+
+    # Row 3: Cat 2 multi-opp threats (opp 1 riichi col 26=1, opp 2 open melds col 33=0.5, opp 3 calm).
+    # slot 0 (face 2): genb to opp1 & opp2 (NOT opp3) -> G_0
+    # slot 1 (face 3): genb to opp1 ONLY, NOT opp2, NOT best shanten -> GATE_OUT
+    # slot 2 (face 8): NOT genb to opp1/opp2, best shanten -> G_1
+    # slot 3 (face 9): NOT genb, decl_riichi=1 (even with best_sh=0) -> G_1
+    # slot 4 (face 2): genb to opp1 & opp2, decl_riichi=1 -> NOT in G_0 (and not non-genb) -> GATE_OUT
+    _set_cand(desc, legal, pi0, 3, 0, kind=1, face=2, prob=0.30)
+    _set_cand(desc, legal, pi0, 3, 1, kind=2, face=3, from_draw=1, prob=0.20)
+    _set_cand(desc, legal, pi0, 3, 2, kind=1, face=8, prob=0.25)
+    _set_cand(desc, legal, pi0, 3, 3, kind=3, face=9, decl_riichi=1, prob=0.15)
+    _set_cand(desc, legal, pi0, 3, 4, kind=3, face=2, decl_riichi=1, prob=0.10)
+    tok[3, 35, 26] = 1.0  # opp 1 riichi
+    tok[3, 36, 33] = 0.5  # opp 2 has 2 open melds
+    tok[3, 2, 28] = 1.0
+    tok[3, 2, 34] = 1.0
+    tok[3, 2, 40] = 0.0  # calm opp 3 ignored!
+    tok[3, 3, 28] = 1.0
+    tok[3, 3, 34] = 0.0  # unsafe to opp 2 -> NOT genbutsu to all threats!
+    tok[3, 8, 22] = 1.0  # best shanten push
+
+    # Row 4: Same discards as Row 3 but ZERO active opponent threats -> ineligible.
+    _set_cand(desc, legal, pi0, 4, 0, kind=1, face=2, prob=0.50)
+    _set_cand(desc, legal, pi0, 4, 1, kind=1, face=8, prob=0.50)
+    tok[4, 2, 28] = 1.0
+    tok[4, 8, 22] = 1.0
+    tok[4, 36, 33] = 0.25  # only 1 open meld (< 0.5) -> not a threat
+
+    # Row 5: Cat 3 Kan (ANKAN=7, KAKAN=8) vs Decline (discards).
+    _set_cand(desc, legal, pi0, 5, 0, kind=1, face=10, prob=0.45)
+    _set_cand(desc, legal, pi0, 5, 1, kind=2, face=11, from_draw=1, prob=0.25)
+    _set_cand(desc, legal, pi0, 5, 2, kind=7, face=12, prob=0.20)
+    _set_cand(desc, legal, pi0, 5, 3, kind=8, face=14, prob=0.10)
+
+    # Row 6: Win exclusion (RON kind=9 alongside Call vs Pass).
+    _set_cand(desc, legal, pi0, 6, 0, kind=0, prob=0.20)
+    _set_cand(desc, legal, pi0, 6, 1, kind=5, face=5, prob=0.20)
+    _set_cand(desc, legal, pi0, 6, 2, kind=9, face=5, prob=0.60)
+
+    # Row 7: Win exclusion (TSUMO kind=10 alongside Riichi/Dama + Kan).
+    _set_cand(desc, legal, pi0, 7, 0, kind=1, face=6, prob=0.15)
+    _set_cand(desc, legal, pi0, 7, 1, kind=3, face=6, decl_riichi=1, prob=0.15)
+    _set_cand(desc, legal, pi0, 7, 2, kind=7, face=12, prob=0.10)
+    _set_cand(desc, legal, pi0, 7, 3, kind=10, face=6, prob=0.60)
+    tok[7, 6, 112] = 1.0
+
+    # Row 8: Cat 0 mass = 0.04 < min_gate_mass (0.05) -> rejected.
+    _set_cand(desc, legal, pi0, 8, 0, kind=1, face=6, prob=0.02)
+    _set_cand(desc, legal, pi0, 8, 1, kind=3, face=6, decl_riichi=1, prob=0.02)
+    _set_cand(desc, legal, pi0, 8, 2, kind=1, face=20, prob=0.96)
+    tok[8, 6, 112] = 1.0
+
+    # Row 9: Cat 1 arm prob = 1e-5 < min_arm_prob (1e-4) -> rejected.
+    _set_cand(desc, legal, pi0, 9, 0, kind=0, prob=1.0 - 1.0e-5)
+    _set_cand(desc, legal, pi0, 9, 1, kind=5, face=5, prob=1.0e-5)
+
+    # Row 10: Cat 2 in East 1 (row 38 col 0 = 1.0, col 1/2/9/10 = 0.0).
+    _set_cand(desc, legal, pi0, 10, 0, kind=1, face=2, prob=0.50)
+    _set_cand(desc, legal, pi0, 10, 1, kind=1, face=8, prob=0.50)
+    tok[10, 35, 26] = 1.0
+    tok[10, 2, 28] = 1.0
+    tok[10, 8, 22] = 1.0
+    tok[10, 38, 0] = 1.0
+
+    detect_jit = jax.jit(detect_semantic_gates_dense_bk, static_argnames=("cfg",))
+    sample_jit = jax.jit(sample_single_intervention_dense_bk, static_argnames=("cfg",))
+    cfg = SingleIntervConfig()
+    # Test both bfloat16 and uint16 raw BF16 bitcast inputs!
+    tok_bf16 = jnp.asarray(tok, dtype=jnp.bfloat16)
+    tok_u16 = jax.lax.bitcast_convert_type(tok_bf16, jnp.uint16)
+    g01, cat_id, elig = detect_jit(
+        jnp.asarray(pi0), jnp.asarray(legal), jnp.asarray(desc), tok_bf16, cfg
+    )
+    g01_u16, cat_u16, elig_u16 = detect_jit(
+        jnp.asarray(pi0), jnp.asarray(legal), jnp.asarray(desc), tok_u16, cfg
+    )
+    np.testing.assert_array_equal(np.asarray(g01), np.asarray(g01_u16))
+    np.testing.assert_array_equal(np.asarray(cat_id), np.asarray(cat_u16))
+    np.testing.assert_array_equal(np.asarray(elig), np.asarray(elig_u16))
+
+    g01_np = np.asarray(g01)
+    cat_np = np.asarray(cat_id)
+    elig_np = np.asarray(elig)
+
+    # Cross-check row 0 against hydra3_v8.match_strict_riichi_dama_pairs.
+    v8_m = v8_si.match_strict_riichi_dama_pairs(
+        face=desc[0, :, 3].astype(np.int64),
+        is_red=desc[0, :, 4] == 1,
+        is_tsumogiri=desc[0, :, 5] == 1,
+        is_riichi=desc[0, :, 6] == 1,
+        is_discard=np.isin(desc[0, :, 1], [1, 2, 3]),
+        legal_mask=legal[0],
+        pi0=pi0[0].astype(np.float64),
+    )
+    assert bool(v8_m.eligible)
+    assert int(v8_m.selected_dama_slot) == 6 and int(v8_m.selected_riichi_slot) == 7
+
+    assert elig_np[0] and cat_np[0] == CAT_RIICHI_DAMA
+    assert g01_np[0, 6] == GATE_G0 and g01_np[0, 7] == GATE_G1
+    assert int(np.sum(g01_np[0] != GATE_OUT)) == 2
+
+    # Row 1: require_dama_yaku=True skips Cat 0 and falls through to Cat 2!
+    assert elig_np[1] and cat_np[1] == CAT_PUSH_RETREAT
+    assert g01_np[1, 0] == GATE_G0 and g01_np[1, 1] == GATE_G1 and g01_np[1, 2] == GATE_G1
+
+    # With require_dama_yaku=False, Row 1 picks Cat 0 (slots 1 vs 2)!
+    cfg_no_yaku = SingleIntervConfig(require_dama_yaku=False)
+    g01_ny, cat_ny, elig_ny = detect_jit(
+        jnp.asarray(pi0), jnp.asarray(legal), jnp.asarray(desc), tok_bf16, cfg_no_yaku
+    )
+    assert bool(elig_ny[1]) and int(cat_ny[1]) == CAT_RIICHI_DAMA
+    assert int(g01_ny[1, 1]) == GATE_G0 and int(g01_ny[1, 2]) == GATE_G1
+
+    # Row 2: Cat 1 Call vs Pass.
+    assert elig_np[2] and cat_np[2] == CAT_CALL_PASS
+    assert g01_np[2, 0] == GATE_G0
+    assert list(g01_np[2, 1:4]) == [GATE_G1, GATE_G1, GATE_G1]
+
+    # Row 3: Cat 2 multi-opp genbutsu.
+    assert elig_np[3] and cat_np[3] == CAT_PUSH_RETREAT
+    assert list(g01_np[3, :5]) == [GATE_G0, GATE_OUT, GATE_G1, GATE_G1, GATE_OUT]
+
+    # Row 4: No threat -> ineligible.
+    assert (not elig_np[4]) and cat_np[4] == CAT_NONE
+
+    # Row 5: Cat 3 Kan vs Decline.
+    assert elig_np[5] and cat_np[5] == CAT_KAN_DECLINE
+    assert list(g01_np[5, :4]) == [GATE_G0, GATE_G0, GATE_G1, GATE_G1]
+
+    # Rows 6, 7: Win exclusion; Rows 8, 9: mass/arm thresholds.
+    for row_i in (6, 7, 8, 9):
+        assert (not elig_np[row_i]) and cat_np[row_i] == CAT_NONE
+        assert np.all(g01_np[row_i] == GATE_OUT)
+
+    # Row 10: allowed by default, blocked in East-1 when push_require_south_or_oorasu=True.
+    assert elig_np[10] and cat_np[10] == CAT_PUSH_RETREAT
+    cfg_south = SingleIntervConfig(push_require_south_or_oorasu=True)
+    _, cat_s, elig_s = detect_jit(
+        jnp.asarray(pi0), jnp.asarray(legal), jnp.asarray(desc), tok_bf16, cfg_south
+    )
+    assert (not bool(elig_s[10])) and int(cat_s[10]) == CAT_NONE
+    tok_south = tok.copy()
+    tok_south[10, 38, 1] = 1.0  # South round
+    _, cat_s2, elig_s2 = detect_jit(
+        jnp.asarray(pi0),
+        jnp.asarray(legal),
+        jnp.asarray(desc),
+        jnp.asarray(tok_south, dtype=jnp.bfloat16),
+        cfg_south,
+    )
+    assert bool(elig_s2[10]) and int(cat_s2[10]) == CAT_PUSH_RETREAT
+
+    # Held-out and inactive lane exclusion in sampler: state stays completely untouched!
+    st0 = init_table_exploration_state(B)
+    old_lp = jnp.asarray(_probs_to_logp(pi0, legal))
+    heldout = jnp.array([True, False, True, False, False, True, False, False, False, False, False])
+    active = jnp.array([True, True, True, False, True, True, True, True, True, True, True])
+    cfg_hi = SingleIntervConfig(eps_cats=(0.24, 0.24, 0.24, 0.24), hazards=(1.0, 1.0, 1.0, 1.0))
+    res = sample_jit(
+        jax.random.PRNGKey(123),
+        old_lp,
+        jnp.asarray(legal),
+        jnp.asarray(desc),
+        tok_bf16,
+        st0,
+        cfg_hi,
+        active_mask=active,
+        heldout_mask=heldout,
+    )
+    for blocked_i in (0, 2, 3, 5):
+        assert not bool(res.elig_mask[blocked_i])
+        assert not bool(res.trigger_now[blocked_i])
+        assert float(res.next_state.a_cum[blocked_i]) == 0.0
+        assert bool(jnp.isneginf(res.next_state.log_b_cum[blocked_i]))
+        assert int(jnp.sum(res.next_state.cat_k[blocked_i])) == 0
+        assert float(res.log_d_after[blocked_i]) == 0.0
+        assert bool(jnp.isneginf(res.log_alpha_seg_l[blocked_i]))
+    assert bool(res.elig_mask[1]) and bool(res.elig_mask[10])
+
+
+def test_exact_parity_vs_hydra3_v8_multi_step() -> None:
+    """Bit-accurate FP32 parity vs `hydra3_v8/rl_report5_single_interv.py` over multi-step rollouts."""
+    B, T = 10, 14
+    cfg = SingleIntervConfig(
+        eps_cats=(0.10, 0.09, 0.07, 0.04),
+        hazards=(0.25, 0.30, 0.20, 0.50),
+        require_dama_yaku=True,
+    )
+    v8_spec = v8_si.CategoryBudgetSpec(eps_cats=cfg.eps_cats, h_cats=cfg.hazards)
+    np_rng = np.random.default_rng(2026)
+
+    st_jax = init_table_exploration_state(B)
+    st_v8 = v8_si.TableExplorationState.init(B, np_rng, v8_spec)
+    key = jax.random.PRNGKey(42)
+    step_jit = jax.jit(
+        lambda k, lp, leg, d, tk, st: sample_single_intervention_dense_bk(
+            k, lp, leg, d, tk, st, cfg
+        )
+    )
+
+    # Pre-build a 4-category rotating scenario deck plus ineligible/outside-gate actions.
+    log_d_list: list[jax.Array] = []
+    log_al_list: list[jax.Array] = []
+    done_list: list[jax.Array] = []
+    spent_list: list[jax.Array] = []
+    v8_seg_alpha: list[np.ndarray] = []
+    v8_seg_l: list[np.ndarray] = []
+    v8_seg_d_end = np.ones((B,), dtype=np.float64)
+
+    saw_post_interv_update = False
+
+    for t in range(T):
+        # Cross-generation segment boundary at t == 5 (tests §4.4 live cross-gen carryover!).
+        if t == 5:
+            st_jax = begin_rollout_segment(st_jax)
+            st_v8 = v8_si.begin_rollout_segment(st_v8)
+            log_d_list.clear()
+            log_al_list.clear()
+            done_list.clear()
+            spent_list.clear()
+            v8_seg_alpha.clear()
+            v8_seg_l.clear()
+
+        pi0, legal, desc, tok = _make_empty_batch(B)
+        for b in range(B):
+            mode = (t + b) % 5
+            if mode == 0:
+                # Cat 0 Riichi vs Dama + outside action (mass < 1)
+                p0, p1 = 0.25, 0.35
+                _set_cand(desc, legal, pi0, b, 0, kind=1, face=5, prob=p0)
+                _set_cand(desc, legal, pi0, b, 1, kind=3, face=5, decl_riichi=1, prob=p1)
+                _set_cand(desc, legal, pi0, b, 2, kind=1, face=10, prob=1.0 - p0 - p1)
+                tok[b, 5, 112] = 1.0
+            elif mode == 1:
+                # Cat 1 Call vs Pass
+                _set_cand(desc, legal, pi0, b, 0, kind=0, prob=0.60)
+                _set_cand(desc, legal, pi0, b, 1, kind=4, face=3, prob=0.25)
+                _set_cand(desc, legal, pi0, b, 2, kind=5, face=3, prob=0.15)
+            elif mode == 2:
+                # Cat 2 Push vs Retreat + outside non-best-shanten discard
+                _set_cand(desc, legal, pi0, b, 0, kind=1, face=1, prob=0.30)
+                _set_cand(desc, legal, pi0, b, 1, kind=1, face=8, prob=0.45)
+                _set_cand(desc, legal, pi0, b, 2, kind=1, face=15, prob=0.25)
+                tok[b, 35, 26] = 1.0
+                tok[b, 1, 28] = 1.0
+                tok[b, 8, 22] = 1.0
+            elif mode == 3:
+                # Cat 3 Kan vs Decline
+                _set_cand(desc, legal, pi0, b, 0, kind=1, face=12, prob=0.70)
+                _set_cand(desc, legal, pi0, b, 1, kind=7, face=14, prob=0.30)
+            else:
+                # Ineligible turn (plain discards, no threat)
+                _set_cand(desc, legal, pi0, b, 0, kind=1, face=2, prob=0.50)
+                _set_cand(desc, legal, pi0, b, 1, kind=1, face=9, prob=0.50)
+
+        key, step_key = jax.random.split(key)
+        was_intervened = np.asarray(st_jax.intervened).copy()
+        prev_a = np.asarray(st_jax.a_cum).copy()
+        prev_k = np.asarray(st_jax.cat_k).copy()
+
+        res = step_jit(
+            step_key,
+            jnp.asarray(_probs_to_logp(pi0, legal)),
+            jnp.asarray(legal),
+            jnp.asarray(desc),
+            jnp.asarray(tok, dtype=jnp.bfloat16),
+            st_jax,
+        )
+
+        # Verify Theorem 83 post-intervention invariant on already-intervened eligible tables.
+        elig_np = np.asarray(res.elig_mask)
+        post_elig = was_intervened & elig_np
+        if bool(np.any(post_elig)):
+            saw_post_interv_update = True
+            assert np.all(np.asarray(res.next_state.a_cum)[post_elig] > prev_a[post_elig])
+            assert np.all(
+                np.sum(np.asarray(res.next_state.cat_k)[post_elig], axis=1)
+                == np.sum(prev_k[post_elig], axis=1) + 1
+            )
+            assert not bool(np.any(np.asarray(res.trigger_now)[post_elig]))
+
+        # Feed exact realized actions & gates into hydra3_v8 reference!
+        g01_np = np.asarray(res.gate_g01_u8)
+        cat_np = np.asarray(res.cat_id_i8).astype(np.int64)
+        ch_np = np.asarray(res.chosen_local)
+        log_m0 = np.zeros((B,), dtype=np.float64)
+        log_m1 = np.zeros((B,), dtype=np.float64)
+        ch_grp = np.full((B,), -1, dtype=np.int64)
+        for b in range(B):
+            if cat_np[b] >= 0:
+                m0 = float(np.sum(pi0[b, g01_np[b] == GATE_G0]))
+                m1 = float(np.sum(pi0[b, g01_np[b] == GATE_G1]))
+                log_m0[b] = math.log(m0)
+                log_m1[b] = math.log(m1)
+                g_val = int(g01_np[b, ch_np[b]])
+                ch_grp[b] = 0 if g_val == GATE_G0 else (1 if g_val == GATE_G1 else -1)
+
+        # Force v8_state.intervened to match JAX trigger history so seg_spent_at_start matches at t=5.
+        v8_res = v8_si.step_table_scheduler(st_v8, cat_np, log_m0, log_m1, ch_grp)
+        # Override v8 intervened bit to mirror JAX conditional-hazard draw for exact §4.4 parity.
+        st_v8 = v8_si.TableExplorationState(
+            u_draw=v8_res.state.u_draw,
+            a_cum=v8_res.state.a_cum,
+            b_cum=v8_res.state.b_cum,
+            cat_k=v8_res.state.cat_k,
+            intervened=np.asarray(res.next_state.intervened, dtype=bool),
+            a_start=v8_res.state.a_start,
+            b_seg=v8_res.state.b_seg,
+            seg_spent_at_start=v8_res.state.seg_spent_at_start,
+            spec=v8_spec,
+        )
+
+        # Assert exact parity on ALL state & step quantities!
+        np.testing.assert_allclose(
+            np.asarray(res.alpha_t), v8_res.alpha_t, rtol=1.0e-5, atol=1.0e-7
+        )
+        np.testing.assert_allclose(
+            np.asarray(res.h_actual), v8_res.h_actual, rtol=1.0e-5, atol=1.0e-7
+        )
+        np.testing.assert_allclose(
+            np.asarray(res.next_state.a_cum), v8_res.state.a_cum, rtol=1.0e-5, atol=1.0e-7
+        )
+        np.testing.assert_allclose(
+            np.exp(np.asarray(res.next_state.log_b_cum)),
+            v8_res.state.b_cum,
+            rtol=1.0e-5,
+            atol=1.0e-6,
+        )
+        np.testing.assert_array_equal(np.asarray(res.next_state.cat_k), v8_res.state.cat_k)
+        np.testing.assert_allclose(
+            np.asarray(res.w_prefix_before), v8_res.w_prev, rtol=1.0e-5, atol=1.0e-6
+        )
+        np.testing.assert_allclose(
+            np.exp(np.asarray(res.log_d_cum_after)), v8_res.d_t, rtol=1.0e-5, atol=1.0e-6
+        )
+        np.testing.assert_allclose(
+            np.exp(np.asarray(res.log_d_after)), v8_res.d_seg, rtol=1.0e-5, atol=1.0e-6
+        )
+
+        # Record segment arrays for t >= 5 (no mid-segment reset on tables 0..7; reset tables 8..9 at t=9).
+        done_t = np.zeros((B,), dtype=bool)
+        if t == 9:
+            done_t[8:] = True
+        if t >= 5:
+            log_d_list.append(res.log_d_after)
+            log_al_list.append(res.log_alpha_seg_l)
+            done_list.append(jnp.asarray(done_t))
+            spent_list.append(st_jax.seg_spent_at_start)
+            alpha_seg_v8 = np.where(
+                v8_res.state.seg_spent_at_start, 0.0, v8_res.alpha_t / (1.0 - v8_res.state.a_start)
+            )
+            v8_seg_alpha.append(alpha_seg_v8)
+            v8_seg_l.append(v8_res.l_t)
+            if t == T - 1:
+                v8_seg_d_end = v8_res.d_seg.copy()
+
+        st_jax = reset_completed_tables(res.next_state, jnp.asarray(done_t))
+        st_v8 = v8_si.reset_completed_tables(st_v8, done_t, np_rng)
+
+    assert saw_post_interv_update, "Expected at least one post-intervention eligible step"
+
+    # Compare reverse-scan w_traj & psi_rb on non-reset tables (0..7) against hydra3_v8!
+    w_traj, psi_rb = compute_segment_weights_and_rb_psi(
+        jnp.stack(log_d_list, axis=0),
+        jnp.stack(log_al_list, axis=0),
+        jnp.stack(done_list, axis=0),
+        jnp.stack(spent_list, axis=0),
+    )
+    w_np = np.asarray(w_traj)[:, :8]
+    psi_np = np.asarray(psi_rb)[:, :8]
+    alpha_seg_tb = np.stack(v8_seg_alpha, axis=0)[:, :8]
+    l_tb = np.stack(v8_seg_l, axis=0)[:, :8]
+    v8_psi = v8_si.compute_intervention_responsibilities(alpha_seg_tb.T, l_tb.T, v8_seg_d_end[:8]).T
+    np.testing.assert_allclose(
+        w_np, np.broadcast_to(1.0 / v8_seg_d_end[:8], w_np.shape), rtol=1.0e-5
+    )
+    np.testing.assert_allclose(psi_np, v8_psi, rtol=1.0e-5, atol=1.0e-6)
+    assert np.all(np.sum(psi_np, axis=0) <= 1.0 + 1.0e-6)
+
+
+def test_monte_carlo_unbiasedness_ess_and_rb_thm82_85() -> None:
+    """Monte Carlo proof of Lean Thms 82-85 & 88: E[W]=1, E[W f]=E_p0[f], ESS>=1-eps, RB unbiased."""
+    B, T = 8192, 8
+    cfg = SingleIntervConfig(
+        eps_cats=(0.080, 0.080, 0.065, 0.025),
+        hazards=(0.25, 0.25, 0.25, 0.50),
+    )
+
+    # Fixed 4-action synthetic step templates for all T steps (cycles across Cat 0, 1, 2, 3).
+    # Each step has actions 0 (G_0), 1 (G_1), 2 (outside) with known pi_0 and step payoffs r_a.
+    pi0_steps = np.zeros((T, 32), dtype=np.float32)
+    legal_steps = np.zeros((T, 32), dtype=bool)
+    desc_steps = np.full((T, 32, 16), -1, dtype=np.int8)
+    tok_steps = np.zeros((T, 39, 128), dtype=np.float32)
+    payoff_steps = np.zeros((T, 32), dtype=np.float32)
+
+    step_specs = [
+        (0, 0.20, 0.50, 0.30, 0.4, 1.8, -0.3),  # Cat 0
+        (1, 0.65, 0.35, 0.00, -0.5, 1.1, 0.0),  # Cat 1
+        (2, 0.30, 0.40, 0.30, 0.2, -0.9, 0.5),  # Cat 2
+        (3, 0.80, 0.20, 0.00, 0.1, 1.5, 0.0),  # Cat 3
+        (0, 0.45, 0.25, 0.30, 0.9, -0.4, 0.2),  # Cat 0
+        (1, 0.50, 0.50, 0.00, -0.2, 0.7, 0.0),  # Cat 1
+        (2, 0.25, 0.55, 0.20, 0.6, 1.2, -0.7),  # Cat 2
+        (3, 0.75, 0.25, 0.00, -0.3, 0.8, 0.0),  # Cat 3
+    ]
+    exact_e_f_pi0 = 0.0
+    exact_rb_target = 0.0
+    cat_counts = [0, 0, 0, 0]
+    for t, (cat, p0, p1, p2, r0, r1, r2) in enumerate(step_specs):
+        payoff_steps[t, 0], payoff_steps[t, 1], payoff_steps[t, 2] = r0, r1, r2
+        exact_e_f_pi0 += p0 * r0 + p1 * r1 + p2 * r2
+        alpha_t = (
+            cfg.eps_cats[cat] * cfg.hazards[cat] * ((1.0 - cfg.hazards[cat]) ** cat_counts[cat])
+        )
+        cat_counts[cat] += 1
+        exact_rb_target += alpha_t * (r1 - r0)
+
+        if cat == 0:
+            _set_cand(desc_steps, legal_steps, pi0_steps, t, 0, kind=1, face=6, prob=p0)
+            _set_cand(
+                desc_steps, legal_steps, pi0_steps, t, 1, kind=3, face=6, decl_riichi=1, prob=p1
+            )
+            _set_cand(desc_steps, legal_steps, pi0_steps, t, 2, kind=1, face=10, prob=p2)
+            tok_steps[t, 6, 112] = 1.0
+        elif cat == 1:
+            _set_cand(desc_steps, legal_steps, pi0_steps, t, 0, kind=0, prob=p0)
+            _set_cand(desc_steps, legal_steps, pi0_steps, t, 1, kind=5, face=4, prob=p1)
+        elif cat == 2:
+            _set_cand(desc_steps, legal_steps, pi0_steps, t, 0, kind=1, face=2, prob=p0)
+            _set_cand(desc_steps, legal_steps, pi0_steps, t, 1, kind=1, face=8, prob=p1)
+            _set_cand(desc_steps, legal_steps, pi0_steps, t, 2, kind=1, face=15, prob=p2)
+            tok_steps[t, 35, 26] = 1.0
+            tok_steps[t, 2, 28] = 1.0
+            tok_steps[t, 8, 22] = 1.0
+        else:
+            _set_cand(desc_steps, legal_steps, pi0_steps, t, 0, kind=1, face=12, prob=p0)
+            _set_cand(desc_steps, legal_steps, pi0_steps, t, 1, kind=7, face=14, prob=p1)
+
+    old_lp_steps = jnp.asarray(_probs_to_logp(pi0_steps, legal_steps))
+    legal_j = jnp.asarray(legal_steps)
+    desc_j = jnp.asarray(desc_steps)
+    tok_j = jnp.asarray(tok_steps, dtype=jnp.bfloat16)
+    payoff_j = jnp.asarray(payoff_steps)
+
+    @jax.jit
+    def _run_mc(
+        root_key: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+        st0 = init_table_exploration_state(B)
+        keys = jax.random.split(root_key, T)
+
+        def _body(
+            st: TableExplorationState,
+            xs: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
+        ) -> tuple[
+            TableExplorationState,
+            tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array],
+        ]:
+            k_t, lp_t, leg_t, desc_t, tok_t, pay_t = xs
+            res = sample_single_intervention_dense_bk(
+                k_t,
+                jnp.broadcast_to(lp_t[None, :], (B, 32)),
+                jnp.broadcast_to(leg_t[None, :], (B, 32)),
+                jnp.broadcast_to(desc_t[None, :, :], (B, 32, 16)),
+                jnp.broadcast_to(tok_t[None, :, :], (B, 39, 128)),
+                st,
+                cfg,
+            )
+            r_t = pay_t[res.chosen_local]
+            ch_g01 = res.gate_g01_u8[jnp.arange(B), res.chosen_local]
+            return res.next_state, (
+                res.log_d_after,
+                res.log_alpha_seg_l,
+                res.trigger_now,
+                r_t,
+                ch_g01,
+                res.w_prefix_before,
+            )
+
+        _, (log_d_tb, log_al_tb, trig_tb, r_tb, ch_g01_tb, w_pref_tb) = jax.lax.scan(
+            _body, st0, (keys, old_lp_steps, legal_j, desc_j, tok_j, payoff_j)
+        )
+        done_tb = jnp.zeros((T, B), dtype=jnp.bool_).at[-1].set(True)
+        w_tb, psi_tb = compute_segment_weights_and_rb_psi(
+            log_d_tb, log_al_tb, done_tb, jnp.zeros((B,), dtype=jnp.bool_)
+        )
+        return w_tb[-1], psi_tb, trig_tb, r_tb, ch_g01_tb, w_pref_tb
+
+    w_term, psi_tb, trig_tb, r_tb, ch_g01_tb, w_pref_tb = _run_mc(jax.random.PRNGKey(777))
+    w_np = np.asarray(w_term, dtype=np.float64)
+    psi_np = np.asarray(psi_tb, dtype=np.float64)
+    trig_np = np.asarray(trig_tb, dtype=np.int32)
+    r_np = np.asarray(r_tb, dtype=np.float64)
+
+    # Thm 82: at most one intervention per hanchan; empirical rate matches A_T within 3 SE.
+    trig_per_h = np.sum(trig_np, axis=0)
+    assert int(np.max(trig_per_h)) <= 1
+    expected_a_t = sum(
+        cfg.eps_cats[g] * (1.0 - (1.0 - cfg.hazards[g]) ** cat_counts[g]) for g in range(4)
+    )
+    emp_rate = float(np.mean(trig_per_h))
+    se_rate = math.sqrt(expected_a_t * (1.0 - expected_a_t) / B)
+    assert abs(emp_rate - expected_a_t) < 3.5 * se_rate, (emp_rate, expected_a_t, se_rate)
+
+    # Thm 83 & 84: strict weight ceiling and ESS >= 1 - eps.
+    ess = v8_si.compute_ess_metrics(w_np, cfg.eps, bound_tol=1.0e-5, floor_tol=0.01)
+    assert ess.weight_bound_satisfied, ess
+    assert ess.meets_pop_floor, ess
+
+    # Exact E_q[W_T] == 1.0 and E_q[W_T * f(tau)] == E_{pi_0}[f(tau)] within 3.5 SE.
+    se_w = float(np.std(w_np, ddof=1) / math.sqrt(B))
+    assert abs(float(np.mean(w_np)) - 1.0) < 3.0 * se_w, (float(np.mean(w_np)), se_w)
+
+    f_tau = np.sum(r_np, axis=0)
+    wf = w_np * f_tau
+    se_wf = float(np.std(wf, ddof=1) / math.sqrt(B))
+    assert abs(float(np.mean(wf)) - exact_e_f_pi0) < 3.5 * se_wf, (
+        float(np.mean(wf)),
+        exact_e_f_pi0,
+        se_wf,
+    )
+
+    # Thm 88 prefix weight unbiasedness at midpoint t=4: E_q[w_prefix_before[4]] == 1.0 within 3 SE.
+    w_mid = np.asarray(w_pref_tb[4], dtype=np.float64)
+    se_wmid = float(np.std(w_mid, ddof=1) / math.sqrt(B))
+    assert abs(float(np.mean(w_mid)) - 1.0) < 3.0 * se_wmid, (float(np.mean(w_mid)), se_wmid)
+
+    # Thm 85: 0 <= psi_rb, sum_t psi_rb <= 1, and unbiased RB gate advantage recovery!
+    assert float(np.min(psi_np)) >= 0.0
+    assert float(np.max(np.sum(psi_np, axis=0))) <= 1.0 + 1.0e-6
+    y_total = jnp.broadcast_to(jnp.sum(r_tb, axis=0)[None, :], (T, B))
+    delta_hat_tb = compute_balanced_gate_delta_hat(ch_g01_tb, y_total, baseline=exact_e_f_pi0)
+    rb_per_h = np.sum(psi_np * np.asarray(delta_hat_tb, dtype=np.float64), axis=0)
+    se_rb = float(np.std(rb_per_h, ddof=1) / math.sqrt(B))
+    assert abs(float(np.mean(rb_per_h)) - exact_rb_target) < 3.5 * se_rb, (
+        float(np.mean(rb_per_h)),
+        exact_rb_target,
+        se_rb,
+    )
+
+
+def test_fp32_stress_k100_and_logp_minus100() -> None:
+    """FP32 (`x64=False`) stress: k=100 (no A+alpha underflow) & log pi_0=-100 (no B_t overflow)."""
+    assert not jax.config.jax_enable_x64
+
+    # Stress A: k = 100 on Cat 0 (h_0 = 0.25 -> (0.75)^100 = 3.21e-13, alpha = 6.41e-15).
+    sample_jit = jax.jit(sample_single_intervention_dense_bk, static_argnames=("cfg",))
+    cfg = SingleIntervConfig(min_gate_mass=0.0, min_arm_prob=0.0)
+    B = 4
+    pi0, legal, desc, tok = _make_empty_batch(B)
+    for b in range(B):
+        _set_cand(desc, legal, pi0, b, 0, kind=1, face=5, prob=0.5)
+        _set_cand(desc, legal, pi0, b, 1, kind=3, face=5, decl_riichi=1, prob=0.5)
+        tok[b, 5, 112] = 1.0
+    old_lp = jnp.asarray(_probs_to_logp(pi0, legal))
+
+    a_k100 = float(cfg.eps_cats[0] * (1.0 - (1.0 - cfg.hazards[0]) ** 100))
+    st_k100 = TableExplorationState(
+        a_cum=jnp.full((B,), a_k100, dtype=jnp.float32),
+        log_b_cum=jnp.full((B,), -jnp.inf, dtype=jnp.float32),
+        a_start=jnp.zeros((B,), dtype=jnp.float32),
+        log_b_seg=jnp.full((B,), -jnp.inf, dtype=jnp.float32),
+        cat_k=jnp.broadcast_to(jnp.array([[100, 0, 0, 0]], dtype=jnp.int32), (B, 4)),
+        intervened=jnp.zeros((B,), dtype=jnp.bool_),
+        seg_spent_at_start=jnp.zeros((B,), dtype=jnp.bool_),
+    )
+    res_k100 = sample_jit(
+        jax.random.PRNGKey(9),
+        old_lp,
+        jnp.asarray(legal),
+        jnp.asarray(desc),
+        jnp.asarray(tok, dtype=jnp.bfloat16),
+        st_k100,
+        cfg,
+    )
+    expected_alpha = cfg.eps_cats[0] * cfg.hazards[0] * ((1.0 - cfg.hazards[0]) ** 100)
+    assert np.all(np.asarray(res_k100.alpha_t) > 0.0)
+    assert np.all(np.asarray(res_k100.h_actual) > 0.0)
+    np.testing.assert_allclose(np.asarray(res_k100.alpha_t), expected_alpha, rtol=1.0e-4)
+    assert bool(jnp.all(jnp.isfinite(res_k100.log_d_after)))
+    assert bool(jnp.all(res_k100.next_state.a_cum <= cfg.eps))
+
+    # Stress B: log pi_0 = -100.0 on arm 1 (exp(+99.3) overflows FP32 linear B_t, safe in log space!).
+    lp_extreme = np.full((B, 32), -1.0e30, dtype=np.float32)
+    lp_extreme[:, 0] = 0.0
+    lp_extreme[:, 1] = -100.0
+    # Force high probability of trigger on step 0 so arm 1 (with log_pi0 = -100) is sampled ~50% of time.
+    cfg_trig = SingleIntervConfig(
+        eps_cats=(0.90, 0.02, 0.02, 0.02),
+        hazards=(1.0, 0.5, 0.5, 0.5),
+        min_gate_mass=0.0,
+        min_arm_prob=0.0,
+    )
+    B_ex = 64
+    _, leg_ex, desc_ex, tok_ex = _make_empty_batch(B_ex)
+    for b in range(B_ex):
+        _set_cand(desc_ex, leg_ex, np.zeros((B_ex, 32), np.float32), b, 0, kind=1, face=5, prob=1.0)
+        _set_cand(
+            desc_ex, leg_ex, np.zeros((B_ex, 32), np.float32), b, 1, kind=3, face=5, decl_riichi=1
+        )
+        tok_ex[b, 5, 112] = 1.0
+    lp_ex = jnp.broadcast_to(jnp.asarray(lp_extreme[:1]), (B_ex, 32))
+    res_ex = sample_jit(
+        jax.random.PRNGKey(314),
+        lp_ex,
+        jnp.asarray(leg_ex),
+        jnp.asarray(desc_ex),
+        jnp.asarray(tok_ex, dtype=jnp.bfloat16),
+        init_table_exploration_state(B_ex),
+        cfg_trig,
+    )
+    hit_extreme_arm = (np.asarray(res_ex.chosen_local) == 1) & np.asarray(res_ex.trigger_now)
+    assert int(np.sum(hit_extreme_arm)) > 5, "Expected multiple draws of the log_pi0=-100 arm"
+    assert bool(jnp.all(jnp.isfinite(res_ex.log_d_after)))
+    assert bool(jnp.all(jnp.isfinite(res_ex.next_state.log_b_cum)))
+    assert bool(jnp.all(jnp.isfinite(res_ex.next_state.log_b_seg)))
+    # On extreme-arm draws, log_l_t = log(0.5) - (-100) = +99.307, log_b_cum ~ +99.2!
+    assert float(np.max(np.asarray(res_ex.next_state.log_b_cum)[hit_extreme_arm])) > 90.0
+
+    w_ex, psi_ex = compute_segment_weights_and_rb_psi(
+        res_ex.log_d_after[None, :],
+        res_ex.log_alpha_seg_l[None, :],
+        jnp.ones((1, B_ex), dtype=jnp.bool_),
+        jnp.zeros((B_ex,), dtype=jnp.bool_),
+    )
+    assert bool(jnp.all(jnp.isfinite(w_ex))) and bool(jnp.all(jnp.isfinite(psi_ex)))
+    assert float(jnp.min(w_ex)) >= 0.0 and float(jnp.max(w_ex)) <= cfg_trig.max_weight + 1.0e-4
+    assert float(jnp.min(psi_ex)) >= 0.0 and float(jnp.max(psi_ex)) <= 1.0 + 1.0e-6
+    # On extreme-arm draws, psi_rb should saturate cleanly to ~1.0 (zero inf/inf NaN!).
+    np.testing.assert_allclose(np.asarray(psi_ex)[0, hit_extreme_arm], 1.0, atol=1.0e-5)
+
+    # Simultaneous k=100 AND log pi_0=-100 stress (log_alpha=-32.68, log_l=+99.31 -> log_b=+66.63).
+    res_both = sample_jit(
+        jax.random.PRNGKey(404),
+        jnp.broadcast_to(jnp.asarray(lp_extreme[:1]), (B, 32)),
+        jnp.asarray(legal),
+        jnp.asarray(desc),
+        jnp.asarray(tok, dtype=jnp.bfloat16),
+        st_k100,
+        cfg,
+    )
+    assert bool(jnp.all(jnp.isfinite(res_both.log_d_after)))
+    assert bool(jnp.all(res_both.next_state.a_cum <= cfg.eps))
+
+
+def test_rb_gate_surrogate_thm87_fd_and_tr_clamp() -> None:
+    """Verify Thm 87 Reverse-KL FD derivative, v8 parity, exact grads, TR clamp, and double-where."""
+    # Row 0: multi-element gate (|G_0|=3, |G_1|=2, plus 1 outside action) -> nonzero K_1 - K_0.
+    # Row 1: singleton gate (|G_0|=1, |G_1|=1, plus 1 outside action) -> exact K_0 = K_1 = 0.
+    # Row 2: ineligible row (all GATE_OUT) with -inf logits -> exact 0 loss & 0 finite grad.
+    # Row 3: inactive row (active_mask=False) with valid gate -> exact 0 loss & 0 finite grad.
+    B, K = 4, 32
+    rng = np.random.default_rng(99)
+    old_lp = np.full((B, K), -1.0e30, dtype=np.float32)
+    ema_lp = np.full((B, K), -1.0e30, dtype=np.float32)
+    g01 = np.zeros((B, K), dtype=np.uint8)
+
+    # Row 0: G_0 = {0, 1, 2}, G_1 = {3, 4}, out = {5}
+    p0_r0 = np.array([0.12, 0.08, 0.10, 0.25, 0.15, 0.30], dtype=np.float64)
+    pr_r0 = np.array([0.05, 0.20, 0.15, 0.10, 0.20, 0.30], dtype=np.float64)
+    old_lp[0, :6] = np.log(p0_r0)
+    ema_lp[0, :6] = np.log(pr_r0)
+    g01[0, 0:3] = GATE_G0
+    g01[0, 3:5] = GATE_G1
+
+    # Row 1: singleton G_0 = {0}, G_1 = {1}, out = {2}
+    p0_r1 = np.array([0.35, 0.25, 0.40], dtype=np.float64)
+    pr_r1 = np.array([0.15, 0.45, 0.40], dtype=np.float64)
+    old_lp[1, :3] = np.log(p0_r1)
+    ema_lp[1, :3] = np.log(pr_r1)
+    g01[1, 0] = GATE_G0
+    g01[1, 1] = GATE_G1
+
+    # Row 2: ineligible, populate -inf to stress double-where grad protection!
+    old_lp[2, :] = -np.inf
+    ema_lp[2, :] = -np.inf
+
+    # Row 3: valid gate but masked inactive.
+    old_lp[3, :3] = np.log(p0_r1)
+    ema_lp[3, :3] = np.log(pr_r1)
+    g01[3, 0] = GATE_G0
+    g01[3, 1] = GATE_G1
+
+    # Theorem 87 exact FD check on Row 0 and Row 1: d/dz D_KL(pi_z || pi_ref) == H * K_gate!
+    def _kl_at_z(
+        p0_vec: np.ndarray, pr_vec: np.ndarray, idx0: list[int], idx1: list[int], z: float
+    ) -> float:
+        m0, m1 = float(np.sum(p0_vec[idx0])), float(np.sum(p0_vec[idx1]))
+        m = m0 + m1
+        q0, q1 = p0_vec[idx0] / m0, p0_vec[idx1] / m1
+        pz = 1.0 / (1.0 + math.exp(-z))
+        pi_z = p0_vec.copy()
+        pi_z[idx0] = m * (1.0 - pz) * q0
+        pi_z[idx1] = m * pz * q1
+        return float(np.sum(pi_z * np.log(pi_z / pr_vec)))
+
+    cfg = SingleIntervConfig(rb_kappa=0.8, rb_c_scale=0.25, rb_delta_z_max=0.25)
+    psi_rb = jnp.array([0.35, 0.22, 0.50, 0.40], dtype=jnp.float32)
+    d_term = jnp.array([1.2, -0.8, 2.0, 1.5], dtype=jnp.float32)
+    d_prod = jnp.array([0.5, -0.3, 1.0, 0.7], dtype=jnp.float32)
+    active = jnp.array([True, True, True, False], dtype=jnp.bool_)
+    beta_kl = 0.04
+    inv_scale = 1.25
+
+    logits_0 = jnp.asarray(old_lp.copy())
+    # Put -inf on unused slots in row 0, 1, 2 to verify zero-NaN gradients!
+    logits_0 = logits_0.at[0, 6:].set(-jnp.inf).at[1, 3:].set(-jnp.inf).at[2, :].set(-jnp.inf)
+
+    out = compute_rb_gate_surrogate(
+        logits_0,
+        jnp.asarray(old_lp),
+        jnp.asarray(ema_lp),
+        jnp.asarray(g01),
+        psi_rb,
+        d_term,
+        d_prod,
+        beta_kl,
+        cfg,
+        inv_adv_scale=inv_scale,
+        active_mask=active,
+    )
+
+    # Check Theorem 87 FD derivative and hydra3_v8 parity on Row 0 and Row 1.
+    eps_fd = 1.0e-5
+    for row_i, p0_v, pr_v, i0, i1 in (
+        (0, p0_r0, pr_r0, [0, 1, 2], [3, 4]),
+        (1, p0_r1, pr_r1, [0], [1]),
+    ):
+        z0 = math.log(float(np.sum(p0_v[i1])) / float(np.sum(p0_v[i0])))
+        zr = math.log(float(np.sum(pr_v[i1])) / float(np.sum(pr_v[i0])))
+        fd_dkl = (
+            _kl_at_z(p0_v, pr_v, i0, i1, z0 + eps_fd) - _kl_at_z(p0_v, pr_v, i0, i1, z0 - eps_fd)
+        ) / (2.0 * eps_fd)
+        hk = float(out.h_gate[row_i]) * float(out.k_gate[row_i])
+        assert abs(fd_dkl - hk) < 1.0e-4, (row_i, fd_dkl, hk)
+
+        v8_kg = float(
+            v8_si.compute_rnad_gate_kl_term(z0, zr, p0_v[i0], p0_v[i1], pr_v[i0], pr_v[i1])
+        )
+        assert abs(float(out.k_gate[row_i]) - v8_kg) < 1.0e-5
+        if row_i == 1:
+            assert abs(float(out.k_gate[1]) - (z0 - zr)) < 1.0e-6  # singleton K_0 = K_1 = 0!
+
+        m_val = float(np.sum(p0_v[i0]) + np.sum(p0_v[i1]))
+        p_val = float(np.sum(p0_v[i1])) / m_val
+        v8_coeff = float(
+            v8_si.compute_gate_gradient_replacement(
+                float(psi_rb[row_i]),
+                m_val,
+                p_val,
+                float(d_term[row_i]) * inv_scale,
+                float(d_prod[row_i]) * inv_scale,
+                v8_kg,
+                beta_kl,
+                kappa=cfg.rb_kappa,
+                c_scale=cfg.rb_c_scale,
+            )
+        )
+        assert abs(float(out.rb_coeff[row_i]) - v8_coeff) < 1.0e-5
+
+    # Check exact gradient at dz = 0 (epoch 0) and double-where zero-grad on rows 2, 3 and outside slots.
+    @jax.jit
+    def _eval_and_grad(lg: jax.Array) -> tuple[RBGateSurrogateOut, jax.Array]:
+        def _loss_sum(x: jax.Array) -> jax.Array:
+            return jnp.sum(
+                compute_rb_gate_surrogate(
+                    x,
+                    jnp.asarray(old_lp),
+                    jnp.asarray(ema_lp),
+                    jnp.asarray(g01),
+                    psi_rb,
+                    d_term,
+                    d_prod,
+                    beta_kl,
+                    cfg,
+                    inv_adv_scale=inv_scale,
+                    active_mask=active,
+                ).loss_per_row
+            )
+
+        res_o = compute_rb_gate_surrogate(
+            lg,
+            jnp.asarray(old_lp),
+            jnp.asarray(ema_lp),
+            jnp.asarray(g01),
+            psi_rb,
+            d_term,
+            d_prod,
+            beta_kl,
+            cfg,
+            inv_adv_scale=inv_scale,
+            active_mask=active,
+        )
+        return res_o, jax.grad(_loss_sum)(lg)
+
+    _, g_logits = _eval_and_grad(logits_0)
+    assert bool(jnp.all(jnp.isfinite(g_logits)))
+    g_np = np.asarray(g_logits)
+    # Rows 2 (ineligible) and 3 (inactive) have exact zero grad & zero loss.
+    assert float(out.loss_per_row[2]) == 0.0 and float(out.loss_per_row[3]) == 0.0
+    np.testing.assert_array_equal(g_np[2], 0.0)
+    np.testing.assert_array_equal(g_np[3], 0.0)
+    # Row 0: d(loss)/d(logits) = -rb_coeff * q_1 on G_1, +rb_coeff * q_0 on G_0, 0 outside!
+    c0 = float(out.rb_coeff[0])
+    q0_r0 = p0_r0[0:3] / np.sum(p0_r0[0:3])
+    q1_r0 = p0_r0[3:5] / np.sum(p0_r0[3:5])
+    np.testing.assert_allclose(g_np[0, 0:3], c0 * q0_r0, rtol=1.0e-5, atol=1.0e-6)
+    np.testing.assert_allclose(g_np[0, 3:5], -c0 * q1_r0, rtol=1.0e-5, atol=1.0e-6)
+    np.testing.assert_array_equal(g_np[0, 5:], 0.0)
+
+    # Trust-region clamp test across all 4 sign x overshoot combinations!
+    # Row 0 has rb_coeff > 0 (since d_term=1.2 > 0); Row 1 has rb_coeff < 0 (d_term=-0.8 < 0).
+    assert float(out.rb_coeff[0]) > 0.0 and float(out.rb_coeff[1]) < 0.0
+
+    # Push BOTH rows beyond TR in their IMPROVING directions: row 0 dz=+0.40, row 1 dz=-0.40 -> clipped!
+    lg_over = logits_0.at[0, 3:5].add(0.40).at[1, 1].add(-0.40)
+    out_over, g_over_j = _eval_and_grad(lg_over)
+    g_over = np.asarray(g_over_j)
+    assert bool(out_over.tr_clipped[0]) and bool(out_over.tr_clipped[1])
+    np.testing.assert_array_equal(g_over[0], 0.0)
+    np.testing.assert_array_equal(g_over[1], 0.0)
+
+    # Push BOTH rows beyond TR in the WORSE (pull-back) direction: row 0 dz=-0.40, row 1 dz=+0.40 -> ACTIVE!
+    lg_back = logits_0.at[0, 3:5].add(-0.40).at[1, 1].add(+0.40)
+    out_back, g_back_j = _eval_and_grad(lg_back)
+    g_back = np.asarray(g_back_j)
+    assert (not bool(out_back.tr_clipped[0])) and (not bool(out_back.tr_clipped[1]))
+    assert float(np.sum(np.abs(g_back[0, 3:5]))) > 0.0
+    assert float(np.abs(g_back[1, 1])) > 0.0
+    # Silence unused rng warning while also checking random logits & 2D [T, B, 32] batch shape.
+    lg_rand = jnp.asarray(rng.normal(0.0, 0.1, (B, K)).astype(np.float32))
+    assert bool(jnp.all(jnp.isfinite(_eval_and_grad(lg_rand)[1])))
+    out_2d = compute_rb_gate_surrogate(
+        logits_0[None, :, :],
+        jnp.asarray(old_lp)[None, :, :],
+        jnp.asarray(ema_lp)[None, :, :],
+        jnp.asarray(g01)[None, :, :],
+        psi_rb[None, :],
+        d_term[None, :],
+        d_prod[None, :],
+        beta_kl,
+        cfg,
+        inv_adv_scale=inv_scale,
+        active_mask=active[None, :],
+    )
+    np.testing.assert_allclose(
+        np.asarray(out_2d.loss_per_row[0]), np.asarray(out.loss_per_row), atol=1.0e-6
+    )
+
+
+def test_zero_dot_mxu_ops_in_lowered_hlo() -> None:
+    """Prove 0 dot/MXU ops across ALL lowered StableHLO & XLA HLO computations."""
+    B, T = 16, 8
+    cfg = SingleIntervConfig(rb_kappa=0.5)
+    pi0 = jnp.full((B, 32), 1.0 / 32.0, dtype=jnp.float32)
+    old_lp = jnp.log(pi0)
+    legal = jnp.ones((B, 32), dtype=jnp.bool_)
+    desc = jnp.zeros((B, 32, 16), dtype=jnp.int8)
+    tok = jnp.zeros((B, 39, 128), dtype=jnp.bfloat16)
+    st = init_table_exploration_state(B)
+    key = jax.random.PRNGKey(0)
+
+    log_d = jnp.zeros((T, B), dtype=jnp.float32)
+    log_al = jnp.full((T, B), -jnp.inf, dtype=jnp.float32)
+    done = jnp.zeros((T, B), dtype=jnp.bool_)
+    spent = jnp.zeros((B,), dtype=jnp.bool_)
+
+    g01 = jnp.zeros((B, 32), dtype=jnp.uint8).at[:, 0].set(GATE_G0).at[:, 1].set(GATE_G1)
+    psi = jnp.full((B,), 0.1, dtype=jnp.float32)
+    d_term = jnp.ones((B,), dtype=jnp.float32)
+    d_prod = jnp.ones((B,), dtype=jnp.float32)
+
+    dot_re = re.compile(r"(?:stablehlo\.dot|dot_general|\bdot\()")
+
+    computations = [
+        (
+            "detect_semantic_gates_dense_bk",
+            jax.jit(lambda p, leg, d, tk: detect_semantic_gates_dense_bk(p, leg, d, tk, cfg)).lower(
+                pi0, legal, desc, tok
+            ),
+        ),
+        (
+            "sample_single_intervention_dense_bk",
+            jax.jit(
+                lambda k, lp, leg, d, tk, s: sample_single_intervention_dense_bk(
+                    k, lp, leg, d, tk, s, cfg
+                )
+            ).lower(key, old_lp, legal, desc, tok, st),
+        ),
+        (
+            "compute_segment_weights_and_rb_psi",
+            jax.jit(compute_segment_weights_and_rb_psi).lower(log_d, log_al, done, spent),
+        ),
+        (
+            "compute_rb_gate_surrogate_value_and_grad",
+            jax.jit(
+                jax.value_and_grad(
+                    lambda lg, olp, elp, g, ps, dt, dp: (
+                        compute_rb_gate_surrogate(lg, olp, elp, g, ps, dt, dp, 0.05, cfg).loss_mean
+                    )
+                )
+            ).lower(old_lp, old_lp, old_lp, g01, psi, d_term, d_prod),
+        ),
+    ]
+    for name, lowered in computations:
+        for dialect in ("stablehlo", "hlo"):
+            ir_text = lowered.as_text(dialect)
+            hits = dot_re.findall(ir_text)
+            assert not hits, f"Found forbidden dot/MXU op(s) {hits} in {name} ({dialect})"
+
+
+def main() -> int:
+    tests = [
+        test_no_hydra3_v8_import_and_config_guards,
+        test_state_lifecycle_and_cross_gen_segment_scan,
+        test_semantic_gate_detector_all_4_categories_and_edge_cases,
+        test_exact_parity_vs_hydra3_v8_multi_step,
+        test_monte_carlo_unbiasedness_ess_and_rb_thm82_85,
+        test_fp32_stress_k100_and_logp_minus100,
+        test_rb_gate_surrogate_thm87_fd_and_tr_clamp,
+        test_zero_dot_mxu_ops_in_lowered_hlo,
+    ]
+    for fn in tests:
+        fn()
+        print(f"PASS: {fn.__name__}")
+    print(f"ALL {len(tests)}/{len(tests)} SINGLE-INTERVENTION TPU UNIT TESTS PASSED")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

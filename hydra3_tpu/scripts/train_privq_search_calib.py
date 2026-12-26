@@ -56,6 +56,7 @@ from hydra3_tpu.optim import (
     update_ema,
 )
 from hydra3_tpu.rl_loss import (
+    critic_assign4x4_ce_loss,
     hlgauss_ce_loss,
     rank4_soft_ce_loss,
     sample_gumbel_actions_dense_bk,
@@ -646,7 +647,10 @@ def privq_calib_loss(
     q_rk4_fatal = q_rk4_fatal.astype(jnp.float32)
 
     rank4_onehot = jax.nn.one_hot(jnp.clip(term_rel_rank4, 0, 3), 4, dtype=jnp.float32)
-    l_v_rk4 = rank4_soft_ce_loss(out.rank4_logits, rank4_onehot)
+    if cfg.uses_critic_assign4x4 and (out.assign4x4_logits is not None):
+        l_v_rk4 = critic_assign4x4_ce_loss(out.assign4x4_logits, rank4_onehot)
+    else:
+        l_v_rk4 = rank4_soft_ce_loss(out.rank4_logits, rank4_onehot)
     l_q_rk4 = -jnp.mean(
         jnp.sum(rank4_onehot[:, 0, :] * jax.nn.log_softmax(q_rk4_chosen, axis=-1), axis=-1)
     )

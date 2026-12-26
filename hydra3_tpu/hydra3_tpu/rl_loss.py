@@ -389,7 +389,7 @@ def critic_assign4x4_ce_loss(
     """Exact 4x4 assignment-family structured NLL with analytical `custom_vjp` (Lean 4 Thm 90).
 
     - Masks out all-zero rows (`sum(|rank4_targets|) <= 1e-6`) with exact 0.0 loss and 0.0 grad.
-    - For doubly-stochastic rows (`|sum_r M[i,r] - 1| < 1e-3` and `|sum_i M[i,r] - 1| < 1e-3`,
+    - For doubly-stochastic rows (`|sum_r M[i,r] - 1| < 1e-4` and `|sum_i M[i,r] - 1| < 1e-4`,
       covering 100% of exact terminal permutations and doubly-stochastic soft targets): computes
       `scale * (logsumexp(s_24) - <A_c, M_tgt>)` with exact analytical `custom_vjp` gradient
       `scale * (M_A - M_tgt)` (zero autograd through `log(clip(M))`, exact gauge orthogonality).
@@ -405,12 +405,13 @@ def critic_assign4x4_ce_loss(
     is_ds = (
         row_valid
         & jnp.all(tgt_f >= -1.0e-5, axis=(-2, -1))
-        & jnp.all(jnp.abs(row_sum - 1.0) < 1.0e-3, axis=-1)
-        & jnp.all(jnp.abs(col_sum - 1.0) < 1.0e-3, axis=-1)
+        & jnp.all(jnp.abs(row_sum - 1.0) < 1.0e-4, axis=-1)
+        & jnp.all(jnp.abs(col_sum - 1.0) < 1.0e-4, axis=-1)
     )
 
+    a_ds = jnp.where(is_ds[..., None, None], a_f, jnp.float32(0.0))
     m_ds = jnp.where(is_ds[..., None, None], tgt_f, jnp.float32(0.25))
-    ds_row_loss = _assign4x4_ds_nll_per_row(a_f, m_ds, float(scale))
+    ds_row_loss = _assign4x4_ds_nll_per_row(a_ds, m_ds, float(scale))
 
     soft_active = (~is_ds[..., None]) & row_valid[..., None] & (row_sum > 0.5)
     has_soft_row = jnp.any(soft_active, axis=-1)

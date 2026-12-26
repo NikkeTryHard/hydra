@@ -1379,6 +1379,8 @@ def _reconcile_resume_arch_flags(
     meta_d: dict[str, Any],
     *,
     resume_dir: str | Path,
+    allow_critic_assign4x4_transition: bool = False,
+    privq_ckpt_path: str | Path | None = None,
 ) -> None:
     """Restore saved arch flags on `--resume-dir` or fail closed on explicit CLI conflict (P1-4)."""
     explicit: frozenset[str] = frozenset(getattr(args, "_explicit_arch_flags", ()))
@@ -1441,7 +1443,6 @@ def _reconcile_resume_arch_flags(
         ("enable_boardmix", "enable_boardmix", "--enable-boardmix"),
         ("cand_direct", "cand_direct", "--cand-direct"),
         ("critic_perm24", "critic_perm24", "--critic-perm24"),
-        ("critic_assign4x4", "critic_assign4x4", "--critic-assign4x4"),
         ("retro_event_pool", "retro_event_pool", "--retro-event-pool"),
         ("privq_factorization_a", "privq_factorization_a", "--privq-factorization-a"),
     )
@@ -1460,6 +1461,68 @@ def _reconcile_resume_arch_flags(
         if attr_name not in explicit and cur_val != saved_val:
             setattr(args, attr_name, saved_val)
             restored.append(f"{attr_name}={saved_val}")
+
+    has_assign4x4, saved_assign4x4_raw = _saved("critic_assign4x4")
+    if has_assign4x4:
+        saved_assign4x4 = _parse_meta_bool(saved_assign4x4_raw)
+    else:
+        ckpt_cand: Path | None = None
+        if privq_ckpt_path is not None and str(privq_ckpt_path).strip():
+            cand = Path(privq_ckpt_path)
+            if cand.is_file():
+                ckpt_cand = cand
+        else:
+            r_dir_p = Path(resume_dir)
+            for rel in (
+                Path("resume_bundle") / "privq.latest.safetensors",
+                Path("resume_bundle.prev") / "privq.latest.safetensors",
+                Path("privq.latest.safetensors"),
+            ):
+                cand = r_dir_p / rel
+                if cand.is_file():
+                    ckpt_cand = cand
+                    break
+        if ckpt_cand is not None:
+            saved_assign4x4 = _parse_meta_bool(
+                load_safetensors_metadata(ckpt_cand).get("critic_assign4x4", False)
+            )
+        else:
+            saved_assign4x4 = False
+
+    cur_assign4x4 = bool(getattr(args, "critic_assign4x4", False))
+    explicit_assign4x4 = "critic_assign4x4" in explicit
+    has_init_privq_override = bool(str(getattr(args, "init_privq", "") or "").strip())
+    if allow_critic_assign4x4_transition:
+        if explicit_assign4x4:
+            if cur_assign4x4 != saved_assign4x4:
+                print(
+                    f"[RESUME] Allowing --new-stage transition critic_assign4x4: "
+                    f"{saved_assign4x4} -> {cur_assign4x4} from {resume_dir}",
+                    flush=True,
+                )
+        elif has_init_privq_override:
+            # Explicit --init-privq overrides the bundle's PrivQ weights on --new-stage;
+            # let resolve_privq_critic_assign4x4() inspect the effective init_privq_path.
+            pass
+        elif cur_assign4x4 != saved_assign4x4:
+            args.critic_assign4x4 = saved_assign4x4
+            restored.append(f"critic_assign4x4={saved_assign4x4}")
+    else:
+        if explicit_assign4x4 and cur_assign4x4 != saved_assign4x4:
+            raise ValueError(
+                f"[RESUME] Explicit --critic-assign4x4={cur_assign4x4} conflicts with checkpoint "
+                f"critic_assign4x4={saved_assign4x4} in {resume_dir}"
+            )
+        if (not explicit_assign4x4) and cur_assign4x4 != saved_assign4x4:
+            args.critic_assign4x4 = saved_assign4x4
+            restored.append(f"critic_assign4x4={saved_assign4x4}")
+
+    if bool(getattr(args, "critic_perm24", False)) and bool(
+        getattr(args, "critic_assign4x4", False)
+    ):
+        raise ValueError(
+            f"[RESUME] --critic-perm24 and --critic-assign4x4 are mutually exclusive in {resume_dir}"
+        )
 
     has_rm, saved_rm_raw = _saved("readout_mode")
     if has_rm:
@@ -3815,6 +3878,8 @@ def main() -> None:
     stage_start_gen: int = 0
     stage_target_gens: int = 0
     resumed_total_decs: int = 0
+    same_out_dir_resume: bool = False
+    do_new_stage_reset: bool = bool(args.new_stage)
     if args.resume_dir:
         bundle_info = load_and_verify_resume_bundle(args.resume_dir)
         r_root = Path(bundle_info["root"])
@@ -3824,9 +3889,20 @@ def main() -> None:
         from_scratch = bool(from_scratch or bundle_info["from_scratch"])
         ts_d = bundle_info["trainer_state"]
         meta_d = bundle_info["meta"]
-        _reconcile_resume_arch_flags(args, ts_d, meta_d, resume_dir=args.resume_dir)
         verified_paths: dict[str, Path] = bundle_info["verified_paths"]
         resumed_verified_paths = verified_paths
+        # P2-08 Stage-Relative WSD & ProRL New-Stage Reset:
+        # Only reset when --new-stage is passed AND NOT resuming an already-started run in the same out_dir!
+        same_out_dir_resume = bool(r_root.resolve() == out_dir.resolve())
+        do_new_stage_reset = bool(args.new_stage and (not same_out_dir_resume))
+        _reconcile_resume_arch_flags(
+            args,
+            ts_d,
+            meta_d,
+            resume_dir=args.resume_dir,
+            allow_critic_assign4x4_transition=do_new_stage_reset,
+            privq_ckpt_path=verified_paths.get("privq.latest.safetensors"),
+        )
         if ts_d:
             best_s1_pl120 = float(ts_d.get("best_s1_pl120", best_s1_pl120))
             resumed_eval_ref_label = str(ts_d.get("eval_ref_label", "") or "").strip()
@@ -3896,14 +3972,6 @@ def main() -> None:
     if from_scratch and (not getattr(args, "_explicit_league_min_gen", False)):
         args.league_min_gen = 1280
 
-    # P2-08 Stage-Relative WSD & ProRL New-Stage Reset:
-    # Only reset when --new-stage is passed AND NOT resuming an already-started run in the same out_dir!
-    same_out_dir_resume = bool(
-        args.resume_dir
-        and resumed_from_root is not None
-        and resumed_from_root.resolve() == out_dir.resolve()
-    )
-    do_new_stage_reset = bool(args.new_stage and (not same_out_dir_resume))
     if do_new_stage_reset:
         cur_stage_base = max(0, int(start_gen) - 1)
         stage_start_gen = cur_stage_base
