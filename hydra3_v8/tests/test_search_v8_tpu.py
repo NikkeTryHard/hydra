@@ -46,13 +46,16 @@ from hydra3_v8._runtime import (  # noqa: E402
     TOK_MATCH_COL_IS_OORASU,
     TOK_MATCH_COL_IS_OVERTIME,
     TOK_MATCH_COL_IS_SOUTH4_PLUS,
+    TOK_MATCH_COL_OORASU_SUB30K,
     TOK_MATCH_COL_STILL_4TH_ENDS,
     TOK_MATCH_ROW,
     TOK_OPP_SEAT_SLICE,
     TOK_SEAT_COL_MELD_COUNT,
+    TOK_SEAT_COL_MELD_COUNT_V71,
     TOK_SEAT_COL_OPEN_MELD_COUNT,
     TOK_SEAT_COL_RIICHI,
-    _van_der_corput_perm_np,
+    TOK_TILE_COL_IS_MIN_D_SH,
+    TOK_TILE_COL_SEEN4,
     _van_der_corput_phi2_np,
     apply_prior_kl_floor_np,
     apply_root_agari_and_twin_gate_np,
@@ -63,9 +66,13 @@ from hydra3_v8._runtime import (  # noqa: E402
     compute_world_threat_keys_np,
     create_belief_search_pool,
     detect_threat_turns_np,
+    ensure_tpu_import_path,
+    extract_genbutsu_np,
+    extract_zero_risk_np,
     infonce_systematic_resample_np,
     inject_safe_shortlist_cand_np,
     load_ckpt_cfg,
+    make_sb_actor_wrapper,
     pick_bucket,
     plan_adaptive_k_stages,
     plan_crn_waves,
@@ -230,8 +237,8 @@ def test_cli_cleanliness_zero_legacy_flags_and_portfolio_crn_invariance() -> Non
     non_help_actions = [a for a in parser._actions if a.dest != "help"]
     all_opt_strings = {opt for a in non_help_actions for opt in a.option_strings}
 
-    # Strict zero-bloat CLI: only the 37 explicit Hydra v8 flags, zero legacy bloat flags.
-    assert len(non_help_actions) == 37
+    # Strict zero-bloat CLI: only the 39 explicit Hydra v8 flags, zero legacy bloat flags.
+    assert len(non_help_actions) == 39
     legacy_forbidden = (
         "--privq-ckpt",
         "--vpub-ckpt",
@@ -271,8 +278,25 @@ def test_cli_cleanliness_zero_legacy_flags_and_portfolio_crn_invariance() -> Non
     assert math.isclose(cfg.safebayes_ess_floor, 0.25)
     assert math.isclose(cfg.threat_margin_thr, -1.0)
     assert cfg.inject_safe_shortlist is False
+    assert cfg.stratify_defensive is False
+    assert cfg.collapse_red5_dominated is False
     assert math.isclose(cfg.prior_kl_floor, 0.0)
     assert cfg.portfolio_paths() == ("a.st",)
+
+    args_w18 = parser.parse_args(
+        [
+            "--cand-ckpt",
+            "a.st",
+            "--opp-ckpt",
+            "b.st",
+            "--stratify-defensive",
+            "--collapse-red5-dominated",
+        ]
+    )
+    cfg_w18 = V8SearchConfig(**vars(args_w18))
+    cfg_w18.validate()
+    assert cfg_w18.stratify_defensive is True
+    assert cfg_w18.collapse_red5_dominated is True
 
     _assert_raises(
         ValueError,
@@ -2417,10 +2441,18 @@ def test_safebayes_riichi_tempering_ess_bisection_multi_riichi_and_pipeline() ->
 
 
 def test_p0_1_sqmc_dyadic_van_der_corput_prefix_unbiasedness() -> None:
-    """Verify P0-1: Van der Corput permutation eliminates SQMC prefix-quantile bias."""
-    assert _van_der_corput_perm_np(8).tolist() == [0, 4, 2, 6, 1, 5, 3, 7]
-    assert _van_der_corput_perm_np(1).tolist() == [0]
-    assert _van_der_corput_perm_np(6).tolist() == [0, 4, 2, 1, 5, 3]
+    """Verify P0-1: Van der Corput radical inverse eliminates SQMC prefix-quantile bias."""
+    np.testing.assert_allclose(
+        _van_der_corput_phi2_np(8),
+        [0.0, 0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875],
+        atol=1.0e-12,
+    )
+    np.testing.assert_allclose(_van_der_corput_phi2_np(1), [0.0], atol=1.0e-12)
+    np.testing.assert_allclose(
+        _van_der_corput_phi2_np(6),
+        [0.0, 0.5, 0.25, 0.75, 0.125, 0.625],
+        atol=1.0e-12,
+    )
 
     rng = np.random.default_rng(202604)
     k_prop, k_out = 192, 64
@@ -3959,6 +3991,869 @@ def test_wave14_safebayes_furiten_interp_tsumogiri_twin_fused_riichi_bonferroni_
     assert seen_wv == [None, 7]
 
 
+def test_wave16_lean_conformance_sinkhorn_mis_safebayes_threat_and_bonferroni() -> None:
+    """Verify Wave-16 P1/P2 Lean conformance fixes across Sinkhorn, MIS, SafeBayes, AsympCS, SQMC."""
+    import jax.numpy as jnp
+
+    ensure_tpu_import_path()
+    scripts_dir = str(Path(__file__).resolve().parents[2] / "hydra3_tpu" / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import eval_search_tpu as es_mod  # type: ignore[import-not-found]
+    from hydra3_tpu.trainer import _compute_b1_mis_ll_batch_np
+
+    # 1) P1: b1_sinkhorn_probs_from_logits handles uint16 BF16 bitcast identically to bfloat16,
+    # and eval_search_tpu aliases the single gauge-invariant source of truth (no softmax fallback).
+    assert es_mod._b1_sinkhorn_probs is b1_sinkhorn_probs_from_logits
+    rng = np.random.default_rng(1601)
+    tok_f32 = np.zeros((2, 39, 128), dtype=np.float32)
+    tok_f32[0, :34, 5] = 0.5  # 2 unseen per face
+    tok_f32[0, 0, 5] = 0.0  # fully seen face 0 -> exact uniform 0.25 (NOT softmax!)
+    tok_f32[0, 35:38, 32] = 0.0
+    tok_bf16 = jnp.asarray(tok_f32, dtype=jnp.bfloat16)
+    tok_u16 = jnp.asarray(
+        (tok_f32.view(np.uint32) >> np.uint32(16)).astype(np.uint16), dtype=jnp.uint16
+    )
+    b1_lg = jnp.asarray(rng.normal(0.0, 2.0, size=(2, 4, 37)).astype(np.float32))
+    p_bf = np.asarray(b1_sinkhorn_probs_from_logits(b1_lg, tok_bf16), dtype=np.float32)
+    p_u16 = np.asarray(b1_sinkhorn_probs_from_logits(b1_lg, tok_u16), dtype=np.float32)
+    np.testing.assert_allclose(p_u16, p_bf, atol=1.0e-6)
+    np.testing.assert_allclose(p_u16[0, :, 0], 0.25, atol=1.0e-6)
+    np.testing.assert_allclose(p_u16[1], 0.25, atol=1.0e-6)
+
+    # 2) P1: Python MIS fallbacks omit `/ rc` and match 1e-6 floor (invariant to zone_sz scaling).
+    w_mis = np.zeros((1, 4, 4, 37), dtype=np.uint8)
+    w_mis[0, 0, 0, 0] = 2
+    w_mis[0, 1, 1, 1] = 2
+    w_mis[0, 2, 2, 2] = 2
+    w_mis[0, 3, 3, 3] = 2
+    wv_mis = np.ones((1, 4), dtype=np.uint8)
+    b1_mis = np.full((1, 4, 37), 0.25, dtype=np.float32)
+    b1_mis[0, 0, 0] = 1.0e-5
+    b1_mis[0, 1, 1] = 5.0e-7  # clamped to 1e-6 (NOT 1e-5!)
+    b1_mis[0, 3, 3] = 0.8
+    z1 = np.array([[13, 13, 13, 45]], dtype=np.int32)
+    z2 = np.array([[1, 1, 1, 1]], dtype=np.int32)
+    ll_tr_1 = _compute_b1_mis_ll_batch_np(w_mis, wv_mis, b1_mis, z1, def_cnt=1, def_temp=1.35)
+    ll_tr_2 = _compute_b1_mis_ll_batch_np(w_mis, wv_mis, b1_mis, z2, def_cnt=1, def_temp=1.35)
+    np.testing.assert_allclose(ll_tr_1, ll_tr_2, atol=1.0e-7)
+    ll_es_1 = es_mod._compute_b1_residual_bayes_ll(
+        w_mis[0],
+        wv_mis[0],
+        b1_mis[0],
+        z1[0],
+        def_count=1,
+        def_temp=1.35,
+        riichi_mask=0,
+        genbutsu_3x34=None,
+    )
+    ll_es_2 = es_mod._compute_b1_residual_bayes_ll(
+        w_mis[0],
+        wv_mis[0],
+        b1_mis[0],
+        z2[0],
+        def_count=1,
+        def_temp=1.35,
+        riichi_mask=0,
+        genbutsu_3x34=None,
+    )
+    np.testing.assert_allclose(ll_es_1, ll_es_2, atol=1.0e-7)
+    np.testing.assert_allclose(ll_es_1, ll_tr_1[0], atol=1.0e-6)
+    # World 0 (b1=1e-5) vs world 1 (b1=5e-7 -> floor 1e-6) MUST differ (proving 1e-6 floor, not 1e-5).
+    assert abs(float(ll_tr_1[0, 0]) - float(ll_tr_1[0, 1])) > 1.0e-3
+
+    # 3) P1: SafeBayes pre_tR_pen clamped <= 0 when ll > post_pen (river overflow / positive MIS).
+    class _OverflowMext:
+        def sample_conserved_worlds_b1_b2_batch(
+            self, _sp: Any, sb_list: list[bytes], *_a: Any, K: int, **_kw: Any
+        ) -> dict[str, Any]:
+            g = len(sb_list)
+            return {
+                "worlds_4x37": np.zeros((g, K, 4, 37), dtype=np.uint8),
+                "world_valid": np.ones((g, K), dtype=np.uint8),
+                "log_lik_delta": np.zeros((g, K), dtype=np.float32),
+                "raw_riichi_invalid": 0,
+            }
+
+        def encode_safebayes_riichi_batch(self, *_a: Any) -> dict[str, Any]:
+            post = np.zeros((1, 4), dtype=np.float32)
+            post[0, 0] = -2.5  # River-overflow post-t_R furiten missed by ll=0.0!
+            return {
+                "n_items": 4,
+                "tok_pad128_u16": np.zeros((4, 39, 128), dtype=np.uint16),
+                "events_u32": np.zeros((4, 72), dtype=np.uint32),
+                "event_lens": np.zeros((4,), dtype=np.int32),
+                "desc_bk": np.zeros((4, 32, 16), dtype=np.int8),
+                "legal_counts": np.full((4,), 2, dtype=np.int32),
+                "item_g": np.zeros((4,), dtype=np.int32),
+                "item_k": np.arange(4, dtype=np.int32),
+                "target_c_idx": np.zeros((4,), dtype=np.int32),
+                "has_riichi_mask": np.array([1], dtype=np.uint8),
+                "post_tR_furiten_pen": post,
+            }
+
+    def _eq_act(tok: np.ndarray, *_a: Any) -> dict[str, Any]:
+        lg = np.full((int(tok.shape[0]), 32), -9.0, dtype=np.float32)
+        lg[:, :2] = [0.0, 0.0]
+        return {"action_logits": lg}
+
+    cfg_ovf = V8SearchConfig(
+        cand_ckpt="a.st",
+        opp_ckpt="b.st",
+        k_worlds=4,
+        safebayes_eta=0.35,
+        safebayes_eps=1.0e-4,
+        safebayes_ess_floor=0.10,
+    )
+    _, _, wt_ovf = sample_hard_worlds(
+        cfg=cfg_ovf,
+        mext=_OverflowMext(),
+        sp=None,
+        telemetry=V8SearchTelemetry(),
+        b2_logit_bias=0.0,
+        infonce_score_fn=None,
+        infonce_params=None,
+        infonce_use_physics=False,
+        sharding=None,
+        sb_list=[b"O0"],
+        tok_h=np.zeros((1, 39, 128), dtype=np.uint16),
+        b1_h=None,
+        b2_h=None,
+        enc_h=None,
+        seed_u64=16,
+        snaps_bytes=np.zeros((1, 4, 16), dtype=np.uint8),
+        snap_mask=np.array([1], dtype=np.uint8),
+        root_actor_fn=_eq_act,
+        hero_buckets=(4,),
+    )
+    # Without clamping pre_tR_pen <= 0, world 0 would get -2.5 + 0.65*(+2.5) = -0.875;
+    # with clamping, world 0 preserves the full -2.5 post-t_R furiten penalty!
+    assert math.isclose(float(wt_ovf[0, 0] / wt_ovf[0, 1]), math.exp(-2.5), rel_tol=1.0e-6)
+
+    # 4) P1: V8SearchEngine passes m_init=int(h_cands[g].size) into asympcs_prune_survivors.
+    seen_minit: list[int | None] = []
+
+    def _spy_asympcs(
+        lp_s: np.ndarray,
+        q_s: np.ndarray,
+        wc_s: np.ndarray,
+        tau_s: float,
+        alpha_s: float,
+        *,
+        m_init: int | None = None,
+    ) -> np.ndarray:
+        del lp_s, q_s, wc_s, tau_s, alpha_s
+        seen_minit.append(m_init)
+        return np.array([0, 1], dtype=np.int32)  # Shrink 5 -> 2 after stage 0, keep 2 in stage 1.
+
+    cfg_ak = V8SearchConfig(
+        cand_ckpt="a.st",
+        opp_ckpt="b.st",
+        k_worlds=8,
+        adaptive_k=True,
+        adaptive_k_min=2,
+        shortlist_m=5,
+        margin_thr=5.0,
+        min_prior=0.0,
+    )
+
+    class _DummyEp:
+        def get_hero_state_bytes_and_actions(
+            self, _cohort_idx: int, slots: np.ndarray
+        ) -> tuple[list[bytes], np.ndarray]:
+            n = int(slots.size)
+            return [b"A0"] * n, np.arange(32, dtype=np.int32)[None, :].repeat(n, axis=0)
+
+    def _root_fn_5(tok: np.ndarray, *_a: Any) -> dict[str, Any]:
+        lg = np.full((int(tok.shape[0]), 32), -20.0, dtype=np.float32)
+        lg[:, :5] = 0.0
+        return {"action_logits": lg}
+
+    eng_ak = V8SearchEngine(
+        cfg=cfg_ak,
+        mext=None,
+        eval_pool=_DummyEp(),
+        sp=None,
+        root_actor_fn=_root_fn_5,
+        portfolio_infer_params=(),
+        portfolio_rollout_jits=(),
+        pub_splits={},
+        rollout_buckets=(4,),
+        wave_cap=16,
+        u4_payoff=np.array([1.0, 0.0, 0.0, -1.0], dtype=np.float32),
+        sharding=None,
+        b2_logit_bias=0.0,
+        is_cpu=True,
+        hero_buckets=(4,),
+    )
+    eng_ak._sample_hard_worlds = lambda *_a, **_kw: (  # type: ignore[method-assign]
+        np.zeros((1, 8, 4, 37), dtype=np.uint8),
+        np.ones((1, 8), dtype=np.uint8),
+        np.ones((1, 8), dtype=np.float64),
+    )
+
+    def _fill_q(
+        _sb: Any,
+        _w: Any,
+        _wv: Any,
+        s_cpos: list[np.ndarray],
+        _s_cact: Any,
+        w_s: int,
+        w_e: int,
+        _ws: int,
+        q_acc: list[np.ndarray],
+    ) -> None:
+        for gi, cp in enumerate(s_cpos):
+            for c in cp.tolist():
+                q_acc[gi][int(c), w_s:w_e] = 0.0
+
+    eng_ak._run_stage_rollouts = _fill_q  # type: ignore[method-assign]
+    desc_ak = np.zeros((1, 32, 16), dtype=np.int8)
+    for c_i in range(5):
+        desc_ak[0, c_i, DESC_COL_KIND] = KIND_DISCARD
+        desc_ak[0, c_i, DESC_COL_PRIMARY_FACE] = c_i
+    prep_ak = {
+        "n_hero": 1,
+        "hero_tok_pad128_u16": np.zeros((1, 39, 128), dtype=np.uint16),
+        "hero_events_u32": np.zeros((1, 72), dtype=np.uint32),
+        "hero_event_lens": np.zeros((1,), dtype=np.int32),
+        "hero_desc_bk": desc_ak,
+        "hero_legal_counts": np.array([5], dtype=np.int32),
+    }
+    with patch("hydra3_v8.search_v8_tpu.asympcs_prune_survivors", side_effect=_spy_asympcs):
+        eng_ak.select_cohort_actions(0, prep_ak)
+    # Stages for (k_min=2, k_max=8) are (0,2), (2,4), (4,8) -> 2 pruning calls, BOTH with m_init=5!
+    assert seen_minit == [5, 5]
+
+    # 5) P2: compute_world_threat_keys_np wait x dora_red supermodular interaction (+1.5 * c_hits * dora_red).
+    tok_t = np.zeros((1, 39, 128), dtype=np.uint16)
+    tok_t[0, TOK_OPP_SEAT_SLICE.start, TOK_SEAT_COL_RIICHI] = _f32_to_bf16_u16(1.0)  # seat_w = 3.0
+    w_t = np.zeros((1, 4, 4, 37), dtype=np.uint8)
+    phys_t = np.zeros((1, 4, 3, 4), dtype=np.uint32)
+    # 4 worlds: (c_hits=0,dora=0), (c_hits=0,dora=4), (c_hits=1,dora=0), (c_hits=1,dora=4)
+    phys_t[0, 1, 0, 2] = np.uint32(4 << 24)
+    phys_t[0, 2, 0, 1] = np.uint32(1 << 4)
+    phys_t[0, 3, 0, 1] = np.uint32(1 << 4)
+    phys_t[0, 3, 0, 2] = np.uint32(4 << 24)
+    cm_t = np.zeros((1, 34), dtype=np.float32)
+    cm_t[0, 4] = 1.0
+    tk_t = compute_world_threat_keys_np(w_t, tok_t, phys=phys_t, cand_tile_mask=cm_t)[0]
+    cross_diff = (float(tk_t[3]) - float(tk_t[2])) - (float(tk_t[1]) - float(tk_t[0]))
+    assert math.isclose(cross_diff, 3.0 * 1.5 * 4.0, abs_tol=1.0e-4)
+
+
+def test_wave18_extract_zero_risk_and_kokushi_guard() -> None:
+    """Verify 4th-honor + dead-kabe 1m/2m zero-risk mask and exact Kokushi orphan guard."""
+    bf1 = _f32_to_bf16_u16(1.0)
+    bf025 = _f32_to_bf16_u16(0.25)
+
+    tok = np.zeros((5, 39, 128), dtype=np.uint16)
+    # Row 0: all 3 opps closed; 1 seen-4 orphan (East=27) + dead-kabe 2m (1 & 2 seen-4) + live 4m.
+    tok[0, 27, TOK_TILE_COL_SEEN4] = bf1
+    tok[0, 1, TOK_TILE_COL_SEEN4] = bf1
+    tok[0, 2, TOK_TILE_COL_SEEN4] = bf1
+    tok[0, 3, TOK_TILE_COL_SEEN4] = bf1
+    # Row 1: dead-kabe 1m (0 & 1 seen-4, only 1 orphan); Opp 0 open (col 32), Opp 1 meld (col 93), Opp 2 closed.
+    tok[1, 0, TOK_TILE_COL_SEEN4] = bf1
+    tok[1, 1, TOK_TILE_COL_SEEN4] = bf1
+    tok[1, TOK_OPP_SEAT_SLICE.start + 0, TOK_SEAT_COL_MELD_COUNT_V71] = bf025
+    tok[1, TOK_OPP_SEAT_SLICE.start + 1, TOK_SEAT_COL_MELD_COUNT] = bf025
+    # Row 2: 4th honor East only; Opp 0 open (col 32), Opp 1 Ankan/meld (col 93), Opp 2 closed (genb on South=28).
+    tok[2, 27, TOK_TILE_COL_SEEN4] = bf1
+    tok[2, TOK_OPP_SEAT_SLICE.start + 0, TOK_SEAT_COL_MELD_COUNT_V71] = bf025
+    tok[2, TOK_OPP_SEAT_SLICE.start + 1, TOK_SEAT_COL_MELD_COUNT] = bf025
+    tok[2, 28, 40] = bf1  # genbutsu vs opp 2
+    # Row 3: all 3 opps closed, 2 seen-4 orphans (1m=0 dead-kabe via 3m=2, plus East=27) -> Kokushi dead!
+    tok[3, 0, TOK_TILE_COL_SEEN4] = bf1
+    tok[3, 2, TOK_TILE_COL_SEEN4] = bf1
+    tok[3, 27, TOK_TILE_COL_SEEN4] = bf1
+    # Row 4: zero-initialized seen4 with genb only -> matches extract_genbutsu_np identically.
+    tok[4, 29, 28] = bf1
+
+    zr = extract_zero_risk_np(tok)
+    assert zr.shape == (5, 3, 34) and zr.dtype == np.uint8
+    # Row 0: closed opps block 4th East (Kokushi alive), allow non-orphan dead-kabe 2m, reject 4m & 1m.
+    assert zr[0, :, 27].tolist() == [0, 0, 0]
+    assert zr[0, :, 1].tolist() == [1, 1, 1]
+    assert zr[0, :, 3].tolist() == [0, 0, 0]
+    assert zr[0, :, 0].tolist() == [0, 0, 0]
+    # Row 1: dead-kabe 1m unblocked for Opp 0 (v71 col 32) & Opp 1 (v72 col 93), blocked for closed Opp 2.
+    assert zr[1, :, 0].tolist() == [1, 1, 0]
+    # Row 2: 4th East unblocked for Opp 0 & Opp 1, blocked for closed Opp 2; genbutsu preserved on South.
+    assert zr[2, :, 27].tolist() == [1, 1, 0]
+    assert zr[2, :, 28].tolist() == [0, 0, 1]
+    # Row 3: 2nd seen-4 orphan kills Kokushi for all closed opps -> both dead-kabe 1m & 4th East safe!
+    assert zr[3, :, 0].tolist() == [1, 1, 1]
+    assert zr[3, :, 27].tolist() == [1, 1, 1]
+    # Row 4: matches raw genbutsu identically.
+    np.testing.assert_array_equal(zr[4], extract_genbutsu_np(tok[4:5])[0])
+
+
+def test_wave18_b2_danger_fallback_and_zero_risk_injection() -> None:
+    """Verify Tier-1 non-genb 0%-risk injection and Tier-3 argmin b2_danger fallback."""
+    bf1 = _f32_to_bf16_u16(1.0)
+    # 1) Tier-3 argmin b2_danger when 0 zero-risk dama discards exist; skips KIND_RIICHI_DISCARD!
+    desc = np.full((32, 16), -1, dtype=np.int8)
+    desc[0, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE]] = [KIND_DISCARD, 4]
+    desc[1, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE]] = [KIND_DISCARD, 5]
+    desc[2, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE]] = [KIND_RIICHI_DISCARD, 27]
+    desc[3, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE]] = [KIND_DISCARD, 28]
+    lg = np.full((32,), -9.0, dtype=np.float32)
+    lg[:4] = [2.0, 1.8, -2.0, -4.0]
+    zr0 = np.zeros((3, 34), dtype=np.uint8)
+    b2d = np.full((3, 34), 0.30, dtype=np.float32)
+    b2d[0, 4], b2d[1, 4] = 0.15, 0.10  # p_any = 0.235
+    b2d[0, 5], b2d[1, 5] = 0.20, 0.05  # p_any = 0.240
+    b2d[0, 27], b2d[1, 27] = 0.005, 0.005  # lowest, but KIND_RIICHI_DISCARD -> MUST skip!
+    b2d[0, 28], b2d[1, 28] = 0.03, 0.02  # p_any = 0.0494 -> MUST inject!
+    opp_r = np.array([True, False, False])
+    opp_m = np.array([False, True, False])
+
+    sl_out, lp_out, did = inject_safe_shortlist_cand_np(
+        np.array([0, 1], dtype=np.int32),
+        np.array([-0.6, -0.8], dtype=np.float64),
+        lg,
+        desc,
+        4,
+        4,
+        zr0,
+        opp_r,
+        opp_m,
+        zero_risk_3x34=zr0,
+        b2_danger_3x34=b2d,
+    )
+    assert did is True and sl_out.tolist() == [0, 1, 3]
+    assert lp_out.size == 3
+
+    # No-op when shortlist already contains the lowest-danger dama discard (or diff <= 1e-4).
+    sl_noop, _, did_noop = inject_safe_shortlist_cand_np(
+        np.array([0, 3], dtype=np.int32),
+        np.array([-0.6, -6.0], dtype=np.float64),
+        lg,
+        desc,
+        4,
+        4,
+        zr0,
+        opp_r,
+        opp_m,
+        zero_risk_3x34=zr0,
+        b2_danger_3x34=b2d,
+    )
+    assert did_noop is False and sl_noop.tolist() == [0, 3]
+
+    # 2) Non-genbutsu dead-kabe 2m is injected via select_hard_turn_shortlists_np when genb == 0.
+    tok = np.zeros((1, 39, 128), dtype=np.uint16)
+    tok[0, TOK_OPP_SEAT_SLICE.start, TOK_SEAT_COL_RIICHI] = bf1
+    tok[0, 1, TOK_TILE_COL_SEEN4] = bf1  # dead-kabe 2m (faces 1 & 2 seen-4)
+    tok[0, 2, TOK_TILE_COL_SEEN4] = bf1
+    desc1 = np.full((1, 32, 16), -1, dtype=np.int8)
+    for s, f in enumerate((4, 5, 6, 7, 1)):
+        desc1[0, s, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE]] = [KIND_DISCARD, f]
+    lg1 = np.full((1, 32), -9.0, dtype=np.float32)
+    lg1[0, :5] = np.log([0.40, 0.25, 0.20, 0.149, 0.001]).astype(np.float32)
+    lc1 = np.array([5], dtype=np.int32)
+    eff1, _, ct1, cnt1 = apply_root_agari_and_twin_gate_np(lg1, desc1, lc1, tok)
+    _, hc1, _, inj1 = select_hard_turn_shortlists_np(
+        eff1,
+        desc1,
+        lc1,
+        tok,
+        ct1,
+        cnt1,
+        margin_thr=2.0,
+        shortlist_m=4,
+        min_prior=0.01,
+        inject_safe_shortlist=True,
+    )
+    assert inj1 == 1 and hc1[0].tolist() == [0, 1, 2, 4]
+
+    # 3) End-to-end V8SearchEngine wires b2_danger_probs into Tier-3 fallback (only when enabled).
+    seen_cands: list[list[int]] = []
+
+    class _SpyEp:
+        def get_hero_state_bytes_and_actions(
+            self, _c: int, slots: np.ndarray
+        ) -> tuple[list[bytes], np.ndarray]:
+            n = int(slots.size)
+            return [b"T3"] * n, np.tile(np.arange(32, dtype=np.int32)[None, :], (n, 1))
+
+    class _SpySp:
+        def __init__(self) -> None:
+            self.num_slots = 2
+            self.slots: list[dict[str, Any]] = [{}, {}]
+
+        def load_stage2_wave_ragged(
+            self, sid: int, _sb: Any, w_arr: np.ndarray, _rl: Any, ca: np.ndarray, **_kw: Any
+        ) -> int:
+            seen_cands.append(ca.tolist())
+            n_l = int(ca.size) * int(w_arr.shape[1])
+            self.slots[sid] = {
+                "active": np.zeros((n_l,), dtype=np.uint8),
+                "latched": np.ones((n_l,), dtype=np.uint8),
+                "leaf_util": np.zeros((n_l,), dtype=np.float32),
+            }
+            return 0
+
+        def get_slot_views(self, sid: int) -> dict[str, Any]:
+            return self.slots[sid]
+
+    class _SpyMext:
+        def sample_conserved_worlds_b1_b2_batch(
+            self, _sp: Any, sb: list[bytes], *_a: Any, K: int, **_kw: Any
+        ) -> dict[str, Any]:
+            g = len(sb)
+            return {
+                "worlds_4x37": np.zeros((g, K, 4, 37), dtype=np.uint8),
+                "world_valid": np.ones((g, K), dtype=np.uint8),
+                "log_lik_delta": np.zeros((g, K), dtype=np.float32),
+                "raw_riichi_invalid": 0,
+            }
+
+    tok_e2e = np.zeros((1, 39, 128), dtype=np.uint16)
+    tok_e2e[0, TOK_OPP_SEAT_SLICE.start, TOK_SEAT_COL_RIICHI] = bf1
+    tok_e2e[0, TOK_OPP_SEAT_SLICE.start + 1, TOK_SEAT_COL_MELD_COUNT] = _f32_to_bf16_u16(0.5)
+    eng = V8SearchEngine(
+        cfg=V8SearchConfig(
+            cand_ckpt="a.st",
+            opp_ckpt="b.st",
+            k_worlds=4,
+            shortlist_m=4,
+            margin_thr=2.0,
+            min_prior=0.05,
+            inject_safe_shortlist=True,
+        ),
+        mext=_SpyMext(),
+        eval_pool=_SpyEp(),
+        sp=_SpySp(),
+        root_actor_fn=lambda *_a: {
+            "action_logits": lg[None, :],
+            "b2_danger_probs": b2d[None, :, :],
+        },
+        portfolio_infer_params=("p0",),
+        portfolio_rollout_jits=({},),
+        pub_splits={},
+        rollout_buckets=(128,),
+        wave_cap=128,
+        u4_payoff=np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32),
+        sharding=None,
+        b2_logit_bias=0.0,
+        is_cpu=True,
+    )
+    eng.select_cohort_actions(
+        0,
+        {
+            "n_hero": 1,
+            "hero_tok_pad128_u16": tok_e2e,
+            "hero_events_u32": np.zeros((1, 72), dtype=np.uint32),
+            "hero_event_lens": np.zeros((1,), dtype=np.int32),
+            "hero_desc_bk": desc[None, :, :],
+            "hero_legal_counts": np.array([4], dtype=np.int32),
+        },
+    )
+    assert seen_cands == [[0, 1, 3]]
+    assert eng.telemetry.safe_shortlist_injections == 1
+
+
+def test_wave18_stratify_defensive_two_pass_dedup_and_backfill() -> None:
+    """Verify 2-pass pure-fold dedup keeps pushes in Pass 1 and backfills pure-betaori in Pass 2."""
+    bf1 = _f32_to_bf16_u16(1.0)
+    tok = np.zeros((1, 39, 128), dtype=np.uint16)
+    tok[0, TOK_OPP_SEAT_SLICE.start, TOK_SEAT_COL_RIICHI] = bf1
+    # Faces 27, 28, 29, 30 are genbutsu pure-folds (col 22 = 0); faces 4, 5 are pushes (col 22 = 1).
+    for f in (27, 28, 29, 30):
+        tok[0, f, 28] = bf1
+    for f in (4, 5):
+        tok[0, f, TOK_TILE_COL_IS_MIN_D_SH] = bf1
+
+    desc = np.full((1, 32, 16), -1, dtype=np.int8)
+    for s, f in enumerate((27, 28, 29, 30, 4, 5)):
+        desc[0, s, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE]] = [KIND_DISCARD, f]
+    probs = np.array([0.35, 0.25, 0.20, 0.10, 0.06, 0.04], dtype=np.float64)
+    lg = np.full((1, 32), -9.0, dtype=np.float32)
+    lg[0, :6] = np.log(probs).astype(np.float32)
+    lc = np.array([6], dtype=np.int32)
+    eff, _, ct, cnt = apply_root_agari_and_twin_gate_np(lg, desc, lc, tok)
+
+    # Disabled: 4 pure folds crowd out pushes [0, 1, 2, 3].
+    _, hc_off, _, _ = select_hard_turn_shortlists_np(
+        eff, desc, lc, tok, ct, cnt, margin_thr=2.0, shortlist_m=4, min_prior=0.01
+    )
+    assert hc_off[0].tolist() == [0, 1, 2, 3]
+
+    # Enabled: Pass 1 keeps Fold0 + Push4 + Push5; Pass 2 backfills Fold1 -> [0, 4, 5, 1], no logaddexp!
+    _, hc_on, hl_on, _ = select_hard_turn_shortlists_np(
+        eff,
+        desc,
+        lc,
+        tok,
+        ct,
+        cnt,
+        margin_thr=2.0,
+        shortlist_m=4,
+        min_prior=0.01,
+        stratify_defensive=True,
+    )
+    assert hc_on[0].tolist() == [0, 4, 5, 1]
+    np.testing.assert_allclose(hl_on[0], np.log(probs[[0, 4, 5, 1]]), atol=1.0e-5)
+
+    # Pure-betaori turn (all >= min_prior are pure folds): Pass 2 backfills all 4 without logaddexp!
+    p_beta = np.array([0.40, 0.30, 0.20, 0.095, 0.003, 0.002], dtype=np.float64)
+    lg_b = np.full((1, 32), -9.0, dtype=np.float32)
+    lg_b[0, :6] = np.log(p_beta).astype(np.float32)
+    eff_b, _, ct_b, cnt_b = apply_root_agari_and_twin_gate_np(lg_b, desc, lc, tok)
+    _, hc_b, hl_b, _ = select_hard_turn_shortlists_np(
+        eff_b,
+        desc,
+        lc,
+        tok,
+        ct_b,
+        cnt_b,
+        margin_thr=2.0,
+        shortlist_m=4,
+        min_prior=0.01,
+        stratify_defensive=True,
+    )
+    assert hc_b[0].tolist() == [0, 1, 2, 3]
+    np.testing.assert_allclose(hl_b[0], np.log(p_beta[:4]), atol=1.0e-5)
+
+    # Zero-mocked tok (col 22 all 0 -> has_sh_info=False) guards tests cleanly (no-op).
+    tok_nosh = tok.copy()
+    tok_nosh[0, :, TOK_TILE_COL_IS_MIN_D_SH] = 0
+    _, hc_nosh, _, _ = select_hard_turn_shortlists_np(
+        eff,
+        desc,
+        lc,
+        tok_nosh,
+        ct,
+        cnt,
+        margin_thr=2.0,
+        shortlist_m=4,
+        min_prior=0.01,
+        stratify_defensive=True,
+    )
+    assert hc_nosh[0].tolist() == [0, 1, 2, 3]
+
+
+def test_wave18_collapse_red5_dominated_and_oorasu_guard() -> None:
+    """Verify opt-in red-5 -> black-5 logaddexp dominance, Oorasu col 97 guard, and False default."""
+    bf1 = _f32_to_bf16_u16(1.0)
+    b_sz = 3
+    desc = np.full((b_sz, 32, 16), -1, dtype=np.int8)
+    lg = np.full((b_sz, 32), -9.0, dtype=np.float32)
+    lc = np.array([5, 5, 2], dtype=np.int32)
+    tok = np.zeros((b_sz, 39, 128), dtype=np.uint16)
+
+    for row in (0, 1):
+        desc[row, 0, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED]] = [
+            KIND_DISCARD,
+            4,
+            1,
+        ]
+        desc[row, 1, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED]] = [
+            KIND_TSUMOGIRI,
+            4,
+            0,
+        ]
+        desc[row, 2, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED]] = [
+            KIND_DISCARD,
+            10,
+            0,
+        ]
+        desc[row, 3, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED]] = [
+            KIND_RIICHI_DISCARD,
+            13,
+            1,
+        ]
+        desc[row, 4, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED]] = [
+            KIND_RIICHI_DISCARD,
+            13,
+            0,
+        ]
+        lg[row, :5] = [2.0, 1.8, 1.9, 0.5, 0.4]
+    # Row 1: Oorasu sub-30k West-entry guard active (tok[1, 38, 97] == 1.0) -> MUST skip!
+    tok[1, TOK_MATCH_ROW, TOK_MATCH_COL_OORASU_SUB30K] = bf1
+    # Row 2: cross-group isolation (dama red-5m vs Riichi black-5m) -> MUST NOT collapse!
+    desc[2, 0, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED]] = [KIND_DISCARD, 4, 1]
+    desc[2, 1, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED]] = [
+        KIND_RIICHI_DISCARD,
+        4,
+        0,
+    ]
+    lg[2, :2] = [2.0, 1.8]
+
+    # Default False leaves all rows untouched & same_tile_discard_twin_mask_np stays untouched.
+    assert not bool(np.any(same_tile_discard_twin_mask_np(desc, lc, lg)))
+    eff_off, ch_off, _, cnt_off = apply_root_agari_and_twin_gate_np(lg, desc, lc, tok)
+    assert ch_off.tolist() == [0, 0, 0] and cnt_off.tolist() == [5, 5, 2]
+    assert math.isclose(float(eff_off[0, 0]), 2.0, abs_tol=1.0e-6)
+
+    # Opt-in True collapses Group 1 & Group 2 independently on Row 0, skips Row 1 & Row 2!
+    eff_on, ch_on, _, cnt_on = apply_root_agari_and_twin_gate_np(
+        lg, desc, lc, tok, collapse_red5_dominated=True
+    )
+    assert ch_on.tolist() == [1, 0, 0]
+    assert cnt_on.tolist() == [3, 5, 2]
+    assert float(eff_on[0, 0]) <= -1.0e20 and float(eff_on[0, 3]) <= -1.0e20
+    assert math.isclose(float(eff_on[0, 1]), float(np.logaddexp(2.0, 1.8)), abs_tol=1.0e-5)
+    assert math.isclose(float(eff_on[0, 4]), float(np.logaddexp(0.5, 0.4)), abs_tol=1.0e-5)
+    assert math.isclose(float(eff_on[1, 0]), 2.0, abs_tol=1.0e-6)
+    assert math.isclose(float(eff_on[2, 0]), 2.0, abs_tol=1.0e-6)
+
+    # Verify summary dict emits the new Wave-18 config flags.
+    cfg_w18 = V8SearchConfig(
+        cand_ckpt="a.st",
+        opp_ckpt="b.st",
+        stratify_defensive=True,
+        collapse_red5_dominated=True,
+    )
+    summ = build_v8_summary_dict(
+        {"arena_pl_raw": 0.0},
+        V8SearchTelemetry().to_dict(),
+        cfg_w18,
+        vgrp_path=Path("vgrp.bin"),
+        portfolio_paths=("a.st",),
+        infonce_use_physics=False,
+        b2_bias=0.0,
+    )
+    assert summ["search_stratify_defensive"] is True
+    assert summ["search_collapse_red5_dominated"] is True
+
+
+def test_wave20_safebayes_ess_floor_and_policy_only_sb_jit() -> None:
+    """Verify Wave-20 P0-1 SafeBayes ESS-floor fixes and P1-2 policy-only sb_actor_fn dispatch."""
+    k_prop, k_target = 192, 64
+    wv = np.ones((3, k_prop), dtype=np.uint8)
+    hrm = np.ones((3,), dtype=np.uint8)
+
+    # 1) P0-1a: Never disable SafeBayes when it preserves or INCREASES ESS (even if ess_lo < floor).
+    base_inc = np.full((3, k_prop), -20.0, dtype=np.float64)
+    base_inc[:, 0] = 6.0  # Single dominant world => ess_lo ~ 1.02/192 << eff_floor
+    base_inc[:, 1:6] = 0.0
+    lls_inc = np.full((3, k_prop), -20.0, dtype=np.float64)
+    # Penalizes the spike world, broadening across worlds 0..5 -> ess_hi ~ 6/192 (< 16/192).
+    lls_inc[:, 0] = -17.0
+    lls_inc[:, 1:6] = 0.0
+    _, _, _, ess_inc_0 = safebayes_temper_weights_np(
+        base_inc[:1], lls_inc[:1], wv[:1], hrm[:1], eta=0.0, ess_floor=0.25, target_k_worlds=0
+    )
+    for tk in (0, k_target):
+        _, w_inc, eta_inc, ess_inc = safebayes_temper_weights_np(
+            base_inc[:1], lls_inc[:1], wv[:1], hrm[:1], eta=0.35, ess_floor=0.25, target_k_worlds=tk
+        )
+        assert math.isclose(float(eta_inc[0]), 0.35, abs_tol=1.0e-12)
+        assert float(ess_inc[0]) > float(ess_inc_0[0])
+        assert float(ess_inc[0]) > 5.0 / float(k_prop)
+        assert float(w_inc[0, 1]) > float(w_inc[0, 10])
+
+    # 2) P0-1b: Sharp InfoNCE root (target_k_worlds=64, ess_lo = 12/192 < 16/192) uses relative
+    #    floor max(2/192, 0.5 * ess_lo) = 6/192 instead of clamping e_star to 0.0!
+    base_sharp = np.full((3, k_prop), -20.0, dtype=np.float64)
+    base_sharp[0, :12] = 0.0  # ess_lo = 12/192 < 16/192
+    base_sharp[1, :12] = 0.0  # ess_lo = 12/192 < 16/192
+    base_sharp[2, 0] = 8.0  # Already collapsed: ess_lo ~ 1.0/192 <= 2/192 hard floor
+    lls_sharp = np.full((3, k_prop), math.log(1.0e-4 + 0.005), dtype=np.float64)
+    lls_sharp[0, :8] = math.log(1.0e-4 + 0.85)  # ess_hi ~ 8/192 >= 6/192 -> accepts full eta!
+    lls_sharp[1, :3] = math.log(1.0e-4 + 0.85)  # ess_hi ~ 3/192 < 6/192 -> bisects to ~6/192!
+    lls_sharp[2, :2] = math.log(1.0e-4 + 0.85)  # ess_hi < ess_lo <= 2/192 -> stays clamped at 0.0!
+    _, w_sh, eta_sh, ess_sh = safebayes_temper_weights_np(
+        base_sharp, lls_sharp, wv, hrm, eta=1.0, ess_floor=0.25, target_k_worlds=k_target
+    )
+    assert math.isclose(float(eta_sh[0]), 1.0, abs_tol=1.0e-12)
+    assert float(ess_sh[0]) * k_prop >= 6.0
+    assert float(np.mean(w_sh[0, :8])) > 10.0 * float(np.mean(w_sh[0, 8:12]))
+
+    assert 0.0 < float(eta_sh[1]) < 1.0
+    assert 6.0 <= float(ess_sh[1]) * k_prop < 6.5
+    assert float(np.mean(w_sh[1, :3])) > 2.0 * float(np.mean(w_sh[1, 3:12]))
+
+    assert float(eta_sh[2]) == 0.0
+
+    # 3) P1-2: sample_hard_worlds dispatches SafeBayes to sb_actor_fn (not root_actor_fn) when set.
+    class _SbDispMext:
+        def sample_conserved_worlds_b1_b2_batch(
+            self, _sp: Any, sb_list: list[bytes], *_a: Any, K: int, **_kw: Any
+        ) -> dict[str, Any]:
+            g = len(sb_list)
+            return {
+                "worlds_4x37": np.zeros((g, K, 4, 37), dtype=np.uint8),
+                "world_valid": np.ones((g, K), dtype=np.uint8),
+                "log_lik_delta": np.zeros((g, K), dtype=np.float32),
+                "raw_riichi_invalid": 0,
+            }
+
+        def encode_safebayes_riichi_batch(self, *_a: Any) -> dict[str, Any]:
+            return {
+                "n_items": 4,
+                "tok_pad128_u16": np.zeros((4, 39, 128), dtype=np.uint16),
+                "events_u32": np.zeros((4, 72), dtype=np.uint32),
+                "event_lens": np.zeros((4,), dtype=np.int32),
+                "desc_bk": np.zeros((4, 32, 16), dtype=np.int8),
+                "legal_counts": np.full((4,), 2, dtype=np.int32),
+                "item_g": np.zeros((4,), dtype=np.int32),
+                "item_k": np.arange(4, dtype=np.int32),
+                "target_c_idx": np.zeros((4,), dtype=np.int32),
+                "has_riichi_mask": np.array([1], dtype=np.uint8),
+                "post_tR_furiten_pen": np.zeros((1, 4), dtype=np.float32),
+            }
+
+    calls: list[str] = []
+
+    def _root_fn(tok: np.ndarray, *_a: Any) -> dict[str, Any]:
+        calls.append("root")
+        return {"action_logits": np.zeros((int(tok.shape[0]), 32), dtype=np.float32)}
+
+    def _sb_fn(tok: np.ndarray, *_a: Any) -> dict[str, Any]:
+        calls.append("sb")
+        return {"action_logits": np.zeros((int(tok.shape[0]), 32), dtype=np.float32)}
+
+    cfg_sb = V8SearchConfig(cand_ckpt="a.st", opp_ckpt="b.st", k_worlds=4, safebayes_eta=0.35)
+    sample_hard_worlds(
+        cfg=cfg_sb,
+        mext=_SbDispMext(),
+        sp=None,
+        telemetry=V8SearchTelemetry(),
+        b2_logit_bias=0.0,
+        infonce_score_fn=None,
+        infonce_params=None,
+        infonce_use_physics=False,
+        sharding=None,
+        sb_list=[b"S0"],
+        tok_h=np.zeros((1, 39, 128), dtype=np.uint16),
+        b1_h=None,
+        b2_h=None,
+        enc_h=None,
+        seed_u64=1,
+        snaps_bytes=np.zeros((1, 4, 16), dtype=np.uint8),
+        snap_mask=np.array([1], dtype=np.uint8),
+        root_actor_fn=_root_fn,
+        sb_actor_fn=_sb_fn,
+        hero_buckets=(4,),
+    )
+    assert calls == ["sb"]
+
+    # Default sb_actor_fn=None falls back cleanly to root_actor_fn.
+    calls.clear()
+    sample_hard_worlds(
+        cfg=cfg_sb,
+        mext=_SbDispMext(),
+        sp=None,
+        telemetry=V8SearchTelemetry(),
+        b2_logit_bias=0.0,
+        infonce_score_fn=None,
+        infonce_params=None,
+        infonce_use_physics=False,
+        sharding=None,
+        sb_list=[b"S0"],
+        tok_h=np.zeros((1, 39, 128), dtype=np.uint16),
+        b1_h=None,
+        b2_h=None,
+        enc_h=None,
+        seed_u64=1,
+        snaps_bytes=np.zeros((1, 4, 16), dtype=np.uint8),
+        snap_mask=np.array([1], dtype=np.uint8),
+        root_actor_fn=_root_fn,
+        hero_buckets=(4,),
+    )
+    assert calls == ["root"]
+
+    # make_sb_actor_wrapper uses models.sb_actor_jit (not root_jit).
+    jit_hits: list[str] = []
+    fake_mod = types.SimpleNamespace(
+        hero_meta={},
+        b2_is_nwm=False,
+        hero_fwd_p="hp",
+        sharding=None,
+        root_jit=lambda *_a: jit_hits.append("root") or {"action_logits": np.zeros((2, 32))},
+        sb_actor_jit=lambda *_a: jit_hits.append("sb") or {"action_logits": np.zeros((2, 32))},
+    )
+    fake_jax = types.SimpleNamespace(device_put=lambda x, _sh: x)
+    with patch.dict(sys.modules, {"jax": fake_jax}):
+        sb_wrap = make_sb_actor_wrapper(fake_mod)  # type: ignore[arg-type]
+        out_sb = sb_wrap(
+            np.zeros((2, 39, 128), dtype=np.uint16),
+            np.zeros((2, 72), dtype=np.uint32),
+            np.zeros((2,), dtype=np.int32),
+            np.zeros((2, 32, 16), dtype=np.int8),
+            np.ones((2,), dtype=np.int32),
+            None,
+            None,
+        )
+    assert jit_hits == ["sb"] and "action_logits" in out_sb
+
+
+def test_wave22_safebayes_nonfinite_lls_masked_to_neginf_and_excluded_from_resample() -> None:
+    """Verify non-finite lls/pre_tR_pen worlds on active SafeBayes roots map to -inf and 0 weight."""
+    base = np.array(
+        [
+            [0.0, 0.5, 5.0, 5.0],
+            [0.2, 5.0, 5.0, 5.0],
+            [0.0, 1.0, 2.0, 3.0],
+            [0.5, -0.5, 1.0, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    lls = np.array(
+        [
+            [-0.2, -0.4, np.nan, np.inf],
+            [-0.1, np.nan, np.inf, -np.inf],
+            [np.nan, np.nan, np.inf, -np.inf],
+            [np.nan, np.inf, -np.inf, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    wv = np.ones((4, 4), dtype=np.uint8)
+    hrm = np.array([1, 1, 1, 0], dtype=np.uint8)
+
+    lw_out, w_out, eta_eff, ess_r = safebayes_temper_weights_np(
+        base, lls, wv, hrm, eta=0.5, ess_floor=0.25
+    )
+
+    # Active root 0 (n_v=2): corrupted worlds 2 & 3 get -inf log_w and 0.0 posterior weight.
+    assert bool(np.all(np.isfinite(lw_out[0, :2])))
+    assert bool(np.all(np.isneginf(lw_out[0, 2:])))
+    assert math.isclose(float(np.sum(w_out[0, :2])), 1.0, abs_tol=1.0e-12)
+    assert float(w_out[0, 2]) == 0.0 and float(w_out[0, 3]) == 0.0
+
+    # Active root 1 (n_v=1): single valid world 0 keeps finite log_w and weight 1.0; others -inf/0.
+    assert math.isfinite(float(lw_out[1, 0]))
+    assert bool(np.all(np.isneginf(lw_out[1, 1:])))
+    assert float(w_out[1, 0]) == 1.0 and float(np.sum(w_out[1, 1:])) == 0.0
+
+    # Active root 2 (n_v=0): all -inf log_w, zero weights, zero ess_ratio, zero NaNs.
+    assert bool(np.all(np.isneginf(lw_out[2])))
+    assert bool(np.all(w_out[2] == 0.0))
+    assert float(eta_eff[2]) == 0.0 and float(ess_r[2]) == 0.0
+    assert not bool(np.any(np.isnan(lw_out))) and not bool(np.any(np.isnan(w_out)))
+
+    # Non-active root 3 (hrm=0): base_log_w untouched even when lls has NaN/Inf.
+    np.testing.assert_allclose(lw_out[3], base[3], atol=1.0e-12)
+    assert math.isclose(float(np.sum(w_out[3])), 1.0, abs_tol=1.0e-12)
+
+    # Downstream infonce_systematic_resample_np never re-includes corrupted worlds.
+    world_ids = np.broadcast_to(np.arange(4, dtype=np.uint8)[None, :, None], (4, 4, 1)).copy()
+    w_res, wv_res, ess_res = infonce_systematic_resample_np(
+        world_ids, wv, lw_out, k_out=16, temp=1.0, seed=42
+    )
+    assert set(w_res[0, :, 0].tolist()).issubset({0, 1}) and bool(np.all(wv_res[0] == 1))
+    assert set(w_res[1, :, 0].tolist()) == {0} and bool(np.all(wv_res[1] == 1))
+    assert bool(np.all(wv_res[2] == 0)) and float(ess_res[2]) == 0.0
+    assert not bool(np.any(np.isnan(ess_res)))
+
+    # Non-finite pre_tR_pen on an active root is also masked to -inf and 0.0 weight.
+    pre_pen = np.array([[0.0, -0.5, np.nan, 0.0]], dtype=np.float64)
+    lw_p, w_p, _, _ = safebayes_temper_weights_np(
+        np.array([[0.0, 0.0, 5.0, 0.0]], dtype=np.float64),
+        np.array([[-0.2, -0.3, -0.1, -0.4]], dtype=np.float64),
+        np.ones((1, 4), dtype=np.uint8),
+        np.array([1], dtype=np.uint8),
+        eta=0.5,
+        ess_floor=0.25,
+        pre_tR_pen=pre_pen,
+    )
+    assert bool(np.isneginf(lw_p[0, 2])) and float(w_p[0, 2]) == 0.0
+    assert math.isclose(float(np.sum(w_p[0])), 1.0, abs_tol=1.0e-12)
+
+
 def main() -> int:
     tests = (
         test_god_equation_arithmetic_kl_anchor_crn_and_strategy_fusion,
@@ -3988,6 +4883,13 @@ def main() -> int:
         test_wave9_direct_desc_u32_parity_qb4_and_zero_i8_stablehlo,
         test_wave14_b1_sinkhorn_gauge_invariance_and_edge_cases,
         test_wave14_safebayes_furiten_interp_tsumogiri_twin_fused_riichi_bonferroni_and_seams,
+        test_wave16_lean_conformance_sinkhorn_mis_safebayes_threat_and_bonferroni,
+        test_wave18_extract_zero_risk_and_kokushi_guard,
+        test_wave18_b2_danger_fallback_and_zero_risk_injection,
+        test_wave18_stratify_defensive_two_pass_dedup_and_backfill,
+        test_wave18_collapse_red5_dominated_and_oorasu_guard,
+        test_wave20_safebayes_ess_floor_and_policy_only_sb_jit,
+        test_wave22_safebayes_nonfinite_lls_masked_to_neginf_and_excluded_from_resample,
     )
     for fn in tests:
         fn()

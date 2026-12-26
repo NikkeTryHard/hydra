@@ -557,6 +557,170 @@ def test_seam13e_b2_meta_preset_defaults_and_eval_ema_warmup() -> None:
     assert abs(eval_ema_warmup_beta(0.0, 0) - 0.0) < 1.0e-9
 
 
+def test_ref_reset_every_forward_kl_guard() -> None:
+    """--ref-reset-every > 0 with active KL must fail closed under Forward-KL and pass with Reverse-KL."""
+    base_argv = ["--tables-dir", "mahcu/assets", "--out-dir", "/tmp/w20_ref_reset"]
+
+    # Default --kl-ema-forward=True and --kl-ema-beta=0.005 must raise ValueError.
+    raised_default = False
+    try:
+        rl_mod.parse_args([*base_argv, "--ref-reset-every", "256"])
+    except ValueError as exc:
+        msg = str(exc)
+        raised_default = ("--ref-reset-every > 0" in msg) and ("--no-kl-ema-forward" in msg)
+    assert raised_default, "Expected ValueError on --ref-reset-every > 0 with default Forward-KL"
+
+    # Explicit --kl-ema-forward must also raise ValueError.
+    raised_explicit = False
+    try:
+        rl_mod.parse_args(
+            [
+                *base_argv,
+                "--ref-reset-every",
+                "64",
+                "--kl-ema-forward",
+                "--kl-ema-beta",
+                "0.01",
+            ]
+        )
+    except ValueError as exc:
+        raised_explicit = "--no-kl-ema-forward" in str(exc)
+    assert raised_explicit, "Expected ValueError on --ref-reset-every > 0 with --kl-ema-forward"
+
+    # Reverse-KL (--no-kl-ema-forward) must pass cleanly.
+    args_rev = rl_mod.parse_args([*base_argv, "--ref-reset-every", "256", "--no-kl-ema-forward"])
+    assert args_rev.ref_reset_every == 256
+    assert args_rev.kl_ema_forward is False
+
+    # Disabled KL (--kl-ema-beta 0.0, constant --kl-ema-end -1.0) must pass cleanly.
+    args_zero_kl = rl_mod.parse_args(
+        [
+            *base_argv,
+            "--ref-reset-every",
+            "256",
+            "--kl-ema-forward",
+            "--kl-ema-beta",
+            "0.0",
+            "--kl-ema-end",
+            "-1.0",
+            "--kl-ema-power",
+            "0.0",
+        ]
+    )
+    assert args_zero_kl.ref_reset_every == 256
+    assert args_zero_kl.kl_ema_beta == 0.0
+    assert args_zero_kl.kl_ema_end == -1.0
+
+    # Cosine ramp-up (--kl-ema-beta 0.0, --kl-ema-end 0.01, --kl-ema-power 0.0) activates KL and
+    # must fail closed under Forward-KL.
+    raised_ramp = False
+    try:
+        rl_mod.parse_args(
+            [
+                *base_argv,
+                "--ref-reset-every",
+                "256",
+                "--kl-ema-forward",
+                "--kl-ema-beta",
+                "0.0",
+                "--kl-ema-end",
+                "0.01",
+                "--kl-ema-power",
+                "0.0",
+            ]
+        )
+    except ValueError as exc:
+        raised_ramp = "--no-kl-ema-forward" in str(exc)
+    assert raised_ramp, "Expected ValueError on Forward-KL cosine ramp-up with --ref-reset-every"
+
+    # Same cosine ramp-up with Reverse-KL (--no-kl-ema-forward) must pass cleanly.
+    args_rev_ramp = rl_mod.parse_args(
+        [
+            *base_argv,
+            "--ref-reset-every",
+            "256",
+            "--no-kl-ema-forward",
+            "--kl-ema-beta",
+            "0.0",
+            "--kl-ema-end",
+            "0.01",
+            "--kl-ema-power",
+            "0.0",
+        ]
+    )
+    assert args_rev_ramp.ref_reset_every == 256
+    assert args_rev_ramp.kl_ema_forward is False
+    assert args_rev_ramp.kl_ema_end == 0.01
+
+
+def test_check_alerts_kl_ema_frozen_bc_thresholds() -> None:
+    """_check_alerts relaxes kl_ema thresholds to YELLOW>0.75 / RED>1.50 when kl_ref_frozen_bc=True."""
+
+    def _window(kl_val: float) -> tuple[dict[str, float], list[dict[str, float]]]:
+        hist = [
+            {"gen": float(g), "actor_stepped": 1.0, "actor/entropy": 0.80, "kl_ema": kl_val}
+            for g in range(56, 60)
+        ]
+        cur = {"gen": 60.0, "actor_stepped": 1.0, "actor/entropy": 0.80, "kl_ema": kl_val}
+        return cur, hist
+
+    cur_050, hist_050 = _window(0.50)
+    al_default = rl_mod._check_alerts(cur_050, hist_050)
+    assert any(a["level"] == "RED" and a["rule"] == "kl_ema_divergence" for a in al_default)
+    al_non_frozen = rl_mod._check_alerts(cur_050, hist_050, kl_ref_frozen_bc=False)
+    assert any(a["level"] == "RED" and a["rule"] == "kl_ema_divergence" for a in al_non_frozen)
+    al_frozen_ok = rl_mod._check_alerts(cur_050, hist_050, kl_ref_frozen_bc=True)
+    assert al_frozen_ok == [], f"Expected zero alerts at kl_ema=0.50 frozen-BC, got {al_frozen_ok}"
+
+    cur_085, hist_085 = _window(0.85)
+    al_frozen_yel = rl_mod._check_alerts(cur_085, hist_085, kl_ref_frozen_bc=True)
+    assert len(al_frozen_yel) == 1
+    assert al_frozen_yel[0]["level"] == "YELLOW"
+    assert al_frozen_yel[0]["rule"] == "kl_ema_spike"
+
+    cur_160, hist_160 = _window(1.60)
+    al_frozen_red = rl_mod._check_alerts(cur_160, hist_160, kl_ref_frozen_bc=True)
+    assert len(al_frozen_red) == 1
+    assert al_frozen_red[0]["level"] == "RED"
+    assert al_frozen_red[0]["rule"] == "kl_ema_divergence"
+
+
+def test_standalone_init_eval_ema_preserves_warmed_steps() -> None:
+    """Standalone --init-eval-ema must seed eval_ema_steps >= 1000; fresh init stays 0; resume restores exact."""
+    dummy_eval_ema = {"w": jnp.ones((2,), dtype=jnp.float32)}
+    assert rl_mod._resolve_initial_eval_ema_steps(None, start_gen=1) == 0
+    assert rl_mod._resolve_initial_eval_ema_steps(None, start_gen=500) == 0
+    assert rl_mod._resolve_initial_eval_ema_steps(dummy_eval_ema, start_gen=1) == 1000
+    assert rl_mod._resolve_initial_eval_ema_steps(dummy_eval_ema, start_gen=1500) == 1500
+
+    a_cfg, q_cfg = _tiny_cfgs()
+    rl_cfg = V72RlConfig(
+        gens=16,
+        batch_per_cohort=4,
+        num_cohorts=2,
+        horizon=4,
+        num_minibatches=2,
+        eval_ema_beta=0.996,
+    )
+    tr = Hydra3TpuTrainer(a_cfg, q_cfg, rl_cfg, pack_steps=1, auto_warmup_compile=False)
+
+    # Fresh warm-start (ap_eval_ema is None) -> steps=0 -> beta=0.10 warmup ramp.
+    fresh_steps = rl_mod._resolve_initial_eval_ema_steps(None, start_gen=1)
+    tr.set_eval_actor(dummy_eval_ema, steps=fresh_steps)
+    assert tr._eval_ema_steps == 0
+    assert abs(eval_ema_warmup_beta(0.996, tr._eval_ema_steps) - 0.10) < 1.0e-9
+
+    # Standalone --init-eval-ema -> steps >= 1000 -> beta > 0.99 (preserves pre-warmed weights).
+    warmed_steps = rl_mod._resolve_initial_eval_ema_steps(dummy_eval_ema, start_gen=1)
+    tr.set_eval_actor(dummy_eval_ema, steps=warmed_steps)
+    assert tr._eval_ema_steps == 1000
+    assert eval_ema_warmup_beta(0.996, tr._eval_ema_steps) > 0.99
+
+    # Explicit --resume-dir restore_trainer_state still overrides with persisted eval_ema_steps.
+    tr.restore_trainer_state({"eval_ema_steps": 42})
+    assert tr._eval_ema_steps == 42
+
+
 def main() -> None:
     tests = [
         test_vr2_forced_turn_lc_le_1_passthrough,
@@ -570,6 +734,9 @@ def main() -> None:
         test_b1_sinkhorn_probs_marginals_and_gauge_invariance,
         test_kickstart_l_ks_uses_pg_denom_under_skip_bh,
         test_seam13e_b2_meta_preset_defaults_and_eval_ema_warmup,
+        test_ref_reset_every_forward_kl_guard,
+        test_check_alerts_kl_ema_frozen_bc_thresholds,
+        test_standalone_init_eval_ema_preserves_warmed_steps,
     ]
     for fn in tests:
         fn()

@@ -2775,6 +2775,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     "--kl-ref-frozen-bc requires an existing --kl-ref-ckpt, --init-actor, or "
                     "persisted actor.kl_ref.safetensors inside --resume-dir."
                 )
+    kl_active = (float(args.kl_ema_beta) > 0.0) or (
+        float(args.kl_ema_power) <= 0.0 and float(args.kl_ema_end) > 0.0
+    )
+    if int(args.ref_reset_every) > 0 and bool(args.kl_ema_forward) and kl_active:
+        raise ValueError(
+            "--ref-reset-every > 0 requires Reverse-KL (--no-kl-ema-forward); "
+            "Forward-KL was empirically falsified (F5 -9.67 PL120)."
+        )
     if (not np.isfinite(float(args.core_muon_lr_mult))) or float(args.core_muon_lr_mult) < 0.0:
         raise ValueError(
             f"--core-muon-lr-mult must be finite and >= 0, got {args.core_muon_lr_mult}"
@@ -2851,7 +2859,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def _check_alerts(
-    m: dict[str, float], hist: list[dict[str, float]] | None = None
+    m: dict[str, float],
+    hist: list[dict[str, float]] | None = None,
+    *,
+    kl_ref_frozen_bc: bool = False,
 ) -> list[dict[str, Any]]:
     """Calibrated inline TPU alerts aligned 1:1 with `clearml_v72_tailer.py:AlertState`."""
     alerts: list[dict[str, Any]] = []
@@ -2915,11 +2926,13 @@ def _check_alerts(
         kle_vals = [float(x["kl_ema"]) for x in stepped_recent[-5:] if "kl_ema" in x]
         if len(kle_vals) >= 5:
             mean_kle = sum(kle_vals) / len(kle_vals)
-            if mean_kle > 0.35:
+            kl_ema_red = 1.50 if kl_ref_frozen_bc else 0.35
+            kl_ema_yel = 0.75 if kl_ref_frozen_bc else 0.15
+            if mean_kle > kl_ema_red:
                 alerts.append(
                     {"level": "RED", "rule": "kl_ema_divergence", "gen": g, "val": mean_kle}
                 )
-            elif mean_kle > 0.15:
+            elif mean_kle > kl_ema_yel:
                 alerts.append(
                     {"level": "YELLOW", "rule": "kl_ema_spike", "gen": g, "val": mean_kle}
                 )
@@ -3325,6 +3338,24 @@ def _resolve_actor_b2_meta(rl_cfg: V72RlConfig, *, init_actor_path: str) -> dict
             if v_f is not None and math.isfinite(v_f) and v_f > 0.0:
                 out[k] = v_f
     return out
+
+
+def _resolve_initial_eval_ema_steps(
+    ap_eval_ema: Mapping[str, Any] | None,
+    *,
+    start_gen: int = 1,
+) -> int:
+    """Return initial `_eval_ema_steps` prior to optional `restore_trainer_state`.
+
+    Standalone `--init-eval-ema` checkpoints lack a resumed `trainer_state` to
+    restore `eval_ema_steps`; starting at `steps=0` would apply `beta=0.10` on
+    Gen 1 and overwrite 90% of the pre-warmed EMA weights. Floor at
+    `max(1000, int(start_gen))` when `ap_eval_ema` is loaded, and keep `0` when
+    initializing fresh from `state.actor_ema` so stale Gen-0 weights decay smoothly.
+    """
+    if ap_eval_ema is not None:
+        return max(1000, int(start_gen))
+    return 0
 
 
 def resolve_rl_model_configs(
@@ -4552,10 +4583,11 @@ def main() -> None:
             f"power={rl_cfg.kl_ema_power:g}, g0={rl_cfg.kl_ema_g0:g})",
             flush=True,
         )
+    init_eval_ema_steps = _resolve_initial_eval_ema_steps(ap_eval_ema, start_gen=start_gen)
     if ap_eval_ema is not None:
-        trainer.set_eval_actor(ap_eval_ema)
+        trainer.set_eval_actor(ap_eval_ema, steps=init_eval_ema_steps)
     elif rl_cfg.eval_ema_beta > 0.0:
-        trainer.set_eval_actor(state.actor_ema, steps=0)
+        trainer.set_eval_actor(state.actor_ema, steps=init_eval_ema_steps)
     if privq_init_params is not None or actor_init_params is not None:
         privq_init_d = (
             jax.device_put(privq_init_params, dev) if privq_init_params is not None else None
@@ -5205,7 +5237,7 @@ def main() -> None:
                     m["league_pool_size"] = float(len(league_pool))
                     m["league_purged_slots"] = float(n_purged)
 
-            alerts = _check_alerts(m, alert_hist)
+            alerts = _check_alerts(m, alert_hist, kl_ref_frozen_bc=bool(rl_cfg.kl_ref_frozen_bc))
             alert_hist.append(m)
             if len(alert_hist) > 20:
                 alert_hist.pop(0)

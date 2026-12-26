@@ -17,6 +17,7 @@
 #include <cstring>
 #include <filesystem>
 #include <initializer_list>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -10136,6 +10137,869 @@ bool test_wave14_leak_sinkhorn_lastcopy_and_rules(const std::string& tables_dir)
     return true;
 }
 
+bool test_wave16_lean_conformance_guards() {
+    // 1. sinkhorn_6_4x37: 1e-12 floor, finite guards for NaN/+inf, and single-active-row zero w.
+    {
+        int ru[37] = {};
+        for (int t = 0; t < 10; ++t) {
+            ru[t] = 2;
+        }
+        const int rc_single[4] = {0, 0, 0, 20};
+        float w_bad[4][37] = {};
+        w_bad[3][0] = 0.0F;
+        w_bad[3][1] = 1.0e-10F;
+        w_bad[3][2] = std::numeric_limits<float>::quiet_NaN();
+        w_bad[3][3] = std::numeric_limits<float>::infinity();
+        for (int t = 4; t < 10; ++t) {
+            w_bad[3][t] = 0.5F;
+        }
+        float q_out[4][37] = {};
+        belief_detail::sinkhorn_6_4x37(ru, rc_single, w_bad, q_out);
+        for (int t = 0; t < 10; ++t) {
+            if (!std::isfinite(q_out[3][t]) || std::fabs(q_out[3][t] - 2.0F) > 1.0e-4F) {
+                std::fprintf(
+                    stderr,
+                    "FAIL[27-sk]: single-row sinkhorn t=%d got=%.6f (exp 2.0)\n",
+                    t,
+                    q_out[3][t]
+                );
+                return false;
+            }
+        }
+
+        // 2. sample_one_conserved_world_raw with NaN/+inf/1e-10 b1 weights stays conserved.
+        belief_detail::BeliefGameMeta meta{};
+        for (int t = 0; t < 20; ++t) {
+            meta.unseen_37[t] = 2;
+        }
+        meta.zone_sz[0] = 13;
+        meta.zone_sz[1] = 13;
+        meta.zone_sz[2] = 0;
+        meta.zone_sz[3] = 14;
+        float b1_bad[4 * 37];
+        for (int i = 0; i < 4 * 37; ++i) {
+            b1_bad[i] = 1.0e-10F;
+        }
+        b1_bad[0] = std::numeric_limits<float>::quiet_NaN();
+        b1_bad[1] = std::numeric_limits<float>::infinity();
+        b1_bad[37 + 2] = -std::numeric_limits<float>::infinity();
+        for (bool is_def : {false, true}) {
+            u8 w4[4][37] = {};
+            belief_detail::sample_one_conserved_world_raw(
+                meta,
+                b1_bad,
+                nullptr,
+                0x16A55ULL,
+                is_def ? 1 : 0,
+                is_def,
+                1.0F / 1.35F,
+                0.0F,
+                w4
+            );
+            if (!belief_detail::check_world_conserved(w4, meta.unseen_37, meta.zone_sz)) {
+                std::fprintf(
+                    stderr,
+                    "FAIL[27-wb1]: world conservation failed for is_def=%d with non-finite b1\n",
+                    is_def ? 1 : 0
+                );
+                return false;
+            }
+        }
+    }
+
+    // 3. build_belief_game_meta ORs state_genb into gb_3x34_opt so river overflow (>24) survives.
+    {
+        State st{};
+        reset_state(st);
+        st.current_player = 0;
+        st.players.discard_counts[1] = 25;
+        for (int i = 0; i < kMaxRiverTiles; ++i) {
+            st.players.river[1][i] = river_pack_discard(1, false, false);
+            st.round.action_history[0][i] = 1;
+            st.round.action_history[1][i] = 1;
+            st.round.action_history[2][i] = 0;
+        }
+        // Overflow discard #25 by seat 1 (opp 0): Haku (face 31).
+        st.round.action_history[0][24] = 1;
+        st.round.action_history[1][24] = 31;
+        st.round.action_history[2][24] = 0;
+        st.round.round_step = 25;
+        u8 gb_zero[3 * 34] = {};
+        belief_detail::BeliefGameMeta meta{};
+        belief_detail::build_belief_game_meta(
+            st,
+            RuleConfig::tenhou_houou(),
+            gb_zero,
+            nullptr,
+            meta
+        );
+        if (((meta.genb[0] >> 31U) & 1ULL) == 0ULL) {
+            std::fprintf(
+                stderr,
+                "FAIL[27-genb]: river-overflow discard #25 (face 31) lost when gb_3x34_opt!=null\n"
+            );
+            return false;
+        }
+    }
+
+    std::printf(
+        "[TEST 27] Wave-16 Lean conformance: sinkhorn 1e-12/isfinite floor, wb1 non-finite "
+        "conservation, and build_belief_game_meta state_genb OR under river overflow OK\n"
+    );
+    return true;
+}
+
+bool test_wave18_open_yaku_constructive_tenpai_and_red5_b1(const std::string& tables_dir) {
+    BeliefSearchPool sp(tables_dir, 64, 4);
+    const Tables& tb = sp.tables();
+    const RuleConfig& rules = sp.rules();
+    static constexpr i8 kZeroDora[kTileTypes] = {};
+
+    // Part 28a: 10-template open-hand + Dama constructive tenpai across 7 archetypes:
+    //   0: mc=1 exposed Yakuhai (Haku Pon, Case 0 guaranteed_yaku)
+    //   1: mc=1 open Tanyao (234m Chi)
+    //   2: mc=2 Honitsu/Chinitsu (123m Chi + 555m Pon)
+    //   3: mc=2 Toitoi (111p Pon + 999s Pon)
+    //   4: mc=2 mixed-suit 123m + 567p (HiddenYakuhai / Atodzuke / Ittsuu / Sanshoku)
+    //   5: mc=4 naked tanki rc_o=1 (4 Tanyao Chis: 234m + 345p + 456s + 678m)
+    //   6: mc=0 concealed Dama (rc_o=13, is_concealed=true, riichi=false)
+    struct ArchSpec {
+        const char* name = nullptr;
+        int n_melds = 0;
+        u16 melds[4] = {};
+        bool expect_guaranteed = false;
+    };
+
+    const ArchSpec archs[7] = {
+        {"mc1-yakuhai",
+         1,
+         {meld_make(kActionPon, 31, 1), kEmptyMeld, kEmptyMeld, kEmptyMeld},
+         true},
+        {"mc1-tanyao",
+         1,
+         {meld_make(kActionChiL, 1, 3), kEmptyMeld, kEmptyMeld, kEmptyMeld},
+         false},
+        {"mc2-flush",
+         2,
+         {meld_make(kActionChiL, 0, 3), meld_make(kActionPon, 4, 1), kEmptyMeld, kEmptyMeld},
+         false},
+        {"mc2-toitoi",
+         2,
+         {meld_make(kActionPon, 9, 1), meld_make(kActionPon, 26, 2), kEmptyMeld, kEmptyMeld},
+         false},
+        {"mc2-mixed",
+         2,
+         {meld_make(kActionChiL, 0, 3), meld_make(kActionChiL, 13, 3), kEmptyMeld, kEmptyMeld},
+         false},
+        {"mc4-tanki",
+         4,
+         {meld_make(kActionChiL, 1, 3),
+          meld_make(kActionChiL, 11, 3),
+          meld_make(kActionChiL, 21, 3),
+          meld_make(kActionChiL, 5, 3)},
+         false},
+        {"mc0-dama", 0, {kEmptyMeld, kEmptyMeld, kEmptyMeld, kEmptyMeld}, false},
+    };
+
+    const int hero13[13] = {2, 6, 7, 11, 15, 16, 20, 24, 25, 27, 28, 29, 30};
+    std::vector<State> arch_states(7);
+    std::vector<float> b1_arch(7U * 148U, 0.25F);
+    std::vector<float> b2_arch(7U * 102U, 0.0F);
+    for (int a = 0; a < 7; ++a) {
+        State st{};
+        reset_state(st);
+        st.current_player = 0;
+        st.round.round = 0;
+        for (int p = 0; p < 4; ++p) {
+            st.round.seat_wind[p] = static_cast<i8>(p);
+        }
+        st.round.dora_indicators[0] = 30;
+        for (int t : hero13) {
+            ++st.players.hand_with_red[0][t];
+            ++st.players.hand[0][to_tile_type(t)];
+        }
+        st.players.meld_counts[1] = static_cast<i8>(archs[a].n_melds);
+        st.players.is_hand_concealed[1] = (archs[a].n_melds == 0);
+        for (int mi = 0; mi < archs[a].n_melds; ++mi) {
+            st.players.melds[1][mi] = archs[a].melds[mi];
+        }
+        // Single river discard (8p = face 16) on Opp 0 to actively verify 0% furiten.
+        st.players.river[1][0] = river_pack_discard(16, false, false);
+        st.players.discard_counts[1] = 1;
+        arch_states[static_cast<std::size_t>(a)] = st;
+
+        // NWM B2 row summing to 1.0F on Opp 0 so every world exercises constructive tenpai.
+        float* b2_row0 = b2_arch.data() + static_cast<std::size_t>(a) * 102U;
+        for (int f = 0; f < 34; ++f) {
+            b2_row0[f] = 1.0F / 34.0F;
+        }
+    }
+
+    constexpr int K_arch = 64;
+    int total_checked = 0;
+    for (int a = 0; a < 7; ++a) {
+        const State& st = arch_states[static_cast<std::size_t>(a)];
+        belief_detail::BeliefGameMeta meta{};
+        belief_detail::build_belief_game_meta(st, rules, nullptr, nullptr, meta);
+        if (meta.opp_yaku[0].guaranteed_yaku != archs[a].expect_guaranteed) {
+            std::fprintf(
+                stderr,
+                "FAIL[28a-%s]: guaranteed_yaku=%d expected=%d\n",
+                archs[a].name,
+                meta.opp_yaku[0].guaranteed_yaku ? 1 : 0,
+                archs[a].expect_guaranteed ? 1 : 0
+            );
+            return false;
+        }
+        const float* b1_g = b1_arch.data() + static_cast<std::size_t>(a) * 148U;
+        const float* b2_g = b2_arch.data() + static_cast<std::size_t>(a) * 102U;
+        for (int kw = 0; kw < K_arch; ++kw) {
+            u8 w4[4][37] = {};
+            i8 sw3[3] = {-1, -1, -1};
+            belief_detail::sample_one_conserved_world_raw(
+                meta,
+                b1_g,
+                b2_g,
+                0x28A0001ULL + static_cast<u64>(a) * 97ULL,
+                kw,
+                false,
+                1.0F,
+                0.0F,
+                w4,
+                sw3,
+                &tb,
+                true,
+                true,
+                &st,
+                &rules
+            );
+            if (!belief_detail::check_world_conserved(w4, meta.unseen_37, meta.zone_sz)) {
+                std::fprintf(stderr, "FAIL[28a-%s]: conservation kw=%d\n", archs[a].name, kw);
+                return false;
+            }
+            const u64 cw = belief_detail::seat_tenpai_mask(tb, w4[0]);
+            if (cw == 0ULL) {
+                std::fprintf(stderr, "FAIL[28a-%s]: not tenpai kw=%d\n", archs[a].name, kw);
+                return false;
+            }
+            if ((cw & meta.genb[0]) != 0ULL) {
+                std::fprintf(
+                    stderr,
+                    "FAIL[28a-%s]: furiten wait cw=0x%llx genb=0x%llx kw=%d\n",
+                    archs[a].name,
+                    static_cast<unsigned long long>(cw),
+                    static_cast<unsigned long long>(meta.genb[0]),
+                    kw
+                );
+                return false;
+            }
+            i8 h37[kTileTypesWithRed] = {};
+            for (int t = 0; t < kTileTypesWithRed; ++t) {
+                h37[t] = static_cast<i8>(w4[0][t]);
+            }
+            bool has_legal_yaku = false;
+            for (u64 wm = cw; wm != 0ULL; wm &= wm - 1ULL) {
+                const int wf = std::countr_zero(wm);
+                if (belief_detail::eval_seat_yaku(tb, rules, st, 1, h37, wf, true, kZeroDora)
+                        .has_yaku) {
+                    has_legal_yaku = true;
+                    break;
+                }
+            }
+            if (!has_legal_yaku) {
+                std::fprintf(
+                    stderr,
+                    "FAIL[28a-%s]: no legal MahCu yaku kw=%d\n",
+                    archs[a].name,
+                    kw
+                );
+                return false;
+            }
+            ++total_checked;
+        }
+    }
+
+    // Batch API end-to-end check on all 7 archetypes with constructive_tenpai=true & b2_is_nwm=true.
+    {
+        SampleWorldsBatchOpts opts_b{};
+        opts_b.seed = 0x28B0001ULL;
+        opts_b.defensive_count = 0;
+        opts_b.constructive_tenpai = true;
+        opts_b.b2_is_nwm = true;
+        const SampleWorldsBatchResult res_b = sample_conserved_worlds_b1_b2_batch(
+            sp,
+            arch_states.data(),
+            7,
+            b1_arch.data(),
+            b2_arch.data(),
+            16,
+            opts_b
+        );
+        for (int g = 0; g < 7; ++g) {
+            int exp_u[37];
+            int exp_z[4];
+            for (int t = 0; t < 37; ++t) {
+                exp_u[t] = res_b.unseen_37.ptr[g * 37 + t];
+            }
+            for (int z = 0; z < 4; ++z) {
+                exp_z[z] = res_b.zone_sz.ptr[g * 4 + z];
+            }
+            for (int k = 0; k < 16; ++k) {
+                u8 w4[4][37];
+                std::memcpy(
+                    w4,
+                    res_b.worlds_4x37.ptr + static_cast<std::size_t>(g * 16 + k) * 148U,
+                    148U
+                );
+                if (!belief_detail::check_world_conserved(w4, exp_u, exp_z) ||
+                    belief_detail::seat_tenpai_mask(tb, w4[0]) == 0ULL) {
+                    std::fprintf(stderr, "FAIL[28a-batch]: g=%d k=%d\n", g, k);
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Part 28b: Red-5 wb1_o[rf] weighting test (both loc_take_f in constructive tenpai AND take_f).
+    int con_red5_hits = 0;
+    int con_5m_hands = 0;
+    {
+        int ru_base[37] = {};
+        for (int f = 0; f < 34; ++f) {
+            ru_base[f] = 3;
+        }
+        ru_base[4] = 3;
+        ru_base[34] = 1;
+        ru_base[13] = 3;
+        ru_base[35] = 1;
+        ru_base[22] = 3;
+        ru_base[36] = 1;
+        float wb1_r[37];
+        std::fill_n(wb1_r, 37, 1.0F);
+        wb1_r[34] = 100.0F;  // 100x higher B1 weight on red 5m than black 5m.
+        float wp_u[34];
+        std::fill_n(wp_u, 34, 1.0F / 34.0F);
+        belief_detail::ConstructiveFilter flt_5m{};
+        flt_5m.forced_cnt[3] = 1U;
+        flt_5m.forced_cnt[4] = 1U;
+        flt_5m.forced_cnt[5] = 1U;
+        u64 rng = 0x28C12345ULL;
+        for (int i = 0; i < 200; ++i) {
+            int ru_loc[37];
+            std::memcpy(ru_loc, ru_base, sizeof(ru_loc));
+            u8 w_o[37] = {};
+            int wf = -1;
+            if (belief_detail::sample_constructive_tenpai_hand(
+                    &tb,
+                    13,
+                    0ULL,
+                    wb1_r,
+                    wp_u,
+                    ru_loc,
+                    w_o,
+                    rng,
+                    wf,
+                    flt_5m
+                )) {
+                if (w_o[4] + w_o[34] > 0U) {
+                    ++con_5m_hands;
+                    if (w_o[34] > 0U) {
+                        ++con_red5_hits;
+                    }
+                }
+            }
+        }
+        if (con_5m_hands < 180 || con_red5_hits * 10 < con_5m_hands * 8) {
+            std::fprintf(
+                stderr,
+                "FAIL[28b-con]: red 5m B1 weighting too weak (%d/%d)\n",
+                con_red5_hits,
+                con_5m_hands
+            );
+            return false;
+        }
+    }
+    int raw_red5_hits = 0;
+    {
+        belief_detail::BeliefGameMeta meta_r5{};
+        meta_r5.unseen_37[4] = 3;
+        meta_r5.unseen_37[34] = 1;
+        meta_r5.unseen_37[0] = 4;
+        meta_r5.zone_sz[0] = 1;
+        meta_r5.zone_sz[1] = 0;
+        meta_r5.zone_sz[2] = 0;
+        meta_r5.zone_sz[3] = 7;
+        meta_r5.riichi_mask = 1;
+        float b1_r5[4 * 37];
+        std::fill_n(b1_r5, 4 * 37, 0.01F);
+        b1_r5[34] = 1.0F;  // 100x higher than b1_r5[4] = 0.01F.
+        float b2_r5[3 * 34] = {};
+        b2_r5[4] = 1.0F;
+        for (int kw = 0; kw < 200; ++kw) {
+            u8 w4[4][37] = {};
+            belief_detail::sample_one_conserved_world_raw(
+                meta_r5,
+                b1_r5,
+                b2_r5,
+                0x28D777ULL,
+                kw,
+                false,
+                1.0F,
+                0.0F,
+                w4,
+                nullptr,
+                &tb,
+                false,
+                true
+            );
+            if (!belief_detail::check_world_conserved(w4, meta_r5.unseen_37, meta_r5.zone_sz)) {
+                std::fprintf(stderr, "FAIL[28b-raw]: conservation kw=%d\n", kw);
+                return false;
+            }
+            if (w4[0][34] == 1U) {
+                ++raw_red5_hits;
+            }
+        }
+        if (raw_red5_hits < 170) {
+            std::fprintf(
+                stderr,
+                "FAIL[28b-raw]: take_f red 5m B1 weighting too weak (%d/200)\n",
+                raw_red5_hits
+            );
+            return false;
+        }
+    }
+
+    // Part 28c: 0-byte legacy parity when constructive_tenpai == false.
+    {
+        for (int a = 0; a < 7; ++a) {
+            const State& st = arch_states[static_cast<std::size_t>(a)];
+            belief_detail::BeliefGameMeta meta{};
+            belief_detail::build_belief_game_meta(st, rules, nullptr, nullptr, meta);
+            const float* b2_g = b2_arch.data() + static_cast<std::size_t>(a) * 102U;
+            for (int kw = 0; kw < 16; ++kw) {
+                u8 w_null[4][37] = {};
+                u8 w_root[4][37] = {};
+                belief_detail::sample_one_conserved_world_raw(
+                    meta,
+                    nullptr,
+                    b2_g,
+                    0x28E555ULL + static_cast<u64>(a),
+                    kw,
+                    false,
+                    1.0F,
+                    0.0F,
+                    w_null,
+                    nullptr,
+                    &tb,
+                    false,
+                    false,
+                    nullptr,
+                    nullptr
+                );
+                belief_detail::sample_one_conserved_world_raw(
+                    meta,
+                    nullptr,
+                    b2_g,
+                    0x28E555ULL + static_cast<u64>(a),
+                    kw,
+                    false,
+                    1.0F,
+                    0.0F,
+                    w_root,
+                    nullptr,
+                    &tb,
+                    false,
+                    false,
+                    &st,
+                    &rules
+                );
+                if (std::memcmp(w_null, w_root, sizeof(w_null)) != 0) {
+                    std::fprintf(
+                        stderr,
+                        "FAIL[28c]: constructive_tenpai=false parity drift arch=%d kw=%d\n",
+                        a,
+                        kw
+                    );
+                    return false;
+                }
+            }
+        }
+    }
+
+    // Part 28d: Wave-21A / Wave-22B regression coverage for km == 3 (rc_o == 10) in T9
+    // Sanshoku-Chi and T10 Sanshoku-Pon, OpenTplBuilder 64-entry capacity, pow_b1 underflow
+    // re-flooring, and standalone verify_yaku guard.
+    {
+        float wb1_u[37];
+        std::fill_n(wb1_u, 37, 1.0F);
+        float wp_u[34];
+        std::fill_n(wp_u, 34, 1.0F / 34.0F);
+
+        // 28d-sanshoku-chi-km3: South seat, East round, exposed Pon(5m) (open_chow_mask == 0,
+        // guaranteed_yaku == false), rc_o == 10, unseen supply 123m 123p 12s 6p6p (+ 3s).
+        State st_chi{};
+        reset_state(st_chi);
+        st_chi.current_player = 0;
+        st_chi.round.round = 0;
+        for (int p = 0; p < 4; ++p) {
+            st_chi.round.seat_wind[p] = static_cast<i8>(p);
+        }
+        st_chi.players.meld_counts[1] = 1;
+        st_chi.players.is_hand_concealed[1] = false;
+        st_chi.players.melds[1][0] = meld_make(kActionPon, 4, 1);
+        belief_detail::BeliefGameMeta meta_chi{};
+        belief_detail::build_belief_game_meta(st_chi, rules, nullptr, nullptr, meta_chi);
+        const belief_detail::OpenYakuMeta& oy_chi = meta_chi.opp_yaku[0];
+        if (oy_chi.open_chow_mask != 0U || oy_chi.guaranteed_yaku) {
+            std::fprintf(
+                stderr,
+                "FAIL[28d-sanshoku-chi-km3]: unexpected open_chow_mask=0x%x guaranteed=%d\n",
+                oy_chi.open_chow_mask,
+                oy_chi.guaranteed_yaku ? 1 : 0
+            );
+            return false;
+        }
+
+        // Verify OpenTplBuilder retains >32 candidates (up to 64) without truncating T9/T10.
+        int ru_full[37] = {};
+        for (int f = 0; f < 34; ++f) {
+            ru_full[f] = 3;
+        }
+        belief_detail::OpenTplBuilder b_cap{};
+        if (!belief_detail::init_open_tpl_builder(b_cap, 10, 0ULL, wb1_u, wp_u, ru_full)) {
+            std::fprintf(stderr, "FAIL[28d-cap]: init_open_tpl_builder failed\n");
+            return false;
+        }
+        belief_detail::add_open_mask_cands(b_cap, oy_chi);
+        belief_detail::add_open_yakuhai_cands(b_cap, oy_chi);
+        belief_detail::add_open_ittsuu_and_sanshoku_chi_cands(b_cap, oy_chi);
+        belief_detail::add_open_sanshoku_pon_cands(b_cap, oy_chi);
+        if (b_cap.n_cands <= 32 || b_cap.n_cands > belief_detail::OpenTplBuilder::kMaxCands) {
+            std::fprintf(
+                stderr,
+                "FAIL[28d-cap]: expected >32 and <=%d cands, got %d\n",
+                belief_detail::OpenTplBuilder::kMaxCands,
+                b_cap.n_cands
+            );
+            return false;
+        }
+
+        for (int mode = 0; mode < 2; ++mode) {
+            int ru_init[37] = {};
+            ru_init[0] = 1;
+            ru_init[1] = 1;
+            ru_init[2] = 1;
+            ru_init[9] = 1;
+            ru_init[10] = 1;
+            ru_init[11] = 1;
+            ru_init[18] = 1;
+            ru_init[19] = 1;
+            ru_init[20] = (mode == 0) ? 1 : 0;  // mode 0: +3s (complete/atodzuke); mode 1: 3s wait
+            ru_init[14] = 2;  // 6p6p
+            for (int tr = 0; tr < 16; ++tr) {
+                int ru_loc[37];
+                std::memcpy(ru_loc, ru_init, sizeof(ru_loc));
+                u8 w_o[37] = {};
+                int out_wf = -1;
+                u64 rng = 0x28D1000ULL + static_cast<u64>(mode) * 100ULL + static_cast<u64>(tr);
+                if (!belief_detail::sample_open_yaku_constructive_tenpai(
+                        &tb,
+                        st_chi,
+                        rules,
+                        1,
+                        oy_chi,
+                        10,
+                        0ULL,
+                        wb1_u,
+                        wp_u,
+                        ru_loc,
+                        w_o,
+                        rng,
+                        out_wf
+                    )) {
+                    std::fprintf(
+                        stderr,
+                        "FAIL[28d-sanshoku-chi-km3]: sampler failed mode=%d tr=%d\n",
+                        mode,
+                        tr
+                    );
+                    return false;
+                }
+                int tot_w = 0;
+                for (int t = 0; t < 37; ++t) {
+                    if (ru_loc[t] < 0 || ru_loc[t] + static_cast<int>(w_o[t]) != ru_init[t]) {
+                        std::fprintf(
+                            stderr,
+                            "FAIL[28d-sanshoku-chi-km3]: conservation mode=%d tr=%d t=%d\n",
+                            mode,
+                            tr,
+                            t
+                        );
+                        return false;
+                    }
+                    tot_w += static_cast<int>(w_o[t]);
+                }
+                const u64 cw = belief_detail::seat_tenpai_mask(tb, w_o);
+                if (tot_w != 10 || out_wf < 0 || out_wf >= 34 ||
+                    ((cw >> static_cast<u32>(out_wf)) & 1ULL) == 0ULL ||
+                    (mode == 1 && out_wf != 20)) {
+                    std::fprintf(
+                        stderr,
+                        "FAIL[28d-sanshoku-chi-km3]: invalid tenpai mode=%d tr=%d tot=%d wf=%d "
+                        "cw=0x%llx\n",
+                        mode,
+                        tr,
+                        tot_w,
+                        out_wf,
+                        static_cast<unsigned long long>(cw)
+                    );
+                    return false;
+                }
+                i8 h37[kTileTypesWithRed] = {};
+                for (int t = 0; t < kTileTypesWithRed; ++t) {
+                    h37[t] = static_cast<i8>(w_o[t]);
+                }
+                mahcu::YakuBreakdown bd{};
+                const mahcu::YakuValue yv = mahcu::yaku_evaluate(
+                    tb,
+                    h37,
+                    st_chi.players.melds[1],
+                    st_chi.players.meld_counts[1],
+                    out_wf,
+                    false,
+                    true,
+                    0,
+                    1,
+                    kZeroDora,
+                    rules.use_red_fives,
+                    &bd,
+                    rules.enable_single_double_yakuman
+                );
+                if (!yv.has_yaku || bd.yaku[mahcu::kYakuMixedTripleChis] == 0U) {
+                    std::fprintf(
+                        stderr,
+                        "FAIL[28d-sanshoku-chi-km3]: missing Sanshoku-Doujun mode=%d tr=%d "
+                        "has_yaku=%d\n",
+                        mode,
+                        tr,
+                        yv.has_yaku ? 1 : 0
+                    );
+                    return false;
+                }
+            }
+        }
+
+        // 28d-sanshoku-pon-km3: South seat, East round, exposed Chi(456m) (open_pung_mask == 0,
+        // guaranteed_yaku == false), rc_o == 10, unseen supply 111m 111p 11s 5p5p (+ 1s).
+        State st_pon{};
+        reset_state(st_pon);
+        st_pon.current_player = 0;
+        st_pon.round.round = 0;
+        for (int p = 0; p < 4; ++p) {
+            st_pon.round.seat_wind[p] = static_cast<i8>(p);
+        }
+        st_pon.players.meld_counts[1] = 1;
+        st_pon.players.is_hand_concealed[1] = false;
+        st_pon.players.melds[1][0] = meld_make(kActionChiL, 3, 3);
+        belief_detail::BeliefGameMeta meta_pon{};
+        belief_detail::build_belief_game_meta(st_pon, rules, nullptr, nullptr, meta_pon);
+        const belief_detail::OpenYakuMeta& oy_pon = meta_pon.opp_yaku[0];
+        if (oy_pon.open_pung_mask != 0U || oy_pon.guaranteed_yaku) {
+            std::fprintf(
+                stderr,
+                "FAIL[28d-sanshoku-pon-km3]: unexpected open_pung_mask=0x%x guaranteed=%d\n",
+                oy_pon.open_pung_mask,
+                oy_pon.guaranteed_yaku ? 1 : 0
+            );
+            return false;
+        }
+
+        for (int mode = 0; mode < 2; ++mode) {
+            int ru_init[37] = {};
+            ru_init[0] = 3;  // 111m
+            ru_init[9] = 3;  // 111p
+            ru_init[18] = (mode == 0) ? 3 : 2;  // mode 0: 11s+1s; mode 1: 11s (atodzuke wait 1s)
+            ru_init[13] = 2;  // 5p5p
+            for (int tr = 0; tr < 16; ++tr) {
+                int ru_loc[37];
+                std::memcpy(ru_loc, ru_init, sizeof(ru_loc));
+                u8 w_o[37] = {};
+                int out_wf = -1;
+                u64 rng = 0x28D2000ULL + static_cast<u64>(mode) * 100ULL + static_cast<u64>(tr);
+                if (!belief_detail::sample_open_yaku_constructive_tenpai(
+                        &tb,
+                        st_pon,
+                        rules,
+                        1,
+                        oy_pon,
+                        10,
+                        0ULL,
+                        wb1_u,
+                        wp_u,
+                        ru_loc,
+                        w_o,
+                        rng,
+                        out_wf
+                    )) {
+                    std::fprintf(
+                        stderr,
+                        "FAIL[28d-sanshoku-pon-km3]: sampler failed mode=%d tr=%d\n",
+                        mode,
+                        tr
+                    );
+                    return false;
+                }
+                int tot_w = 0;
+                for (int t = 0; t < 37; ++t) {
+                    if (ru_loc[t] < 0 || ru_loc[t] + static_cast<int>(w_o[t]) != ru_init[t]) {
+                        std::fprintf(
+                            stderr,
+                            "FAIL[28d-sanshoku-pon-km3]: conservation mode=%d tr=%d t=%d\n",
+                            mode,
+                            tr,
+                            t
+                        );
+                        return false;
+                    }
+                    tot_w += static_cast<int>(w_o[t]);
+                }
+                const u64 cw = belief_detail::seat_tenpai_mask(tb, w_o);
+                if (tot_w != 10 || out_wf < 0 || out_wf >= 34 ||
+                    ((cw >> static_cast<u32>(out_wf)) & 1ULL) == 0ULL ||
+                    (mode == 1 && out_wf != 18)) {
+                    std::fprintf(
+                        stderr,
+                        "FAIL[28d-sanshoku-pon-km3]: invalid tenpai mode=%d tr=%d tot=%d wf=%d "
+                        "cw=0x%llx\n",
+                        mode,
+                        tr,
+                        tot_w,
+                        out_wf,
+                        static_cast<unsigned long long>(cw)
+                    );
+                    return false;
+                }
+                i8 h37[kTileTypesWithRed] = {};
+                for (int t = 0; t < kTileTypesWithRed; ++t) {
+                    h37[t] = static_cast<i8>(w_o[t]);
+                }
+                mahcu::YakuBreakdown bd{};
+                const mahcu::YakuValue yv = mahcu::yaku_evaluate(
+                    tb,
+                    h37,
+                    st_pon.players.melds[1],
+                    st_pon.players.meld_counts[1],
+                    out_wf,
+                    false,
+                    true,
+                    0,
+                    1,
+                    kZeroDora,
+                    rules.use_red_fives,
+                    &bd,
+                    rules.enable_single_double_yakuman
+                );
+                if (!yv.has_yaku || bd.yaku[mahcu::kYakuTriplePons] == 0U) {
+                    std::fprintf(
+                        stderr,
+                        "FAIL[28d-sanshoku-pon-km3]: missing Sanshoku-Doukou mode=%d tr=%d "
+                        "has_yaku=%d\n",
+                        mode,
+                        tr,
+                        yv.has_yaku ? 1 : 0
+                    );
+                    return false;
+                }
+            }
+        }
+
+        // Verify pow_b1 underflow re-flooring (def_inv_t=4.0F with b1=1e-12F) stays conserved.
+        belief_detail::BeliefGameMeta meta_pow{};
+        for (int t = 0; t < 20; ++t) {
+            meta_pow.unseen_37[t] = 2;
+        }
+        meta_pow.zone_sz[0] = 13;
+        meta_pow.zone_sz[1] = 13;
+        meta_pow.zone_sz[2] = 0;
+        meta_pow.zone_sz[3] = 14;
+        float b1_tiny[4 * 37];
+        std::fill_n(b1_tiny, 4 * 37, 1.0e-12F);
+        u8 w4_pow[4][37] = {};
+        belief_detail::sample_one_conserved_world_raw(
+            meta_pow,
+            b1_tiny,
+            nullptr,
+            0x28D3000ULL,
+            0,
+            true,
+            4.0F,
+            0.0F,
+            w4_pow
+        );
+        if (!belief_detail::check_world_conserved(w4_pow, meta_pow.unseen_37, meta_pow.zone_sz)) {
+            std::fprintf(stderr, "FAIL[28d-pow]: conservation failed under pow_b1 underflow\n");
+            return false;
+        }
+
+        // Verify standalone verify_yaku=true with root_opt=nullptr still enforces wf in cw.
+        u64 rng_vy = 0x28D4000ULL;
+        for (int tr = 0; tr < 16; ++tr) {
+            int ru_loc[37];
+            std::memcpy(ru_loc, ru_full, sizeof(ru_loc));
+            u8 w_o[37] = {};
+            int out_wf = -1;
+            if (!belief_detail::sample_constructive_tenpai_hand(
+                    &tb,
+                    13,
+                    0ULL,
+                    wb1_u,
+                    wp_u,
+                    ru_loc,
+                    w_o,
+                    rng_vy,
+                    out_wf,
+                    belief_detail::ConstructiveFilter{},
+                    nullptr,
+                    nullptr,
+                    -1,
+                    true
+                )) {
+                std::fprintf(
+                    stderr,
+                    "FAIL[28d-vy]: standalone verify_yaku=true failed tr=%d\n",
+                    tr
+                );
+                return false;
+            }
+            const u64 cw = belief_detail::seat_tenpai_mask(tb, w_o);
+            if (out_wf < 0 || out_wf >= 34 || ((cw >> static_cast<u32>(out_wf)) & 1ULL) == 0ULL) {
+                std::fprintf(
+                    stderr,
+                    "FAIL[28d-vy]: out_wf=%d not in cw=0x%llx tr=%d\n",
+                    out_wf,
+                    static_cast<unsigned long long>(cw),
+                    tr
+                );
+                return false;
+            }
+        }
+    }
+
+    std::printf(
+        "[TEST 28] Wave-18 10-template open/Dama constructive tenpai (%d/%d conserved+tenpai+"
+        "non-furiten+legal-yaku across 7 archetypes), Red-5 wb1_o[rf] (con=%d/%d raw=%d/200), "
+        "constructive_tenpai=false 0-byte legacy parity, and Wave-22B km==3 Sanshoku-Chi/Pon "
+        "+ cap64 + pow_b1/verify_yaku guards OK\n",
+        total_checked,
+        7 * K_arch,
+        con_red5_hits,
+        con_5m_hands,
+        raw_red5_hits
+    );
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) try {
@@ -10160,7 +11024,9 @@ int main(int argc, char** argv) try {
         !test_wave7_constructive_tenpai_gumbel_and_temp_furiten(tables_dir) ||
         !test_wave9_last_discard_safebayes(tables_dir) ||
         !test_nwm_b2_cal_and_batch_conservation(tables_dir) ||
-        !test_wave14_leak_sinkhorn_lastcopy_and_rules(tables_dir)) {
+        !test_wave14_leak_sinkhorn_lastcopy_and_rules(tables_dir) ||
+        !test_wave16_lean_conformance_guards() ||
+        !test_wave18_open_yaku_constructive_tenpai_and_red5_b1(tables_dir)) {
         return 1;
     }
     std::printf("ALL BELIEF/SEARCH HOST TESTS PASSED\n");

@@ -29,6 +29,7 @@ from hydra3_v8.train_belief_probe_v8 import (  # noqa: E402
     BELIEF_KEYS,
     TENPAI_STRATA,
     BeliefProbeEvalAccum,
+    _atomic_write_json,
     _belief_heads_fwd,
     _MultiPolicyStream,
     b1_kl_loss,
@@ -38,6 +39,7 @@ from hydra3_v8.train_belief_probe_v8 import (  # noqa: E402
     build_persistent_lane_policy_table,
     compute_tenpai_wait_metrics,
     cosine_lr,
+    extract_opp_meld_and_riichi_np,
     format_calibration_summary,
     hash_non_belief_params,
     init_probe_opt_state,
@@ -617,6 +619,24 @@ def test_multipolicy_stream_action_id_mapping_and_burn_in() -> None:
     assert empty_fin["tenpai"]["riichi"]["count"] == 0
 
 
+def test_wave20_open_meld_col33_and_atomic_report_write() -> None:
+    """Test 6: col 33 (TOK_SEAT_COL_OPEN_MELD_COUNT) feeds opp_meld_counts & atomic JSON write."""
+    import json
+
+    tok = np.zeros((1, 39, 128), dtype=np.uint16)
+    # Write bf16 0.50 (0x3F00 -> 2 open melds) ONLY into col 33 on opponent seat 0.
+    tok[0, rt.TOK_OPP_SEAT_SLICE.start, rt.TOK_SEAT_COL_OPEN_MELD_COUNT] = np.uint16(0x3F00)
+    mc, rii = extract_opp_meld_and_riichi_np(tok)
+    assert mc.tolist() == [[2, 0, 0]]
+    assert rii.tolist() == [[False, False, False]]
+
+    with tempfile.TemporaryDirectory() as td:
+        out_p = Path(td) / "sub" / "calibration_report.json"
+        _atomic_write_json(out_p, {"b": 2, "a": 1})
+        assert json.loads(out_p.read_text(encoding="utf-8")) == {"a": 1, "b": 2}
+        assert list(out_p.parent.glob("*.tmp.*")) == []
+
+
 def main() -> int:
     for fn in (
         test_nwm_bayes_optimum_pop_a_vs_pop_b_and_bce_failure,
@@ -624,6 +644,7 @@ def main() -> int:
         test_frozen_trunk_probe_convergence_metadata_and_seed_guards,
         test_stratified_calibration_helper_exactness_and_summary,
         test_multipolicy_stream_action_id_mapping_and_burn_in,
+        test_wave20_open_meld_col33_and_atomic_report_write,
     ):
         fn()
         print(f"[PASS] {fn.__name__}", flush=True)

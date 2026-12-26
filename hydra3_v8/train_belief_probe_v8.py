@@ -15,6 +15,7 @@ for _p in (str(_ROOT), str(_ROOT / "hydra3_tpu")):
         sys.path.insert(0, _p)
 
 import argparse  # noqa: E402
+import contextlib  # noqa: E402
 import hashlib  # noqa: E402
 import json  # noqa: E402
 import math  # noqa: E402
@@ -221,12 +222,34 @@ def _belief_heads_fwd(
         return b1_l, None, b2w, b2d
 
 
+def _atomic_write_json(path: str | Path, payload: Mapping[str, Any]) -> None:
+    """Atomically write sorted JSON with fsync + rename so readers never observe partial files."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_name(f"{p.name}.tmp.{os.getpid()}")
+    try:
+        text = json.dumps(payload, indent=2, sort_keys=True) + "\n"
+        with tmp.open("w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, p)
+    except BaseException:
+        if tmp.exists():
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+        raise
+
+
 def extract_opp_meld_and_riichi_np(tok_pub: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Extract `[B, 3]` int32 `opp_meld_counts` (0..4) and `[B, 3]` bool `opp_riichi`."""
     tok, sl = np.asarray(tok_pub), rt.TOK_OPP_SEAT_SLICE
+    w_tok = int(tok.shape[-1])
     mc = rt._bf16_u16_to_f32(tok[:, sl, rt.TOK_SEAT_COL_MELD_COUNT_V71])
+    if w_tok > rt.TOK_SEAT_COL_OPEN_MELD_COUNT:
+        mc = np.maximum(mc, rt._bf16_u16_to_f32(tok[:, sl, rt.TOK_SEAT_COL_OPEN_MELD_COUNT]))
     rii = rt._bf16_u16_to_f32(tok[:, sl, rt.TOK_SEAT_COL_RIICHI_V71]) > 0.5
-    if int(tok.shape[-1]) > rt.TOK_SEAT_COL_RIICHI:
+    if w_tok > rt.TOK_SEAT_COL_RIICHI:
         mc = np.maximum(mc, rt._bf16_u16_to_f32(tok[:, sl, rt.TOK_SEAT_COL_MELD_COUNT]))
         rii = rii | (rt._bf16_u16_to_f32(tok[:, sl, rt.TOK_SEAT_COL_RIICHI]) > 0.5)
     return np.clip(np.rint(mc * 4.0), 0, 4).astype(np.int32), np.asarray(rii, np.bool_)
@@ -869,8 +892,8 @@ def run_belief_probe(args: argparse.Namespace) -> dict[str, Any]:
     a2_p, a3_p = ({k: jnp.array(actor_raw[k], copy=True) for k in BELIEF_KEYS} for _ in range(2))
     st: tuple[Any, ...] = (a2_p, init_probe_opt_state(a2_p), a3_p, init_probe_opt_state(a3_p))
     a1_wb = rt.resolve_b2_logit_bias(hero_meta=base_meta)
-    a1_db = -math.log(max(float(base_meta.get("b2_danger_pos_weight", math.exp(-a1_wb))), 1.0e-6))
-    a1_nwm = base_meta.get("b2_mode", "") == "norm_wait_mass"
+    a1_db = rt.resolve_b2_danger_logit_bias(hero_meta=base_meta)
+    a1_nwm = rt.is_nwm_b2_meta(base_meta)
     a2_wb = -math.log(float(args.bce_wait_pos_weight))
     tr_kw = {
         "wd": float(args.wd),
@@ -970,9 +993,7 @@ def run_belief_probe(args: argparse.Namespace) -> dict[str, Any]:
         ood_ctx = {"mext": mext, "cfg": actor_cfg, "actor_raw": actor_raw, "hp": hp, "arms": arms_t}
         ood_ctx.update(eval_jit=_eval, ops=actor_ops, dev=dev, sh=sh, is_cpu=is_cpu)
         report["ood"] = _eval_ood_ext(args, ood_ctx)
-    (Path(args.out_dir) / "calibration_report.json").write_text(
-        json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    _atomic_write_json(Path(args.out_dir) / "calibration_report.json", report)
     print(format_calibration_summary(report), flush=True)
     return report
 

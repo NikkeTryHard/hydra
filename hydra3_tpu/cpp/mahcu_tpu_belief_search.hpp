@@ -720,13 +720,14 @@ inline void sinkhorn_6_4x37(
 ) noexcept {
     for (int z = 0; z < 4; ++z) {
         for (int t = 0; t < 37; ++t) {
-            q[z][t] = (rc[z] > 0 && ru[t] > 0) ? std::max(w[z][t], 1.0e-6F) : 0.0F;
+            const float wt = std::isfinite(w[z][t]) ? std::max(w[z][t], 1.0e-12F) : 1.0e-6F;
+            q[z][t] = (rc[z] > 0 && ru[t] > 0) ? wt : 0.0F;
         }
     }
     for (int it = 0; it < 12; ++it) {
         for (int t = 0; t < 37; ++t) {
             const float cs = q[0][t] + q[1][t] + q[2][t] + q[3][t];
-            if (ru[t] > 0 && cs > 1.0e-12F) {
+            if (ru[t] > 0 && cs > 1.0e-30F) {
                 const float sc = static_cast<float>(ru[t]) / cs;
                 for (int z = 0; z < 4; ++z) {
                     q[z][t] *= sc;
@@ -738,7 +739,7 @@ inline void sinkhorn_6_4x37(
             for (int t = 0; t < 37; ++t) {
                 rs += q[z][t];
             }
-            if (rc[z] > 0 && rs > 1.0e-12F) {
+            if (rc[z] > 0 && rs > 1.0e-30F) {
                 const float sc = static_cast<float>(rc[z]) / rs;
                 for (int t = 0; t < 37; ++t) {
                     q[z][t] *= sc;
@@ -748,7 +749,7 @@ inline void sinkhorn_6_4x37(
     }
     for (int t = 0; t < 37; ++t) {
         const float cs = q[0][t] + q[1][t] + q[2][t] + q[3][t];
-        if (ru[t] > 0 && cs > 1.0e-12F) {
+        if (ru[t] > 0 && cs > 1.0e-30F) {
             const float sc = static_cast<float>(ru[t]) / cs;
             for (int z = 0; z < 4; ++z) {
                 q[z][t] *= sc;
@@ -936,6 +937,19 @@ struct SuitDecompShanten {
     }
 };
 
+struct OpenYakuMeta {
+    bool is_concealed = true;
+    bool guaranteed_yaku = false;
+    bool open_tanyao = true;
+    bool open_has_honor = false;
+    bool open_all_pung = true;
+    bool open_all_outside = true;
+    u8 open_suit_mask = 0U;
+    u8 yakuhai_mask = 0U;
+    u32 open_chow_mask = 0U;
+    u32 open_pung_mask = 0U;
+};
+
 struct BeliefGameMeta {
     int unseen_37[37] = {};
     int zone_sz[4] = {};
@@ -945,6 +959,7 @@ struct BeliefGameMeta {
     int opp_melds[3] = {};
     int riichi_mask = 0;
     double log_b1[4][37] = {};
+    OpenYakuMeta opp_yaku[3] = {};
 };
 
 inline float calibrate_b2_prob(float raw_p, float b2_logit_bias) noexcept {
@@ -1676,14 +1691,84 @@ inline void build_belief_game_meta(
     u64 state_genb[3] = {};
     const int hero = s.current_player & 3;
     collect_public_unseen(s, rules, hero, out.unseen_37, out.zone_sz, state_genb, out.riichi_mask);
+    const bool is_houtei = s.round.is_haitei || live_wall_is_empty(s);
+    const u32 prev_w = static_cast<u32>((s.round.round / kPlayers) & 3);
     for (int o = 0; o < 3; ++o) {
         const int op = (hero + 1 + o) & 3;
         out.opp_disc_cnt[o] = clamp_int(static_cast<int>(s.players.discard_counts[op]), 0, 24);
         out.opp_melds[o] = clamp_int(static_cast<int>(s.players.meld_counts[op]), 0, 4);
         out.opp_progress[o] = out.opp_disc_cnt[o] + 2 * out.opp_melds[o];
+
+        OpenYakuMeta oy{};
+        oy.is_concealed = (s.players.is_hand_concealed[op] != 0);
+        const u32 seat_w = static_cast<u32>(s.round.seat_wind[op] & 3);
+        oy.yakuhai_mask = static_cast<u8>((1U << seat_w) | (1U << prev_w) | 0x70U);
+        bool has_exp_yakuhai = false;
+        int n_kan_melds = 0;
+        for (int mi = 0; mi < out.opp_melds[o]; ++mi) {
+            const u16 mw = s.players.melds[op][mi];
+            if (meld_is_empty(mw)) {
+                continue;
+            }
+            if (!meld_is_closed_kan(mw)) {
+                oy.is_concealed = false;
+            }
+            const int tf = meld_target_type(mw);
+            if (tf < 0 || tf >= kTileTypes) {
+                continue;
+            }
+            if (!meld_has_outside(mw)) {
+                oy.open_all_outside = false;
+            }
+            if (meld_is_chi(mw)) {
+                oy.open_all_pung = false;
+                const int lo = clamp_int(tf - chi_index(meld_action(mw)), 0, 31);
+                if (lo < 27) {
+                    oy.open_chow_mask |= 1U << static_cast<u32>(lo);
+                    oy.open_suit_mask |= static_cast<u8>(1U << static_cast<u32>(lo / 9));
+                    const int rk = lo % 9;
+                    if (rk == 0 || rk >= 6) {
+                        oy.open_tanyao = false;
+                    }
+                }
+            } else if (meld_is_pon(mw) || meld_is_kan(mw)) {
+                if (tf >= 27) {
+                    oy.open_has_honor = true;
+                    oy.open_tanyao = false;
+                    if (((oy.yakuhai_mask >> static_cast<u32>(tf - 27)) & 1U) != 0U) {
+                        has_exp_yakuhai = true;
+                    }
+                } else {
+                    oy.open_pung_mask |= 1U << static_cast<u32>(tf);
+                    oy.open_suit_mask |= static_cast<u8>(1U << static_cast<u32>(tf / 9));
+                    const int rk = tf % 9;
+                    if (rk == 0 || rk == 8) {
+                        oy.open_tanyao = false;
+                    }
+                }
+                if (meld_is_kan(mw)) {
+                    ++n_kan_melds;
+                }
+            }
+        }
+        const bool exp_ittsuu = ((oy.open_chow_mask & 0x49U) == 0x49U) ||
+            (((oy.open_chow_mask >> 9U) & 0x49U) == 0x49U) ||
+            (((oy.open_chow_mask >> 18U) & 0x49U) == 0x49U);
+        const bool exp_sanshoku_chi =
+            ((oy.open_chow_mask & (oy.open_chow_mask >> 9U) & (oy.open_chow_mask >> 18U)) &
+             0x7FU) != 0U;
+        const bool exp_sanshoku_pon =
+            ((oy.open_pung_mask & (oy.open_pung_mask >> 9U) & (oy.open_pung_mask >> 18U)) &
+             0x1FFU) != 0U;
+        oy.guaranteed_yaku = is_houtei || has_exp_yakuhai || (n_kan_melds >= 3) || exp_ittsuu ||
+            exp_sanshoku_chi || exp_sanshoku_pon;
+        out.opp_yaku[o] = oy;
     }
     if (gb_3x34_opt != nullptr) {
         pack_genbutsu_3x34(gb_3x34_opt, out.genb);
+        out.genb[0] |= state_genb[0];
+        out.genb[1] |= state_genb[1];
+        out.genb[2] |= state_genb[2];
     } else {
         out.genb[0] = state_genb[0];
         out.genb[1] = state_genb[1];
@@ -1800,41 +1885,107 @@ inline u64 compute_opp_pass_furiten_mask(const State& s, int opp) noexcept {
     return pr_disc;
 }
 
-// Zero-heap-alloc constructive direct tenpai sampler: draws target wait face from calibrated
-// non-furiten B2, samples a legal non-furiten wait shape (or ~8% chiitoi on closed hands), and
-// sequentially samples the remaining complete melds (from 21 sequences + 34 triplets) + pair
-// weighted by hypergeometric availability * B1 with proportional red-5 allocation. Commits
-// atomically only after verifying exact tile count, non-furiten waits, and SWAR tenpai legality.
-inline bool sample_constructive_tenpai_hand(
-    const Tables* tb_opt,
-    int rc_o,
-    u64 genb_o,
+struct ConstructiveFilter {
+    u64 allowed_mask = (1ULL << 34U) - 1ULL;
+    u64 wait_yaku_mask = (1ULL << 34U) - 1ULL;
+    u8 forced_cnt[34] = {};
+    int force_atodzuke_yaku_pair = -1;
+    bool allow_chiitoi = true;
+    bool need_toitoi = false;
+    bool need_outside = false;
+};
+
+struct ConstructiveCtx {
+    const Tables* tb_opt = nullptr;
+    const State* root_opt = nullptr;
+    const RuleConfig* rules_opt = nullptr;
+    const float* wb1_o = nullptr;
+    const float* wp_34 = nullptr;
+    const ConstructiveFilter* flt = nullptr;
+    u64 genb_o = 0ULL;
+    int rc_o = 0;
+    int mc = 0;
+    int opp_abs = -1;
+    bool verify_yaku = false;
+    float bf[34] = {};
+};
+
+struct ConstructiveAttemptState {
+    int ru[37] = {};
+    u8 w37[37] = {};
+    u8 h34[34] = {};
+    int cnt = 0;
+};
+
+inline constexpr float kConstructiveComb2[5] = {0.0F, 0.0F, 1.0F, 3.0F, 6.0F};
+inline constexpr float kConstructiveComb3[5] = {0.0F, 0.0F, 0.0F, 1.0F, 4.0F};
+
+inline int constructive_av_of(const int pool[37], int f) noexcept {
+    const int rf = red_slot(f);
+    return pool[f] + ((rf >= 0) ? pool[rf] : 0);
+}
+
+inline bool constructive_face_allowed(const ConstructiveFilter& flt, int f) noexcept {
+    return ((flt.allowed_mask >> static_cast<u32>(f)) & 1ULL) != 0ULL;
+}
+
+inline bool constructive_face_is_outside(int f) noexcept {
+    return f >= 27 || (f % 9) == 0 || (f % 9) == 8;
+}
+
+inline int constructive_pick_idx(const float* w, int n, float total, u64& rng) noexcept {
+    float u = rng_u01(rng) * total;
+    int pk = -1;
+    for (int i = 0; i < n; ++i) {
+        if (w[i] > 0.0F) {
+            pk = i;
+            if ((u -= w[i]) <= 0.0F) {
+                break;
+            }
+        }
+    }
+    return pk;
+}
+
+inline bool constructive_take_face(
+    ConstructiveAttemptState& st,
     const float wb1_o[37],
-    const float wp_34[34],
-    int ru[37],
-    u8 w4_o[37],
     u64& rng,
-    int& out_wf
+    int f
 ) noexcept {
-    if (rc_o <= 0 || rc_o > 13 || (rc_o % 3) != 1) {
+    const int rf = red_slot(f);
+    const int cb = st.ru[f];
+    const int cr = (rf >= 0) ? st.ru[rf] : 0;
+    if (cb + cr <= 0 || st.h34[f] >= 4U) {
         return false;
     }
-    const int mc = clamp_int((13 - rc_o + 1) / 3, 0, 4);
-    const int need_melds_base = (rc_o - 1) / 3;
-    static constexpr float kComb2[5] = {0.0F, 0.0F, 1.0F, 3.0F, 6.0F};
-    static constexpr float kComb3[5] = {0.0F, 0.0F, 0.0F, 1.0F, 4.0F};
+    const float wb_p = static_cast<float>(cb) * wb1_o[f];
+    const float wr_p = (rf >= 0) ? (static_cast<float>(cr) * wb1_o[rf]) : 0.0F;
+    const float wtot = wb_p + wr_p;
+    const int t = (cr > 0 &&
+                   (cb == 0 ||
+                    ((std::isfinite(wtot) && wtot > 0.0F)
+                         ? (rng_u01(rng) * wtot < wr_p)
+                         : (rng_u01(rng) * static_cast<float>(cb + cr) < static_cast<float>(cr)))))
+        ? rf
+        : f;
+    --st.ru[t];
+    ++st.w37[t];
+    ++st.h34[f];
+    ++st.cnt;
+    return true;
+}
 
-    auto av_of = [](const int pool[37], int f) noexcept -> int {
-        const int rf = red_slot(f);
-        return pool[f] + ((rf >= 0) ? pool[rf] : 0);
-    };
-
-    // Normalize per-face B1 belief weights around mean 1.0 so 1/2/3/4-tile shapes stay balanced.
-    float bf[34] = {};
+inline bool constructive_init_face_weights(
+    const int ru[37],
+    const float wb1_o[37],
+    const ConstructiveFilter& flt,
+    float bf[34],
+    int& out_n_pair_faces
+) noexcept {
     float bf_sum = 0.0F;
     int bf_cnt = 0;
-    int n_pair_faces = 0;
-    int n_nf_pair_faces = 0;
+    out_n_pair_faces = 0;
     for (int f = 0; f < 34; ++f) {
         const int rf = red_slot(f);
         const int cb = ru[f];
@@ -1847,11 +1998,8 @@ inline bool sample_constructive_tenpai_hand(
             bf[f] = std::max(w, 1.0e-5F);
             bf_sum += bf[f];
             ++bf_cnt;
-            if (c >= 2) {
-                ++n_pair_faces;
-                if (((genb_o >> static_cast<u32>(f)) & 1ULL) == 0ULL) {
-                    ++n_nf_pair_faces;
-                }
+            if (c >= 2 && constructive_face_allowed(flt, f)) {
+                ++out_n_pair_faces;
             }
         }
     }
@@ -1862,248 +2010,1220 @@ inline bool sample_constructive_tenpai_hand(
     for (int f = 0; f < 34; ++f) {
         bf[f] *= inv_mean_bf;
     }
+    return true;
+}
 
-    float cand_wp[34] = {};
-    float cand_wsum = 0.0F;
+inline int verify_constructive_yaku(
+    const ConstructiveCtx& ctx,
+    const u8 loc_w37[37],
+    u64 cw,
+    int wf
+) noexcept {
+    static constexpr i8 kZeroDora[kTileTypes] = {};
+    i8 cand_h37[kTileTypesWithRed] = {};
+    for (int t = 0; t < kTileTypesWithRed; ++t) {
+        cand_h37[t] = static_cast<i8>(loc_w37[t]);
+    }
+    if (((cw >> static_cast<u32>(wf)) & 1ULL) != 0ULL &&
+        eval_seat_yaku(
+            *ctx.tb_opt,
+            *ctx.rules_opt,
+            *ctx.root_opt,
+            ctx.opp_abs,
+            cand_h37,
+            wf,
+            true,
+            kZeroDora
+        )
+            .has_yaku) {
+        return wf;
+    }
+    for (u64 wm = cw & ~(1ULL << static_cast<u32>(wf)); wm != 0ULL; wm &= wm - 1ULL) {
+        const int f = std::countr_zero(wm);
+        if (eval_seat_yaku(
+                *ctx.tb_opt,
+                *ctx.rules_opt,
+                *ctx.root_opt,
+                ctx.opp_abs,
+                cand_h37,
+                f,
+                true,
+                kZeroDora
+            )
+                .has_yaku) {
+            return f;
+        }
+    }
+    return -1;
+}
+
+inline bool sample_constructive_tanki_rc1(
+    const ConstructiveCtx& ctx,
+    int ru[37],
+    u8 w4_o[37],
+    u64& rng,
+    int& out_wf
+) noexcept {
+    const ConstructiveFilter& flt = *ctx.flt;
+    float tw[34] = {};
+    float tsum = 0.0F;
+    const u64 tanki_mask = flt.allowed_mask & flt.wait_yaku_mask & ~ctx.genb_o;
     for (int f = 0; f < 34; ++f) {
-        if (((genb_o >> static_cast<u32>(f)) & 1ULL) != 0ULL) {
+        if (((tanki_mask >> static_cast<u32>(f)) & 1ULL) != 0ULL &&
+            (!flt.need_outside || constructive_face_is_outside(f)) &&
+            constructive_av_of(ru, f) >= 1) {
+            tw[f] = std::max(ctx.wp_34[f], 1.0e-5F) * ctx.bf[f];
+            tsum += tw[f];
+        }
+    }
+    if (tsum <= 1.0e-12F) {
+        return false;
+    }
+    for (int attempt = 0; attempt < 3 && tsum > 1.0e-12F; ++attempt) {
+        const int wf = constructive_pick_idx(tw, 34, tsum, rng);
+        if (wf < 0) {
+            return false;
+        }
+        ConstructiveAttemptState st{};
+        std::memcpy(st.ru, ru, sizeof(st.ru));
+        if (!constructive_take_face(st, ctx.wb1_o, rng, wf)) {
+            tsum -= tw[wf];
+            tw[wf] = 0.0F;
             continue;
         }
-        const int cf = av_of(ru, f);
-        bool feasible = (cf >= 1);
-        if (!feasible && f < 27 && rc_o >= 4) {
+        if (ctx.verify_yaku && ctx.tb_opt != nullptr && ctx.root_opt != nullptr &&
+            ctx.rules_opt != nullptr && ctx.opp_abs >= 0) {
+            const u64 single_cw = 1ULL << static_cast<u32>(wf);
+            if (verify_constructive_yaku(ctx, st.w37, single_cw, wf) < 0) {
+                tsum -= tw[wf];
+                tw[wf] = 0.0F;
+                continue;
+            }
+        }
+        std::memcpy(ru, st.ru, sizeof(st.ru));
+        std::memcpy(w4_o, st.w37, 37U);
+        out_wf = wf;
+        return true;
+    }
+    return false;
+}
+
+inline float constructive_build_wait_candidates(
+    const ConstructiveCtx& ctx,
+    const int ru[37],
+    int rem_cnt_init,
+    float cand_wp[34]
+) noexcept {
+    const ConstructiveFilter& flt = *ctx.flt;
+    int rem_av[34];
+    for (int f = 0; f < 34; ++f) {
+        rem_av[f] = constructive_av_of(ru, f) - static_cast<int>(flt.forced_cnt[f]);
+    }
+    float cand_wsum = 0.0F;
+    const u64 w_allow = flt.allowed_mask & flt.wait_yaku_mask & ~ctx.genb_o;
+    for (int f = 0; f < 34; ++f) {
+        if (((w_allow >> static_cast<u32>(f)) & 1ULL) == 0ULL) {
+            continue;
+        }
+        const bool can_tanki = !flt.need_outside || constructive_face_is_outside(f);
+        // Keep tanki <= 2 forced copies so a forced triplet (T7a/T10a) never adds a 4th copy.
+        bool feasible = can_tanki && (rem_av[f] >= 1) && (flt.forced_cnt[f] <= 2U);
+        if (!feasible && !flt.need_toitoi && f < 27 && rem_cnt_init >= 4) {
             const int rk = f % 9;
-            if (rk >= 2 && av_of(ru, f - 2) >= 1 && av_of(ru, f - 1) >= 1 &&
-                (rk == 2 || ((genb_o >> static_cast<u32>(f - 3)) & 1ULL) == 0ULL)) {
+            if (rk >= 2 && (!flt.need_outside || rk == 2 || rk == 8) &&
+                constructive_face_allowed(flt, f - 2) && constructive_face_allowed(flt, f - 1) &&
+                rem_av[f - 2] >= 1 && rem_av[f - 1] >= 1 &&
+                (rk == 2 || ((ctx.genb_o >> static_cast<u32>(f - 3)) & 1ULL) == 0ULL)) {
                 feasible = true;
             } else if (
-                rk <= 6 && av_of(ru, f + 1) >= 1 && av_of(ru, f + 2) >= 1 &&
-                (rk == 6 || ((genb_o >> static_cast<u32>(f + 3)) & 1ULL) == 0ULL)
+                rk <= 6 && (!flt.need_outside || rk == 0 || rk == 6) &&
+                constructive_face_allowed(flt, f + 1) && constructive_face_allowed(flt, f + 2) &&
+                rem_av[f + 1] >= 1 && rem_av[f + 2] >= 1 &&
+                (rk == 6 || ((ctx.genb_o >> static_cast<u32>(f + 3)) & 1ULL) == 0ULL)
             ) {
                 feasible = true;
-            } else if (rk >= 1 && rk <= 7 && av_of(ru, f - 1) >= 1 && av_of(ru, f + 1) >= 1) {
+            } else if (
+                rk >= 1 && rk <= 7 && (!flt.need_outside || rk == 1 || rk == 7) &&
+                constructive_face_allowed(flt, f - 1) && constructive_face_allowed(flt, f + 1) &&
+                rem_av[f - 1] >= 1 && rem_av[f + 1] >= 1
+            ) {
                 feasible = true;
             }
         }
         if (feasible) {
-            cand_wp[f] = std::max(wp_34[f], 1.0e-5F);
+            cand_wp[f] = std::max(ctx.wp_34[f], 1.0e-5F);
             cand_wsum += cand_wp[f];
         }
     }
-    if (cand_wsum <= 1.0e-12F) {
+    return cand_wsum;
+}
+
+inline bool constructive_prepare_wait_plan(
+    const ConstructiveCtx& ctx,
+    const int ru[37],
+    int forced_total,
+    int rem_cnt_init,
+    bool atodzuke_pair,
+    bool atodzuke_seed,
+    int& fixed_wf,
+    float cand_wp[34],
+    float& cand_wsum
+) noexcept {
+    const ConstructiveFilter& flt = *ctx.flt;
+    if (atodzuke_pair) {
+        const int yp = flt.force_atodzuke_yaku_pair;
+        if (yp < 0 || yp >= 34 || forced_total != 0 || rem_cnt_init < 4 ||
+            (rem_cnt_init % 3) != 1 || !constructive_face_allowed(flt, yp) ||
+            ((ctx.genb_o >> static_cast<u32>(yp)) & 1ULL) != 0ULL ||
+            constructive_av_of(ru, yp) < 2) {
+            return false;
+        }
+        fixed_wf = yp;
+        return true;
+    }
+    if (atodzuke_seed) {
+        if (rem_cnt_init < 2 || flt.wait_yaku_mask == 0ULL) {
+            return false;
+        }
+        fixed_wf = std::countr_zero(flt.wait_yaku_mask);
+        return fixed_wf < 34 && ((ctx.genb_o >> static_cast<u32>(fixed_wf)) & 1ULL) == 0ULL;
+    }
+    if ((rem_cnt_init % 3) != 1) {
+        return false;
+    }
+    cand_wsum = constructive_build_wait_candidates(ctx, ru, rem_cnt_init, cand_wp);
+    return cand_wsum > 1.0e-12F;
+}
+
+inline bool sample_constructive_chiitoi(
+    const ConstructiveCtx& ctx,
+    ConstructiveAttemptState& st,
+    int wf,
+    u64& rng
+) noexcept {
+    const ConstructiveFilter& flt = *ctx.flt;
+    bool ok = constructive_take_face(st, ctx.wb1_o, rng, wf);
+    u64 used = 1ULL << static_cast<u32>(wf);
+    for (int pi = 0; pi < 6 && ok; ++pi) {
+        float pw[34] = {};
+        float psum = 0.0F;
+        for (int f = 0; f < 34; ++f) {
+            const int c = constructive_av_of(st.ru, f);
+            if (constructive_face_allowed(flt, f) &&
+                ((used >> static_cast<u32>(f)) & 1ULL) == 0ULL && c >= 2) {
+                pw[f] = kConstructiveComb2[std::min(c, 4)] * ctx.bf[f] * ctx.bf[f];
+                psum += pw[f];
+            }
+        }
+        const int pf = (psum > 1.0e-12F) ? constructive_pick_idx(pw, 34, psum, rng) : -1;
+        ok = pf >= 0 && constructive_take_face(st, ctx.wb1_o, rng, pf) &&
+            constructive_take_face(st, ctx.wb1_o, rng, pf);
+        if (ok) {
+            used |= 1ULL << static_cast<u32>(pf);
+        }
+    }
+    return ok;
+}
+
+inline bool constructive_has_other_nf_pair(
+    const ConstructiveCtx& ctx,
+    const ConstructiveAttemptState& st,
+    int wf
+) noexcept {
+    const ConstructiveFilter& flt = *ctx.flt;
+    for (int f = 0; f < 34; ++f) {
+        if (f != wf && constructive_face_allowed(flt, f) &&
+            (!flt.need_outside || constructive_face_is_outside(f)) &&
+            ((ctx.genb_o >> static_cast<u32>(f)) & 1ULL) == 0ULL &&
+            constructive_av_of(st.ru, f) >= 2 && st.h34[f] <= 2U) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool sample_constructive_second_pair(
+    const ConstructiveCtx& ctx,
+    ConstructiveAttemptState& st,
+    int wf,
+    const float bonus_34[34],
+    u64& rng
+) noexcept {
+    const ConstructiveFilter& flt = *ctx.flt;
+    float p2w[34] = {};
+    float p2sum = 0.0F;
+    for (int f = 0; f < 34; ++f) {
+        const int c = constructive_av_of(st.ru, f);
+        if (f != wf && constructive_face_allowed(flt, f) &&
+            (!flt.need_outside || constructive_face_is_outside(f)) &&
+            ((ctx.genb_o >> static_cast<u32>(f)) & 1ULL) == 0ULL && c >= 2 && st.h34[f] <= 2U) {
+            p2w[f] = kConstructiveComb2[std::min(c, 4)] * ctx.bf[f] * ctx.bf[f] *
+                (0.25F + std::max(bonus_34[f], 0.0F));
+            p2sum += p2w[f];
+        }
+    }
+    const int p2 = (p2sum > 1.0e-12F) ? constructive_pick_idx(p2w, 34, p2sum, rng) : -1;
+    return p2 >= 0 && constructive_take_face(st, ctx.wb1_o, rng, p2) &&
+        constructive_take_face(st, ctx.wb1_o, rng, p2);
+}
+
+inline bool sample_constructive_wait_shape(
+    const ConstructiveCtx& ctx,
+    ConstructiveAttemptState& st,
+    int wf,
+    const float cand_wp[34],
+    int& melds_rem,
+    bool& need_pair,
+    u64& rng
+) noexcept {
+    const ConstructiveFilter& flt = *ctx.flt;
+    const int rem_cnt = ctx.rc_o - st.cnt;
+    const int rem_melds_base = (rem_cnt - 1) / 3;
+    const int c_wf = constructive_av_of(st.ru, wf);
+    const float w_ryan = (ctx.mc > 0) ? 0.80F : 0.95F;
+    const float w_pen = (ctx.mc > 0) ? 0.60F : 0.50F;
+    const float w_kan = (ctx.mc > 0) ? 0.70F : 0.60F;
+    constexpr float w_shan = 0.65F;
+    const float w_tank = (ctx.mc > 0) ? 1.35F : 1.05F;
+
+    // Wait shapes: 0=low-ryan/pen, 1=hi-ryan/pen, 2=kanchan, 3=shanpon, 4=tanki.
+    float sw[5] = {};
+    float ssum = 0.0F;
+    if (!flt.need_toitoi && wf < 27 && rem_cnt >= 4) {
+        const int rk = wf % 9;
+        if (rk >= 2 && (!flt.need_outside || rk == 2 || rk == 8) &&
+            constructive_face_allowed(flt, wf - 2) && constructive_face_allowed(flt, wf - 1) &&
+            (rk == 2 || ((ctx.genb_o >> static_cast<u32>(wf - 3)) & 1ULL) == 0ULL)) {
+            const int c1 = constructive_av_of(st.ru, wf - 2);
+            const int c2 = constructive_av_of(st.ru, wf - 1);
+            if (c1 >= 1 && c2 >= 1) {
+                sw[0] = ((rk == 2) ? w_pen : w_ryan) * static_cast<float>(c1 * c2) *
+                    ctx.bf[wf - 2] * ctx.bf[wf - 1];
+                ssum += sw[0];
+            }
+        }
+        if (rk <= 6 && (!flt.need_outside || rk == 0 || rk == 6) &&
+            constructive_face_allowed(flt, wf + 1) && constructive_face_allowed(flt, wf + 2) &&
+            (rk == 6 || ((ctx.genb_o >> static_cast<u32>(wf + 3)) & 1ULL) == 0ULL)) {
+            const int c1 = constructive_av_of(st.ru, wf + 1);
+            const int c2 = constructive_av_of(st.ru, wf + 2);
+            if (c1 >= 1 && c2 >= 1) {
+                sw[1] = ((rk == 6) ? w_pen : w_ryan) * static_cast<float>(c1 * c2) *
+                    ctx.bf[wf + 1] * ctx.bf[wf + 2];
+                ssum += sw[1];
+            }
+        }
+        if (rk >= 1 && rk <= 7 && (!flt.need_outside || rk == 1 || rk == 7) &&
+            constructive_face_allowed(flt, wf - 1) && constructive_face_allowed(flt, wf + 1)) {
+            const int c1 = constructive_av_of(st.ru, wf - 1);
+            const int c2 = constructive_av_of(st.ru, wf + 1);
+            if (c1 >= 1 && c2 >= 1) {
+                sw[2] = w_kan * static_cast<float>(c1 * c2) * ctx.bf[wf - 1] * ctx.bf[wf + 1];
+                ssum += sw[2];
+            }
+        }
+    }
+    const bool wf_out_ok = !flt.need_outside || constructive_face_is_outside(wf);
+    if (wf_out_ok && rem_cnt >= 4 && c_wf >= 2 && st.h34[wf] <= 2U &&
+        constructive_has_other_nf_pair(ctx, st, wf)) {
+        sw[3] = w_shan * kConstructiveComb2[std::min(c_wf, 4)] * ctx.bf[wf] * ctx.bf[wf];
+        ssum += sw[3];
+    }
+    if (wf_out_ok && c_wf >= 1 && st.h34[wf] <= 2U) {
+        sw[4] = w_tank * static_cast<float>(c_wf) * ctx.bf[wf];
+        ssum += sw[4];
+    }
+    const int shape = (ssum > 1.0e-12F) ? constructive_pick_idx(sw, 5, ssum, rng) : -1;
+    if (shape < 0) {
+        return false;
+    }
+    melds_rem = rem_melds_base;
+    need_pair = false;
+    if (shape <= 2) {
+        melds_rem = rem_melds_base - 1;
+        need_pair = true;
+        const int a = (shape == 0) ? (wf - 2) : ((shape == 1) ? (wf + 1) : (wf - 1));
+        const int b = (shape == 0) ? (wf - 1) : ((shape == 1) ? (wf + 2) : (wf + 1));
+        return constructive_take_face(st, ctx.wb1_o, rng, a) &&
+            constructive_take_face(st, ctx.wb1_o, rng, b);
+    }
+    if (shape == 3) {
+        melds_rem = rem_melds_base - 1;
+        return constructive_take_face(st, ctx.wb1_o, rng, wf) &&
+            constructive_take_face(st, ctx.wb1_o, rng, wf) &&
+            sample_constructive_second_pair(ctx, st, wf, cand_wp, rng);
+    }
+    return constructive_take_face(st, ctx.wb1_o, rng, wf);
+}
+
+inline bool sample_constructive_melds(
+    const ConstructiveCtx& ctx,
+    ConstructiveAttemptState& st,
+    int wf,
+    int melds_rem,
+    bool wf_shanpon,
+    u64& rng
+) noexcept {
+    const ConstructiveFilter& flt = *ctx.flt;
+    bool ok = true;
+    for (int mi = 0; mi < melds_rem && ok; ++mi) {
+        float mw[55] = {};
+        float msum = 0.0F;
+        if (!flt.need_toitoi) {
+            for (int s = 0; s < 3; ++s) {
+                for (int r = 0; r < 7; ++r) {
+                    if (flt.need_outside && r != 0 && r != 6) {
+                        continue;
+                    }
+                    const int f0 = s * 9 + r;
+                    if (!constructive_face_allowed(flt, f0) ||
+                        !constructive_face_allowed(flt, f0 + 1) ||
+                        !constructive_face_allowed(flt, f0 + 2)) {
+                        continue;
+                    }
+                    const bool uses_wf = (wf == f0 || wf == f0 + 1 || wf == f0 + 2);
+                    if (uses_wf && (wf_shanpon || st.h34[wf] >= 3U)) {
+                        continue;
+                    }
+                    const int c0 = constructive_av_of(st.ru, f0);
+                    const int c1 = constructive_av_of(st.ru, f0 + 1);
+                    const int c2 = constructive_av_of(st.ru, f0 + 2);
+                    if (c0 < 1 || c1 < 1 || c2 < 1 || st.h34[f0] >= 4U || st.h34[f0 + 1] >= 4U ||
+                        st.h34[f0 + 2] >= 4U) {
+                        continue;
+                    }
+                    const float w = static_cast<float>(c0 * c1 * c2) * ctx.bf[f0] * ctx.bf[f0 + 1] *
+                        ctx.bf[f0 + 2];
+                    mw[s * 7 + r] = w;
+                    msum += w;
+                }
+            }
+        }
+        for (int f = 0; f < 34; ++f) {
+            if (!constructive_face_allowed(flt, f) ||
+                (flt.need_outside && !constructive_face_is_outside(f))) {
+                continue;
+            }
+            const int c = constructive_av_of(st.ru, f);
+            if (c < 3 || st.h34[f] >= 2U || (f == wf && st.h34[wf] >= 1U)) {
+                continue;
+            }
+            const float w = kConstructiveComb3[std::min(c, 4)] * ctx.bf[f] * ctx.bf[f] * ctx.bf[f];
+            mw[21 + f] = w;
+            msum += w;
+        }
+        const int mp = (msum > 1.0e-12F) ? constructive_pick_idx(mw, 55, msum, rng) : -1;
+        if (mp < 0) {
+            ok = false;
+        } else if (mp < 21) {
+            const int f0 = (mp / 7) * 9 + (mp % 7);
+            ok = constructive_take_face(st, ctx.wb1_o, rng, f0) &&
+                constructive_take_face(st, ctx.wb1_o, rng, f0 + 1) &&
+                constructive_take_face(st, ctx.wb1_o, rng, f0 + 2);
+        } else {
+            const int f = mp - 21;
+            ok = constructive_take_face(st, ctx.wb1_o, rng, f) &&
+                constructive_take_face(st, ctx.wb1_o, rng, f) &&
+                constructive_take_face(st, ctx.wb1_o, rng, f);
+        }
+    }
+    return ok;
+}
+
+inline bool sample_constructive_pair(
+    const ConstructiveCtx& ctx,
+    ConstructiveAttemptState& st,
+    int wf,
+    bool wf_shanpon,
+    u64& rng
+) noexcept {
+    const ConstructiveFilter& flt = *ctx.flt;
+    float pw[34] = {};
+    float psum = 0.0F;
+    for (int f = 0; f < 34; ++f) {
+        if (!constructive_face_allowed(flt, f) ||
+            (flt.need_outside && !constructive_face_is_outside(f))) {
+            continue;
+        }
+        if (wf_shanpon && ((ctx.genb_o >> static_cast<u32>(f)) & 1ULL) != 0ULL) {
+            continue;
+        }
+        const int c = constructive_av_of(st.ru, f);
+        if (c >= 2 && st.h34[f] <= 2U && !(f == wf && st.h34[wf] >= 2U)) {
+            pw[f] = kConstructiveComb2[std::min(c, 4)] * ctx.bf[f] * ctx.bf[f];
+            psum += pw[f];
+        }
+    }
+    const int pf = (psum > 1.0e-12F) ? constructive_pick_idx(pw, 34, psum, rng) : -1;
+    return pf >= 0 && constructive_take_face(st, ctx.wb1_o, rng, pf) &&
+        constructive_take_face(st, ctx.wb1_o, rng, pf);
+}
+
+inline bool constructive_run_attempt(
+    const ConstructiveCtx& ctx,
+    const int ru[37],
+    int wf,
+    int forced_total,
+    int n_pair_faces,
+    bool atodzuke_pair,
+    bool atodzuke_seed,
+    const float cand_wp[34],
+    int attempt,
+    ConstructiveAttemptState& st,
+    int& commit_wf,
+    u64& rng
+) noexcept {
+    const ConstructiveFilter& flt = *ctx.flt;
+    std::memcpy(st.ru, ru, sizeof(st.ru));
+    bool ok = true;
+    if (forced_total > 0) {
+        for (int f = 0; f < 34 && ok; ++f) {
+            for (int k = 0; k < static_cast<int>(flt.forced_cnt[f]) && ok; ++k) {
+                ok = constructive_take_face(st, ctx.wb1_o, rng, f);
+            }
+        }
+        if (!ok) {
+            return false;
+        }
+    }
+    const int c_wf = constructive_av_of(st.ru, wf);
+    const int other_pairs =
+        n_pair_faces - ((c_wf >= 2 && constructive_face_allowed(flt, wf)) ? 1 : 0);
+    if (!atodzuke_pair && !atodzuke_seed && flt.allow_chiitoi && !flt.need_toitoi &&
+        !flt.need_outside && forced_total == 0 && ctx.mc == 0 && ctx.rc_o == 13 && c_wf >= 1 &&
+        other_pairs >= 6 && rng_u01(rng) < 0.08F) {
+        ok = sample_constructive_chiitoi(ctx, st, wf, rng);
+    } else {
+        int melds_rem = 0;
+        bool need_pair = false;
+        if (atodzuke_pair) {
+            ok = constructive_take_face(st, ctx.wb1_o, rng, wf) &&
+                constructive_take_face(st, ctx.wb1_o, rng, wf) &&
+                sample_constructive_second_pair(ctx, st, wf, ctx.wp_34, rng);
+            melds_rem = (ctx.rc_o - st.cnt) / 3;
+        } else if (atodzuke_seed) {
+            melds_rem = (ctx.rc_o - st.cnt) / 3;
+            need_pair = true;
+        } else {
+            ok = sample_constructive_wait_shape(ctx, st, wf, cand_wp, melds_rem, need_pair, rng);
+        }
+        // Preserve forced shanpon pair (T10b) against sequence absorption and furiten 2nd pairs.
+        const bool wf_shanpon = atodzuke_seed && (flt.forced_cnt[wf] == 2U);
+        if (ok) {
+            ok = sample_constructive_melds(ctx, st, wf, melds_rem, wf_shanpon, rng);
+        }
+        if (ok && need_pair) {
+            ok = sample_constructive_pair(ctx, st, wf, wf_shanpon, rng);
+        }
+    }
+    if (!ok || st.cnt != ctx.rc_o) {
+        return false;
+    }
+    commit_wf = wf;
+    if (ctx.tb_opt == nullptr) {
+        return true;
+    }
+    const u64 cw = tenpai_mask_u8(*ctx.tb_opt, st.h34, ctx.mc);
+    if (cw == 0ULL || (cw & ctx.genb_o) != 0ULL || (cw & flt.wait_yaku_mask) == 0ULL) {
+        return false;
+    }
+    const bool run_yaku_verify =
+        ctx.verify_yaku && ctx.root_opt != nullptr && ctx.rules_opt != nullptr && ctx.opp_abs >= 0;
+    if (!run_yaku_verify && ((cw >> static_cast<u32>(wf)) & 1ULL) == 0ULL) {
+        return false;
+    }
+    const int nw = std::popcount(cw);
+    if (attempt < 2 && nw >= 3 && std::popcount(flt.allowed_mask) > 9 &&
+        rng_u01(rng) < ((nw >= 4) ? 0.85F : 0.65F)) {
+        return false;
+    }
+    if (run_yaku_verify) {
+        const int yaku_wf = verify_constructive_yaku(ctx, st.w37, cw, wf);
+        if (yaku_wf < 0) {
+            return false;
+        }
+        commit_wf = yaku_wf;
+    }
+    return true;
+}
+
+// Zero-heap-alloc constructive direct tenpai sampler: draws target wait face from calibrated
+// non-furiten B2 (optionally constrained by ConstructiveFilter), samples a legal non-furiten wait
+// shape (or ~8% chiitoi on closed hands), and sequentially samples the remaining complete melds
+// (from 21 sequences + 34 triplets) + pair weighted by hypergeometric availability * B1 with
+// B1-weighted red-5 allocation. Commits atomically only after verifying exact tile count,
+// non-furiten waits, SWAR tenpai legality, and (when requested) exact MahCu Ron yaku.
+inline bool sample_constructive_tenpai_hand(
+    const Tables* tb_opt,
+    int rc_o,
+    u64 genb_o,
+    const float wb1_o[37],
+    const float wp_34[34],
+    int ru[37],
+    u8 w4_o[37],
+    u64& rng,
+    int& out_wf,
+    const ConstructiveFilter& flt = ConstructiveFilter{},
+    const State* root_opt = nullptr,
+    const RuleConfig* rules_opt = nullptr,
+    int opp_abs = -1,
+    bool verify_yaku = false
+) noexcept {
+    if (rc_o <= 0 || rc_o > 13 || (rc_o % 3) != 1) {
+        return false;
+    }
+    int forced_total = 0;
+    for (int f = 0; f < 34; ++f) {
+        const int fc = static_cast<int>(flt.forced_cnt[f]);
+        if (fc > 0) {
+            if (fc > 4 || constructive_av_of(ru, f) < fc) {
+                return false;
+            }
+            forced_total += fc;
+        }
+    }
+    const int rem_cnt_init = rc_o - forced_total;
+    if (rem_cnt_init <= 0) {
         return false;
     }
 
-    auto pick_idx = [&](const float* w, int n, float total) noexcept -> int {
-        float u = rng_u01(rng) * total;
-        int pk = -1;
-        for (int i = 0; i < n; ++i) {
-            if (w[i] > 0.0F) {
-                pk = i;
-                if ((u -= w[i]) <= 0.0F) {
-                    break;
-                }
-            }
+    ConstructiveCtx ctx{};
+    ctx.tb_opt = tb_opt;
+    ctx.root_opt = root_opt;
+    ctx.rules_opt = rules_opt;
+    ctx.wb1_o = wb1_o;
+    ctx.wp_34 = wp_34;
+    ctx.flt = &flt;
+    ctx.genb_o = genb_o;
+    ctx.rc_o = rc_o;
+    ctx.mc = clamp_int((13 - rc_o + 1) / 3, 0, 4);
+    ctx.opp_abs = opp_abs;
+    ctx.verify_yaku = verify_yaku;
+
+    int n_pair_faces = 0;
+    if (!constructive_init_face_weights(ru, wb1_o, flt, ctx.bf, n_pair_faces)) {
+        return false;
+    }
+    if (rc_o == 1) {
+        if (forced_total != 0 || flt.force_atodzuke_yaku_pair >= 0) {
+            return false;
         }
-        return pk;
-    };
+        return sample_constructive_tanki_rc1(ctx, ru, w4_o, rng, out_wf);
+    }
+
+    const bool atodzuke_pair = (flt.force_atodzuke_yaku_pair >= 0);
+    const bool atodzuke_seed = (!atodzuke_pair && (rem_cnt_init % 3) == 2);
+    int fixed_wf = -1;
+    float cand_wp[34] = {};
+    float cand_wsum = 0.0F;
+    if (!constructive_prepare_wait_plan(
+            ctx,
+            ru,
+            forced_total,
+            rem_cnt_init,
+            atodzuke_pair,
+            atodzuke_seed,
+            fixed_wf,
+            cand_wp,
+            cand_wsum
+        )) {
+        return false;
+    }
 
     for (int attempt = 0; attempt < 3; ++attempt) {
-        const int wf = pick_idx(cand_wp, 34, cand_wsum);
+        const int wf = (atodzuke_pair || atodzuke_seed)
+            ? fixed_wf
+            : constructive_pick_idx(cand_wp, 34, cand_wsum, rng);
         if (wf < 0) {
             return false;
         }
-
-        int loc_ru[37];
-        std::memcpy(loc_ru, ru, sizeof(loc_ru));
-        u8 loc_w37[37] = {};
-        u8 loc_h34[34] = {};
-        int loc_cnt = 0;
-        auto loc_take_f = [&](int f) noexcept -> bool {
-            const int rf = red_slot(f);
-            const int cb = loc_ru[f];
-            const int cr = (rf >= 0) ? loc_ru[rf] : 0;
-            if (cb + cr <= 0 || loc_h34[f] >= 4U) {
-                return false;
-            }
-            const int t =
-                (cr > 0 &&
-                 (cb == 0 || rng_u01(rng) * static_cast<float>(cb + cr) < static_cast<float>(cr)))
-                ? rf
-                : f;
-            --loc_ru[t];
-            ++loc_w37[t];
-            ++loc_h34[f];
-            ++loc_cnt;
+        ConstructiveAttemptState st{};
+        int commit_wf = wf;
+        if (constructive_run_attempt(
+                ctx,
+                ru,
+                wf,
+                forced_total,
+                n_pair_faces,
+                atodzuke_pair,
+                atodzuke_seed,
+                cand_wp,
+                attempt,
+                st,
+                commit_wf,
+                rng
+            )) {
+            std::memcpy(ru, st.ru, sizeof(st.ru));
+            std::memcpy(w4_o, st.w37, 37U);
+            out_wf = commit_wf;
             return true;
-        };
+        }
+    }
+    return false;
+}
 
-        bool ok = true;
-        const int c_wf = av_of(loc_ru, wf);
-        const int other_pairs = n_pair_faces - ((c_wf >= 2) ? 1 : 0);
-        if (mc == 0 && rc_o == 13 && c_wf >= 1 && other_pairs >= 6 && rng_u01(rng) < 0.08F) {
-            ok = loc_take_f(wf);
-            u64 used = 1ULL << static_cast<u32>(wf);
-            for (int pi = 0; pi < 6 && ok; ++pi) {
-                float pw[34] = {};
-                float psum = 0.0F;
-                for (int f = 0; f < 34; ++f) {
-                    const int c = av_of(loc_ru, f);
-                    if (((used >> static_cast<u32>(f)) & 1ULL) == 0ULL && c >= 2) {
-                        pw[f] = kComb2[std::min(c, 4)] * bf[f] * bf[f];
-                        psum += pw[f];
-                    }
-                }
-                const int pf = (psum > 1.0e-12F) ? pick_idx(pw, 34, psum) : -1;
-                ok = pf >= 0 && loc_take_f(pf) && loc_take_f(pf);
-                if (ok) {
-                    used |= 1ULL << static_cast<u32>(pf);
-                }
-            }
-        } else {
-            // Wait shapes: 0=low-ryan/pen, 1=hi-ryan/pen, 2=kanchan, 3=shanpon, 4=tanki.
-            float sw[5] = {};
-            float ssum = 0.0F;
-            if (wf < 27 && rc_o >= 4) {
-                const int rk = wf % 9;
-                if (rk >= 2 && (rk == 2 || ((genb_o >> static_cast<u32>(wf - 3)) & 1ULL) == 0ULL)) {
-                    const int c1 = av_of(loc_ru, wf - 2), c2 = av_of(loc_ru, wf - 1);
-                    if (c1 >= 1 && c2 >= 1) {
-                        sw[0] = ((rk == 2) ? 0.35F : 1.40F) * static_cast<float>(c1 * c2) *
-                            bf[wf - 2] * bf[wf - 1];
-                        ssum += sw[0];
-                    }
-                }
-                if (rk <= 6 && (rk == 6 || ((genb_o >> static_cast<u32>(wf + 3)) & 1ULL) == 0ULL)) {
-                    const int c1 = av_of(loc_ru, wf + 1), c2 = av_of(loc_ru, wf + 2);
-                    if (c1 >= 1 && c2 >= 1) {
-                        sw[1] = ((rk == 6) ? 0.35F : 1.40F) * static_cast<float>(c1 * c2) *
-                            bf[wf + 1] * bf[wf + 2];
-                        ssum += sw[1];
-                    }
-                }
-                if (rk >= 1 && rk <= 7) {
-                    const int c1 = av_of(loc_ru, wf - 1), c2 = av_of(loc_ru, wf + 1);
-                    if (c1 >= 1 && c2 >= 1) {
-                        sw[2] = 0.45F * static_cast<float>(c1 * c2) * bf[wf - 1] * bf[wf + 1];
-                        ssum += sw[2];
-                    }
-                }
-            }
-            if (rc_o >= 4 && c_wf >= 2 && (n_nf_pair_faces - 1) >= 1) {
-                sw[3] = 0.75F * kComb2[std::min(c_wf, 4)] * bf[wf] * bf[wf];
-                ssum += sw[3];
-            }
-            if (c_wf >= 1) {
-                sw[4] = 0.45F * static_cast<float>(c_wf) * bf[wf];
-                ssum += sw[4];
-            }
-            const int shape = (ssum > 1.0e-12F) ? pick_idx(sw, 5, ssum) : -1;
-            if (shape < 0) {
-                continue;
-            }
-            int melds_rem = need_melds_base;
-            bool need_pair = false;
-            if (shape == 0) {
-                ok = loc_take_f(wf - 2) && loc_take_f(wf - 1);
-                melds_rem = need_melds_base - 1;
-                need_pair = true;
-            } else if (shape == 1) {
-                ok = loc_take_f(wf + 1) && loc_take_f(wf + 2);
-                melds_rem = need_melds_base - 1;
-                need_pair = true;
-            } else if (shape == 2) {
-                ok = loc_take_f(wf - 1) && loc_take_f(wf + 1);
-                melds_rem = need_melds_base - 1;
-                need_pair = true;
-            } else if (shape == 3) {
-                ok = loc_take_f(wf) && loc_take_f(wf);
-                float p2w[34] = {};
-                float p2sum = 0.0F;
-                for (int f = 0; f < 34; ++f) {
-                    const int c = av_of(loc_ru, f);
-                    if (f != wf && ((genb_o >> static_cast<u32>(f)) & 1ULL) == 0ULL && c >= 2) {
-                        p2w[f] = kComb2[std::min(c, 4)] * bf[f] * bf[f] * (0.25F + cand_wp[f]);
-                        p2sum += p2w[f];
-                    }
-                }
-                const int wf2 = (p2sum > 1.0e-12F) ? pick_idx(p2w, 34, p2sum) : -1;
-                ok = ok && wf2 >= 0 && loc_take_f(wf2) && loc_take_f(wf2);
-                melds_rem = need_melds_base - 1;
-            } else {
-                ok = loc_take_f(wf);
-            }
+struct OpenTplCand {
+    ConstructiveFilter flt{};
+    float weight = 0.0F;
+};
 
-            // Sample remaining complete 3-tile melds from 55 legal melds (21 seq + 34 trips).
-            for (int mi = 0; mi < melds_rem && ok; ++mi) {
-                float mw[55] = {};
-                float msum = 0.0F;
-                for (int s = 0; s < 3; ++s) {
-                    for (int r = 0; r < 7; ++r) {
-                        const int f0 = s * 9 + r;
-                        const int c0 = av_of(loc_ru, f0);
-                        const int c1 = av_of(loc_ru, f0 + 1);
-                        const int c2 = av_of(loc_ru, f0 + 2);
-                        if (c0 < 1 || c1 < 1 || c2 < 1 ||
-                            ((wf == f0 || wf == f0 + 1 || wf == f0 + 2) && loc_h34[wf] >= 3U)) {
-                            continue;
-                        }
-                        const float w =
-                            static_cast<float>(c0 * c1 * c2) * bf[f0] * bf[f0 + 1] * bf[f0 + 2];
-                        mw[s * 7 + r] = w;
-                        msum += w;
-                    }
-                }
-                for (int f = 0; f < 34; ++f) {
-                    const int c = av_of(loc_ru, f);
-                    if (c < 3 || (f == wf && loc_h34[wf] >= 1U)) {
-                        continue;
-                    }
-                    const float w = kComb3[std::min(c, 4)] * bf[f] * bf[f] * bf[f];
-                    mw[21 + f] = w;
-                    msum += w;
-                }
-                const int mp = (msum > 1.0e-12F) ? pick_idx(mw, 55, msum) : -1;
-                if (mp < 0) {
-                    ok = false;
-                } else if (mp < 21) {
-                    const int f0 = (mp / 7) * 9 + (mp % 7);
-                    ok = loc_take_f(f0) && loc_take_f(f0 + 1) && loc_take_f(f0 + 2);
-                } else {
-                    const int f = mp - 21;
-                    ok = loc_take_f(f) && loc_take_f(f) && loc_take_f(f);
-                }
-            }
+struct OpenTplBuilder {
+    static constexpr int kMaxCands = 64;
+    int av[34] = {};
+    float bf[34] = {};
+    float log_bf[34] = {};
+    OpenTplCand cands[kMaxCands] = {};
+    int n_cands = 0;
+    int n_av3 = 0;
+    int n_nf_av2 = 0;
+    int rc_o = 0;
+    u64 genb_o = 0ULL;
+    const float* wp_34 = nullptr;
+    float inv_tot_m1 = 0.0F;
+    float inv_tot_m2 = 0.0F;
+};
 
-            if (ok && need_pair) {
-                float pw[34] = {};
-                float psum = 0.0F;
-                for (int f = 0; f < 34; ++f) {
-                    const int c = av_of(loc_ru, f);
-                    if (c >= 2 && !(f == wf && loc_h34[wf] >= 2U)) {
-                        pw[f] = kComb2[std::min(c, 4)] * bf[f] * bf[f];
-                        psum += pw[f];
-                    }
-                }
-                const int pf = (psum > 1.0e-12F) ? pick_idx(pw, 34, psum) : -1;
-                ok = pf >= 0 && loc_take_f(pf) && loc_take_f(pf);
+inline bool init_open_tpl_builder(
+    OpenTplBuilder& b,
+    int rc_o,
+    u64 genb_o,
+    const float wb1_o[37],
+    const float wp_34[34],
+    const int ru[37]
+) noexcept {
+    b.rc_o = rc_o;
+    b.genb_o = genb_o;
+    b.wp_34 = wp_34;
+    float bf_sum = 0.0F;
+    int bf_cnt = 0;
+    float tot_m2 = 0.0F;
+    for (int f = 0; f < 34; ++f) {
+        const int rf = red_slot(f);
+        const int cb = ru[f];
+        const int cr = (rf >= 0) ? ru[rf] : 0;
+        b.av[f] = cb + cr;
+        if (b.av[f] > 0) {
+            const float w = (static_cast<float>(cb) * wb1_o[f] +
+                             ((rf >= 0) ? static_cast<float>(cr) * wb1_o[rf] : 0.0F)) /
+                static_cast<float>(b.av[f]);
+            b.bf[f] = std::max(w, 1.0e-5F);
+            bf_sum += b.bf[f];
+            ++bf_cnt;
+            if (b.av[f] >= 3) {
+                ++b.n_av3;
+            }
+            if (b.av[f] >= 2 && ((genb_o >> static_cast<u32>(f)) & 1ULL) == 0ULL) {
+                ++b.n_nf_av2;
             }
         }
+        if (((genb_o >> static_cast<u32>(f)) & 1ULL) == 0ULL) {
+            tot_m2 += std::max(wp_34[f], 0.0F);
+        }
+    }
+    if (bf_cnt <= 0) {
+        return false;
+    }
+    const float inv_mean = static_cast<float>(bf_cnt) / std::max(bf_sum, 1.0e-12F);
+    float tot_m1 = 0.0F;
+    for (int f = 0; f < 34; ++f) {
+        b.bf[f] *= inv_mean;
+        b.log_bf[f] = std::log(std::max(b.bf[f], 1.0e-3F));
+        tot_m1 += static_cast<float>(b.av[f]) * b.bf[f];
+    }
+    b.inv_tot_m1 = 1.0F / std::max(tot_m1, 1.0e-6F);
+    b.inv_tot_m2 = 1.0F / std::max(tot_m2, 1.0e-6F);
+    return true;
+}
 
-        if (!ok || loc_cnt != rc_o) {
+inline void open_tpl_push(OpenTplBuilder& b, const ConstructiveFilter& f, float w) noexcept {
+    if (b.n_cands < OpenTplBuilder::kMaxCands && w > 0.0F && std::isfinite(w)) {
+        b.cands[b.n_cands].flt = f;
+        b.cands[b.n_cands].weight = w;
+        ++b.n_cands;
+    }
+}
+
+inline int open_tpl_mask_tiles(const OpenTplBuilder& b, u64 mask) noexcept {
+    int cnt = 0;
+    for (u64 m = mask; m != 0ULL; m &= m - 1ULL) {
+        cnt += b.av[std::countr_zero(m)];
+    }
+    return cnt;
+}
+
+inline float open_tpl_mask_affinity(const OpenTplBuilder& b, u64 mask) noexcept {
+    float m1 = 0.0F;
+    float m2 = 0.0F;
+    for (u64 m = mask; m != 0ULL; m &= m - 1ULL) {
+        const int f = std::countr_zero(m);
+        m1 += static_cast<float>(b.av[f]) * b.bf[f];
+        if (((b.genb_o >> static_cast<u32>(f)) & 1ULL) == 0ULL) {
+            m2 += std::max(b.wp_34[f], 0.0F);
+        }
+    }
+    const float p1 = std::max(m1 * b.inv_tot_m1, 0.04F);
+    const float p2 = m2 * b.inv_tot_m2;
+    return std::max(1.0e-4F, std::pow(p1, static_cast<float>(b.rc_o) * 0.25F) * (0.15F + p2));
+}
+
+inline bool open_tpl_seq_wait_clean(u64 genb_o, int f0, int d) noexcept {
+    const int wf = f0 + d;
+    if (((genb_o >> static_cast<u32>(wf)) & 1ULL) != 0ULL) {
+        return false;
+    }
+    const int r0 = f0 % 9;
+    if (d == 0 && r0 < 6 && ((genb_o >> static_cast<u32>(f0 + 3)) & 1ULL) != 0ULL) {
+        return false;
+    }
+    if (d == 2 && r0 > 0 && ((genb_o >> static_cast<u32>(f0 - 1)) & 1ULL) != 0ULL) {
+        return false;
+    }
+    return true;
+}
+
+inline void add_open_mask_cands(OpenTplBuilder& b, const OpenYakuMeta& oy) noexcept {
+    static constexpr u64 kAll34Mask = (1ULL << 34U) - 1ULL;
+    static constexpr u64 kHonorMask = 0x7FULL << 27U;
+    static constexpr u64 kTanyaoMask = 0xFEULL | (0xFEULL << 9U) | (0xFEULL << 18U);
+    static constexpr u64 kJunchanMask = 0x1C7ULL | (0x1C7ULL << 9U) | (0x1C7ULL << 18U);
+    static constexpr u64 kChantaMask = kJunchanMask | kHonorMask;
+    const bool chiitoi_ok = oy.is_concealed && (b.rc_o == 13);
+
+    // T1: Tanyao (All Simples).
+    if (oy.open_tanyao && open_tpl_mask_tiles(b, kTanyaoMask) >= b.rc_o) {
+        ConstructiveFilter f{};
+        f.allowed_mask = kTanyaoMask;
+        f.wait_yaku_mask = kTanyaoMask;
+        f.allow_chiitoi = chiitoi_ok;
+        open_tpl_push(b, f, open_tpl_mask_affinity(b, kTanyaoMask));
+    }
+
+    // T2: Chinitsu(s) & T3: Honitsu(s).
+    const int n_open_suits = std::popcount(oy.open_suit_mask);
+    if (!oy.open_has_honor && n_open_suits == 1) {
+        const int s = std::countr_zero(oy.open_suit_mask);
+        const u64 sm = 0x1FFULL << static_cast<u32>(9 * s);
+        if (open_tpl_mask_tiles(b, sm) >= b.rc_o) {
+            ConstructiveFilter f{};
+            f.allowed_mask = sm;
+            f.wait_yaku_mask = sm;
+            f.allow_chiitoi = chiitoi_ok;
+            open_tpl_push(b, f, open_tpl_mask_affinity(b, sm));
+        }
+    }
+    if (n_open_suits <= 1) {
+        const int s_lo = (n_open_suits == 1) ? std::countr_zero(oy.open_suit_mask) : 0;
+        const int s_hi = (n_open_suits == 1) ? (s_lo + 1) : 3;
+        for (int s = s_lo; s < s_hi; ++s) {
+            const u64 hm = (0x1FFULL << static_cast<u32>(9 * s)) | kHonorMask;
+            if (open_tpl_mask_tiles(b, hm) >= b.rc_o) {
+                ConstructiveFilter f{};
+                f.allowed_mask = hm;
+                f.wait_yaku_mask = hm;
+                f.allow_chiitoi = chiitoi_ok;
+                open_tpl_push(b, f, open_tpl_mask_affinity(b, hm));
+            }
+        }
+    }
+
+    // T4: Toitoi (All Pungs).
+    if (oy.open_all_pung &&
+        (b.rc_o == 1 || b.n_av3 >= (b.rc_o - 1) / 3 ||
+         (b.n_av3 >= (b.rc_o - 4) / 3 && b.n_nf_av2 >= 2))) {
+        ConstructiveFilter f{};
+        f.allow_chiitoi = false;
+        f.need_toitoi = true;
+        const float ratio = (b.rc_o == 1)
+            ? 1.0F
+            : std::clamp(
+                  static_cast<float>(b.n_av3) /
+                      static_cast<float>(std::max(1, (b.rc_o - 1) / 3 + 2)),
+                  0.15F,
+                  1.0F
+              );
+        open_tpl_push(b, f, open_tpl_mask_affinity(b, kAll34Mask) * ratio);
+    }
+
+    // T5: Junchan & T6: Chanta.
+    if (oy.open_all_outside && !oy.open_has_honor &&
+        open_tpl_mask_tiles(b, kJunchanMask) >= b.rc_o) {
+        ConstructiveFilter f{};
+        f.allowed_mask = kJunchanMask;
+        f.wait_yaku_mask = kJunchanMask;
+        f.allow_chiitoi = false;
+        f.need_outside = true;
+        open_tpl_push(b, f, open_tpl_mask_affinity(b, kJunchanMask));
+    }
+    if (oy.open_all_outside && open_tpl_mask_tiles(b, kChantaMask) >= b.rc_o) {
+        ConstructiveFilter f{};
+        f.allowed_mask = kChantaMask;
+        f.wait_yaku_mask = kChantaMask;
+        f.allow_chiitoi = false;
+        f.need_outside = true;
+        open_tpl_push(b, f, open_tpl_mask_affinity(b, kChantaMask));
+    }
+}
+
+inline void add_open_yakuhai_cands(OpenTplBuilder& b, const OpenYakuMeta& oy) noexcept {
+    if (b.rc_o < 4) {
+        return;
+    }
+    for (int h = 0; h < 7; ++h) {
+        if (((oy.yakuhai_mask >> static_cast<u32>(h)) & 1U) == 0U) {
             continue;
         }
-        if (tb_opt != nullptr) {
-            const u64 cw = tenpai_mask_u8(*tb_opt, loc_h34, mc);
-            if (cw == 0ULL || ((cw >> static_cast<u32>(wf)) & 1ULL) == 0ULL ||
-                (cw & genb_o) != 0ULL) {
-                continue;
+        const int y = 27 + h;
+        if (b.av[y] >= 3) {
+            ConstructiveFilter f{};
+            f.forced_cnt[y] = 3U;
+            f.allow_chiitoi = false;
+            const float w =
+                0.25F * ((b.av[y] >= 4) ? 1.5F : 0.7F) * std::pow(std::max(b.bf[y], 0.05F), 1.5F);
+            open_tpl_push(b, f, w);
+        }
+        if (b.av[y] >= 2 && ((b.genb_o >> static_cast<u32>(y)) & 1ULL) == 0ULL && b.n_nf_av2 >= 2) {
+            ConstructiveFilter f{};
+            f.force_atodzuke_yaku_pair = y;
+            f.wait_yaku_mask = 1ULL << static_cast<u32>(y);
+            f.allow_chiitoi = false;
+            const float wy2 = std::max(b.wp_34[y], 0.0F) * b.inv_tot_m2;
+            const float w = 0.25F * (static_cast<float>(b.av[y]) * 0.25F) * b.bf[y] * b.bf[y] *
+                (0.15F + 2.0F * wy2);
+            open_tpl_push(b, f, w);
+        }
+    }
+}
+
+inline void add_open_seq_set_cands(OpenTplBuilder& b, const int f0_list[3], int km) noexcept {
+    if (3 * km <= b.rc_o - 1) {
+        bool ok = true;
+        float lp = 0.0F;
+        ConstructiveFilter f{};
+        f.allow_chiitoi = false;
+        for (int i = 0; i < km && ok; ++i) {
+            const int f0 = f0_list[i];
+            for (int d = 0; d < 3; ++d) {
+                if (b.av[f0 + d] < 1) {
+                    ok = false;
+                    break;
+                }
+                f.forced_cnt[f0 + d] = 1U;
+                lp += b.log_bf[f0 + d];
             }
         }
-        std::memcpy(ru, loc_ru, sizeof(loc_ru));
-        std::memcpy(w4_o, loc_w37, 37U);
-        out_wf = wf;
-        return true;
+        if (ok) {
+            const float gbf = std::exp(lp / static_cast<float>(3 * km));
+            open_tpl_push(b, f, std::pow(0.45F, static_cast<float>(km)) * gbf);
+        }
+    }
+    if (3 * km - 1 <= b.rc_o - 2) {
+        int best_w = -1;
+        float best_sc = -1.0F;
+        float best_gbf = 1.0F;
+        for (int wi = 0; wi < km; ++wi) {
+            const int wf0 = f0_list[wi];
+            for (int wd = 0; wd < 3; ++wd) {
+                if (!open_tpl_seq_wait_clean(b.genb_o, wf0, wd)) {
+                    continue;
+                }
+                const int w_miss = wf0 + wd;
+                bool ok = true;
+                float lp = 0.0F;
+                for (int i = 0; i < km && ok; ++i) {
+                    const int f0 = f0_list[i];
+                    for (int d = 0; d < 3; ++d) {
+                        const int face = f0 + d;
+                        if (face == w_miss) {
+                            continue;
+                        }
+                        if (b.av[face] < 1) {
+                            ok = false;
+                            break;
+                        }
+                        lp += b.log_bf[face];
+                    }
+                }
+                if (!ok) {
+                    continue;
+                }
+                const float gbf = std::exp(lp / static_cast<float>(3 * km - 1));
+                const float sc =
+                    gbf * (0.15F + 2.0F * std::max(b.wp_34[w_miss], 0.0F) * b.inv_tot_m2);
+                if (sc > best_sc) {
+                    best_sc = sc;
+                    best_w = w_miss;
+                    best_gbf = gbf;
+                }
+            }
+        }
+        if (best_w >= 0) {
+            ConstructiveFilter f{};
+            f.allow_chiitoi = false;
+            f.wait_yaku_mask = 1ULL << static_cast<u32>(best_w);
+            for (int i = 0; i < km; ++i) {
+                const int f0 = f0_list[i];
+                for (int d = 0; d < 3; ++d) {
+                    if (f0 + d != best_w) {
+                        f.forced_cnt[f0 + d] = 1U;
+                    }
+                }
+            }
+            const float w2 = std::max(b.wp_34[best_w], 0.0F) * b.inv_tot_m2;
+            open_tpl_push(
+                b,
+                f,
+                std::pow(0.42F, static_cast<float>(km)) * best_gbf * (0.15F + 2.0F * w2)
+            );
+        }
+    }
+}
+
+inline void add_open_ittsuu_and_sanshoku_chi_cands(
+    OpenTplBuilder& b,
+    const OpenYakuMeta& oy
+) noexcept {
+    if (b.rc_o < 4) {
+        return;
+    }
+    // T8a / T8b: Ittsuu(s) (Pure Straight).
+    for (int s = 0; s < 3; ++s) {
+        int f0_list[3] = {};
+        int km = 0;
+        for (int blk = 0; blk <= 6; blk += 3) {
+            if (((oy.open_chow_mask >> static_cast<u32>(9 * s + blk)) & 1U) == 0U) {
+                f0_list[km++] = 9 * s + blk;
+            }
+        }
+        if (km > 0) {
+            add_open_seq_set_cands(b, f0_list, km);
+        }
+    }
+    // T9a / T9b: Sanshoku-Chi(r) (1 <= |need_s| <= 3; km == 3 requires rc_o >= 10).
+    if (oy.open_chow_mask != 0U || b.rc_o >= 10) {
+        for (int r = 0; r < 7; ++r) {
+            int f0_list[3] = {};
+            int km = 0;
+            for (int s = 0; s < 3; ++s) {
+                if (((oy.open_chow_mask >> static_cast<u32>(9 * s + r)) & 1U) == 0U) {
+                    f0_list[km++] = 9 * s + r;
+                }
+            }
+            if (km >= 1 && (km <= 2 || b.rc_o >= 10)) {
+                add_open_seq_set_cands(b, f0_list, km);
+            }
+        }
+    }
+}
+
+inline void add_open_sanshoku_pon_cands(OpenTplBuilder& b, const OpenYakuMeta& oy) noexcept {
+    if (b.rc_o < 4 || (oy.open_pung_mask == 0U && b.rc_o < 10)) {
+        return;
+    }
+    for (int r = 0; r < 9; ++r) {
+        int miss_s[3] = {};
+        int km = 0;
+        for (int s = 0; s < 3; ++s) {
+            if (((oy.open_pung_mask >> static_cast<u32>(9 * s + r)) & 1U) == 0U) {
+                miss_s[km++] = s;
+            }
+        }
+        if (km < 1 || (km == 3 && b.rc_o < 10)) {
+            continue;
+        }
+        if (3 * km <= b.rc_o - 1) {
+            bool ok = true;
+            float lp = 0.0F;
+            ConstructiveFilter f{};
+            f.allow_chiitoi = false;
+            for (int i = 0; i < km; ++i) {
+                const int face = 9 * miss_s[i] + r;
+                if (b.av[face] < 3) {
+                    ok = false;
+                    break;
+                }
+                f.forced_cnt[face] = 3U;
+                lp += b.log_bf[face];
+            }
+            if (ok) {
+                const float gbf = std::exp(lp / static_cast<float>(km));
+                open_tpl_push(b, f, std::pow(0.40F, static_cast<float>(km)) * gbf);
+            }
+        }
+        if (3 * km - 1 <= b.rc_o - 2 && b.n_nf_av2 >= 2) {
+            int best_wi = -1;
+            float best_sc = -1.0F;
+            float best_gbf = 1.0F;
+            for (int wi = 0; wi < km; ++wi) {
+                const int w_miss = 9 * miss_s[wi] + r;
+                if (((b.genb_o >> static_cast<u32>(w_miss)) & 1ULL) != 0ULL || b.av[w_miss] < 2) {
+                    continue;
+                }
+                bool ok = true;
+                float lp = b.log_bf[w_miss];
+                for (int i = 0; i < km; ++i) {
+                    if (i == wi) {
+                        continue;
+                    }
+                    const int face = 9 * miss_s[i] + r;
+                    if (b.av[face] < 3) {
+                        ok = false;
+                        break;
+                    }
+                    lp += b.log_bf[face];
+                }
+                if (!ok) {
+                    continue;
+                }
+                const float gbf = std::exp(lp / static_cast<float>(km));
+                const float sc =
+                    gbf * (0.15F + 2.0F * std::max(b.wp_34[w_miss], 0.0F) * b.inv_tot_m2);
+                if (sc > best_sc) {
+                    best_sc = sc;
+                    best_wi = wi;
+                    best_gbf = gbf;
+                }
+            }
+            if (best_wi >= 0) {
+                const int w_miss = 9 * miss_s[best_wi] + r;
+                ConstructiveFilter f{};
+                f.allow_chiitoi = false;
+                f.wait_yaku_mask = 1ULL << static_cast<u32>(w_miss);
+                for (int i = 0; i < km; ++i) {
+                    const int face = 9 * miss_s[i] + r;
+                    f.forced_cnt[face] = (i == best_wi) ? 2U : 3U;
+                }
+                const float w2 = std::max(b.wp_34[w_miss], 0.0F) * b.inv_tot_m2;
+                open_tpl_push(
+                    b,
+                    f,
+                    std::pow(0.38F, static_cast<float>(km)) * best_gbf * (0.15F + 2.0F * w2)
+                );
+            }
+        }
+    }
+}
+
+inline int open_tpl_pick_next_cand(OpenTplBuilder& b, float& tot_w, u64& rng) noexcept {
+    float u = rng_u01(rng) * tot_w;
+    int pk = -1;
+    for (int i = 0; i < b.n_cands; ++i) {
+        if (b.cands[i].weight > 0.0F) {
+            pk = i;
+            if ((u -= b.cands[i].weight) <= 0.0F) {
+                break;
+            }
+        }
+    }
+    if (pk >= 0) {
+        tot_w -= b.cands[pk].weight;
+        b.cands[pk].weight = 0.0F;
+    }
+    return pk;
+}
+
+// 10-template open-hand + Dama constructive tenpai sampler (zero heap allocs).
+// Covers Case 0 (guaranteed yaku), concealed Dama (unrestricted + template fallback), and
+// open non-guaranteed Templates T1..T10 (Tanyao, Chinitsu, Honitsu, Toitoi, Junchan, Chanta,
+// HiddenYakuhai/Atodzuke, Ittsuu/Atodzuke, Sanshoku-Chi/Atodzuke, Sanshoku-Pon/Atodzuke).
+inline bool sample_open_yaku_constructive_tenpai(
+    const Tables* tb_opt,
+    const State& root,
+    const RuleConfig& rules,
+    int opp_abs,
+    const OpenYakuMeta& oy,
+    int rc_o,
+    u64 genb_o,
+    const float wb1_o[37],
+    const float wp_34[34],
+    int ru[37],
+    u8 w4_o[37],
+    u64& rng,
+    int& out_wf
+) noexcept {
+    if (tb_opt == nullptr || rc_o <= 0 || rc_o > 13 || (rc_o % 3) != 1) {
+        return false;
+    }
+    if (oy.guaranteed_yaku) {
+        ConstructiveFilter flt{};
+        flt.allow_chiitoi = oy.is_concealed;
+        return sample_constructive_tenpai_hand(
+            tb_opt,
+            rc_o,
+            genb_o,
+            wb1_o,
+            wp_34,
+            ru,
+            w4_o,
+            rng,
+            out_wf,
+            flt,
+            &root,
+            &rules,
+            opp_abs,
+            false
+        );
+    }
+    // Unrestricted concealed Dama applies only to rc_o == 13 (concealed 1-Ankan cannot Pinfu/Chiitoi).
+    if (oy.is_concealed && rc_o == 13) {
+        ConstructiveFilter flt{};
+        flt.allow_chiitoi = true;
+        if (sample_constructive_tenpai_hand(
+                tb_opt,
+                rc_o,
+                genb_o,
+                wb1_o,
+                wp_34,
+                ru,
+                w4_o,
+                rng,
+                out_wf,
+                flt,
+                &root,
+                &rules,
+                opp_abs,
+                true
+            )) {
+            return true;
+        }
+    }
+
+    OpenTplBuilder b{};
+    if (!init_open_tpl_builder(b, rc_o, genb_o, wb1_o, wp_34, ru)) {
+        return false;
+    }
+    add_open_mask_cands(b, oy);
+    add_open_yakuhai_cands(b, oy);
+    add_open_ittsuu_and_sanshoku_chi_cands(b, oy);
+    add_open_sanshoku_pon_cands(b, oy);
+
+    float tot_w = 0.0F;
+    for (int i = 0; i < b.n_cands; ++i) {
+        tot_w += b.cands[i].weight;
+    }
+    const int max_tries = std::min(4, b.n_cands);
+    for (int tr = 0; tr < max_tries && tot_w > 1.0e-12F; ++tr) {
+        const int pk = open_tpl_pick_next_cand(b, tot_w, rng);
+        if (pk < 0) {
+            break;
+        }
+        if (sample_constructive_tenpai_hand(
+                tb_opt,
+                rc_o,
+                genb_o,
+                wb1_o,
+                wp_34,
+                ru,
+                w4_o,
+                rng,
+                out_wf,
+                b.cands[pk].flt,
+                &root,
+                &rules,
+                opp_abs,
+                true
+            )) {
+            return true;
+        }
     }
     return false;
 }
@@ -2121,7 +3241,9 @@ inline void sample_one_conserved_world_raw(
     i8* sampled_waits_3_opt = nullptr,
     const Tables* tables_opt = nullptr,
     bool constructive_tenpai = false,
-    bool b2_is_nwm = false
+    bool b2_is_nwm = false,
+    const State* root_opt = nullptr,
+    const RuleConfig* rules_opt = nullptr
 ) noexcept {
     u64 rng =
         splitmix64(splitmix64(seed) ^ splitmix64(static_cast<u64>(kw) * 0x9E3779B97F4A7C15ULL));
@@ -2141,11 +3263,14 @@ inline void sample_one_conserved_world_raw(
             const float* b1_row = b1_4x37 + static_cast<std::size_t>(z) * 37U;
             if (!pow_b1) {
                 for (int t = 0; t < 37; ++t) {
-                    wb1[z][t] = std::max(b1_row[t], 1.0e-6F);
+                    wb1[z][t] = std::isfinite(b1_row[t]) ? std::max(b1_row[t], 1.0e-12F) : 1.0e-6F;
                 }
             } else {
                 for (int t = 0; t < 37; ++t) {
-                    wb1[z][t] = std::pow(std::max(b1_row[t], 1.0e-6F), inv_t);
+                    const float p_safe =
+                        std::isfinite(b1_row[t]) ? std::max(b1_row[t], 1.0e-12F) : 1.0e-6F;
+                    const float pv = std::pow(p_safe, inv_t);
+                    wb1[z][t] = (std::isfinite(pv) && pv > 1.0e-12F) ? pv : 1.0e-12F;
                 }
             }
         }
@@ -2155,9 +3280,15 @@ inline void sample_one_conserved_world_raw(
         if (rc[z] <= 0 || cb + cr <= 0) {
             return;
         }
+        const float wb_p = static_cast<float>(cb) * wb1[z][f];
+        const float wr_p = (rf >= 0) ? (static_cast<float>(cr) * wb1[z][rf]) : 0.0F;
+        const float wtot = wb_p + wr_p;
         const int t =
             (cr > 0 &&
-             (cb == 0 || rng_u01(rng) * static_cast<float>(cb + cr) < static_cast<float>(cr)))
+             (cb == 0 ||
+              ((std::isfinite(wtot) && wtot > 0.0F)
+                   ? (rng_u01(rng) * wtot < wr_p)
+                   : (rng_u01(rng) * static_cast<float>(cb + cr) < static_cast<float>(cr)))))
             ? rf
             : f;
         --ru[t];
@@ -2211,12 +3342,40 @@ inline void sample_one_conserved_world_raw(
                 wsum += wp[f];
             }
         }
-        // Gate constructive direct tenpai strictly to Riichi seats (guaranteed Riichi yaku);
-        // non-Riichi seats stay on the yaku-aware refine_non_riichi_shanten_swar path.
+        // Constructive direct tenpai: Riichi seats use unrestricted constructive tenpai; non-Riichi
+        // open/Dama seats use 10-template yaku-aware constructive tenpai when root/rules/tables are
+        // available, falling back seamlessly to Sinkhorn + refine_non_riichi_shanten_swar.
         if (constructive_tenpai && is_r) {
             int cwf = -1;
             if (sample_constructive_tenpai_hand(
                     tables_opt,
+                    rc[o],
+                    meta.genb[o],
+                    wb1[o],
+                    wp,
+                    ru,
+                    w4[o],
+                    rng,
+                    cwf
+                )) {
+                rc[o] = 0;
+                if (sampled_waits_3_opt != nullptr) {
+                    sampled_waits_3_opt[o] = static_cast<i8>(cwf);
+                }
+                continue;
+            }
+        } else if (
+            constructive_tenpai && !is_r && tables_opt != nullptr && root_opt != nullptr &&
+            rules_opt != nullptr
+        ) {
+            const int opp_abs = (static_cast<int>(root_opt->current_player) + 1 + o) & 3;
+            int cwf = -1;
+            if (sample_open_yaku_constructive_tenpai(
+                    tables_opt,
+                    *root_opt,
+                    *rules_opt,
+                    opp_abs,
+                    meta.opp_yaku[o],
                     rc[o],
                     meta.genb[o],
                     wb1[o],
@@ -2430,7 +3589,9 @@ inline SampledWorldsResult sample_conserved_worlds_b1_b2(
             out.sampled_waits.data() + static_cast<std::size_t>(kw) * 3U,
             &tables,
             constructive_tenpai,
-            b2_is_nwm
+            b2_is_nwm,
+            &state,
+            &rules
         );
         out.world_valid[static_cast<std::size_t>(kw)] = belief_detail::repair_riichi_world_swar(
                                                             tables,
@@ -6954,7 +8115,9 @@ inline SampleWorldsBatchResult sample_conserved_worlds_b1_b2_batch(
                     nullptr,
                     &tables,
                     use_constructive,
-                    use_b2_nwm
+                    use_b2_nwm,
+                    &roots[g],
+                    &rules
                 );
                 const bool raw_inv =
                     belief_detail::has_any_riichi_invalid(tables, w4, meta.riichi_mask);

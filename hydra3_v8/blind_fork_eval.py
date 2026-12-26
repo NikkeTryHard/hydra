@@ -448,14 +448,21 @@ def fit_infonce_safebayes_calibration(
     s, ll = np.asarray(s_nce, np.float64), np.asarray(log_l_sb, np.float64)
     if s.ndim != 2 or s.shape != ll.shape or s.shape[1] < 2:
         raise ValueError(f"Expected matching [N, K>=2] arrays, got {s.shape} and {ll.shape}")
-    n_rows, k_tot = int(s.shape[0]), int(s.shape[1])
-    if n_rows == 0:
-        return {"alpha_star": 0.0, "beta_star": 0.0, "grad_norm": 0.0, "n_roots": 0, "configs": {}}
-    masked = (~np.isfinite(s)) | (~np.isfinite(ll))
+    k_tot = int(s.shape[1])
+    dm: np.ndarray | None = None
     if dup_mask is not None:
         dm = np.asarray(dup_mask, dtype=bool)
         if dm.shape != s.shape:
             raise ValueError(f"dup_mask shape {dm.shape} != {s.shape}")
+    good_rows = np.isfinite(s[:, 0]) & np.isfinite(ll[:, 0])
+    s, ll = s[good_rows], ll[good_rows]
+    if dm is not None:
+        dm = dm[good_rows]
+    n_rows = int(s.shape[0])
+    if n_rows == 0:
+        return {"alpha_star": 0.0, "beta_star": 0.0, "grad_norm": 0.0, "n_roots": 0, "configs": {}}
+    masked = (~np.isfinite(s)) | (~np.isfinite(ll))
+    if dm is not None:
         masked = masked | dm
     masked[:, 0] = False
     sc = np.where(masked, 0.0, np.nan_to_num(s, nan=0.0, posinf=0.0, neginf=0.0))
@@ -548,12 +555,36 @@ def shortlist_proposal_capacity_stages(
 ) -> dict[str, Any]:
     """Compute pre-resample, post-resample, and SeqHalving prefix OT capacity bounds on shortlists."""
     pp_post = np.asarray(phys_post_u32, dtype=np.uint32)
-    pp_pre = pp_post if phys_pre_u32 is None else np.asarray(phys_pre_u32, dtype=np.uint32)
+    if pp_post.ndim != 4 or pp_post.shape[2:] != (3, 4):
+        raise ValueError(f"phys_post_u32 must have shape (G, K, 3, 4), got {pp_post.shape}")
+    g_cnt, k_post = int(pp_post.shape[0]), int(pp_post.shape[1])
+    pp_pre: np.ndarray | None = None
+    if phys_pre_u32 is not None:
+        pp_pre = np.asarray(phys_pre_u32, dtype=np.uint32)
+        if pp_pre.ndim != 4 or pp_pre.shape[0] != g_cnt or pp_pre.shape[2:] != (3, 4):
+            raise ValueError(
+                f"phys_pre_u32 must have shape ({g_cnt}, K_pre, 3, 4), got {pp_pre.shape}"
+            )
     pt = np.asarray(phys_true_u32, dtype=np.uint32)
     pt = pt[:, 0] if (pt.ndim == 4 and pt.shape[1] == 1) else pt
-    g_cnt, k_post = int(pp_post.shape[0]), int(pp_post.shape[1])
+    if pt.ndim != 3 or pt.shape != (g_cnt, 3, 4):
+        raise ValueError(f"phys_true_u32 must have shape ({g_cnt}, 3, 4), got {pt.shape}")
     db = np.asarray(desc_bk, dtype=np.int32)
+    if db.ndim != 3 or db.shape[0] != g_cnt:
+        raise ValueError(f"desc_bk must be 3D with leading dim {g_cnt}, got {db.shape}")
+    if len(cand_slots) != g_cnt:
+        raise ValueError(f"cand_slots length {len(cand_slots)} != {g_cnt}")
     vt = None if valid_true is None else (np.asarray(valid_true).reshape(-1) > 0)
+    if vt is not None and int(vt.size) != g_cnt:
+        raise ValueError(f"valid_true length {int(vt.size)} != {g_cnt}")
+    if weights_post is None:
+        w_post = np.ones((g_cnt, k_post), dtype=np.float64)
+    else:
+        w_post = np.asarray(weights_post, dtype=np.float64)
+        if w_post.shape != (g_cnt, k_post):
+            raise ValueError(f"weights_post shape {w_post.shape} != {(g_cnt, k_post)}")
+        if (not bool(np.all(np.isfinite(w_post)))) or bool(np.any(w_post < 0.0)):
+            raise ValueError("weights_post must be finite and >= 0.0")
     pairs: list[tuple[int, int]] = []
     for g, slots in enumerate(cand_slots):
         if vt is not None and not bool(vt[g]):
@@ -580,11 +611,6 @@ def shortlist_proposal_capacity_stages(
     t_lr, t_hv = _any_masks(pt)
     y_lr = (t_lr[g_idx] & bits) != 0
     y_hv = (t_hv[g_idx] & bits) != 0
-    w_post = (
-        np.ones((g_cnt, k_post), dtype=np.float64)
-        if weights_post is None
-        else np.asarray(weights_post, dtype=np.float64)
-    )
 
     def _stage_stats(pu: np.ndarray, ww: np.ndarray | None) -> dict[str, Any]:
         ks = int(pu.shape[1])
@@ -614,10 +640,10 @@ def shortlist_proposal_capacity_stages(
             }
         return res_s
 
-    stages: dict[str, Any] = {
-        "pre_resample": _stage_stats(pp_pre, None),
-        "post_resample": _stage_stats(pp_post, w_post),
-    }
+    stages: dict[str, Any] = {}
+    if pp_pre is not None and int(pp_pre.shape[1]) > 0:
+        stages["pre_resample"] = _stage_stats(pp_pre, None)
+    stages["post_resample"] = _stage_stats(pp_post, w_post)
     for p_len in sh_prefixes:
         kp = min(max(int(p_len), 1), k_post)
         stages[f"prefix_{int(p_len)}"] = _stage_stats(pp_post[:, :kp], w_post[:, :kp])
@@ -969,6 +995,7 @@ def _make_engine(
         mod.is_cpu,
         hero_buckets=_HERO_BUCKETS,
         telemetry=sv8.V8SearchTelemetry(),
+        sb_actor_fn=rt.make_sb_actor_wrapper(mod),
     )
 
 
@@ -1270,6 +1297,13 @@ def run_collect(args: argparse.Namespace) -> dict[str, Any]:
     return meta
 
 
+def _validate_cfg_override_keys(cfg_dict: Mapping[str, Any]) -> None:
+    valid_keys = set(sv8.V8SearchConfig.__dataclass_fields__) | {"seb_lam", "seb_ess_floor"}
+    unknown = sorted(set(cfg_dict) - valid_keys)
+    if unknown:
+        raise ValueError(f"Unknown Blind-Fork config key(s): {unknown}")
+
+
 def _eval_config_on_bank(
     label: str,
     cfg_dict: Mapping[str, Any],
@@ -1282,6 +1316,7 @@ def _eval_config_on_bank(
     sp: Any,
     u4: np.ndarray,
 ) -> tuple[np.ndarray, dict[str, Any]]:
+    _validate_cfg_override_keys(cfg_dict)
     seb_lam, seb_ef = (
         float(cfg_dict.get("seb_lam", 0.0)),
         float(cfg_dict.get("seb_ess_floor", 0.25)),
@@ -1290,6 +1325,7 @@ def _eval_config_on_bank(
         base_cfg,
         **{k: cfg_dict[k] for k in sv8.V8SearchConfig.__dataclass_fields__ if k in cfg_dict},
     )
+    rt.validate_v8_config(cfg, sv8._VALID_OPP_TYPES, allow_zero_k=True)
     tok, db, lc, aids = bank["tok_pub"], bank["desc_bk"], bank["legal_counts"], bank["cand_actions"]
     opp_rii_all = (
         bank["opp_riichi"].astype(bool)
@@ -1297,7 +1333,12 @@ def _eval_config_on_bank(
         else decode_world_physics_masks(bank["phys_true"])[3]
     )
     eff_lg, chosen, has_ct, eff_cnt = rt.apply_root_agari_and_twin_gate_np(
-        actor_out["action_logits"], db, lc, tok, agari_certified=cfg.agari_certified
+        actor_out["action_logits"],
+        db,
+        lc,
+        tok,
+        agari_certified=cfg.agari_certified,
+        collapse_red5_dominated=cfg.collapse_red5_dominated,
     )
     if int(cfg.k_worlds) <= 0:
         return aids[np.arange(aids.shape[0]), chosen].astype(np.int32), {
@@ -1305,6 +1346,16 @@ def _eval_config_on_bank(
             "k_worlds": 0,
             "n_hard": 0,
         }
+    zr_all = (
+        rt.extract_zero_risk_np(tok)
+        if (cfg.inject_safe_shortlist or cfg.stratify_defensive)
+        else None
+    )
+    b2d_all = (
+        actor_out.get("b2_danger_probs")
+        if (cfg.inject_safe_shortlist and not cfg.oracle_belief)
+        else None
+    )
     h_sl, h_cands, h_lps, _ = rt.select_hard_turn_shortlists_np(
         eff_lg,
         db,
@@ -1317,6 +1368,9 @@ def _eval_config_on_bank(
         min_prior=cfg.min_prior,
         threat_margin_thr=cfg.threat_margin_thr,
         inject_safe_shortlist=cfg.inject_safe_shortlist,
+        stratify_defensive=cfg.stratify_defensive,
+        zero_risk_3x34=zr_all,
+        b2_danger_3x34=b2d_all,
     )
     if float(cfg.prior_kl_floor) < 0.0:
         h_lps = [rt.apply_prior_kl_floor_np(lp, cfg.prior_kl_floor) for lp in h_lps]
@@ -1352,9 +1406,13 @@ def _eval_config_on_bank(
                 mext.compute_world_physics_batch(sp, sb_c, worlds, wv, True), np.uint32
             )
             if seb_lam > 0.0:
-                b2_tgt = b2d_c if b2d_c is not None else b2_c
+                if b2d_c is None:
+                    raise ValueError(
+                        "SEB shortlist weighting (seb_lam > 0.0) requires calibrated "
+                        "b2_danger_probs; refusing to substitute b2_wait_probs."
+                    )
                 weights = _apply_seb_shortlist_weights(
-                    phys_p, weights, b2_tgt, db[sl], cands_c, seb_lam, seb_ef
+                    phys_p, weights, b2d_c, db[sl], cands_c, seb_lam, seb_ef
                 )
             pp_l.append(phys_p)
             pt_l.append(bank["phys_true"][sl])
@@ -1553,6 +1611,8 @@ def run_compare(args: argparse.Namespace) -> dict[str, Any]:
     sb_all = [row.tobytes() for row in bank["state_bytes"]]
     wv, vgrp_path = int(args.wire_version), rt.resolve_vgrp_ckpt_path(args.vgrp_ckpt)
     cfg_a, cfg_b = _load_config_override(args.config_a), _load_config_override(args.config_b)
+    _validate_cfg_override_keys(cfg_a)
+    _validate_cfg_override_keys(cfg_b)
     base_cfg = sv8.V8SearchConfig(
         args.cand_ckpt,
         "__offline__",
@@ -1795,7 +1855,7 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
     b2_is_nwm = rt.is_nwm_b2_meta(models.hero_meta)
     b2_bias = rt.resolve_b2_logit_bias(hero_meta=models.hero_meta, infonce_meta=models.infonce_meta)
     act = _run_root_actor_batched(models, bank, rii_idx, want_encoded=True)
-    root_fn = rt.make_root_actor_wrapper(models)
+    sb_fn = rt.make_sb_actor_wrapper(models)
     sb_rii = [bank["state_bytes"][int(i)].tobytes() for i in rii_idx.tolist()]
     snaps_rii, w_true_r, tok_r = (
         bank["snaps_bytes"][rii_idx],
@@ -1803,7 +1863,7 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
         bank["tok_pub"][rii_idx],
     )
     s_parts, l_parts, d_parts, pf_parts, vp_parts = [], [], [], [], []
-    p_pre_parts, p_true_parts, db_parts, cs_parts, wv_parts = [], [], [], [], []
+    p_pre_parts, p_true_parts, db_parts, cs_parts, wv_parts, tk_parts = [], [], [], [], [], []
     eff_lg_r, _, _, _ = rt.apply_root_agari_and_twin_gate_np(
         act["action_logits"], bank["desc_bk"][rii_idx], bank["legal_counts"][rii_idx], tok_r
     )
@@ -1856,7 +1916,7 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
             worlds_4x37=w_all,
             world_valid=wv_all,
             seed=seed_c,
-            root_actor_fn=root_fn,
+            root_actor_fn=sb_fn,
             hero_buckets=_HERO_BUCKETS,
             sharding=models.sharding,
             eps=float(args.safebayes_eps),
@@ -1875,9 +1935,20 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
             lg_ch = eff_lg_r[off:end][keep]
             db_parts.append(db_ch)
             wv_parts.append(wvp[keep])
-            for g_i in range(int(db_ch.shape[0])):
-                cs_g, _ = sv8.build_shortlist(lg_ch[g_i], int(lc_ch[g_i]), 4, 0.01)
-                cs_parts.append(cs_g)
+            cs_ch = [
+                sv8.build_shortlist(lg_ch[g_i], int(lc_ch[g_i]), 4, 0.01)[0]
+                for g_i in range(int(db_ch.shape[0]))
+            ]
+            cs_parts.extend(cs_ch)
+            ctm_ch = rt.extract_top2_cand_tile_mask_np(db_ch, cs_ch)
+            tk_parts.append(
+                rt.compute_world_threat_keys_np(
+                    wp[keep],
+                    tok_r[off:end][keep],
+                    phys=phys_all[keep, 1:] if models.infonce_use_physics else None,
+                    cand_tile_mask=ctm_ch,
+                )
+            )
     if not s_parts:
         raise ValueError("No active opponent Riichi snapshots produced valid SafeBayes scores.")
     s_cat, l_cat, d_cat = np.concatenate(s_parts), np.concatenate(l_parts), np.concatenate(d_parts)
@@ -1888,10 +1959,11 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
     p_true_cat = np.concatenate(p_true_parts)
     db_cat = np.concatenate(db_parts)
     wv_cat = np.concatenate(wv_parts)
+    tk_cat = np.concatenate(tk_parts)
     k_post = min(64, int(p_pre_cat.shape[1]))
     sc_opt = cal["alpha_star"] * s_cat[:, 1:] + cal["beta_star"] * l_cat[:, 1:]
     p_post_cat, _, _ = rt.infonce_systematic_resample_np(
-        p_pre_cat, wv_cat, sc_opt, k_post, 1.0, seed ^ 0xA0761D6478BD642F
+        p_pre_cat, wv_cat, sc_opt, k_post, 1.0, seed ^ 0xA0761D6478BD642F, sort_keys=tk_cat
     )
     cap_st = shortlist_proposal_capacity_stages(
         p_pre_cat, p_post_cat, p_true_cat, db_cat, cs_parts, sh_prefixes=(32, 16)

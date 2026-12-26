@@ -18,11 +18,13 @@ if _REPO_ROOT not in sys.path:
 from hydra3_v8._runtime import (  # noqa: E402
     DESC_COL_KIND,
     DESC_COL_PRIMARY_FACE,
+    DESC_COL_PRIMARY_RED,
     KIND_CHI,
     KIND_DISCARD,
     KIND_RIICHI_DISCARD,
     KIND_TSUMOGIRI,
     decode_b2_wait_probs_jax,
+    infonce_systematic_resample_np,
     is_nwm_b2_meta,
     resolve_b2_danger_logit_bias,
     resolve_b2_logit_bias,
@@ -34,6 +36,7 @@ from hydra3_v8.blind_fork_eval import (  # noqa: E402
     STRATUM_OUTSIDE_THREAT,
     _apply_seb_shortlist_weights,
     _ensure_tpu_vmem_96mib,
+    _eval_config_on_bank,
     _load_config_override,
     build_arg_parser,
     compare_shortlist_danger_sources,
@@ -1287,6 +1290,409 @@ def test_wave14_shortlist_proposal_capacity_stages_ot_bound() -> None:
     assert math.isclose(st["prefix_16"]["legal_ron"]["ot_floor"], 3.0 / 12.0, abs_tol=1e-12)
 
 
+def test_wave16_lean_conformance_resample_capacity_and_seb_guard() -> None:
+    """Wave-16 P0/P1: uint32 physics resampling, capacity validation/no-clone, SEB fail-fast."""
+    # 1) P0: infonce_systematic_resample_np preserves arbitrary trailing shape (3, 4) & uint32 bits.
+    n_roots, k_pre, k_post = 4, 96, 32
+    p_pre = np.zeros((n_roots, k_pre, 3, 4), dtype=np.uint32)
+    p_true = np.zeros((n_roots, 3, 4), dtype=np.uint32)
+    desc = np.full((n_roots, 32, 16), -1, dtype=np.int8)
+    cands: list[np.ndarray] = []
+    for g in range(n_roots):
+        desc[g, 0, DESC_COL_KIND], desc[g, 0, DESC_COL_PRIMARY_FACE] = KIND_DISCARD, 19
+        cands.append(np.array([0], dtype=np.int32))
+        # High-bit face 19 + dora_red=5 (bits 24..31) would corrupt under uint8 truncation!
+        word_hv = _pack_phys_seat([19], [19], opp_riichi=True, dora_red=5)
+        p_true[g, 0] = word_hv
+        p_pre[g, 0, 0] = word_hv
+    wv = np.ones((n_roots, k_pre), dtype=np.uint8)
+    scores = np.full((n_roots, k_pre), -20.0, dtype=np.float64)
+    scores[:, 0] = 20.0  # Concentrates mass on world 0 with high-bit uint32 word_hv.
+    p_post, wv_post, ess = infonce_systematic_resample_np(p_pre, wv, scores, k_post, 1.0, seed=1616)
+    assert p_post.shape == (n_roots, k_post, 3, 4) and p_post.dtype == np.uint32
+    assert wv_post.shape == (n_roots, k_post) and int(np.sum(wv_post)) == n_roots * k_post
+    assert bool(np.all(np.isfinite(ess)))
+    np.testing.assert_array_equal(p_post[:, 0, 0], p_true[:, 0])
+    # End-to-end calibrate-sb capacity check on resampled uint32 physics:
+    cap_cal = shortlist_proposal_capacity_stages(
+        p_pre, p_post, p_true, desc, cands, sh_prefixes=(16,)
+    )
+    assert math.isclose(
+        cap_cal["stages"]["post_resample"]["high_value_ron"]["p_cov"], 1.0, abs_tol=1.0e-12
+    )
+    # Also verify float32 payload preservation with arbitrary trailing shape (2,).
+    f_in = np.arange(2 * 8 * 2, dtype=np.float32).reshape(2, 8, 2) + np.float32(0.25)
+    f_out, _, _ = infonce_systematic_resample_np(
+        f_in, np.ones((2, 8), dtype=np.uint8), np.zeros((2, 8)), 4, 1.0, seed=7
+    )
+    assert f_out.shape == (2, 4, 2) and f_out.dtype == np.float32
+
+    # 2) P1: shortlist_proposal_capacity_stages omits pre_resample when phys_pre_u32 is None
+    # and rejects negative / non-finite / mismatched weights_post or shapes.
+    cap_none = shortlist_proposal_capacity_stages(
+        None, p_post, p_true, desc, cands, sh_prefixes=(16,)
+    )
+    assert "pre_resample" not in cap_none["stages"]
+    assert set(cap_none["stages"].keys()) == {"post_resample", "prefix_16"}
+
+    w_neg = np.ones((n_roots, k_post), dtype=np.float64)
+    w_neg[0, 3] = -1.0e-6
+    with pytest.raises(ValueError, match="weights_post"):
+        shortlist_proposal_capacity_stages(
+            None, p_post, p_true, desc, cands, weights_post=w_neg, sh_prefixes=(16,)
+        )
+    w_nan = np.ones((n_roots, k_post), dtype=np.float64)
+    w_nan[1, 0] = math.nan
+    with pytest.raises(ValueError, match="weights_post"):
+        shortlist_proposal_capacity_stages(
+            None, p_post, p_true, desc, cands, weights_post=w_nan, sh_prefixes=(16,)
+        )
+    with pytest.raises(ValueError, match="weights_post"):
+        shortlist_proposal_capacity_stages(
+            None,
+            p_post,
+            p_true,
+            desc,
+            cands,
+            weights_post=np.ones((n_roots, k_post + 1), dtype=np.float64),
+        )
+    with pytest.raises(ValueError, match="phys_pre_u32"):
+        shortlist_proposal_capacity_stages(
+            np.zeros((n_roots + 1, k_pre, 3, 4), dtype=np.uint32), p_post, p_true, desc, cands
+        )
+
+    # 3) P1: _eval_config_on_bank fails fast if seb_lam > 0.0 and b2_danger_probs is absent.
+    import types
+
+    from hydra3_v8.search_v8_tpu import V8SearchConfig
+
+    class _DummyMext:
+        def sample_conserved_worlds_b1_b2_batch(
+            self, _sp: Any, sb_list: list[bytes], *_a: Any, K: int, **_kw: Any
+        ) -> dict[str, Any]:
+            g = len(sb_list)
+            return {
+                "worlds_4x37": np.zeros((g, K, 4, 37), dtype=np.uint8),
+                "world_valid": np.ones((g, K), dtype=np.uint8),
+                "log_lik_delta": np.zeros((g, K), dtype=np.float32),
+                "raw_riichi_invalid": 0,
+            }
+
+        def compute_world_physics_batch(
+            self, _sp: Any, sb_list: list[bytes], worlds: np.ndarray, *_a: Any
+        ) -> np.ndarray:
+            return np.zeros((len(sb_list), int(worlds.shape[1]), 3, 4), dtype=np.uint32)
+
+    bank_min = {
+        "tok_pub": np.zeros((1, 39, 128), dtype=np.uint16),
+        "desc_bk": np.zeros((1, 32, 16), dtype=np.int8),
+        "legal_counts": np.array([2], dtype=np.int32),
+        "cand_actions": np.array([[0, 1] + [0] * 30], dtype=np.int32),
+        "phys_true": np.zeros((1, 3, 4), dtype=np.uint32),
+        "opp_riichi": np.array([False], dtype=np.bool_),
+    }
+    bank_min["desc_bk"][0, 0, DESC_COL_KIND] = KIND_DISCARD
+    bank_min["desc_bk"][0, 0, DESC_COL_PRIMARY_FACE] = 4
+    bank_min["desc_bk"][0, 1, DESC_COL_KIND] = KIND_DISCARD
+    bank_min["desc_bk"][0, 1, DESC_COL_PRIMARY_FACE] = 5
+    actor_no_b2d = {
+        "action_logits": np.array([[0.1, 0.0] + [-10.0] * 30], dtype=np.float32),
+        "b1_probs": np.full((1, 4, 37), 0.25, dtype=np.float32),
+        "b2_wait_probs": np.full((1, 3, 34), 0.1, dtype=np.float32),
+    }
+    mod_min = types.SimpleNamespace(
+        hero_meta={},
+        infonce_meta={},
+        b2_is_nwm=False,
+        infonce_jit=None,
+        infonce_params=None,
+        infonce_use_physics=False,
+        portfolio_cfgs=("c0",),
+        portfolio_infs=(None,),
+        jits_by_cfg={"c0": {}},
+        pub_splits={},
+        rollout_buckets=(4,),
+        wave_cap=16,
+        is_cpu=True,
+        sharding=None,
+        root_jit=None,
+    )
+    base_cfg = V8SearchConfig(
+        cand_ckpt="a.st",
+        opp_ckpt="b.st",
+        k_worlds=4,
+        margin_thr=2.0,
+        shortlist_m=2,
+        min_prior=0.0,
+    )
+    with pytest.raises(ValueError, match="b2_danger_probs"):
+        _eval_config_on_bank(
+            "seb_missing_b2d",
+            {"seb_lam": 1.0, "seb_ess_floor": 0.25},
+            base_cfg,
+            bank_min,
+            [b"S0"],
+            actor_no_b2d,
+            mod_min,
+            _DummyMext(),
+            None,
+            np.array([1.0, 0.0, 0.0, -1.0], dtype=np.float32),
+        )
+
+
+def test_wave18_blind_fork_config_plumbing() -> None:
+    """Verify Blind-Fork config dict plumbs collapse_red5_dominated & stratify_defensive cleanly."""
+    import types
+
+    from hydra3_v8.search_v8_tpu import V8SearchConfig
+
+    bank = {
+        "tok_pub": np.zeros((1, 39, 128), dtype=np.uint16),
+        "desc_bk": np.full((1, 32, 16), -1, dtype=np.int8),
+        "legal_counts": np.array([2], dtype=np.int32),
+        "cand_actions": np.array([[10, 20] + [0] * 30], dtype=np.int32),
+        "phys_true": np.zeros((1, 3, 4), dtype=np.uint32),
+        "opp_riichi": np.zeros((1, 3), dtype=np.uint8),
+    }
+    bank["desc_bk"][0, 0, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED]] = [
+        KIND_DISCARD,
+        4,
+        1,
+    ]
+    bank["desc_bk"][0, 1, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED]] = [
+        KIND_TSUMOGIRI,
+        4,
+        0,
+    ]
+    actor_out = {"action_logits": np.array([[2.0, 1.8] + [-9.0] * 30], dtype=np.float32)}
+    mod_min = types.SimpleNamespace(
+        hero_meta={},
+        infonce_meta={},
+        b2_is_nwm=False,
+        infonce_jit=None,
+        infonce_params=None,
+        infonce_use_physics=False,
+        portfolio_cfgs=("c0",),
+        portfolio_infs=(None,),
+        jits_by_cfg={"c0": {}},
+        pub_splits={},
+        rollout_buckets=(4,),
+        wave_cap=16,
+        is_cpu=True,
+        sharding=None,
+        root_jit=None,
+    )
+    base_cfg = V8SearchConfig(cand_ckpt="a.st", opp_ckpt="b.st", k_worlds=0)
+    u4 = np.array([1.0, 0.0, 0.0, -1.0], dtype=np.float32)
+
+    a_off, _ = _eval_config_on_bank(
+        "off",
+        {"k_worlds": 0, "collapse_red5_dominated": False},
+        base_cfg,
+        bank,
+        [b"S0"],
+        actor_out,
+        mod_min,
+        None,
+        None,
+        u4,
+    )
+    a_on, _ = _eval_config_on_bank(
+        "on",
+        {"k_worlds": 0, "collapse_red5_dominated": True},
+        base_cfg,
+        bank,
+        [b"S0"],
+        actor_out,
+        mod_min,
+        None,
+        None,
+        u4,
+    )
+    assert a_off.tolist() == [10]
+    assert a_on.tolist() == [20]
+
+
+def test_wave20_blind_fork_validation_and_oracle_b2_danger_parity() -> None:
+    """Verify Wave-20 unknown-key rejection, validate_v8_config fail-fast, and Oracle b2_danger parity."""
+    import types
+    from unittest.mock import patch
+
+    import hydra3_v8.blind_fork_eval as bfe
+    from hydra3_v8._runtime import TOK_OPP_SEAT_SLICE, TOK_SEAT_COL_RIICHI
+    from hydra3_v8.search_v8_tpu import V8SearchConfig
+
+    tok = np.zeros((1, 39, 128), dtype=np.uint16)
+    # bf16 1.0 -> opponent 0 in Riichi
+    tok[0, TOK_OPP_SEAT_SLICE.start, TOK_SEAT_COL_RIICHI] = np.uint16(0x3F80)
+    desc = np.full((1, 32, 16), -1, dtype=np.int8)
+    desc[0, 0, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE]] = [KIND_DISCARD, 4]
+    desc[0, 1, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE]] = [KIND_DISCARD, 5]
+    desc[0, 2, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE]] = [KIND_DISCARD, 6]
+    bank = {
+        "tok_pub": tok,
+        "desc_bk": desc,
+        "legal_counts": np.array([3], dtype=np.int32),
+        "cand_actions": np.array([[10, 20, 30] + [0] * 29], dtype=np.int32),
+        "phys_true": np.zeros((1, 3, 4), dtype=np.uint32),
+        "opp_riichi": np.array([[1, 0, 0]], dtype=np.uint8),
+    }
+    b2d = np.full((1, 3, 34), 0.5, dtype=np.float32)
+    b2d[0, 0, 6] = 0.01  # Face 6 (slot 2) is lowest b2_danger outside top-2 shortlist [0, 1]
+    actor_out = {
+        "action_logits": np.array([[1.0, 0.9, -4.0] + [-10.0] * 29], dtype=np.float32),
+        "b2_danger_probs": b2d,
+    }
+    mod_min = types.SimpleNamespace(
+        hero_meta={},
+        infonce_meta={},
+        b2_is_nwm=False,
+        infonce_jit=None,
+        infonce_params=None,
+        infonce_use_physics=False,
+        portfolio_cfgs=("c0",),
+        portfolio_infs=(None,),
+        jits_by_cfg={"c0": {}},
+        pub_splits={},
+        rollout_buckets=(4,),
+        wave_cap=16,
+        is_cpu=True,
+        sharding=None,
+        root_jit=None,
+    )
+    base_cfg = V8SearchConfig(cand_ckpt="a.st", opp_ckpt="b.st", k_worlds=4, shortlist_m=2)
+    u4 = np.array([1.0, 0.0, 0.0, -1.0], dtype=np.float32)
+
+    # 1) Unknown key typo raises ValueError immediately.
+    with pytest.raises(ValueError, match="Unknown Blind-Fork config key"):
+        _eval_config_on_bank(
+            "typo",
+            {"safebayes_etta": 0.35},
+            base_cfg,
+            bank,
+            [b"S0"],
+            actor_out,
+            mod_min,
+            None,
+            None,
+            u4,
+        )
+
+    # 2) Invalid V8SearchConfig combination fails fast via validate_v8_config.
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        _eval_config_on_bank(
+            "invalid_combo",
+            {"adaptive_k": True, "seq_halving": True},
+            base_cfg,
+            bank,
+            [b"S0"],
+            actor_out,
+            mod_min,
+            None,
+            None,
+            u4,
+        )
+
+    # 3) Oracle parity: oracle_belief=True passes b2_danger_3x34=None even when actor_out has b2_danger_probs!
+    seen_b2d: list[Any] = []
+    orig_sel = bfe.rt.select_hard_turn_shortlists_np
+
+    def _spy_sel(*a: Any, **kw: Any) -> tuple[list[int], list[np.ndarray], list[np.ndarray], int]:
+        seen_b2d.append(kw.get("b2_danger_3x34"))
+        res = orig_sel(*a, **kw)
+        # Return empty hard-turn list to stop before mock rollouts while verifying shortlist injection.
+        return [], res[1], res[2], res[3]
+
+    with patch.object(bfe.rt, "select_hard_turn_shortlists_np", side_effect=_spy_sel):
+        _eval_config_on_bank(
+            "oracle_arm",
+            {"oracle_belief": True, "inject_safe_shortlist": True, "margin_thr": 2.0},
+            base_cfg,
+            bank,
+            [b"S0"],
+            actor_out,
+            mod_min,
+            None,
+            None,
+            u4,
+        )
+        _eval_config_on_bank(
+            "belief_arm",
+            {"oracle_belief": False, "inject_safe_shortlist": True, "margin_thr": 2.0},
+            base_cfg,
+            bank,
+            [b"S0"],
+            actor_out,
+            mod_min,
+            None,
+            None,
+            u4,
+        )
+    assert seen_b2d[0] is None
+    assert seen_b2d[1] is b2d
+
+
+def test_wave22_fit_infonce_safebayes_drops_nonfinite_col0_rows() -> None:
+    """Verify fit_infonce_safebayes_calibration drops non-finite col-0 rows instead of zeroing."""
+    rng = np.random.default_rng(2201)
+    n_clean, k_tot = 120, 12
+    s_raw = rng.normal(0.0, 1.0, size=(n_clean, k_tot))
+    l_raw = rng.normal(0.0, 1.0, size=(n_clean, k_tot))
+    z = 1.2 * s_raw + 0.5 * l_raw
+    z -= np.max(z, axis=1, keepdims=True)
+    p = np.exp(z)
+    p /= np.sum(p, axis=1, keepdims=True)
+    pos = np.clip(np.sum(rng.random((n_clean, 1)) > np.cumsum(p, axis=1), axis=1), 0, k_tot - 1)
+    rows = np.arange(n_clean)
+    s_clean, l_clean = s_raw.copy(), l_raw.copy()
+    s_clean[rows, 0], s_clean[rows, pos] = s_raw[rows, pos], s_raw[rows, 0]
+    l_clean[rows, 0], l_clean[rows, pos] = l_raw[rows, pos], l_raw[rows, 0]
+    dup_clean = np.zeros((n_clean, k_tot), dtype=bool)
+    dup_clean[:20, -1] = True
+
+    cal_clean = fit_infonce_safebayes_calibration(s_clean, l_clean, dup_mask=dup_clean)
+
+    # Inject 6 corrupted rows with NaN / +Inf / -Inf in col 0 of s or ll and extreme negatives.
+    s_bad = np.full((6, k_tot), 10.0, dtype=np.float64)
+    l_bad = np.full((6, k_tot), 10.0, dtype=np.float64)
+    s_bad[0, 0], l_bad[0, 0] = np.nan, 1.0
+    s_bad[1, 0], l_bad[1, 0] = np.inf, 1.0
+    s_bad[2, 0], l_bad[2, 0] = -np.inf, 1.0
+    s_bad[3, 0], l_bad[3, 0] = 1.0, np.nan
+    s_bad[4, 0], l_bad[4, 0] = 1.0, np.inf
+    s_bad[5, 0], l_bad[5, 0] = 1.0, -np.inf
+    dup_bad = np.zeros((6, k_tot), dtype=bool)
+    dup_bad[:, -1] = True
+
+    s_mix = np.concatenate([s_bad[:3], s_clean, s_bad[3:]], axis=0)
+    l_mix = np.concatenate([l_bad[:3], l_clean, l_bad[3:]], axis=0)
+    dup_mix = np.concatenate([dup_bad[:3], dup_clean, dup_bad[3:]], axis=0)
+
+    cal_mix = fit_infonce_safebayes_calibration(s_mix, l_mix, dup_mask=dup_mix)
+    assert cal_mix["n_roots"] == cal_clean["n_roots"] == n_clean
+    assert cal_mix["n_masked_neg"] == cal_clean["n_masked_neg"] == 20
+    assert math.isclose(cal_mix["alpha_star"], cal_clean["alpha_star"], abs_tol=1.0e-12)
+    assert math.isclose(cal_mix["beta_star"], cal_clean["beta_star"], abs_tol=1.0e-12)
+    assert math.isclose(cal_mix["grad_norm"], cal_clean["grad_norm"], abs_tol=1.0e-12)
+    for cfg_name in ("infonce_only", "safebayes_only", "naive_sum", "optimal"):
+        for mk in ("alpha", "beta", "nll", "top1", "top5", "top16", "mean_rank", "ess", "ess_frac"):
+            assert math.isclose(
+                cal_mix["configs"][cfg_name][mk],
+                cal_clean["configs"][cfg_name][mk],
+                abs_tol=1.0e-12,
+            )
+
+    # All-corrupted-col0 edge case returns clean zero-row schema without NaN or crash.
+    cal_all_bad = fit_infonce_safebayes_calibration(s_bad, l_bad, dup_mask=dup_bad)
+    assert cal_all_bad == {
+        "alpha_star": 0.0,
+        "beta_star": 0.0,
+        "grad_norm": 0.0,
+        "n_roots": 0,
+        "configs": {},
+    }
+
+
 def _run_all_if_direct() -> int:
     tests: list[Any] = [
         test_match_clustered_delta_stats_exact,
@@ -1300,6 +1706,10 @@ def _run_all_if_direct() -> int:
         test_valid_true_filtering_across_coverage_danger_and_high_value_ron,
         test_wave14_deployment_pool_residual_coercivity_and_no_wp_eq_wt_mask,
         test_wave14_shortlist_proposal_capacity_stages_ot_bound,
+        test_wave16_lean_conformance_resample_capacity_and_seb_guard,
+        test_wave18_blind_fork_config_plumbing,
+        test_wave20_blind_fork_validation_and_oracle_b2_danger_parity,
+        test_wave22_fit_infonce_safebayes_drops_nonfinite_col0_rows,
     ]
     for fn in tests:
         fn()

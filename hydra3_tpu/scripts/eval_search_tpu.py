@@ -46,52 +46,15 @@ _DEFENSIVE_WAIT_TEMP: float = 1.15
 _FURITEN_RIICHI_LL_PENALTY: float = -2.5
 
 
-def _b1_sinkhorn_probs(b1_logits: Any, tok_bf16: Any) -> Any:
-    """Project B1 `[B, 4, 37]` logits onto exact `(zone_sz, unseen_37)` marginals via Sinkhorn.
+try:
+    from hydra3_v8._runtime import b1_sinkhorn_probs_from_logits
+except ImportError:
+    _repo_root = str(Path(__file__).resolve().parents[2])
+    if _repo_root not in sys.path:
+        sys.path.insert(0, _repo_root)
+    from hydra3_v8._runtime import b1_sinkhorn_probs_from_logits
 
-    Extracts exact public unseen tile counts and opponent hand sizes from public wire columns
-    matching C++ `collect_public_unseen`:
-    - `tok[:, :34, 5] * 4`: unseen face counts `4 - seen[f]`
-    - `tok[:, (4, 13, 22), 1]` / `col 6`: hero-held / publicly-visible red-five indicators
-    - `tok[:, 35:38, 32] * 4`: opponent meld counts (`zone_sz[o] = max(0, 13 - 3 * melds)`)
-    Returns `b1_sinkhorn(b1_logits, row_sums, col_sums) / col_sums` (falling back to softmax
-    along axis `-2` on zero-unseen tiles or degenerate padded rows).
-    """
-    import jax
-    import jax.numpy as jnp
-    from hydra3_tpu.model import b1_sinkhorn
-    from jax import lax
-
-    lg = b1_logits.astype(jnp.float32)
-    tok_f = (
-        lax.bitcast_convert_type(tok_bf16, jnp.bfloat16).astype(jnp.float32)
-        if tok_bf16.dtype == jnp.uint16
-        else tok_bf16.astype(jnp.float32)
-    )
-    face_unseen = jnp.clip(jnp.round(tok_f[:, :34, 5] * jnp.float32(4.0)), 0.0, 4.0)
-    red_idx = jnp.asarray((4, 13, 22), dtype=jnp.int32)
-    red_seen = (tok_f[:, red_idx, 1] > 0.5) | (tok_f[:, red_idx, 6] > 0.5)
-    red_unseen = jnp.where(
-        red_seen,
-        jnp.float32(0.0),
-        jnp.minimum(face_unseen[:, red_idx], jnp.float32(1.0)),
-    )
-    col_34 = face_unseen.at[:, red_idx].set(face_unseen[:, red_idx] - red_unseen)
-    col_sums = jnp.concatenate([col_34, red_unseen], axis=-1)
-
-    opp_melds = jnp.clip(jnp.round(tok_f[:, 35:38, 32] * jnp.float32(4.0)), 0.0, 4.0)
-    opp_sz = jnp.maximum(jnp.float32(0.0), jnp.float32(13.0) - jnp.float32(3.0) * opp_melds)
-    tot_u = jnp.sum(col_sums, axis=-1)
-    opp_sum = jnp.sum(opp_sz, axis=-1)
-    wall_sz = jnp.maximum(jnp.float32(0.0), tot_u - opp_sum)
-    row_sums = jnp.concatenate([opp_sz, wall_sz[:, None]], axis=-1)
-
-    p_cnt = b1_sinkhorn(lg, row_sums, col_sums)
-    sm = jax.nn.softmax(lg, axis=-2)
-    valid_sh = (tot_u > 0.0) & (tot_u >= opp_sum - jnp.float32(1.0e-3))
-    col_pos = col_sums > 0.0
-    p_norm = p_cnt / jnp.maximum(col_sums[:, None, :], jnp.float32(1.0e-12))
-    return jnp.where(valid_sh[:, None, None] & col_pos[:, None, :], p_norm, sm)
+_b1_sinkhorn_probs = b1_sinkhorn_probs_from_logits
 
 
 def _tok_to_f32_np(tok: np.ndarray) -> np.ndarray:
@@ -723,10 +686,17 @@ def _compute_b1_residual_bayes_ll(
         return ll
     # P1-03: remove global +0.25*s_b1 double-counting and use exact balance-heuristic MIS
     # log(p / ((1-r)*p + r*q_def)) with log(Z_T / Z_1) = logmeanexp(-(1 - 1/T) * s_b1[main_v]).
+    del zone_sz
     k_main = max(0, k_w - max(0, int(def_count)))
     if b1_probs is not None and def_count > 0 and 0 < k_main < k_w and def_temp > 1.0:
-        rc = np.maximum(np.asarray(zone_sz, dtype=np.float32), 1.0)[:, None]
-        log_b1 = np.log(np.maximum(np.asarray(b1_probs, dtype=np.float32) / rc, 1.0e-5))
+        b1_f32 = np.asarray(b1_probs, dtype=np.float32)
+        log_b1 = np.log(
+            np.where(
+                np.isfinite(b1_f32),
+                np.maximum(b1_f32, np.float32(1.0e-6)),
+                np.float32(1.0e-6),
+            )
+        )
         s_b1 = np.einsum("kzt,zt->k", w_u8.astype(np.float32), log_b1).astype(np.float64)
         main_v = valid.copy()
         main_v[k_main:] = False
@@ -8767,7 +8737,7 @@ def evaluate_search_tpu(
             res["encoded"] = _unpack_encoded_b39(out.encoded, b_sz)
         else:
             if out.b1_logits is not None:
-                res["b1_probs"] = _b1_sinkhorn_probs(out.b1_logits, tok_bf)
+                res["b1_probs"] = b1_sinkhorn_probs_from_logits(out.b1_logits, tok_bf)
             if out.b2_wait_logits is not None:
                 res["b2_wait_probs"] = jax.nn.sigmoid(out.b2_wait_logits.astype(jnp.float32))
             if use_infonce:

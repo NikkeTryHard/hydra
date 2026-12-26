@@ -37,6 +37,8 @@ ROLLOUT_BUCKETS: tuple[int, ...] = (
 )
 INFONCE_G_BUCKETS: tuple[int, ...] = (16, 32, 64, 128)
 _GENBUTSU_COLS: tuple[int, ...] = (28, 34, 40, 96, 97, 98)
+_ORPHANS_13: tuple[int, ...] = (0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33)
+_IS_ORPHAN_34: np.ndarray = np.isin(np.arange(34, dtype=np.int32), _ORPHANS_13)
 _H3GRP2_MAGIC: bytes = b"H3GRP2\x00\x00"
 _H3GRP2_TOTAL_BYTES: int = 91772
 _DEFAULT_VGRP_PATHS: tuple[str, ...] = (
@@ -57,6 +59,8 @@ KIND_ANKAN: int = 7
 KIND_KAKAN: int = 8
 KIND_RON: int = 9
 KIND_TSUMO: int = 10
+TOK_TILE_COL_SEEN4: int = 12
+TOK_TILE_COL_IS_MIN_D_SH: int = 22
 TOK_HERO_SEAT_ROW: int = 34
 TOK_OPP_SEAT_SLICE: slice = slice(35, 38)
 TOK_SEAT_COL_IS_DEALER: int = 4
@@ -69,6 +73,7 @@ TOK_MATCH_ROW: int = 38
 TOK_MATCH_COL_IS_OORASU: int = 9
 TOK_MATCH_COL_IS_OVERTIME: int = 10
 TOK_MATCH_COL_IS_HAITEI: int = 17
+TOK_MATCH_COL_OORASU_SUB30K: int = 97
 TOK_MATCH_COL_IS_SOUTH4_PLUS: int = 107
 TOK_MATCH_COL_CERT_BOTTOM: int = 114
 TOK_MATCH_COL_CERT_TOP: int = 115
@@ -176,8 +181,14 @@ def b1_sinkhorn_probs_from_logits(b1_logits: Any, tok_pub_bf16: Any) -> Any:
     """Convert gauge-variant `b1_logits [B, 4, 37]` to exact Sinkhorn zone probs `[B, 4, 37]`."""
     import jax.numpy as jnp
     from hydra3_tpu.model import b1_sinkhorn
+    from jax import lax
 
-    tok_f = tok_pub_bf16.astype(jnp.float32)
+    tok_arr = jnp.asarray(tok_pub_bf16)
+    tok_f = (
+        lax.bitcast_convert_type(tok_arr, jnp.bfloat16).astype(jnp.float32)
+        if tok_arr.dtype == jnp.uint16
+        else tok_arr.astype(jnp.float32)
+    )
     unseen_34 = jnp.clip(jnp.round(tok_f[:, :34, 5] * jnp.float32(4.0)), 0.0, 4.0)
     red_idx = jnp.asarray((4, 13, 22), dtype=jnp.int32)
     red_seen = (tok_f[:, red_idx, 1] > jnp.float32(0.5)) | (tok_f[:, red_idx, 6] > jnp.float32(0.5))
@@ -364,11 +375,16 @@ def apply_root_agari_and_twin_gate_np(
     logits: np.ndarray,
     desc_bk: np.ndarray,
     legal_counts: np.ndarray,
-    tok_pub_128: np.ndarray,
+    tok_pub_128: np.ndarray | None,
     *,
     agari_certified: bool = True,
+    collapse_red5_dominated: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Unified pre-search root gate: RC-7 `AgariOrder.CERTIFIED` + same-tile twin collapse.
+
+    When `collapse_red5_dominated=True`, additionally collapses dominated red-5 discards into
+    co-occurring black-5 discards (separately in dama vs Riichi groups) via `logaddexp`, skipping
+    Oorasu sub-30k West-entry sashikomi rows (`tok[:, 38, 97] > 0.5`).
 
     Returns `(eff_logits [B, K], chosen [B], has_cert_top [B], eff_valid_cnt [B])`.
     """
@@ -377,9 +393,9 @@ def apply_root_agari_and_twin_gate_np(
     lc = np.asarray(legal_counts, dtype=np.int32)
     valid = np.arange(k_max, dtype=np.int32)[None, :] < lc[:, None]
     kind = np.asarray(desc_bk[:, :, DESC_COL_KIND], dtype=np.int32)
-    tok = np.asarray(tok_pub_128)
+    tok = None if tok_pub_128 is None else np.asarray(tok_pub_128)
 
-    if agari_certified and tok.ndim == 3 and tok.shape[-1] >= 117:
+    if agari_certified and tok is not None and tok.ndim == 3 and tok.shape[-1] >= 117:
         is_cb_tsumo = _bf16_u16_to_f32(tok[:, TOK_MATCH_ROW, TOK_MATCH_COL_CERT_BOTTOM]) > 0.5
         hero_riichi = _bf16_u16_to_f32(tok[:, TOK_HERO_SEAT_ROW, TOK_SEAT_COL_RIICHI]) > 0.5
         is_haitei = _bf16_u16_to_f32(tok[:, TOK_MATCH_ROW, TOK_MATCH_COL_IS_HAITEI]) > 0.5
@@ -408,6 +424,48 @@ def apply_root_agari_and_twin_gate_np(
     act_ok = valid & (~suppress_cb)
     is_dup, merged_lg = _twin_collapse_mask_and_logits_np(desc_bk, lc, lg, valid_mask=act_ok)
     eff_valid = act_ok & (~is_dup)
+
+    if collapse_red5_dominated and b_sz > 0:
+        skip_row = (
+            _bf16_u16_to_f32(tok[:, TOK_MATCH_ROW, TOK_MATCH_COL_OORASU_SUB30K]) > 0.5
+            if (
+                tok is not None
+                and tok.ndim == 3
+                and tok.shape[1] > TOK_MATCH_ROW
+                and tok.shape[-1] > TOK_MATCH_COL_OORASU_SUB30K
+            )
+            else np.zeros((b_sz,), dtype=bool)
+        )
+        face = np.asarray(desc_bk[:, :, DESC_COL_PRIMARY_FACE], dtype=np.int32)
+        red = np.asarray(desc_bk[:, :, DESC_COL_PRIMARY_RED], dtype=np.int32)
+        is_f5 = (face == 4) | (face == 13) | (face == 22)
+        cand_rows = np.flatnonzero((~skip_row) & np.any(eff_valid & is_f5 & (red == 1), axis=-1))
+        if cand_rows.size > 0:
+            if merged_lg is lg:
+                merged_lg = lg.copy()
+            for row in cand_rows.tolist():
+                ev_r, k_r, f_r, r_r = eff_valid[row], kind[row], face[row], red[row]
+                for grp_m in (
+                    (k_r == KIND_DISCARD) | (k_r == KIND_TSUMOGIRI),
+                    k_r == KIND_RIICHI_DISCARD,
+                ):
+                    g_ok = ev_r & grp_m
+                    if not bool(np.any(g_ok & (r_r == 1))):
+                        continue
+                    for f5 in (4, 13, 22):
+                        f_ok = g_ok & (f_r == f5)
+                        ws = np.flatnonzero(f_ok & (r_r == 0))
+                        rs = np.flatnonzero(f_ok & (r_r == 1))
+                        if ws.size > 0 and rs.size > 0:
+                            w = int(ws[int(np.argmax(merged_lg[row, ws]))])
+                            for r_idx in rs.tolist():
+                                eff_valid[row, r_idx] = False
+                                merged_lg[row, w] = np.float32(
+                                    np.logaddexp(
+                                        float(merged_lg[row, w]), float(merged_lg[row, r_idx])
+                                    )
+                                )
+
     eff_logits = np.where(eff_valid, merged_lg, np.float32(-1.0e30))
     chosen_norm = np.argmax(eff_logits, axis=-1).astype(np.int32)
     if bool(np.any(has_ct)):
@@ -502,12 +560,14 @@ def compute_world_threat_keys_np(
     is_tenpai = ((w2 >> np.uint32(4)) & np.uint32(1)).astype(np.float32)
     shanten = ((w2 >> np.uint32(8)) & np.uint32(0xFF)).astype(np.float32)
     dora_red = ((w2 >> np.uint32(24)) & np.uint32(0xFF)).astype(np.float32)
+    c_hits_f = c_hits.astype(np.float32)
     phys_seat = (
-        np.float32(8.0) * c_hits
-        + np.float32(3.0) * h_hits
+        np.float32(8.0) * c_hits_f
+        + np.float32(3.0) * h_hits.astype(np.float32)
         + np.float32(2.0) * is_tenpai
         - np.float32(0.5) * shanten
         + np.float32(0.35) * dora_red
+        + np.float32(1.5) * c_hits_f * dora_red
     )
     phys_threat = np.einsum("gko,go->gk", phys_seat, seat_w)
     return np.ascontiguousarray(phys_threat + np.float32(0.05) * base_threat, dtype=np.float32)
@@ -606,6 +666,49 @@ def extract_genbutsu_np(tok_pub_128: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(np.swapaxes(hi[:, :, 0:3] | hi[:, :, 3:6], 1, 2), dtype=np.uint8)
 
 
+def extract_zero_risk_np(tok_pub_u16: np.ndarray, genb_u8: np.ndarray | None = None) -> np.ndarray:
+    """Extract exact `[G, 3, 34]` uint8 0%-Ron-risk mask (genbutsu | 4th-copy dead-kabe/honor).
+
+    Applies exact Kokushi guard to all 13 orphans (terminals + honors): a 4th orphan is non-genb
+    0%-risk against opp `o` iff `opp_mc[o] > 0` (any meld incl. Ankan) or `>= 2` orphans have
+    `seen == 4`.
+    """
+    tok = np.asarray(tok_pub_u16)
+    genb = extract_genbutsu_np(tok) if genb_u8 is None else np.asarray(genb_u8, dtype=np.uint8)
+    g_sz = int(tok.shape[0])
+    w_tok = int(tok.shape[-1]) if tok.ndim == 3 else 0
+    if g_sz == 0 or w_tok <= TOK_TILE_COL_SEEN4:
+        return np.ascontiguousarray(genb > 0, dtype=np.uint8)
+
+    is4 = _bf16_u16_to_f32(tok[:, 0:34, TOK_TILE_COL_SEEN4]) > 0.5
+    s4 = is4[:, :27].reshape(g_sz, 3, 9)
+    l_dead = np.ones((g_sz, 3, 9), dtype=bool)
+    l_dead[:, :, 2:] = s4[:, :, :-2] | s4[:, :, 1:-1]
+    m_dead = np.ones((g_sz, 3, 9), dtype=bool)
+    m_dead[:, :, 1:8] = s4[:, :, :-2] | s4[:, :, 2:]
+    r_dead = np.ones((g_sz, 3, 9), dtype=bool)
+    r_dead[:, :, :7] = s4[:, :, 1:-1] | s4[:, :, 2:]
+    seq_dead_27 = (l_dead & m_dead & r_dead).reshape(g_sz, 27)
+
+    if w_tok > TOK_SEAT_COL_MELD_COUNT:
+        opp_mc = np.maximum(
+            _bf16_u16_to_f32(tok[:, TOK_OPP_SEAT_SLICE, TOK_SEAT_COL_MELD_COUNT_V71]),
+            _bf16_u16_to_f32(tok[:, TOK_OPP_SEAT_SLICE, TOK_SEAT_COL_MELD_COUNT]),
+        )
+    elif w_tok > TOK_SEAT_COL_MELD_COUNT_V71:
+        opp_mc = _bf16_u16_to_f32(tok[:, TOK_OPP_SEAT_SLICE, TOK_SEAT_COL_MELD_COUNT_V71])
+    else:
+        opp_mc = np.zeros((g_sz, 3), dtype=np.float32)
+
+    kokushi_dead = (opp_mc > np.float32(0.125)) | (
+        np.sum(is4[:, _ORPHANS_13], axis=-1)[:, None] >= 2
+    )
+    non_genb_0risk = np.concatenate([is4[:, :27] & seq_dead_27, is4[:, 27:34]], axis=-1)[
+        :, None, :
+    ] & ((~_IS_ORPHAN_34)[None, None, :] | kokushi_dead[:, :, None])
+    return np.ascontiguousarray((genb > 0) | non_genb_0risk, dtype=np.uint8)
+
+
 def apply_prior_kl_floor_np(log_pi: np.ndarray, prior_kl_floor: float = 0.0) -> np.ndarray:
     """Apply Ataraxos uniform-magnet KL floor relative to top-1 prior when `prior_kl_floor < 0`."""
     lp = np.asarray(log_pi, dtype=np.float64)
@@ -623,8 +726,14 @@ def build_shortlist_np(
     shortlist_m: int,
     min_prior: float,
     mass_target: float = 0.98,
+    pure_fold_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Select up to `shortlist_m` top legal actions with prior >= `min_prior` covering mass."""
+    """Select up to `shortlist_m` top legal actions with prior >= `min_prior` covering mass.
+
+    When `pure_fold_mask` (`[lc]` bool) is provided, Pass 1 keeps at most one pure-fold 0%-risk
+    slot (deferring extras so push/non-fold alternatives stay in the shortlist) and Pass 2
+    backfills from deferred slots up to `shortlist_m` without merging logits via `logaddexp`.
+    """
     lc = min(max(int(legal_count), 0), int(logits_32.shape[-1]))
     if lc <= 0:
         return np.zeros((0,), dtype=np.int32), np.zeros((0,), dtype=np.float64)
@@ -633,17 +742,30 @@ def build_shortlist_np(
     log_pi = lg - (mx + math.log(float(np.sum(np.exp(np.maximum(lg - mx, -80.0))))))
     pi = np.exp(np.maximum(log_pi, -80.0))
 
+    m_cap = max(int(shortlist_m), 1)
     order = np.argsort(-lg, kind="stable")
-    chosen = [int(order[0])]
-    cum = float(pi[order[0]])
-    for idx_np in order[1 : min(max(int(shortlist_m), 1), lc)]:
+    s0 = int(order[0])
+    chosen = [s0]
+    cum = float(pi[s0])
+    has_pure_fold = bool(pure_fold_mask[s0]) if pure_fold_mask is not None else False
+    deferred: list[int] = []
+    for idx_np in order[1:]:
+        if len(chosen) >= m_cap:
+            break
         idx = int(idx_np)
         if float(lg[idx]) <= -1.0e20 or float(pi[idx]) < float(min_prior):
             break
+        if pure_fold_mask is not None and bool(pure_fold_mask[idx]):
+            if has_pure_fold:
+                deferred.append(idx)
+                continue
+            has_pure_fold = True
         chosen.append(idx)
         cum += float(pi[idx])
         if len(chosen) >= 2 and cum >= float(mass_target):
             break
+    if len(chosen) < m_cap and deferred:
+        chosen.extend(deferred[: m_cap - len(chosen)])
     slots = np.asarray(chosen, dtype=np.int32)
     return slots, log_pi[slots]
 
@@ -727,13 +849,17 @@ def inject_safe_shortlist_cand_np(
     opp_meld2_3: np.ndarray,
     opp_dealer_3: np.ndarray | None = None,
     opp_meld_cnt_3: np.ndarray | None = None,
+    zero_risk_3x34: np.ndarray | None = None,
+    b2_danger_3x34: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, bool]:
-    """Guarantee at least one 100% genbutsu discard in shortlist against active opp threat(s).
+    """Guarantee at least one 0%-risk (or lowest-`b2_danger`) dama discard against opp threat(s).
 
-    Checks universal genbutsu against all threatening opponents first, falling back to all
-    Riichi opponents and then the highest-priority single threatening opponent (Riichi before
-    >=2-meld). Bypasses `min_prior` when injecting, appends if `len < shortlist_m`, otherwise
-    replaces `shortlist_m - 1`, and never replaces `slots[0]`.
+    Checks universal 0%-risk (`zero_risk_3x34` if given, else `genbutsu_3x34`) against all
+    threatening opponents first, falling back to all Riichi opponents, single highest-priority
+    threatening opponent, and finally Tier-3 `argmin b2_danger` over legal dama discards when
+    `b2_danger_3x34` is provided and 0 zero-risk dama discards exist. Bypasses `min_prior` when
+    injecting, appends if `len < shortlist_m`, otherwise replaces `shortlist_m - 1`, and never
+    replaces `slots[0]`.
     """
     m_cap = max(int(shortlist_m), 1)
     if slots.size == 0 or m_cap < 2:
@@ -759,7 +885,9 @@ def inject_safe_shortlist_cand_np(
     if not disc_slots:
         return slots, lps, False
 
-    genb = np.asarray(genbutsu_3x34, dtype=np.uint8)
+    safe_mask = np.asarray(
+        genbutsu_3x34 if zero_risk_3x34 is None else zero_risk_3x34, dtype=np.uint8
+    )
     dlr = (
         np.zeros((3,), dtype=bool) if opp_dealer_3 is None else np.asarray(opp_dealer_3, dtype=bool)
     )
@@ -781,18 +909,45 @@ def inject_safe_shortlist_cand_np(
 
     chosen_safe_pool: list[int] | None = None
     for grp in target_groups:
-        pool = [s for s in disc_slots if all(int(genb[o, int(face[s])]) > 0 for o in grp)]
+        pool = [s for s in disc_slots if all(int(safe_mask[o, int(face[s])]) > 0 for o in grp)]
         if pool:
             chosen_safe_pool = pool
             break
-    if chosen_safe_pool is None:
+
+    if chosen_safe_pool is not None:
+        safe_set = set(chosen_safe_pool)
+        if any(int(s) in safe_set for s in slots.tolist()):
+            return slots, lps, False
+        best_safe = max(chosen_safe_pool, key=lambda s: (float(lg[s]), -int(s)))
+    elif b2_danger_3x34 is not None:
+        slot_set = {int(s) for s in slots.tolist()}
+        outside_disc = [s for s in disc_slots if s not in slot_set]
+        if not outside_disc:
+            return slots, lps, False
+        b2d = np.clip(
+            np.nan_to_num(
+                np.asarray(b2_danger_3x34, dtype=np.float64), nan=1.0, posinf=1.0, neginf=0.0
+            ),
+            0.0,
+            1.0,
+        )
+        p_any_face = 1.0 - np.prod(1.0 - b2d[all_threats, :], axis=0)
+        disc_set = set(disc_slots)
+        cur_dama = [int(s) for s in slots.tolist() if int(s) in disc_set]
+        min_cur_p = min(
+            (float(p_any_face[int(face[s])]) for s in cur_dama),
+            default=float("inf"),
+        )
+        s_min = min(
+            outside_disc,
+            key=lambda s: (float(p_any_face[int(face[s])]), -float(lg[s]), int(s)),
+        )
+        if float(p_any_face[int(face[s_min])]) + 1.0e-4 >= min_cur_p:
+            return slots, lps, False
+        best_safe = s_min
+    else:
         return slots, lps, False
 
-    safe_set = set(chosen_safe_pool)
-    if any(int(s) in safe_set for s in slots.tolist()):
-        return slots, lps, False
-
-    best_safe = max(chosen_safe_pool, key=lambda s: (float(lg[s]), -int(s)))
     mx = float(np.max(lg))
     log_z = mx + math.log(float(np.sum(np.exp(np.maximum(lg - mx, -80.0)))))
     lp_safe = float(lg[best_safe]) - log_z
@@ -821,13 +976,16 @@ def select_hard_turn_shortlists_np(
     min_prior: float,
     threat_margin_thr: float = -1.0,
     inject_safe_shortlist: bool = False,
+    stratify_defensive: bool = False,
+    zero_risk_3x34: np.ndarray | None = None,
+    b2_danger_3x34: np.ndarray | None = None,
 ) -> tuple[list[int], list[np.ndarray], list[np.ndarray], int]:
-    """Gate hard turns and build shortlists with optional threat gate and safe-tile injection."""
+    """Gate hard turns and build shortlists with optional threat gate, dedup, and safe injection."""
     top2 = np.partition(eff_logits, 30, axis=-1)[:, 30:32]
     margins = top2[:, 1] - top2[:, 0]
     m_thr = float(margin_thr)
     t_thr = float(threat_margin_thr)
-    need_threat = (t_thr >= 0.0) or bool(inject_safe_shortlist)
+    need_threat = (t_thr >= 0.0) or bool(inject_safe_shortlist) or bool(stratify_defensive)
     if need_threat:
         is_threat, opp_rii, opp_m2, opp_dlr, opp_mc = detect_threat_turns_np(tok_h, desc_h, lc)
         if t_thr >= 0.0:
@@ -841,31 +999,54 @@ def select_hard_turn_shortlists_np(
         cand_m = (eff_cnt >= 2) & (~has_ct) & ((m_thr <= 0.0) | (margins < m_thr))
 
     cand_indices = np.flatnonzero(cand_m)
-    genb_cand = (
-        extract_genbutsu_np(tok_h[cand_indices])
-        if (bool(inject_safe_shortlist) and cand_indices.size > 0)
-        else None
-    )
+    need_zr = (bool(inject_safe_shortlist) or bool(stratify_defensive)) and cand_indices.size > 0
+    if need_zr:
+        zr_cand = (
+            np.asarray(zero_risk_3x34, dtype=np.uint8)[cand_indices]
+            if zero_risk_3x34 is not None
+            else extract_zero_risk_np(tok_h[cand_indices])
+        )
+    else:
+        zr_cand = None
 
     h_slots_l: list[int] = []
     h_cands: list[np.ndarray] = []
     h_lps: list[np.ndarray] = []
     n_injected = 0
     for loc_j, i in enumerate(cand_indices.tolist()):
-        has_opp_threat = bool(
-            inject_safe_shortlist
-            and opp_rii is not None
+        row_opp_threat = bool(
+            opp_rii is not None
             and opp_m2 is not None
             and (bool(np.any(opp_rii[i])) or bool(np.any(opp_m2[i])))
         )
+        do_inject = bool(inject_safe_shortlist) and row_opp_threat
+        do_stratify = bool(stratify_defensive) and row_opp_threat
+        pf_mask: np.ndarray | None = None
+        if do_stratify and zr_cand is not None:
+            assert opp_rii is not None and opp_m2 is not None
+            tok_g = tok_h[i]
+            if tok_g.ndim == 2 and tok_g.shape[-1] > TOK_TILE_COL_IS_MIN_D_SH:
+                is_min_d_sh = _bf16_u16_to_f32(tok_g[:34, TOK_TILE_COL_IS_MIN_D_SH]) > 0.5
+                if bool(np.any(is_min_d_sh)):
+                    th_opps = [o for o in range(3) if bool(opp_rii[i, o]) or bool(opp_m2[i, o])]
+                    univ_zr = np.all(zr_cand[loc_j, th_opps, :] > 0, axis=0)
+                    lc_i = min(max(int(lc[i]), 0), int(eff_logits.shape[-1]))
+                    k_i = np.asarray(desc_h[i, :lc_i, DESC_COL_KIND], dtype=np.int32)
+                    f_i = np.asarray(desc_h[i, :lc_i, DESC_COL_PRIMARY_FACE], dtype=np.int32)
+                    is_dama = (
+                        ((k_i == KIND_DISCARD) | (k_i == KIND_TSUMOGIRI)) & (f_i >= 0) & (f_i < 34)
+                    )
+                    safe_f = np.where(is_dama, f_i, 0)
+                    pf_mask = is_dama & univ_zr[safe_f] & (~is_min_d_sh[safe_f])
         cs, lpc = build_shortlist_np(
             eff_logits[i],
             int(lc[i]),
             shortlist_m,
             min_prior,
-            mass_target=1.01 if has_opp_threat else 0.98,
+            mass_target=1.01 if do_inject else 0.98,
+            pure_fold_mask=pf_mask,
         )
-        if has_opp_threat and genb_cand is not None:
+        if do_inject and zr_cand is not None:
             assert opp_rii is not None and opp_m2 is not None
             cs, lpc, did_inj = inject_safe_shortlist_cand_np(
                 cs,
@@ -874,11 +1055,13 @@ def select_hard_turn_shortlists_np(
                 desc_h[i],
                 int(lc[i]),
                 shortlist_m,
-                genb_cand[loc_j],
+                zr_cand[loc_j],
                 opp_rii[i],
                 opp_m2[i],
                 opp_dealer_3=None if opp_dlr is None else opp_dlr[i],
                 opp_meld_cnt_3=None if opp_mc is None else opp_mc[i],
+                zero_risk_3x34=zr_cand[loc_j],
+                b2_danger_3x34=None if b2_danger_3x34 is None else b2_danger_3x34[i],
             )
             if did_inj:
                 n_injected += 1
@@ -899,24 +1082,6 @@ def unpack_encoded_b39(enc: Any, b_sz: int) -> Any:
     e = enc[:n_use]
     out = jnp.stack([e[:, :39], e[:, 39:78], e[:, 78:117]], axis=1).reshape(n_use * 3, 39, -1)
     return out if n_use * 3 == b_sz else out[:b_sz]
-
-
-@lru_cache(maxsize=64)
-def _van_der_corput_perm_np(k_o: int) -> np.ndarray:
-    """Order `0..k_o-1` by increasing base-2 radical inverse `vdc2(j)` (bit-reversal)."""
-    n = max(1, int(k_o))
-    if n == 1:
-        perm = np.zeros((1,), dtype=np.intp)
-        perm.setflags(write=False)
-        return perm
-    bits = (n - 1).bit_length()
-    idx = np.arange(n, dtype=np.uint64)
-    rev = np.zeros((n,), dtype=np.uint64)
-    for b in range(bits):
-        rev = (rev << np.uint64(1)) | ((idx >> np.uint64(b)) & np.uint64(1))
-    perm = np.argsort(rev, kind="stable").astype(np.intp)
-    perm.setflags(write=False)
-    return perm
 
 
 @lru_cache(maxsize=64)
@@ -946,15 +1111,19 @@ def infonce_systematic_resample_np(
     seed: int,
     sort_keys: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Deterministic Randomly Shifted Van der Corput resampling `[G, K_prop] -> [G, k_out]`.
+    """Deterministic Randomly Shifted Van der Corput resampling `[G, K_prop, *D] -> [G, k_out, *D]`.
 
     Draws `u_full ~ Uniform[0, 1)` per root and evaluates `u[g, k] = (u_full[g] + phi_2(k)) % 1.0`
     so every individual sample is exact `Uniform[0, 1)` (`E[count_i] = k_out * p_i`) and every
     dyadic prefix `[0:2^m)` (`K/4`, `K/2`, `K`) is an exact uniformly stratified sample on `[0, 1)`.
+    Preserves arbitrary payload trailing shape `*D` (e.g. `(4, 37)` worlds or `(3, 4)` physics)
+    and dtype (`uint8`, `uint32`, `float32`, ...).
     When `sort_keys [G, K_prop]` is provided, valid proposal worlds are stably sorted by `sort_keys`
     prior to CDF inversion (Gerber & Chopin SQMC).
     """
-    w_in = np.asarray(worlds_4x37, dtype=np.uint8)
+    w_in = np.asarray(worlds_4x37)
+    if w_in.ndim < 2:
+        raise ValueError(f"worlds_4x37 must have ndim >= 2, got shape {w_in.shape}")
     wv_in = np.asarray(world_valid, dtype=np.uint8)
     sc_in = np.asarray(scores, dtype=np.float64)
     keys_in = (
@@ -965,7 +1134,7 @@ def infonce_systematic_resample_np(
         )
     )
     g_sz, k_prop, k_o = int(w_in.shape[0]), int(w_in.shape[1]), max(1, int(k_out))
-    w_out = np.zeros((g_sz, k_o, 4, 37), dtype=np.uint8)
+    w_out = np.zeros((g_sz, k_o, *w_in.shape[2:]), dtype=w_in.dtype)
     wv_out = np.zeros((g_sz, k_o), dtype=np.uint8)
     if g_sz == 0 or k_prop <= 0:
         return w_out, wv_out, np.zeros((g_sz,), dtype=np.float32)
@@ -1351,8 +1520,9 @@ def warmup_v8_tpu_buckets(
     hero_width: int,
     k_prop: int,
     sh: Any,
+    sb_actor_jit: Callable[..., Any] | None = None,
 ) -> None:
-    """Pre-compile every static root, rollout, and InfoNCE bucket before tick 1."""
+    """Pre-compile every static root, rollout, SafeBayes, and InfoNCE bucket before tick 1."""
     import jax
     import jax.numpy as jnp
     from hydra3_tpu.config import CAND_FEAT_COLS_V73, TOK_EXT_COLS_V73
@@ -1372,7 +1542,10 @@ def warmup_v8_tpu_buckets(
             e_wu = np.zeros((bi, 39, TOK_EXT_COLS_V73), dtype=np.uint16)
             c_wu = np.zeros((bi, 32, CAND_FEAT_COLS_V73), dtype=np.uint16)
             raw = (*raw, e_wu, c_wu)
-        jax.block_until_ready(root_jit(hero_fwd_p, *jax.device_put(raw, sh)))
+        d_raw = jax.device_put(raw, sh)
+        jax.block_until_ready(root_jit(hero_fwd_p, *d_raw))
+        if sb_actor_jit is not None and sb_actor_jit is not root_jit:
+            jax.block_until_ready(sb_actor_jit(hero_fwd_p, *d_raw))
     for pc, j_map in jits_by_cfg.items():
         infs_pc = [inf for c_i, inf in zip(portfolio_cfgs, portfolio_infs) if c_i == pc]
         ref_inf = infs_pc[0]
@@ -1424,6 +1597,7 @@ class LoadedTpuSearchModels:
     infonce_use_physics: bool
     infonce_meta: dict[str, str] | None
     b2_is_nwm: bool = False
+    sb_actor_jit: Callable[..., Any] | None = None
 
 
 def load_tpu_search_models(
@@ -1530,6 +1704,16 @@ def load_tpu_search_models(
         is_nwm=b2_is_nwm,
         b2_danger_bias=b2_danger_bias,
     )
+    sb_actor_jit = (
+        root_jit
+        if bool(oracle_belief)
+        else build_root_actor_jit(
+            hero_cfg,
+            hero_ops,
+            oracle_belief=True,
+            want_encoded=False,
+        )
+    )
     return LoadedTpuSearchModels(
         dev=dev,
         sharding=sh,
@@ -1551,6 +1735,7 @@ def load_tpu_search_models(
         infonce_use_physics=ic_phys,
         infonce_meta=ic_meta,
         b2_is_nwm=b2_is_nwm,
+        sb_actor_jit=sb_actor_jit,
     )
 
 
@@ -1594,7 +1779,9 @@ def score_worlds_infonce_batched(
     return scores
 
 
-def validate_v8_config(cfg: Any, valid_opp_types: tuple[str, ...]) -> None:
+def validate_v8_config(
+    cfg: Any, valid_opp_types: tuple[str, ...], *, allow_zero_k: bool = False
+) -> None:
     """Validate `V8SearchConfig` invariants and fail fast on invalid CLI values."""
     if not cfg.cand_ckpt.strip() or not cfg.opp_ckpt.strip():
         raise ValueError("--cand-ckpt and --opp-ckpt are required")
@@ -1602,7 +1789,8 @@ def validate_v8_config(cfg: Any, valid_opp_types: tuple[str, ...]) -> None:
         raise ValueError(f"Unsupported --opp-type={cfg.opp_type!r}; valid={valid_opp_types}")
     if int(cfg.wire_version) not in (6, 7):
         raise ValueError(f"--wire-version must be 6 or 7, got {cfg.wire_version}")
-    if min(cfg.games, cfg.cohort_batch, cfg.k_worlds, cfg.max_rollout_ply) <= 0:
+    k_ok = cfg.k_worlds >= 0 if allow_zero_k else cfg.k_worlds > 0
+    if (not k_ok) or min(cfg.games, cfg.cohort_batch, cfg.max_rollout_ply) <= 0:
         raise ValueError("--games, --cohort-batch, --k-worlds, --max-rollout-ply must be > 0")
     if not (2 <= int(cfg.shortlist_m) <= 32):
         raise ValueError(f"--shortlist-m must be in [2, 32], got {cfg.shortlist_m}")
@@ -1633,7 +1821,8 @@ def validate_v8_config(cfg: Any, valid_opp_types: tuple[str, ...]) -> None:
     if int(cfg.adaptive_k_min) < 2:
         raise ValueError(f"--adaptive-k-min must be >= 2, got {cfg.adaptive_k_min}")
     if (
-        (cfg.infonce_ckpt.strip() or cfg.sqmc_stage0)
+        int(cfg.k_worlds) > 0
+        and (cfg.infonce_ckpt.strip() or cfg.sqmc_stage0)
         and (not cfg.oracle_belief)
         and cfg.k_prop <= cfg.k_worlds
     ):
@@ -1695,7 +1884,10 @@ def safebayes_temper_weights_np(
     When `target_k_worlds > 0` (proposal pool `n_v` resampled down to `target_k_worlds`),
     the ESS floor scales against `min(n_v, target_k_worlds)` so upstream InfoNCE/SQMC
     concentration does not prematurely shut off SafeBayes while preserving `>= ess_floor * K`
-    effective resampled worlds.
+    effective resampled worlds. If SafeBayes preserves or increases ESS (`ess_hi >= ess_lo`),
+    full `eta` is always accepted; on already-sharp `target_k_worlds > 0` roots where
+    `ess_lo < eff_floor`, a relative floor `max(2 / n_v, min(eff_floor, 0.5 * ess_lo))`
+    prevents SafeBayes from being silently disabled.
 
     Returns `(log_w_out [G, K] f64, weights_out [G, K] f64, eta_eff [G] f64, ess_ratio [G] f64)`.
     """
@@ -1722,6 +1914,7 @@ def safebayes_temper_weights_np(
             valid_g = valid_g & np.isfinite(lls[g])
             if pre_arr is not None:
                 valid_g = valid_g & np.isfinite(pre_arr[g])
+            log_w_out[g, ~valid_g] = -np.inf
         vi = np.flatnonzero(valid_g)
         n_v = int(vi.size)
         if n_v == 0:
@@ -1754,20 +1947,30 @@ def safebayes_temper_weights_np(
             e_star, w_star, ess_star = eta_f, w_hi, ess_hi
         else:
             w_lo, ess_lo = _eval_e(0.0)
-            if ess_lo <= eff_floor:
-                e_star, w_star, ess_star = 0.0, w_lo, ess_lo
+            if ess_hi >= ess_lo - 1.0e-12:
+                e_star, w_star, ess_star = eta_f, w_hi, ess_hi
             else:
-                lo, hi = 0.0, eta_f
-                w_star, ess_star = w_lo, ess_lo
-                for _ in range(14):
-                    mid = 0.5 * (lo + hi)
-                    w_m, ess_m = _eval_e(mid)
-                    if ess_m >= eff_floor:
-                        lo = mid
-                        w_star, ess_star = w_m, ess_m
-                    else:
-                        hi = mid
-                e_star = lo
+                eff_floor_g = (
+                    max(2.0 / float(max(n_v, 1)), min(eff_floor, 0.5 * ess_lo))
+                    if (tk_w > 0 and ess_lo < eff_floor)
+                    else eff_floor
+                )
+                if ess_hi >= eff_floor_g:
+                    e_star, w_star, ess_star = eta_f, w_hi, ess_hi
+                elif ess_lo <= eff_floor_g:
+                    e_star, w_star, ess_star = 0.0, w_lo, ess_lo
+                else:
+                    lo, hi = 0.0, eta_f
+                    w_star, ess_star = w_lo, ess_lo
+                    for _ in range(14):
+                        mid = 0.5 * (lo + hi)
+                        w_m, ess_m = _eval_e(mid)
+                        if ess_m >= eff_floor_g:
+                            lo = mid
+                            w_star, ess_star = w_m, ess_m
+                        else:
+                            hi = mid
+                    e_star = lo
         if p_v is None:
             log_w_out[g, vi] = b_v + e_star * l_v
         else:
@@ -1974,6 +2177,7 @@ def sample_hard_worlds(
     root_actor_fn: Callable[..., dict[str, Any]] | None = None,
     hero_buckets: Sequence[int] = (),
     b2_is_nwm: bool | None = None,
+    sb_actor_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Sample `[G, K, 4, 37]` opponent worlds via oracle, SWAR b1+b2, SQMC, SafeBayes, or InfoNCE."""
     g_cnt, k_w = len(sb_list), int(cfg.k_worlds)
@@ -2013,13 +2217,14 @@ def sample_hard_worlds(
     wv_raw = np.ascontiguousarray(sw["world_valid"], dtype=np.uint8)
 
     sb_eta = float(getattr(cfg, "safebayes_eta", 0.0))
+    eff_sb_actor = root_actor_fn if sb_actor_fn is None else sb_actor_fn
     sb_res: tuple[np.ndarray, np.ndarray, np.ndarray, int] | None = None
     if (
         sb_eta > 0.0
         and snaps_bytes is not None
         and snap_mask is not None
         and bool(np.any(snap_mask))
-        and root_actor_fn is not None
+        and eff_sb_actor is not None
     ):
         sb_res = score_safebayes_riichi_batched(
             mext=mext,
@@ -2029,7 +2234,7 @@ def sample_hard_worlds(
             worlds_4x37=w_raw,
             world_valid=wv_raw,
             seed=seed_u64,
-            root_actor_fn=root_actor_fn,
+            root_actor_fn=eff_sb_actor,
             hero_buckets=hero_buckets,
             sharding=sharding,
             eps=float(getattr(cfg, "safebayes_eps", 1.0e-4)),
@@ -2083,12 +2288,13 @@ def sample_hard_worlds(
         return w_o, wv_o, wv_o.astype(np.float64)
 
     ll = np.clip(np.asarray(sw["log_lik_delta"], dtype=np.float64), -12.0, 12.0)
+    scores_s0 = ll
     if sb_res is not None and bool(np.any(sb_res[1])):
         log_l_sum, hrm, post_pen, _ = sb_res
         hrm_b = hrm > 0
         post_f64 = np.asarray(post_pen, dtype=np.float64)
         base_ll = np.where(hrm_b[:, None], post_f64, ll)
-        pre_tR_pen = np.where(hrm_b[:, None], ll - post_f64, 0.0)
+        pre_tR_pen = np.minimum(0.0, np.where(hrm_b[:, None], ll - post_f64, 0.0))
         log_w_out, weights_out, sb_eta_eff, sb_ess = safebayes_temper_weights_np(
             base_ll,
             log_l_sum,
@@ -2102,18 +2308,9 @@ def sample_hard_worlds(
         telemetry.safebayes_riichi_roots += int(np.sum(hrm_b))
         telemetry.safebayes_ess_ratio_sum += float(np.sum(sb_ess[hrm_b]))
         telemetry.safebayes_eta_eff_sum += float(np.sum(sb_eta_eff[hrm_b]))
-        if use_sqmc_s0:
-            threat_keys = compute_world_threat_keys_np(
-                w_raw, tok_h, phys=None, cand_tile_mask=cand_tile_mask
-            )
-            r_seed = seed_u64 ^ 0xA0761D6478BD642F
-            w_o, wv_o, ess = infonce_systematic_resample_np(
-                w_raw, wv_raw, log_w_out, k_w, 1.0, r_seed, sort_keys=threat_keys
-            )
-            telemetry.infonce_ess_sum += float(np.sum(ess))
-            telemetry.infonce_roots += g_cnt
-            return w_o, wv_o, wv_o.astype(np.float64)
-        return w_raw, wv_raw, weights_out
+        if not use_sqmc_s0:
+            return w_raw, wv_raw, weights_out
+        scores_s0 = log_w_out
 
     if use_sqmc_s0:
         threat_keys = compute_world_threat_keys_np(
@@ -2121,7 +2318,7 @@ def sample_hard_worlds(
         )
         r_seed = seed_u64 ^ 0xA0761D6478BD642F
         w_o, wv_o, ess = infonce_systematic_resample_np(
-            w_raw, wv_raw, ll, k_w, 1.0, r_seed, sort_keys=threat_keys
+            w_raw, wv_raw, scores_s0, k_w, 1.0, r_seed, sort_keys=threat_keys
         )
         telemetry.infonce_ess_sum += float(np.sum(ess))
         telemetry.infonce_roots += g_cnt
@@ -2150,6 +2347,8 @@ def build_v8_summary_dict(
         "margin_thr",
         "threat_margin_thr",
         "inject_safe_shortlist",
+        "stratify_defensive",
+        "collapse_red5_dominated",
         "prior_kl_floor",
         "min_prior",
         "max_rollout_ply",
@@ -2298,8 +2497,14 @@ def load_wave_ragged_compat(
 class _RootActorWrapper:
     """Callable root Actor staging wrapper carrying `b2_is_nwm` metadata for sampler dispatch."""
 
-    def __init__(self, models: LoadedTpuSearchModels) -> None:
+    def __init__(
+        self,
+        models: LoadedTpuSearchModels,
+        *,
+        jit_fn: Callable[..., Any] | None = None,
+    ) -> None:
         self._models = models
+        self._jit_fn = models.root_jit if jit_fn is None else jit_fn
         self.b2_is_nwm: bool = bool(models.b2_is_nwm or is_nwm_b2_meta(models.hero_meta))
 
     def __call__(
@@ -2320,7 +2525,7 @@ class _RootActorWrapper:
             else (tok, ev, el, db, lc)
         )
         m = self._models
-        return m.root_jit(m.hero_fwd_p, *jax.device_put(args, m.sharding))
+        return self._jit_fn(m.hero_fwd_p, *jax.device_put(args, m.sharding))
 
 
 def make_root_actor_wrapper(models: LoadedTpuSearchModels) -> Callable[..., dict[str, Any]]:
@@ -2328,10 +2533,31 @@ def make_root_actor_wrapper(models: LoadedTpuSearchModels) -> Callable[..., dict
     return _RootActorWrapper(models)
 
 
+def make_sb_actor_wrapper(models: LoadedTpuSearchModels) -> Callable[..., dict[str, Any]]:
+    """Wrap policy-only SafeBayes Actor JIT (`skip_belief_heads=True`, no `b1`/`b2`/`encoded`)."""
+    sb_jit = getattr(models, "sb_actor_jit", None)
+    if sb_jit is None:
+        hero_cfg = getattr(models, "hero_cfg", None)
+        hero_ops = getattr(models, "hero_ops", None)
+        if hero_cfg is not None and hero_ops is not None:
+            sb_jit = build_root_actor_jit(
+                hero_cfg,
+                hero_ops,
+                oracle_belief=True,
+                want_encoded=False,
+            )
+        else:
+            return make_root_actor_wrapper(models)
+    return _RootActorWrapper(models, jit_fn=sb_jit)
+
+
 def warmup_loaded_tpu_models(models: LoadedTpuSearchModels, ext_cfg: Any, cfg: Any) -> None:
-    """Warm every root, rollout, and InfoNCE bucket when executing on TPU."""
+    """Warm every root, rollout, SafeBayes, and InfoNCE bucket when executing on TPU."""
     if models.is_cpu:
         return
+    use_sb_jit = float(getattr(cfg, "safebayes_eta", 0.0)) > 0.0 and not bool(
+        getattr(cfg, "oracle_belief", False)
+    )
     warmup_v8_tpu_buckets(
         root_jit=models.root_jit,
         hero_fwd_p=models.hero_fwd_p,
@@ -2348,6 +2574,7 @@ def warmup_loaded_tpu_models(models: LoadedTpuSearchModels, ext_cfg: Any, cfg: A
         hero_width=int(models.hero_cfg.width),
         k_prop=int(cfg.k_prop),
         sh=models.sharding,
+        sb_actor_jit=models.sb_actor_jit if use_sb_jit else None,
     )
 
 

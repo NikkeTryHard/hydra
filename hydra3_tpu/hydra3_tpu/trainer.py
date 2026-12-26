@@ -2520,8 +2520,15 @@ def _compute_b1_mis_ll_batch_np(
     log_w_main = np.float32(math.log(float(k_main) / float(k_w)))
     log_w_def = np.float32(math.log(float(d_n) / float(k_w)))
 
-    rc = np.maximum(np.asarray(zone_sz, dtype=np.float32), 1.0)[:, :, None]
-    log_b1 = np.log(np.maximum(np.asarray(b1_probs, dtype=np.float32) / rc, 1.0e-5))
+    del zone_sz
+    b1_f32 = np.asarray(b1_probs, dtype=np.float32)
+    log_b1 = np.log(
+        np.where(
+            np.isfinite(b1_f32),
+            np.maximum(b1_f32, np.float32(1.0e-6)),
+            np.float32(1.0e-6),
+        )
+    )
     s_b1 = np.einsum("gkzt,gzt->gk", worlds_u8.astype(np.float32), log_b1)
     neg_delta = (-inv_gap * s_b1).astype(np.float32)
 
@@ -13506,9 +13513,16 @@ class Hydra3TpuTrainer:
                         : tok_bf.shape[0]
                     ]
                 b2_wl = out.b2_wait_logits.astype(jnp.float32)
+                col_f = col_s.astype(jnp.float32)
+                b1_p = jnp.where(
+                    col_f[:, None, :] > jnp.float32(0.0),
+                    out.b1_probs.astype(jnp.float32)
+                    / jnp.maximum(col_f[:, None, :], jnp.float32(1.0)),
+                    jnp.float32(0.25),
+                )
                 return (
                     enc_out,
-                    out.b1_probs.astype(jnp.float32),
+                    b1_p,
                     b2_wl,
                     jax.nn.sigmoid(b2_wl),
                 )

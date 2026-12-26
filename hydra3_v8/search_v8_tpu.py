@@ -39,11 +39,13 @@ from hydra3_v8._runtime import (
     detect_pool_num_slots,
     ensure_tpu_import_path,
     extract_top2_cand_tile_mask_np,
+    extract_zero_risk_np,
     fetch_hero_riichi_snaps,
     load_ckpt_cfg,
     load_tpu_search_models,
     load_wave_ragged_compat,
     make_root_actor_wrapper,
+    make_sb_actor_wrapper,
     paired_crn_se_vs_prior_np,
     pick_bucket,
     plan_adaptive_k_stages,
@@ -86,6 +88,8 @@ class V8SearchConfig:
     margin_thr: float = 2.0
     threat_margin_thr: float = -1.0
     inject_safe_shortlist: bool = False
+    stratify_defensive: bool = False
+    collapse_red5_dominated: bool = False
     prior_kl_floor: float = 0.0
     min_prior: float = 0.01
     max_rollout_ply: int = 256
@@ -339,6 +343,7 @@ class V8SearchEngine:
     num_slots: int = 4
     hero_buckets: tuple[int, ...] = ()
     telemetry: V8SearchTelemetry = field(default_factory=V8SearchTelemetry)
+    sb_actor_fn: Callable[..., dict[str, Any]] | None = None
     _call_seq: int = 0
     _bf16_dtype: np.dtype[Any] | None = None
     _h2d_exec: ThreadPoolExecutor | None = field(default=None, init=False)
@@ -403,6 +408,7 @@ class V8SearchEngine:
             snap_mask=snap_mask,
             root_actor_fn=self.root_actor_fn,
             hero_buckets=self.hero_buckets,
+            sb_actor_fn=self.sb_actor_fn,
         )
 
     def _submit_flat(self, flat_np: np.ndarray, bucket: int, m_idx: int) -> Any:
@@ -645,7 +651,12 @@ class V8SearchEngine:
             t_ext,
             c_feat,
         )
-        fetch = {k: fwd[k] for k in ("action_logits", "b1_probs", "b2_wait_probs") if k in fwd}
+        fetch_keys = (
+            ("action_logits", "b1_probs", "b2_wait_probs", "b2_danger_probs")
+            if self.cfg.inject_safe_shortlist
+            else ("action_logits", "b1_probs", "b2_wait_probs")
+        )
+        fetch = {k: fwd[k] for k in fetch_keys if k in fwd}
         if self.sharding is None:
             host = fetch
         else:
@@ -655,19 +666,35 @@ class V8SearchEngine:
         logits = np.asarray(host["action_logits"], dtype=np.float32)[:n_hero]
         lc = lc_f[:n_hero]
         desc_h = np.asarray(prep["hero_desc_bk"])[:n_hero]
+        tok_h = tok[:n_hero]
 
         eff_logits, chosen, has_ct, eff_cnt = apply_root_agari_and_twin_gate_np(
-            logits, desc_h, lc, tok[:n_hero], agari_certified=self.cfg.agari_certified
+            logits,
+            desc_h,
+            lc,
+            tok_h,
+            agari_certified=self.cfg.agari_certified,
+            collapse_red5_dominated=self.cfg.collapse_red5_dominated,
         )
         n_forced = int(np.sum(lc < 2))
         self.telemetry.forced_turns += n_forced
         self.telemetry.decision_turns += n_hero - n_forced
 
+        zero_risk_h = (
+            extract_zero_risk_np(tok_h)
+            if (self.cfg.inject_safe_shortlist or self.cfg.stratify_defensive)
+            else None
+        )
+        b2_danger_h = (
+            np.asarray(host["b2_danger_probs"], dtype=np.float32)[:n_hero]
+            if "b2_danger_probs" in host
+            else None
+        )
         h_slots_l, h_cands, h_lps, n_inj = select_hard_turn_shortlists_np(
             eff_logits,
             desc_h,
             lc,
-            tok[:n_hero],
+            tok_h,
             has_ct,
             eff_cnt,
             margin_thr=self.cfg.margin_thr,
@@ -675,6 +702,9 @@ class V8SearchEngine:
             min_prior=self.cfg.min_prior,
             threat_margin_thr=self.cfg.threat_margin_thr,
             inject_safe_shortlist=self.cfg.inject_safe_shortlist,
+            stratify_defensive=self.cfg.stratify_defensive,
+            zero_risk_3x34=zero_risk_h,
+            b2_danger_3x34=b2_danger_h,
         )
         n_hard = len(h_slots_l)
         if n_hard == 0:
@@ -754,6 +784,7 @@ class V8SearchEngine:
                             wc,
                             self.cfg.tau,
                             self.cfg.adaptive_alpha,
+                            m_init=int(h_cands[g].size),
                         )
                         surv[g] = surv[g][kl]
             else:
@@ -848,7 +879,8 @@ def evaluate_search_v8_tpu(
         f"M={cfg.shortlist_m} tau={cfg.tau} sh={cfg.seq_halving} ak={cfg.adaptive_k} "
         f"cert={cfg.agari_certified} sqmc0={cfg.sqmc_stage0} ctenp={cfg.constructive_tenpai} "
         f"sb_eta={cfg.safebayes_eta} t_thr={cfg.threat_margin_thr} "
-        f"safe_sl={cfg.inject_safe_shortlist} kl_fl={cfg.prior_kl_floor} b2_bias={b2_bias:.4f}",
+        f"safe_sl={cfg.inject_safe_shortlist} strat_def={cfg.stratify_defensive} "
+        f"red5_dom={cfg.collapse_red5_dominated} kl_fl={cfg.prior_kl_floor} b2_bias={b2_bias:.4f}",
         flush=True,
     )
 
@@ -878,6 +910,7 @@ def evaluate_search_v8_tpu(
         infonce_use_physics=models.infonce_use_physics,
         is_cpu=models.is_cpu,
         hero_buckets=ext_cfg.resolve_buckets(cfg.cohort_batch),
+        sb_actor_fn=make_sb_actor_wrapper(models),
     )
 
     xprof_dir = cfg.profile_xprof_dir.strip()
@@ -950,6 +983,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--margin-thr", type=float, default=2.0)
     ap.add_argument("--threat-margin-thr", type=float, default=-1.0)
     ap.add_argument("--inject-safe-shortlist", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--stratify-defensive", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument(
+        "--collapse-red5-dominated", action=argparse.BooleanOptionalAction, default=False
+    )
     ap.add_argument("--prior-kl-floor", type=float, default=0.0)
     ap.add_argument("--min-prior", type=float, default=0.01)
     ap.add_argument("--max-rollout-ply", type=int, default=256)
