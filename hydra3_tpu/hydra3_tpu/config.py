@@ -16,6 +16,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .single_interv import SingleIntervConfig
+
 # Core architectural constants (v72_config.hpp:12-28, v72_model.hpp:19-22)
 SEQ_LEN: int = 39
 PUBLIC_WIRE_WIDTH: int = 128
@@ -1132,6 +1134,18 @@ class V72RlConfig:
         0.0  # >0 (e.g. 0.025) => decoupled off-policy q_beh commitment-gate exploration floor
     )
 
+    # Single-Intervention Pure-V PPO & Natural-Gradient RB Gate (Report #5 §§2-5, default OFF)
+    single_interv_eps: float = 0.0
+    single_interv_eps_cats: tuple[float, float, float, float] | None = None
+    single_interv_hazards: tuple[float, float, float, float] = (0.25, 0.25, 0.25, 0.50)
+    single_interv_min_gate_mass: float = 0.05
+    single_interv_min_arm_prob: float = 1.0e-4
+    single_interv_require_dama_yaku: bool = True
+    single_interv_push_late_only: bool = False
+    rb_gate_kappa: float = 0.0
+    rb_gate_c_scale: float = 0.25
+    rb_gate_delta_z_max: float = 0.25
+
     # GAE / Q-Boosting / CRN Wall-Luck LOO / Stationary Kyoku-End V_GRP
     gamma: float = 1.0
     gae_lambda: float = 0.95
@@ -1488,6 +1502,64 @@ class V72RlConfig:
                 f"({sigmas!r}); synthesize additional target sigmas post-hoc with scripts/make_edm2_v72.py"
             )
         object.__setattr__(self, "edm2_sigmas", sigmas)
+
+        si_eps = float(self.single_interv_eps)
+        if (not math.isfinite(si_eps)) or si_eps < 0.0 or si_eps >= 0.99:
+            raise ValueError(
+                f"single_interv_eps must be finite and in [0.0, 0.99), got {self.single_interv_eps!r}"
+            )
+        if si_eps > 0.0 and float(self.q_beh_commit_floor) > 0.0:
+            raise ValueError(
+                "single_interv_eps > 0.0 and q_beh_commit_floor > 0.0 are mutually exclusive "
+                "(Single-Intervention Pure-V PPO replaces legacy commit-floor V-trace)"
+            )
+        rb_kappa = float(self.rb_gate_kappa)
+        if (not math.isfinite(rb_kappa)) or rb_kappa < 0.0:
+            raise ValueError(f"rb_gate_kappa must be finite and >= 0.0, got {self.rb_gate_kappa!r}")
+        if rb_kappa > 0.0 and si_eps <= 0.0:
+            raise ValueError(
+                f"rb_gate_kappa={rb_kappa} requires single_interv_eps > 0.0 (got {si_eps})"
+            )
+        if rb_kappa > 0.0 and bool(self.kl_ema_forward):
+            raise ValueError(
+                "rb_gate_kappa > 0.0 requires Reverse-KL (kl_ema_forward=False): "
+                "Theorem 87 K_gate is exact ONLY for Reverse-KL"
+            )
+        if si_eps > 0.0:
+            _ = self.to_single_interv_config()
+
+    def to_single_interv_config(self) -> SingleIntervConfig | None:
+        """Build validated `SingleIntervConfig` when `single_interv_eps > 0.0`, else `None`."""
+        si_eps = float(self.single_interv_eps)
+        if si_eps <= 0.0:
+            return None
+        if self.single_interv_eps_cats is not None:
+            ec = tuple(float(e) for e in self.single_interv_eps_cats)
+            if len(ec) != 4:
+                raise ValueError(
+                    f"single_interv_eps_cats must have length 4, got {self.single_interv_eps_cats!r}"
+                )
+            eps_cats: tuple[float, float, float, float] = (ec[0], ec[1], ec[2], ec[3])
+        else:
+            scale = si_eps / 0.25
+            eps_cats = (0.080 * scale, 0.080 * scale, 0.065 * scale, 0.025 * scale)
+        hz = tuple(float(h) for h in self.single_interv_hazards)
+        if len(hz) != 4:
+            raise ValueError(
+                f"single_interv_hazards must have length 4, got {self.single_interv_hazards!r}"
+            )
+        hazards: tuple[float, float, float, float] = (hz[0], hz[1], hz[2], hz[3])
+        return SingleIntervConfig(
+            eps_cats=eps_cats,
+            hazards=hazards,
+            min_gate_mass=float(self.single_interv_min_gate_mass),
+            min_arm_prob=float(self.single_interv_min_arm_prob),
+            require_dama_yaku=bool(self.single_interv_require_dama_yaku),
+            push_require_south_or_oorasu=bool(self.single_interv_push_late_only),
+            rb_kappa=float(self.rb_gate_kappa),
+            rb_c_scale=float(self.rb_gate_c_scale),
+            rb_delta_z_max=float(self.rb_gate_delta_z_max),
+        )
 
 
 EDM2_MAX_SIGMA_REL: float = math.sqrt(1.0 / 12.0)

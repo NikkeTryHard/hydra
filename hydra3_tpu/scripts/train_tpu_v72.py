@@ -1121,6 +1121,8 @@ def _validate_league_anchor_cfg_compat(
         ("retro_event_pool", bool(anc_cfg.retro_event_pool), bool(actor_cfg.retro_event_pool)),
         ("readout_mode", str(anc_cfg.readout_mode), str(actor_cfg.readout_mode)),
     ]
+    if bool(anc_cfg.retro_event_residual) and (not bool(actor_cfg.retro_event_residual)):
+        checks.append(("retro_event_residual", True, False))
     if READOUT_MODE_PER_TILE in (anc_cfg.readout_mode, actor_cfg.readout_mode):
         checks.append(
             (
@@ -1296,6 +1298,46 @@ def resolve_retro_event_pool(
     return False
 
 
+def resolve_retro_event_residual(
+    args: argparse.Namespace,
+    *,
+    init_actor_path: str = "",
+    init_privq_path: str = "",
+) -> bool:
+    """Resolve effective `retro_event_residual` from CLI `--retro-event-residual` and init ckpts."""
+    want_retro_res = bool(getattr(args, "retro_event_residual", False))
+    if want_retro_res:
+        return True
+    for label, ckpt_raw, is_pq in (
+        ("INIT-ACTOR", init_actor_path, False),
+        ("INIT-PRIVQ", init_privq_path, True),
+    ):
+        ckpt_str = str(ckpt_raw or "").strip()
+        if not ckpt_str or not Path(ckpt_str).is_file():
+            continue
+        try:
+            ckpt_cfg = _infer_ckpt_model_cfg(ckpt_str, preset="auto", is_priv_qcritic=is_pq)
+        except ValueError:
+            preset_fb = (
+                str(getattr(args, "privq_preset", "") or getattr(args, "preset", "")).strip()
+                if is_pq
+                else str(getattr(args, "preset", "") or "").strip()
+            )
+            if preset_fb:
+                ckpt_cfg = _infer_ckpt_model_cfg(ckpt_str, preset=preset_fb, is_priv_qcritic=is_pq)
+            else:
+                raise
+        if ckpt_cfg.retro_event_residual:
+            args.retro_event_residual = True
+            print(
+                f"[{label}] Auto-enabled --retro-event-residual=True from checkpoint "
+                f"keys/metadata ({ckpt_str})",
+                flush=True,
+            )
+            return True
+    return False
+
+
 def resolve_actor_readout_cfg(
     args: argparse.Namespace,
     *,
@@ -1444,6 +1486,7 @@ def _reconcile_resume_arch_flags(
         ("cand_direct", "cand_direct", "--cand-direct"),
         ("critic_perm24", "critic_perm24", "--critic-perm24"),
         ("retro_event_pool", "retro_event_pool", "--retro-event-pool"),
+        ("retro_event_residual", "retro_event_residual", "--retro-event-residual"),
         ("privq_factorization_a", "privq_factorization_a", "--privq-factorization-a"),
     )
     for saved_key, attr_name, cli_flag in bool_specs:
@@ -1620,6 +1663,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         default=False,
         help="Enable Breakthrough #4 Retrospective Event Pooling on Event-GRU tile tokens 0..33.",
+    )
+    p.add_argument(
+        "--retro-event-residual",
+        action="store_true",
+        default=False,
+        help=(
+            "Enable Report #5 §§7.1-7.2 residual retro_alpha + right-censoring C_f * w_censor "
+            "Retrospective Event Pooling on Event-GRU tile tokens 0..33 (exact 0.0 step-0 warm-start)."
+        ),
     )
     p.add_argument(
         "--readout-mode",
@@ -1924,6 +1976,48 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=float,
         default=0.0,
         help="Stage S2 decoupled off-policy commitment-gate exploration floor (e.g. 0.025; 0.0 => off)",
+    )
+    p.add_argument(
+        "--single-interv-eps",
+        type=float,
+        default=0.0,
+        help=(
+            "Report #5 §§2-5 Single-Intervention Pure-V PPO total hanchan budget eps in [0, 0.99) "
+            "(e.g. 0.25; 0.0 => off, mutually exclusive with --q-beh-commit-floor)"
+        ),
+    )
+    p.add_argument(
+        "--single-interv-push-late-only",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Restrict Cat-2 Push-vs-Retreat single-intervention gate to South/West/Oorasu rounds",
+    )
+    p.add_argument(
+        "--single-interv-require-dama-yaku",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Require dama_yaku_live (tok col 112 >= 0.5) on Cat-0 Riichi-vs-Dama gate (default True)",
+    )
+    p.add_argument(
+        "--rb-gate-kappa",
+        type=float,
+        default=0.0,
+        help=(
+            "Report #5 §5.4 natural-gradient RB gate replacement weight kappa >= 0 "
+            "(requires --single-interv-eps > 0 and --no-kl-ema-forward; 0.0 => off)"
+        ),
+    )
+    p.add_argument(
+        "--rb-gate-c-scale",
+        type=float,
+        default=0.25,
+        help="Report #5 §5.4 RB gate Fisher-cancelled scale c_scale > 0 (default 0.25)",
+    )
+    p.add_argument(
+        "--rb-gate-delta-z-max",
+        type=float,
+        default=0.25,
+        help="Report #5 §5.4 RB gate Trust-Region clamp |delta_z| <= delta_z_max > 0 (default 0.25)",
     )
     p.add_argument(
         "--privq-tql-attn-ent-beta",
@@ -2783,6 +2877,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ("critic_perm24", ("--critic-perm24",)),
         ("critic_assign4x4", ("--critic-assign4x4",)),
         ("retro_event_pool", ("--retro-event-pool",)),
+        ("retro_event_residual", ("--retro-event-residual",)),
         ("privq_factorization_a", ("--privq-factorization-a",)),
         ("readout_mode", ("--readout-mode",)),
         ("readout_tile_slots", ("--readout-tile-slots",)),
@@ -2972,6 +3067,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError(f"--dr-p-gate-p0 must be in [0, 1], got {args.dr_p_gate_p0}")
     if float(args.q_beh_commit_floor) < 0.0 or float(args.q_beh_commit_floor) > 0.5:
         raise ValueError(f"--q-beh-commit-floor must be in [0, 0.5], got {args.q_beh_commit_floor}")
+    si_eps_arg = float(args.single_interv_eps)
+    if (not np.isfinite(si_eps_arg)) or si_eps_arg < 0.0 or si_eps_arg >= 0.99:
+        raise ValueError(f"--single-interv-eps must be in [0, 0.99), got {args.single_interv_eps}")
+    if si_eps_arg > 0.0 and float(args.q_beh_commit_floor) > 0.0:
+        raise ValueError(
+            "--single-interv-eps > 0 and --q-beh-commit-floor > 0 are mutually exclusive."
+        )
+    rb_k_arg = float(args.rb_gate_kappa)
+    if (not np.isfinite(rb_k_arg)) or rb_k_arg < 0.0:
+        raise ValueError(f"--rb-gate-kappa must be finite and >= 0, got {args.rb_gate_kappa}")
+    if rb_k_arg > 0.0 and si_eps_arg <= 0.0:
+        raise ValueError("--rb-gate-kappa > 0 requires --single-interv-eps > 0.")
+    if rb_k_arg > 0.0 and bool(args.kl_ema_forward):
+        raise ValueError(
+            "--rb-gate-kappa > 0 requires --no-kl-ema-forward (Thm 87 K_gate is Reverse-KL only)."
+        )
+    if (not np.isfinite(float(args.rb_gate_c_scale))) or float(args.rb_gate_c_scale) <= 0.0:
+        raise ValueError(f"--rb-gate-c-scale must be finite and > 0, got {args.rb_gate_c_scale}")
+    if (not np.isfinite(float(args.rb_gate_delta_z_max))) or float(args.rb_gate_delta_z_max) <= 0.0:
+        raise ValueError(
+            f"--rb-gate-delta-z-max must be finite and > 0, got {args.rb_gate_delta_z_max}"
+        )
     if float(args.privq_tql_attn_ent_beta) < 0.0:
         raise ValueError(
             f"--privq-tql-attn-ent-beta must be >= 0, got {args.privq_tql_attn_ent_beta}"
@@ -3438,6 +3555,8 @@ def _cfg_meta_flags(cfg: V72ModelConfig) -> dict[str, Any]:
         flags["critic_assign4x4"] = True
     if cfg.retro_event_pool:
         flags["retro_event_pool"] = True
+    if cfg.retro_event_residual:
+        flags["retro_event_residual"] = True
     return flags
 
 
@@ -3524,6 +3643,7 @@ def _build_ckpt_metadata(
     critic_perm24: bool = False,
     critic_assign4x4: bool = False,
     retro_event_pool: bool = False,
+    retro_event_residual: bool = False,
     b2_mode: str | None = None,
     b2_pos_weight: float | None = None,
     b2_danger_pos_weight: float | None = None,
@@ -3562,6 +3682,8 @@ def _build_ckpt_metadata(
         meta["critic_assign4x4"] = "true"
     if retro_event_pool:
         meta["retro_event_pool"] = "true"
+    if retro_event_residual:
+        meta["retro_event_residual"] = "true"
     if b2_mode is not None and str(b2_mode).strip():
         meta["b2_mode"] = str(b2_mode).strip()
     if b2_pos_weight is not None:
@@ -3643,6 +3765,9 @@ def resolve_rl_model_configs(
             f"(resolved from CLI and --init-privq={init_privq_path!r})."
         )
     eff_retro_event_pool = resolve_retro_event_pool(
+        args, init_actor_path=init_actor_path, init_privq_path=init_privq_path
+    )
+    eff_retro_event_residual = resolve_retro_event_residual(
         args, init_actor_path=init_actor_path, init_privq_path=init_privq_path
     )
     if eff_readout_mode == READOUT_MODE_PER_TILE and bool(args.cand_direct):
@@ -3783,6 +3908,7 @@ def resolve_rl_model_configs(
         enable_cand_direct=cd_arg,
         enable_actor_q_pub_rank4=want_actor_qpub,
         retro_event_pool=eff_retro_event_pool,
+        retro_event_residual=eff_retro_event_residual,
         readout_mode=eff_readout_mode,
         readout_tile_slots=eff_readout_tile_slots,
     )
@@ -3809,6 +3935,7 @@ def resolve_rl_model_configs(
         critic_perm24=eff_critic_perm24,
         critic_assign4x4=eff_critic_assign4x4,
         retro_event_pool=eff_retro_event_pool,
+        retro_event_residual=eff_retro_event_residual,
     )
     if args.no_event_gru:
         actor_cfg = dataclasses.replace(actor_cfg, enable_event_gru=False)
@@ -4158,6 +4285,12 @@ def main() -> None:
         kl_riichi_dama_one_sided=bool(args.kl_riichi_dama_one_sided),
         dr_p_gate_p0=float(args.dr_p_gate_p0),
         q_beh_commit_floor=float(args.q_beh_commit_floor),
+        single_interv_eps=float(args.single_interv_eps),
+        single_interv_require_dama_yaku=bool(args.single_interv_require_dama_yaku),
+        single_interv_push_late_only=bool(args.single_interv_push_late_only),
+        rb_gate_kappa=float(args.rb_gate_kappa),
+        rb_gate_c_scale=float(args.rb_gate_c_scale),
+        rb_gate_delta_z_max=float(args.rb_gate_delta_z_max),
         privq_tql_attn_ent_beta=float(args.privq_tql_attn_ent_beta),
         privq_tql_attn_ent_target=float(args.privq_tql_attn_ent_target),
         privq_tql_batch_size=int(args.privq_tql_batch_size),
@@ -4366,6 +4499,11 @@ def main() -> None:
         extra_flags.append(f"dr_p0={rl_cfg.dr_p_gate_p0:g}")
     if rl_cfg.q_beh_commit_floor > 0.0:
         extra_flags.append(f"q_beh={rl_cfg.q_beh_commit_floor:g}")
+    if rl_cfg.single_interv_eps > 0.0:
+        si_tag = f"si_eps={rl_cfg.single_interv_eps:g}"
+        if rl_cfg.rb_gate_kappa > 0.0:
+            si_tag += f",rb_k={rl_cfg.rb_gate_kappa:g}"
+        extra_flags.append(si_tag)
     if rl_cfg.kl_riichi_dama_one_sided:
         extra_flags.append("kl_rd_1s=True")
     if rl_cfg.privq_tql_attn_ent_beta > 0.0:
@@ -4442,6 +4580,8 @@ def main() -> None:
         extra_flags.append("cand_direct=1")
     if actor_cfg.retro_event_pool:
         extra_flags.append("retro_ev_pool=1")
+    if actor_cfg.retro_event_residual:
+        extra_flags.append("retro_ev_res=1")
     if actor_cfg.uses_per_tile_readout:
         extra_flags.append(f"readout=per_tile(K={actor_cfg.readout_tile_slots})")
     if abs(rl_cfg.hlgauss_weight - 0.15) > 1.0e-12:
@@ -5393,6 +5533,7 @@ def main() -> None:
             "critic_perm24": bool(privq_cfg.critic_perm24),
             "critic_assign4x4": bool(privq_cfg.critic_assign4x4),
             "retro_event_pool": bool(actor_cfg.retro_event_pool),
+            "retro_event_residual": bool(actor_cfg.retro_event_residual),
             "privq_factorization_a": bool(args.privq_factorization_a),
             "readout_mode": str(actor_cfg.readout_mode),
             "readout_tile_slots": int(actor_cfg.readout_tile_slots),
@@ -5426,6 +5567,7 @@ def main() -> None:
             "critic_perm24": bool(privq_cfg.critic_perm24),
             "critic_assign4x4": bool(privq_cfg.critic_assign4x4),
             "retro_event_pool": bool(actor_cfg.retro_event_pool),
+            "retro_event_residual": bool(actor_cfg.retro_event_residual),
             "readout_mode": str(actor_cfg.readout_mode),
             "readout_tile_slots": int(actor_cfg.readout_tile_slots),
             "backend": backend,

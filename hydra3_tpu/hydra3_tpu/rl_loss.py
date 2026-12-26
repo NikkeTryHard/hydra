@@ -55,8 +55,22 @@ from .model import (
     softmax_rank4_st,
 )
 from .s3_symmetry import sanitize_tok_pub_s3
+from .single_interv import compute_balanced_gate_delta_hat, compute_rb_gate_surrogate
 from .tpu_buffers import solve_vr2_ridge_by_profile  # noqa: F401
 from .vgrp_h3grp2 import ranks4_to_perm_index
+
+
+class SingleIntervActorBatch(NamedTuple):
+    """Per-microbatch Single-Intervention Pure-V PPO tensors (Report #5 §§3.3, 5.4)."""
+
+    w_traj: jax.Array  # [B] f32 segment importance weight W_T
+    w_prefix: jax.Array  # [B] f32 prefix importance weight W_{t-1}
+    psi_rb: jax.Array  # [B] f32 Rao-Blackwellized gate responsibility psi_t
+    gate_g01_u8: jax.Array  # [B, 32] u8 semantic gate map (0=OUT, 1=G0, 2=G1)
+    ret_term: jax.Array  # [B] f32 return target for delta_hat_term = ret_term - v_state
+    v_state: jax.Array  # [B] f32 action-independent state baseline V(s_t)
+    cat_id_i8: jax.Array  # [B] i8 semantic gate category (-1 or 0..3)
+
 
 # Static-shape ragged segment primitives (cand_game_id == B is padding bucket)
 
@@ -2671,6 +2685,7 @@ def actor_minibatch_loss(
     loop_kd_weight: float | None = None,  # RLTT intermediate self-distillation KL(sg(pi^K)||pi^k)
     ks_teacher_logp: jax.Array | None = None,  # optional [B, 32] f32 temp-scaled H711 log_softmax
     ks_beta: jax.Array | float | None = None,  # optional scalar f32 online kickstarting weight
+    si_batch: SingleIntervActorBatch | None = None,  # optional Report #5 single-interv batch
     kernel_ops: dict | None = None,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     """Exact single-tick Actor Coupled-Clipping DR/VRPO + Forward-KL EMAgnet + Aux loss."""
@@ -2825,6 +2840,7 @@ def actor_minibatch_loss(
     pi_bk: jax.Array | None = None
     valid_bk: jax.Array | None = None
     old_lp_bk: jax.Array | None = None
+    ema_lp_bk: jax.Array | None = None
     p_old_bk: jax.Array | None = None
     q_sg_bk: jax.Array | None = None
     a_q_bk: jax.Array | None = None
@@ -2938,9 +2954,11 @@ def actor_minibatch_loss(
             else:
                 b_base = e1
             b_base = lax.stop_gradient(b_base)
-            adv_eff = lax.stop_gradient((a_td + (v_exp_old - b_base)) * inv_adv_scale)
+            adv_unscaled = lax.stop_gradient(a_td + (v_exp_old - b_base))
+            adv_eff = lax.stop_gradient(adv_unscaled * inv_adv_scale)
         else:
             b_base = v_exp_old
+            adv_unscaled = a_td
             adv_eff = lax.stop_gradient(a_td * inv_adv_scale)
 
         if want_spread_mask:
@@ -3096,9 +3114,11 @@ def actor_minibatch_loss(
             else:
                 b_base = e1
             b_base = lax.stop_gradient(b_base)
-            adv_eff = lax.stop_gradient((a_td + (v_exp_old - b_base)) * inv_adv_scale)
+            adv_unscaled = lax.stop_gradient(a_td + (v_exp_old - b_base))
+            adv_eff = lax.stop_gradient(adv_unscaled * inv_adv_scale)
         else:
             b_base = v_exp_old
+            adv_unscaled = a_td
             adv_eff = lax.stop_gradient(a_td * inv_adv_scale)
 
         if want_spread_mask:
@@ -3221,7 +3241,20 @@ def actor_minibatch_loss(
 
     # Wave-3 Decoupled Off-Policy PPO IS: rho_off_ch stays strictly OUTSIDE h_DAPO & h_Q
     # (never plug pi/q_beh inside h_DAPO!) so epoch-0 rare actions stay 100% unbiased.
-    if rl_cfg.dr_control_variate:
+    # Report #5 §3.3 (Thm 88): external unclipped w_traj multiplies h_dapo strictly OUTSIDE
+    # both PPO ratio and advantage clips, and prefix w_prefix multiplies kl_ema_b.
+    w_traj_b: jax.Array | None = (
+        lax.stop_gradient(si_batch.w_traj.astype(jnp.float32)) if si_batch is not None else None
+    )
+    w_prefix_b: jax.Array | None = (
+        lax.stop_gradient(si_batch.w_prefix.astype(jnp.float32)) if si_batch is not None else None
+    )
+    if w_traj_b is not None and w_prefix_b is not None:
+        if rl_cfg.dr_control_variate:
+            pg_per_b = w_traj_b * (-h_dapo + ch_w_hq) - w_prefix_b * sum_pold_w_hq
+        else:
+            pg_per_b = -(1.0 - alpha_q) * w_traj_b * h_dapo - alpha_q * w_prefix_b * sum_pold_hq
+    elif rl_cfg.dr_control_variate:
         pg_per_b = -rho_off_ch * h_dapo + rho_off_ch * ch_w_hq - sum_pold_w_hq
     else:
         pg_per_b = -(1.0 - alpha_q) * rho_off_ch * h_dapo - alpha_q * sum_pold_hq
@@ -3280,7 +3313,20 @@ def actor_minibatch_loss(
                 )
             else:
                 h_dapo_z = m_uc_z
-        if rl_cfg.dr_control_variate:
+        if w_traj_b is not None and w_prefix_b is not None:
+            if rl_cfg.dr_control_variate:
+                sum_pold_w_hq_z = jnp.sum(
+                    jnp.where(valid_bk, p_old_sg_l * w_q_bk_sg_l * hq_z, 0.0), axis=-1
+                )
+                ch_w_hq_z = jnp.sum(jnp.where(ch_mask, w_q_bk_sg_l * hq_z, 0.0), axis=-1)
+                pg_b_z = w_traj_b * (-h_dapo_z + ch_w_hq_z) - w_prefix_b * sum_pold_w_hq_z
+            else:
+                sum_pold_hq_z = jnp.sum(jnp.where(valid_bk, p_old_sg_l * hq_z, 0.0), axis=-1)
+                pg_b_z = (
+                    -(1.0 - alpha_q_sg_l) * w_traj_b * h_dapo_z
+                    - alpha_q_sg_l * w_prefix_b * sum_pold_hq_z
+                )
+        elif rl_cfg.dr_control_variate:
             sum_pold_w_hq_z = jnp.sum(
                 jnp.where(valid_bk, p_old_sg_l * w_q_bk_sg_l * hq_z, 0.0), axis=-1
             )
@@ -3660,6 +3706,8 @@ def actor_minibatch_loss(
         fwd_u_term = fwd_w_eff * kl_unif_fwd_b
     else:
         fwd_u_term = 0.0
+    if w_prefix_b is not None:
+        kl_ema_b = w_prefix_b * kl_ema_b
     rd_term = jnp.float32(rd_beta) * kl_rd_b if use_rd_fkl else 0.0
     reg_per_b = (
         ent_w * neg_ent_b
@@ -3669,6 +3717,71 @@ def actor_minibatch_loss(
         + rl_cfg.kl_old_beta * kl_old_b
     )
     l_reg = jnp.sum(jnp.where(active_b, reg_per_b, 0.0)) / pg_denom
+
+    # Report #5 §5.4 natural-gradient RB gate surrogate & single-intervention diagnostics
+    si_cfg = rl_cfg.to_single_interv_config() if si_batch is not None else None
+    l_rb = jnp.float32(0.0)
+    si_rb_tr_clip_frac = jnp.float32(0.0)
+    if si_batch is not None:
+        assert w_traj_b is not None
+        w_act_si = jnp.where(active_b, w_traj_b, jnp.float32(0.0))
+        si_w_traj_mean = lax.stop_gradient(jnp.sum(w_act_si) / n_act)
+        si_w_traj_max = lax.stop_gradient(jnp.max(w_act_si))
+        si_w2_mean = jnp.sum(jnp.where(active_b, w_traj_b * w_traj_b, jnp.float32(0.0))) / n_act
+        si_ess_frac = lax.stop_gradient(
+            (si_w_traj_mean * si_w_traj_mean) / jnp.maximum(si_w2_mean, jnp.float32(1.0e-30))
+        )
+        psi_si_f = lax.stop_gradient(si_batch.psi_rb.astype(jnp.float32))
+        si_psi_sum = lax.stop_gradient(jnp.sum(jnp.where(active_b, psi_si_f, jnp.float32(0.0))))
+        if si_cfg is not None and float(rl_cfg.rb_gate_kappa) > 0.0:
+            if not use_dense_bk:
+                raise ValueError(
+                    "Report #5 §5.4 RB gate surrogate requires dense [B, 32] action_logits (desc_bk)"
+                )
+            assert (
+                logits_bk is not None
+                and old_lp_bk is not None
+                and ema_lp_bk is not None
+                and ch_mask is not None
+            )
+            chosen_g01_u8 = jnp.sum(
+                jnp.where(ch_mask, si_batch.gate_g01_u8.astype(jnp.int32), 0), axis=-1
+            ).astype(jnp.uint8)
+            delta_hat_term = compute_balanced_gate_delta_hat(
+                chosen_g01_u8,
+                lax.stop_gradient(si_batch.ret_term.astype(jnp.float32)),
+                lax.stop_gradient(si_batch.v_state.astype(jnp.float32)),
+            )
+            delta_hat_prod = compute_balanced_gate_delta_hat(
+                chosen_g01_u8, lax.stop_gradient(adv_unscaled), jnp.float32(0.0)
+            )
+            kl_ema_beta_eff: jax.Array | float = ke_b if use_kl_ema else jnp.float32(0.0)
+            rb_out = compute_rb_gate_surrogate(
+                logits_bk,
+                old_lp_bk,
+                ema_lp_bk,
+                si_batch.gate_g01_u8,
+                psi_si_f,
+                delta_hat_term,
+                delta_hat_prod,
+                kl_ema_beta_eff,
+                si_cfg,
+                inv_adv_scale=inv_adv_scale,
+                active_mask=active_b,
+            )
+            l_rb = rb_out.loss_mean if skip_bh else (jnp.sum(rb_out.loss_per_row) / pg_denom)
+            rb_elig = active_b & (psi_si_f > jnp.float32(0.0))
+            si_rb_tr_clip_frac = lax.stop_gradient(
+                jnp.sum(jnp.where(rb_elig, rb_out.tr_clipped.astype(jnp.float32), 0.0))
+                / jnp.maximum(jnp.sum(rb_elig.astype(jnp.float32)), jnp.float32(1.0))
+            )
+        si_rb_loss = lax.stop_gradient(l_rb)
+    else:
+        si_w_traj_mean = jnp.float32(0.0)
+        si_w_traj_max = jnp.float32(0.0)
+        si_ess_frac = jnp.float32(0.0)
+        si_psi_sum = jnp.float32(0.0)
+        si_rb_loss = jnp.float32(0.0)
 
     # Auxiliary losses (hero-masked B1_CD1 + B2a/b + optional ReadingTarget + ABC-1b/ABC-2)
     qpub_gate = jnp.clip(
@@ -3960,6 +4073,7 @@ def actor_minibatch_loss(
         + (l_opd if use_opd else 0.0)
         + (l_ks if use_ks else 0.0)
         + l_reg
+        + (l_rb if (si_batch is not None and float(rl_cfg.rb_gate_kappa) > 0.0) else 0.0)
         + (0.0 if skip_vh else act_rk4_w * l_rk4 + act_hlg_w * l_hlg)
         + (jnp.float32(qpub_w_cfg) * l_qpub if use_qpub else 0.0)
         + rl_cfg.b1_weight * l_b1
@@ -4049,6 +4163,12 @@ def actor_minibatch_loss(
         "dual_clip_frac": dual_clip_frac,
         "ratio_dev_mean": ratio_dev_mean,
         "adv_spread_keep_frac": adv_spread_keep_frac,
+        "si_w_traj_mean": si_w_traj_mean,
+        "si_w_traj_max": si_w_traj_max,
+        "si_ess_frac": si_ess_frac,
+        "si_psi_sum": si_psi_sum,
+        "si_rb_loss": si_rb_loss,
+        "si_rb_tr_clip_frac": si_rb_tr_clip_frac,
     }
 
     if rl_cfg.adaptive_dr_cstar:
