@@ -514,6 +514,59 @@ def combat_counts_to_dict(c: EvalCombatCounts) -> dict[str, Any]:
     }
 
 
+def decompose_pl120_thresholds(rank_rates: Sequence[float]) -> dict[str, float]:
+    """Exact 3-threshold PL120 decomposition (Deep Report #5 §1.1, Lean 4 Theorem 89).
+
+    Given 4-element rank probabilities `p = [p1, p2, p3, p4]` summing to 1:
+      - `pl120_first  =   40.0 * (p1 - 0.25)`
+      - `pl120_top2   =   60.0 * ((p1 + p2) - 0.50)`
+      - `pl120_avoid4 = -120.0 * (p4 - 0.25)`
+      - `pl120_total  = pl120_first + pl120_top2 + pl120_avoid4`
+                      == 90*p1 + 50*p2 - 10*p3 - 130*p4 == 120 * (K_PL_RAW_W @ p).
+    """
+    if isinstance(rank_rates, (str, bytes, bytearray)):
+        raise TypeError("rank_rates must be a 4-element numeric sequence, not str/bytes")
+    try:
+        items = list(rank_rates)
+    except TypeError as exc:
+        raise TypeError(
+            f"rank_rates must be a 4-element sequence, got {type(rank_rates).__name__}"
+        ) from exc
+    if len(items) != 4:
+        raise ValueError(f"Expected 4-element rank_rates, got length {len(items)}")
+
+    probs: list[float] = []
+    for idx, raw_val in enumerate(items):
+        if isinstance(raw_val, bool):
+            raise TypeError(f"rank_rates[{idx}] must be a real number, got bool")
+        try:
+            val = float(raw_val)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"rank_rates[{idx}] is not a scalar float: {raw_val!r}") from exc
+        if not math.isfinite(val):
+            raise ValueError(f"rank_rates[{idx}] is non-finite: {val!r}")
+        probs.append(val)
+
+    p1, p2, p3, p4 = probs
+    pl120_first = 40.0 * (p1 - 0.25)
+    pl120_top2 = 60.0 * ((p1 + p2) - 0.50)
+    pl120_avoid4 = -120.0 * (p4 - 0.25)
+    pl120_total = pl120_first + pl120_top2 + pl120_avoid4
+    pl120_direct = 90.0 * p1 + 50.0 * p2 - 10.0 * p3 - 130.0 * p4
+    identity_abs_err = abs(pl120_total - pl120_direct)
+
+    def _clean_zero(v: float) -> float:
+        return 0.0 if v == 0.0 else float(v)
+
+    return {
+        "pl120_first": _clean_zero(pl120_first),
+        "pl120_top2": _clean_zero(pl120_top2),
+        "pl120_avoid4": _clean_zero(pl120_avoid4),
+        "pl120_total": _clean_zero(pl120_total),
+        "identity_abs_err": _clean_zero(identity_abs_err),
+    }
+
+
 @dataclass
 class EvalMetricsBlock:
     """Exact mirror of `hydra3::v72::EvalMetricsBlock` (`v72_eval_stats.hpp:33-91`)."""
@@ -573,8 +626,11 @@ class EvalMetricsBlock:
     raw_pt_7d_se: float = 0.0
     raw_arena_pl_raw: float = 0.0
     raw_arena_pl_raw_se: float = 0.0
+    raw_rank_rates: list[float] = field(default_factory=lambda: [0.25, 0.25, 0.25, 0.25])
 
     def to_json_dict(self, diag: EvalAivatFitDiag) -> dict[str, Any]:
+        pl120_decomp = decompose_pl120_thresholds(self.rank_rates)
+        raw_pl120_decomp = decompose_pl120_thresholds(self.raw_rank_rates)
         return {
             "games": int(self.games_completed),
             "quads": int(self.quads_completed),
@@ -611,6 +667,7 @@ class EvalMetricsBlock:
             "mean_rank_p95": float(self.mean_rank_p95),
             "mean_score": float(self.mean_score),
             "rank_rates": [float(x) for x in self.rank_rates],
+            "pl120_decomp": pl120_decomp,
             "aivat_applied": bool(self.aivat_applied),
             "aivat_k_folds": int(self.aivat_k_folds),
             "aivat_active_channels": int(self.aivat_active_channels),
@@ -628,6 +685,8 @@ class EvalMetricsBlock:
             "raw_pt_7d_se": float(self.raw_pt_7d_se),
             "raw_arena_pl_raw": float(self.raw_arena_pl_raw),
             "raw_arena_pl_raw_se": float(self.raw_arena_pl_raw_se),
+            "raw_rank_rates": [float(x) for x in self.raw_rank_rates],
+            "raw_pl120_decomp": raw_pl120_decomp,
         }
 
 
@@ -1059,6 +1118,7 @@ def summarize_eval_quads_with_diag(
     out.raw_pt_7d_se = raw.pt_7d_se
     out.raw_arena_pl_raw = raw.arena_pl_raw
     out.raw_arena_pl_raw_se = raw.arena_pl_raw_se
+    out.raw_rank_rates = list(raw.rank_rates)
 
     if use_aivat:
         compute_zero_bias_diagnostics(cv_arr, out)
@@ -1106,6 +1166,7 @@ def summarize_eval_quads_with_diag(
     adj.raw_pt_7d_se = raw.pt_7d_se
     adj.raw_arena_pl_raw = raw.arena_pl_raw
     adj.raw_arena_pl_raw_se = raw.arena_pl_raw_se
+    adj.raw_rank_rates = list(raw.rank_rates)
     if adj.arena_pl_raw_se > 1.0e-12 and raw.arena_pl_raw_se > 1.0e-12:
         ratio = raw.arena_pl_raw_se / adj.arena_pl_raw_se
         adj.aivat_vr_factor = ratio * ratio
@@ -1235,6 +1296,7 @@ def combine_bidirectional_quads_with_diag(
     net.raw_pt_7d_se = raw_net.pt_7d_se
     net.raw_arena_pl_raw = raw_net.arena_pl_raw
     net.raw_arena_pl_raw_se = raw_net.arena_pl_raw_se
+    net.raw_rank_rates = list(raw_net.rank_rates)
     if net.arena_pl_raw_se > 1.0e-12 and raw_net.arena_pl_raw_se > 1.0e-12:
         ratio = raw_net.arena_pl_raw_se / net.arena_pl_raw_se
         net.aivat_vr_factor = ratio * ratio
@@ -1322,6 +1384,8 @@ def build_eval_json_summary(
     gps = float(net.games_completed) / wall_s
     pl120 = 120.0 * net.arena_pl_raw
     pl120_se = 120.0 * net.arena_pl_raw_se
+    pl120_decomp = decompose_pl120_thresholds(net.rank_rates)
+    raw_pl120_decomp = decompose_pl120_thresholds(net.raw_rank_rates)
 
     rec: dict[str, Any] = {
         "backend": "tpu",
@@ -1399,6 +1463,10 @@ def build_eval_json_summary(
         "mean_rank_p95": float(net.mean_rank_p95),
         "mean_score": float(net.mean_score),
         "rank_rates": [float(x) for x in net.rank_rates],
+        "pl120_first": float(pl120_decomp["pl120_first"]),
+        "pl120_top2": float(pl120_decomp["pl120_top2"]),
+        "pl120_avoid4": float(pl120_decomp["pl120_avoid4"]),
+        "pl120_decomp": pl120_decomp,
         "aivat_applied": bool(net.aivat_applied),
         "aivat_k_folds": int(net.aivat_k_folds),
         "aivat_active_channels": int(net.aivat_active_channels),
@@ -1456,6 +1524,8 @@ def build_eval_json_summary(
         "raw_pt_7d_se": float(net.raw_pt_7d_se),
         "raw_arena_pl_raw": float(net.raw_arena_pl_raw),
         "raw_arena_pl_raw_se": float(net.raw_arena_pl_raw_se),
+        "raw_rank_rates": [float(x) for x in net.raw_rank_rates],
+        "raw_pl120_decomp": raw_pl120_decomp,
         "dir_1v3": s1.to_json_dict(d1_diag),
         "dir_3v1_opp": s3.to_json_dict(d3_diag),
         "combat": c1_dict,

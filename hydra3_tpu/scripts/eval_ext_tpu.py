@@ -10,6 +10,7 @@ optional XProf capture, and ClearML-compatible JSON output.
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import subprocess
 import sys
@@ -194,6 +195,37 @@ def build_arg_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _finite_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        fv = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fv):
+        return None
+    return 0.0 if fv == 0.0 else fv
+
+
+def _extract_pl120_decomp(rec: dict[str, Any]) -> tuple[float, float, float, float] | None:
+    sources: list[dict[str, Any]] = []
+    decomp = rec.get("pl120_decomp")
+    if isinstance(decomp, dict):
+        sources.append(decomp)
+    sources.append(rec)
+    for src in sources:
+        d_first = _finite_float(src.get("pl120_first"))
+        d_top2 = _finite_float(src.get("pl120_top2"))
+        d_avoid4 = _finite_float(src.get("pl120_avoid4"))
+        if d_first is not None and d_top2 is not None and d_avoid4 is not None:
+            d_total = _finite_float(src.get("pl120_total"))
+            if d_total is None:
+                raw_sum = d_first + d_top2 + d_avoid4
+                d_total = 0.0 if raw_sum == 0.0 else raw_sum
+            return d_first, d_top2, d_avoid4, d_total
+    return None
+
+
 def _print_summary(rec: dict[str, Any]) -> None:
     pl120 = float(rec["aivat_arena_pl120"])
     pl120_se = float(rec["aivat_arena_pl120_se"])
@@ -214,6 +246,13 @@ def _print_summary(rec: dict[str, Any]) -> None:
         f"  PL120: {pl120:+.2f} +/- {pl120_se:.2f} "
         f"(95% t-CI [{ci_lo:+.2f}, {ci_hi:+.2f}], AsympCS95 [{cs_lo:+.2f}, {cs_hi:+.2f}])"
     )
+    pl120_parts = _extract_pl120_decomp(rec)
+    if pl120_parts is not None:
+        d_first, d_top2, d_avoid4, d_total = pl120_parts
+        print(
+            f"  PL120-Decomp: 1st={d_first:+.2f} | Top2={d_top2:+.2f} | "
+            f"Avoid4={d_avoid4:+.2f} (sum={d_total:+.2f})"
+        )
     print(
         f"  pt7d={rec['pt_7d']:+.2f} +/- {rec['pt_7d_se']:.2f} | "
         f"pt9d_rel={rec['pt_9d_rel']:+.2f} | "
