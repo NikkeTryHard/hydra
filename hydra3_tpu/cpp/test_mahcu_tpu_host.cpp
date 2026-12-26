@@ -13,6 +13,7 @@
 //   19. B-2b opponent open/closed melds dora, ura-dora, and red-5 parity (fact_a=false & true).
 //   20. B-2c strictly public Ryuuiisou guard v72_s3_full_perm_allowed (zero hidden-hand leak).
 //   21. TPU-DEF-3 WorkPool::busy_ fail-fast nested & concurrent reentrancy guard.
+//   35. Wave-52A fused pack+stage (flat_u32, split-BF16, 3opp, step_encode_and_pack) + C++ TV uniform_into parity.
 
 #include <algorithm>
 #include <atomic>
@@ -8524,6 +8525,610 @@ int main(int argc, char** argv) try {
                 v8_hidden_leaks,
                 v8_s3_checked,
                 v8_s3_errs
+            );
+            return 1;
+        }
+    }
+
+    // 35. Wave-52A fused single-barrier pack+stage (2-bucket, 4-bucket 3opp, split-BF16,
+    // step_encode_and_pack_flat_*) and zero-allocation C++ select_tv_uniform_into parity.
+    {
+        constexpr int B35 = 128;
+        constexpr int K35 = 4;
+        constexpr int kBMaj = 120;
+        constexpr int kBMin = 40;
+        const std::size_t bu35 = static_cast<std::size_t>(B35);
+
+        MahCuTpuPool
+            p_ref(tables_dir, B35, 1, 8, 3535ULL, 0, 16, true, 1, true, false, kWireVersionV73);
+        MahCuTpuPool
+            p_fus(tables_dir, B35, 1, 8, 3535ULL, 0, 16, true, 1, true, false, kWireVersionV73);
+        p_ref.reset_cohort(0, true, true);
+        p_fus.reset_cohort(0, true, true);
+        p_ref.init_raw_k_staging(K35, 6);
+        p_fus.init_raw_k_staging(K35, 6);
+
+        const FlatRawKLayout rk_l = compute_flat_raw_k_layout(K35, B35, kWireVersionV73);
+        std::vector<u32> manual_full(rk_l.total_words, 0U);
+        std::vector<u32> manual_lean(rk_l.lean_total_words(), 0U);
+        const std::size_t evu = static_cast<std::size_t>(rk_l.max_events);
+
+        auto manual_stage_tick = [&](const CohortBuffers& bf, int tick, bool lean) {
+            u32* dst = lean ? manual_lean.data() : manual_full.data();
+            const std::size_t tb = static_cast<std::size_t>(tick) * bu35;
+            for (std::size_t g = 0; g < bu35; ++g) {
+                const std::size_t dg = tb + g;
+                std::memcpy(
+                    dst + rk_l.tok_pub_pad128_u16.start + dg * 39U * 64U,
+                    bf.tok_pub_pad128.ptr + g * 39U * 128U,
+                    39U * 128U * sizeof(u16)
+                );
+                std::memcpy(
+                    dst + rk_l.priv_extra_u16.start +
+                        dg * 39U * static_cast<std::size_t>(kTpuPrivExtraColsV72 / 2),
+                    bf.priv_extra.ptr +
+                        g * static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72),
+                    static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72) * sizeof(u16)
+                );
+                std::memcpy(
+                    dst + rk_l.tok_ext_u16.start +
+                        dg * 39U * static_cast<std::size_t>(kTpuTokExtColsV73 / 2),
+                    bf.tok_ext.ptr + g * static_cast<std::size_t>(kTpuTokExtFloatsV73),
+                    static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(u16)
+                );
+                std::memcpy(
+                    dst + rk_l.cand_feat_u16.start +
+                        dg * 32U * static_cast<std::size_t>(kTpuCandFeatColsV73 / 2),
+                    bf.cand_feat.ptr + g * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
+                    static_cast<std::size_t>(kTpuCandFeatFloatsV73) * sizeof(u16)
+                );
+                std::memcpy(
+                    dst + rk_l.events_u32.start + dg * evu,
+                    bf.events_u32.ptr + g * evu,
+                    evu * sizeof(u32)
+                );
+                dst[rk_l.event_lens.start + dg] = static_cast<u32>(bf.event_lens.ptr[g]);
+                std::memcpy(
+                    dst + rk_l.desc_bk.start + dg * 32U * 4U,
+                    bf.desc_bk.ptr + g * 32U * 16U,
+                    32U * 16U
+                );
+                dst[rk_l.legal_counts.start + dg] = static_cast<u32>(bf.legal_counts.ptr[g]);
+                if (!lean) {
+                    std::memcpy(
+                        dst + rk_l.b1_cd1_u8.start + dg * 37U,
+                        bf.b1_cd1_u8.ptr + g * 4U * 37U,
+                        4U * 37U
+                    );
+                    std::memcpy(
+                        dst + rk_l.b2_wait_u32.start + dg * 6U,
+                        bf.b2_wait_u64.ptr + g * 3U,
+                        3U * sizeof(u64)
+                    );
+                    std::memcpy(
+                        dst + rk_l.b2_danger_u32.start + dg * 6U,
+                        bf.b2_danger_u64.ptr + g * 3U,
+                        3U * sizeof(u64)
+                    );
+                    dst[rk_l.actor_seat.start + dg] = static_cast<u32>(bf.actor_seat.ptr[g]);
+                } else {
+                    dst[rk_l.lean_actor_seat_start() + dg] = static_cast<u32>(bf.actor_seat.ptr[g]);
+                }
+            }
+        };
+
+        std::mt19937_64 rng35(35001ULL);
+        const int minor_mods[K35] = {4, 7, 5, 11};
+        int pack_mm = 0;
+        int split_mm = 0;
+        int pack4_mm = 0;
+        int comb_mm = 0;
+
+        for (int t = 0; t < K35; ++t) {
+            const CohortBuffers& br = p_ref.buffers(0);
+            std::vector<u8> um(bu35, 0U);
+            std::vector<u8> bid4(bu35, 0U);
+            for (int g = 0; g < B35; ++g) {
+                um[static_cast<std::size_t>(g)] = ((g + t) % minor_mods[t] == 0) ? 1U : 0U;
+                if (g < 4) {
+                    bid4[static_cast<std::size_t>(g)] = 255U;  // Straggler lanes still staged!
+                } else {
+                    bid4[static_cast<std::size_t>(g)] = static_cast<u8>((g + t) & 3);
+                }
+            }
+
+            // Reference: separate pack_rollout_step_flat_u32 + manual raw_k copy
+            const FlatPartBuffer& fb_ref =
+                p_ref.pack_rollout_step_flat_u32(0, um.data(), kBMaj, kBMin);
+            manual_stage_tick(br, t, false);
+            manual_stage_tick(br, t, true);
+
+            // Fused 2-bucket flat_u32 (slot 0 full) + split-BF16 (slot 1 lean)
+            std::vector<i32> comb_u32(bu35, -1);
+            std::vector<i32> comb_spl(bu35, -1);
+            const FlatPartBuffer& fb_fus = p_fus.pack_and_stage_flat_u32(
+                0,
+                um.data(),
+                kBMaj,
+                kBMin,
+                RawKStageSpec{0, t, K35, false},
+                comb_u32.data()
+            );
+            const FlatPartSplitView sv_fus = p_fus.pack_and_stage_flat_split(
+                0,
+                um.data(),
+                kBMaj,
+                kBMin,
+                RawKStageSpec{1, t, K35, true},
+                comb_spl.data()
+            );
+
+            if (fb_ref.last_overflow || fb_fus.last_overflow ||
+                fb_fus.last_n_maj != fb_ref.last_n_maj || fb_fus.last_n_min != fb_ref.last_n_min ||
+                std::memcmp(
+                    fb_fus.flat_u32.ptr,
+                    fb_ref.flat_u32.ptr,
+                    fb_ref.layout.total_words * sizeof(u32)
+                ) != 0 ||
+                std::memcmp(
+                    fb_fus.maj_gids.ptr,
+                    fb_ref.maj_gids.ptr,
+                    static_cast<std::size_t>(kBMaj) * sizeof(i32)
+                ) != 0 ||
+                std::memcmp(
+                    fb_fus.min_gids.ptr,
+                    fb_ref.min_gids.ptr,
+                    static_cast<std::size_t>(kBMin) * sizeof(i32)
+                ) != 0) {
+                ++pack_mm;
+            }
+
+            const std::size_t s_tail = fb_ref.layout.split_tail_u32();
+            if (sv_fus.bf16_u16_len != s_tail * 2U ||
+                sv_fus.tail_u32_len != fb_ref.layout.total_words - s_tail ||
+                std::memcmp(sv_fus.bf16_u16, fb_ref.flat_u32.ptr, s_tail * sizeof(u32)) != 0 ||
+                std::memcmp(
+                    sv_fus.tail_u32,
+                    fb_ref.flat_u32.ptr + s_tail,
+                    (fb_ref.layout.total_words - s_tail) * sizeof(u32)
+                ) != 0) {
+                ++split_mm;
+            }
+
+            std::vector<i32> comb_ref(bu35, -1);
+            for (int j = 0; j < fb_ref.last_n_maj; ++j) {
+                comb_ref[static_cast<std::size_t>(fb_ref.maj_gids.ptr[j])] = static_cast<i32>(j);
+            }
+            for (int j = 0; j < fb_ref.last_n_min; ++j) {
+                comb_ref[static_cast<std::size_t>(fb_ref.min_gids.ptr[j])] =
+                    static_cast<i32>(kBMaj + j);
+            }
+            if (comb_u32 != comb_ref || comb_spl != comb_ref) {
+                ++comb_mm;
+            }
+
+            // Fused 4-bucket 3-opp split-BF16 + stragglers (slot 2 full)
+            const FlatPart4Buffer& fb4_ref =
+                p_ref.pack_rollout_step_flat_3opp_u32(0, bid4.data(), 36, 36, 36, 36);
+            std::vector<i32> comb4_fus(bu35, -1);
+            const FlatPart4SplitView sv4_fus = p_fus.pack_and_stage_flat_3opp_split(
+                0,
+                bid4.data(),
+                36,
+                36,
+                36,
+                36,
+                RawKStageSpec{2, t, K35, false},
+                comb4_fus.data()
+            );
+            const std::size_t s_tail4 = fb4_ref.layout.split_tail_u32();
+            if (fb4_ref.last_overflow || sv4_fus.fb->last_overflow ||
+                sv4_fus.bf16_u16_len != s_tail4 * 2U ||
+                sv4_fus.tail_u32_len != fb4_ref.layout.total_words - s_tail4 ||
+                std::memcmp(sv4_fus.bf16_u16, fb4_ref.flat_u32.ptr, s_tail4 * sizeof(u32)) != 0 ||
+                std::memcmp(
+                    sv4_fus.tail_u32,
+                    fb4_ref.flat_u32.ptr + s_tail4,
+                    (fb4_ref.layout.total_words - s_tail4) * sizeof(u32)
+                ) != 0 ||
+                std::memcmp(sv4_fus.fb->counts.ptr, fb4_ref.counts.ptr, 4U * sizeof(i32)) != 0) {
+                ++pack4_mm;
+            }
+            std::vector<i32> comb4_ref(bu35, 0);
+            const int bo4[4] = {0, 36, 72, 108};
+            for (int k = 0; k < 4; ++k) {
+                for (int j = 0; j < fb4_ref.last_counts[k]; ++j) {
+                    comb4_ref[static_cast<std::size_t>(fb4_ref.gids[k].ptr[j])] =
+                        static_cast<i32>(bo4[k] + j);
+                }
+            }
+            if (comb4_fus != comb4_ref) {
+                ++comb_mm;
+            }
+
+            // Overflow fallback: raw_k slot 3 MUST still be staged cleanly on overflow=true
+            const FlatPartBuffer& fb_ovf = p_fus.pack_and_stage_flat_u32(
+                0,
+                um.data(),
+                1,
+                1,
+                RawKStageSpec{3, t, K35, false},
+                nullptr
+            );
+            if (!fb_ovf.last_overflow) {
+                ++pack_mm;
+            }
+
+            if (t + 1 < K35) {
+                std::vector<i32> acts35(bu35, 0);
+                for (int g = 0; g < B35; ++g) {
+                    const int lc = std::min(br.legal_counts.ptr[g], 32);
+                    const int pick =
+                        (lc > 0) ? static_cast<int>(rng35() % static_cast<u64>(lc)) : 0;
+                    acts35[static_cast<std::size_t>(g)] =
+                        (lc > 0) ? br.cand_action_id_bk.ptr[g * 32 + pick] : 0;
+                }
+                p_ref.step_and_encode(0, acts35.data(), true, true, true, false, true, true);
+                p_fus.step_and_encode(0, acts35.data(), true, true, true, false, true, true);
+            }
+        }
+
+        const RawKFlatBuffer& rk0 = p_fus.raw_k_buffer(0);
+        const RawKFlatBuffer& rk1 = p_fus.raw_k_buffer(1);
+        const RawKFlatBuffer& rk2 = p_fus.raw_k_buffer(2);
+        const RawKFlatBuffer& rk3 = p_fus.raw_k_buffer(3);
+        const int rk_full_mm =
+            (std::memcmp(rk0.flat_u32.ptr, manual_full.data(), rk_l.total_words * sizeof(u32)) != 0)
+            ? 1
+            : 0;
+        const int rk_lean_mm = (std::memcmp(
+                                    rk1.flat_u32.ptr,
+                                    manual_lean.data(),
+                                    rk_l.lean_total_words() * sizeof(u32)
+                                ) != 0)
+            ? 1
+            : 0;
+        const int rk_3opp_mm =
+            (std::memcmp(rk2.flat_u32.ptr, manual_full.data(), rk_l.total_words * sizeof(u32)) != 0)
+            ? 1
+            : 0;
+        const int rk_ovf_mm =
+            (std::memcmp(rk3.flat_u32.ptr, manual_full.data(), rk_l.total_words * sizeof(u32)) != 0)
+            ? 1
+            : 0;
+
+        // Also verify step_encode_and_pack_flat_u32 (per_seat_mask) and
+        // step_encode_and_pack_flat_split (single-barrier direct_maj) 0-byte parity!
+        int step_pack_mm = 0;
+        {
+            const CohortBuffers& br = p_ref.buffers(0);
+            std::vector<i32> acts_sp(bu35, 0);
+            for (int g = 0; g < B35; ++g) {
+                const int lc = std::min(br.legal_counts.ptr[g], 32);
+                const int pick = (lc > 0) ? static_cast<int>(rng35() % static_cast<u64>(lc)) : 0;
+                acts_sp[static_cast<std::size_t>(g)] =
+                    (lc > 0) ? br.cand_action_id_bk.ptr[g * 32 + pick] : 0;
+            }
+            std::vector<u8> seat_minor(bu35 * 4U, 0U);
+            for (int g = 0; g < B35; ++g) {
+                seat_minor[static_cast<std::size_t>(g) * 4U + static_cast<std::size_t>(g & 3)] = 1U;
+            }
+            const int tc_ref1 =
+                p_ref.step_and_encode(0, acts_sp.data(), true, true, true, false, true, true);
+            std::vector<u8> um_post(bu35, 0U);
+            for (int g = 0; g < B35; ++g) {
+                const int st_g = static_cast<int>(p_ref.buffers(0).actor_seat.ptr[g]) & 3;
+                um_post[static_cast<std::size_t>(g)] =
+                    seat_minor[static_cast<std::size_t>(g) * 4U + static_cast<std::size_t>(st_g)];
+            }
+            const FlatPartBuffer& fb_r1 =
+                p_ref.pack_rollout_step_flat_u32(0, um_post.data(), kBMaj, kBMin);
+            p_ref.stage_raw_tick(0, 4, 0, K35, true);
+
+            std::vector<i32> comb_sp(bu35, -1);
+            const StepPackFlatResult sp1 = p_fus.step_encode_and_pack_flat_u32(
+                0,
+                acts_sp.data(),
+                seat_minor.data(),
+                true,
+                kBMaj,
+                kBMin,
+                StepEncodeOpts{true, true, true, false, true, true},
+                RawKStageSpec{4, 0, K35, true},
+                comb_sp.data()
+            );
+            std::vector<i32> comb_sp_ref(bu35, -1);
+            for (int j = 0; j < fb_r1.last_n_maj; ++j) {
+                comb_sp_ref[static_cast<std::size_t>(fb_r1.maj_gids.ptr[j])] = static_cast<i32>(j);
+            }
+            for (int j = 0; j < fb_r1.last_n_min; ++j) {
+                comb_sp_ref[static_cast<std::size_t>(fb_r1.min_gids.ptr[j])] =
+                    static_cast<i32>(kBMaj + j);
+            }
+            if (sp1.actual_tc != tc_ref1 || sp1.fb->last_overflow != fb_r1.last_overflow ||
+                comb_sp != comb_sp_ref ||
+                std::memcmp(
+                    sp1.fb->flat_u32.ptr,
+                    fb_r1.flat_u32.ptr,
+                    fb_r1.layout.total_words * sizeof(u32)
+                ) != 0 ||
+                std::memcmp(
+                    p_fus.raw_k_buffer(4).flat_u32.ptr,
+                    p_ref.raw_k_buffer(4).flat_u32.ptr,
+                    rk_l.lean_total_words() * sizeof(u32)
+                ) != 0) {
+                ++step_pack_mm;
+            }
+
+            // Direct-maj single-barrier split-BF16 step + pack + stage (b_maj=128, b_min=0)
+            for (int g = 0; g < B35; ++g) {
+                const int lc = std::min(p_ref.buffers(0).legal_counts.ptr[g], 32);
+                const int pick = (lc > 0) ? static_cast<int>(rng35() % static_cast<u64>(lc)) : 0;
+                acts_sp[static_cast<std::size_t>(g)] =
+                    (lc > 0) ? p_ref.buffers(0).cand_action_id_bk.ptr[g * 32 + pick] : 0;
+            }
+            const int tc_ref2 =
+                p_ref.step_and_encode(0, acts_sp.data(), true, true, true, false, true, true);
+            const FlatPartBuffer& fb_r2 = p_ref.pack_slice_actor_flat_u32(0, B35);
+            p_ref.stage_raw_tick(0, 5, 1, K35, false);
+
+            const StepPackFlatSplitResult sp2 = p_fus.step_encode_and_pack_flat_split(
+                0,
+                acts_sp.data(),
+                nullptr,
+                false,
+                B35,
+                0,
+                StepEncodeOpts{true, true, true, false, true, true},
+                RawKStageSpec{5, 1, K35, false},
+                nullptr
+            );
+            const std::size_t st2 = fb_r2.layout.split_tail_u32();
+            if (sp2.actual_tc != tc_ref2 || sp2.view.fb->last_overflow ||
+                sp2.view.bf16_u16_len != st2 * 2U ||
+                std::memcmp(sp2.view.bf16_u16, fb_r2.flat_u32.ptr, st2 * sizeof(u32)) != 0 ||
+                std::memcmp(
+                    sp2.view.tail_u32,
+                    fb_r2.flat_u32.ptr + st2,
+                    (fb_r2.layout.total_words - st2) * sizeof(u32)
+                ) != 0 ||
+                std::memcmp(
+                    p_fus.raw_k_buffer(5).flat_u32.ptr,
+                    p_ref.raw_k_buffer(5).flat_u32.ptr,
+                    rk_l.total_words * sizeof(u32)
+                ) != 0) {
+                ++step_pack_mm;
+            }
+        }
+
+        // (b) C++ select_tv_uniform_into & select_tv_capture(uniform_train=true/false) parity
+        int tv_mm = 0;
+        int tv_total_sel = 0;
+        {
+            const CohortBuffers& bf = p_fus.buffers(0);
+            std::vector<u8> hmask(bu35, 1U);
+            std::vector<i32> ch_loc(bu35, 0);
+            for (int g = 0; g < B35; ++g) {
+                hmask[static_cast<std::size_t>(g)] = ((g % 5) == 0) ? 0U : 1U;
+                const int lc = std::max(1, std::min(bf.legal_counts.ptr[g], 32));
+                ch_loc[static_cast<std::size_t>(g)] = g % lc;
+            }
+
+            std::vector<i32> out_gid(bu35, -1);
+            std::vector<u16> out_tok(bu35 * static_cast<std::size_t>(kTpuTokenFloatsV72), 0U);
+            std::vector<u16> out_priv(
+                bu35 * static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72),
+                0U
+            );
+            std::vector<u32> out_ev(bu35 * evu, 0U);
+            std::vector<i32> out_el(bu35, -1);
+            std::vector<i8> out_desc(bu35 * 16U, 0);
+            std::vector<i8> out_seat8(bu35, -1);
+            std::vector<i32> out_seat32(bu35, -1);
+            std::vector<float> out_w(bu35, -1.0F);
+            std::vector<u16> out_ext(bu35 * static_cast<std::size_t>(kTpuTokExtFloatsV73), 0U);
+            std::vector<u16> out_cf(bu35 * static_cast<std::size_t>(kTpuCandFeatColsV73), 0U);
+
+            TvCaptureOutBufs bufs{};
+            bufs.capacity = B35;
+            bufs.out_game_id = out_gid.data();
+            bufs.ch_local = ch_loc.data();
+            bufs.out_tok_pub = out_tok.data();
+            bufs.out_priv_extra = out_priv.data();
+            bufs.out_events = out_ev.data();
+            bufs.out_event_lens = out_el.data();
+            bufs.out_ch_desc = out_desc.data();
+            bufs.out_seat_i8 = out_seat8.data();
+            bufs.out_seat_i32 = out_seat32.data();
+            bufs.out_weight = out_w.data();
+            bufs.out_tok_ext = out_ext.data();
+            bufs.out_ch_cand_feat = out_cf.data();
+
+            for (int mode = 0; mode < 4; ++mode) {
+                const bool uniform = (mode < 2);
+                const int crn_g = ((mode & 1) == 0) ? 4 : 1;
+                const float c_tv = 0.25F;
+                const float p_cal = 0.15F;
+                const int tot_lanes = B35 * 2;
+                const u64 seed_m = 0xCAFEBABE12345678ULL + static_cast<u64>(mode) * 997ULL;
+                const u8* hm_ptr = ((mode & 1) == 0) ? hmask.data() : nullptr;
+
+                // Exact reference selection formula
+                std::vector<i32> ref_idx;
+                std::vector<float> ref_w;
+                for (int g = 0; g < B35; ++g) {
+                    if (bf.legal_counts.ptr[g] < 2) {
+                        continue;
+                    }
+                    if (hm_ptr != nullptr && hm_ptr[g] == 0U) {
+                        continue;
+                    }
+                    const bool is_ho = (crn_g == 4) ? (((g >> 2) & 7) == 0) : ((g & 7) == 0);
+                    const float w_t = uniform ? 1.0F : bf.tv_weight_f32.ptr[g];
+                    const float p_t = is_ho ? p_cal : std::min(1.0F, c_tv * w_t);
+                    u64 z = seed_m + (static_cast<u64>(g) + 1ULL) * 0x9E3779B97F4A7C15ULL;
+                    z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9ULL;
+                    z = (z ^ (z >> 27U)) * 0x94D049BB133111EBULL;
+                    z = z ^ (z >> 31U);
+                    const float u = static_cast<float>(z >> 40U) * (1.0F / 16777216.0F);
+                    if (u < p_t) {
+                        ref_idx.push_back(static_cast<i32>(g));
+                        ref_w.push_back(w_t);
+                    }
+                }
+
+                const std::vector<i32> vec_idx = p_fus.select_tv_capture(
+                    0,
+                    c_tv,
+                    p_cal,
+                    crn_g,
+                    tot_lanes,
+                    seed_m,
+                    hm_ptr,
+                    uniform
+                );
+                TvCaptureParams tp{};
+                tp.c_tv = c_tv;
+                tp.p_calib = p_cal;
+                tp.crn_group = crn_g;
+                tp.total_lanes = tot_lanes;
+                tp.step_seed = seed_m;
+                tp.hero_mask = hm_ptr;
+                tp.uniform_train = uniform;
+                const int n_sel = uniform ? p_fus.select_tv_uniform_into(0, tp, bufs)
+                                          : p_fus.select_tv_capture_into(0, tp, bufs);
+
+                if (vec_idx != ref_idx || n_sel != static_cast<int>(ref_idx.size())) {
+                    ++tv_mm;
+                    continue;
+                }
+                tv_total_sel += n_sel;
+                for (int k = 0; k < n_sel; ++k) {
+                    const std::size_t ku = static_cast<std::size_t>(k);
+                    const int g = ref_idx[ku];
+                    const std::size_t gu = static_cast<std::size_t>(g);
+                    const std::size_t chu = static_cast<std::size_t>(ch_loc[gu]);
+                    if (out_gid[ku] != g || out_w[ku] != ref_w[ku] ||
+                        out_el[ku] != bf.event_lens.ptr[gu] ||
+                        out_seat8[ku] != static_cast<i8>(bf.actor_seat.ptr[gu]) ||
+                        out_seat32[ku] != bf.actor_seat.ptr[gu] ||
+                        std::memcmp(
+                            out_tok.data() + ku * static_cast<std::size_t>(kTpuTokenFloatsV72),
+                            bf.tok_pub.ptr + gu * static_cast<std::size_t>(kTpuTokenFloatsV72),
+                            static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16)
+                        ) != 0 ||
+                        std::memcmp(
+                            out_priv.data() +
+                                ku *
+                                    static_cast<std::size_t>(
+                                        kTpuTokenCountV72 * kTpuPrivExtraColsV72
+                                    ),
+                            bf.priv_extra.ptr +
+                                gu *
+                                    static_cast<std::size_t>(
+                                        kTpuTokenCountV72 * kTpuPrivExtraColsV72
+                                    ),
+                            static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72) *
+                                sizeof(u16)
+                        ) != 0 ||
+                        std::memcmp(
+                            out_ev.data() + ku * evu,
+                            bf.events_u32.ptr + gu * evu,
+                            evu * sizeof(u32)
+                        ) != 0 ||
+                        std::memcmp(
+                            out_desc.data() + ku * 16U,
+                            bf.desc_bk.ptr + (gu * 32U + chu) * 16U,
+                            16U
+                        ) != 0 ||
+                        std::memcmp(
+                            out_ext.data() + ku * static_cast<std::size_t>(kTpuTokExtFloatsV73),
+                            bf.tok_ext.ptr + gu * static_cast<std::size_t>(kTpuTokExtFloatsV73),
+                            static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(u16)
+                        ) != 0 ||
+                        std::memcmp(
+                            out_cf.data() + ku * static_cast<std::size_t>(kTpuCandFeatColsV73),
+                            bf.cand_feat.ptr +
+                                (gu * 32U + chu) * static_cast<std::size_t>(kTpuCandFeatColsV73),
+                            static_cast<std::size_t>(kTpuCandFeatColsV73) * sizeof(u16)
+                        ) != 0) {
+                        ++tv_mm;
+                    }
+                }
+            }
+
+            // Fail-closed guards: capacity overflow & missing/OOB ch_local
+            TvCaptureParams tp_all{};
+            tp_all.c_tv = 1.0F;
+            tp_all.p_calib = 1.0F;
+            tp_all.crn_group = 4;
+            tp_all.total_lanes = B35;
+            tp_all.step_seed = 42ULL;
+            tp_all.uniform_train = true;
+            TvCaptureOutBufs tiny_bufs = bufs;
+            tiny_bufs.capacity = 1;
+            const bool cap_ok = expect_throws<std::length_error>(
+                [&]() {
+                    (void)p_fus.select_tv_uniform_into(0, tp_all, tiny_bufs);
+                },
+                "TEST 35 select_tv_uniform_into tiny capacity"
+            );
+            TvCaptureOutBufs no_ch_bufs = bufs;
+            no_ch_bufs.ch_local = nullptr;
+            const bool noch_ok = expect_throws<std::invalid_argument>(
+                [&]() {
+                    (void)p_fus.select_tv_uniform_into(0, tp_all, no_ch_bufs);
+                },
+                "TEST 35 select_tv_uniform_into missing ch_local"
+            );
+            std::vector<i32> bad_ch(bu35, 32);
+            TvCaptureOutBufs bad_ch_bufs = bufs;
+            bad_ch_bufs.ch_local = bad_ch.data();
+            const bool oobch_ok = expect_throws<std::out_of_range>(
+                [&]() {
+                    (void)p_fus.select_tv_uniform_into(0, tp_all, bad_ch_bufs);
+                },
+                "TEST 35 select_tv_uniform_into OOB ch_local"
+            );
+            if (!cap_ok || !noch_ok || !oobch_ok) {
+                ++tv_mm;
+            }
+        }
+
+        std::printf(
+            "[TEST 35] Wave-52A fused pack+stage & TV uniform_into OK: "
+            "pack_mm=%d split_mm=%d pack4_mm=%d comb_mm=%d rk=(%d,%d,%d,%d) "
+            "step_pack_mm=%d tv_mm=%d tv_sel=%d\n",
+            pack_mm,
+            split_mm,
+            pack4_mm,
+            comb_mm,
+            rk_full_mm,
+            rk_lean_mm,
+            rk_3opp_mm,
+            rk_ovf_mm,
+            step_pack_mm,
+            tv_mm,
+            tv_total_sel
+        );
+        if (pack_mm != 0 || split_mm != 0 || pack4_mm != 0 || comb_mm != 0 || rk_full_mm != 0 ||
+            rk_lean_mm != 0 || rk_3opp_mm != 0 || rk_ovf_mm != 0 || step_pack_mm != 0 ||
+            tv_mm != 0 || tv_total_sel == 0) {
+            std::fprintf(
+                stderr,
+                "FAIL: TEST 35 Wave-52A parity check failed! "
+                "pack=%d split=%d pack4=%d comb=%d rk=(%d,%d,%d,%d) step_pack=%d tv=%d sel=%d\n",
+                pack_mm,
+                split_mm,
+                pack4_mm,
+                comb_mm,
+                rk_full_mm,
+                rk_lean_mm,
+                rk_3opp_mm,
+                rk_ovf_mm,
+                step_pack_mm,
+                tv_mm,
+                tv_total_sel
             );
             return 1;
         }

@@ -187,25 +187,49 @@ def _masked_lse_neg_inf(x: jax.Array, mask: jax.Array) -> jax.Array:
     has_any = jnp.any(valid, axis=-1)
     m = jnp.max(jnp.where(valid, x, jnp.float32(-jnp.inf)), axis=-1, keepdims=True)
     ms = jnp.where(has_any[..., None], m, jnp.float32(0.0))
-    s = jnp.sum(jnp.where(valid, jnp.exp(jnp.where(valid, x - ms, -jnp.inf)), 0.0), axis=-1)
+    x_safe = jnp.where(valid, x, jnp.float32(0.0))
+    s = jnp.sum(
+        jnp.where(
+            valid,
+            jnp.exp(jnp.where(valid, x_safe - ms, jnp.float32(-1.0e30))),
+            jnp.float32(0.0),
+        ),
+        axis=-1,
+    )
     return jnp.where(
         has_any,
-        jnp.squeeze(ms, -1) + jnp.log(jnp.maximum(s, jnp.float32(1.0e-38))),
+        jnp.squeeze(ms, -1) + jnp.log(jnp.maximum(s, jnp.float32(1.0e-30))),
         jnp.float32(-jnp.inf),
     )
 
 
 def _masked_lse_diff(x: jax.Array, mask: jax.Array) -> jax.Array:
     """Double-`where` differentiable masked logsumexp along `axis=-1` (`0.0` on empty rows)."""
-    has_any = jnp.any(mask, axis=-1, keepdims=True)
+    valid = mask & lax.stop_gradient(jnp.isfinite(x))
+    has_any = jnp.any(valid, axis=-1, keepdims=True)
     ms = lax.stop_gradient(
         jnp.where(
-            has_any, jnp.max(jnp.where(mask, x, jnp.float32(-1.0e30)), -1, keepdims=True), 0.0
+            has_any,
+            jnp.max(jnp.where(valid, x, jnp.float32(-jnp.inf)), axis=-1, keepdims=True),
+            jnp.float32(0.0),
         )
     )
-    e = jnp.where(mask, jnp.exp(jnp.where(mask, x - ms, jnp.float32(-1.0e30))), 0.0)
-    s = jnp.where(has_any, jnp.maximum(jnp.sum(e, -1, keepdims=True), jnp.float32(1.0e-38)), 1.0)
-    return jnp.where(jnp.squeeze(has_any, -1), jnp.squeeze(ms + jnp.log(s), -1), jnp.float32(0.0))
+    x_safe = jnp.where(valid, x, jnp.float32(0.0))
+    e = jnp.where(
+        valid,
+        jnp.exp(jnp.where(valid, x_safe - ms, jnp.float32(-1.0e30))),
+        jnp.float32(0.0),
+    )
+    s = jnp.where(
+        has_any,
+        jnp.maximum(jnp.sum(e, axis=-1, keepdims=True), jnp.float32(1.0e-30)),
+        jnp.float32(1.0),
+    )
+    return jnp.where(
+        jnp.squeeze(has_any, axis=-1),
+        jnp.squeeze(ms + jnp.log(s), axis=-1),
+        jnp.float32(0.0),
+    )
 
 
 def _normalize_legal_logp(logp_bk: jax.Array, legal: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -397,21 +421,21 @@ def sample_single_intervention_dense_bk(
     k_cur = jnp.where(elig, state.cat_k[b_idx, safe_cat], jnp.int32(0))
     eps_g, h_g = eps_arr[safe_cat], h_arr[safe_cat]
     eps_h = eps_g * h_g
-    log_eh = jnp.where(eps_h > z0, jnp.log(jnp.maximum(eps_h, f32(1.0e-38))), ninf)
+    log_eh = jnp.where(eps_h > z0, jnp.log(jnp.maximum(eps_h, f32(1.0e-30))), ninf)
     log_dec = jnp.where(
         k_cur == 0, z0, jnp.where(h_g >= f32(1.0), ninf, k_cur.astype(f32) * _log1m(h_g))
     )
     log_alpha = jnp.where(elig, log_eh + log_dec, ninf)
-    fin_a = jnp.isfinite(log_alpha)
-    alpha_t = jnp.where(fin_a, jnp.exp(jnp.where(fin_a, log_alpha, f32(-100.0))), z0)
+    raw_fin_a = jnp.isfinite(log_alpha)
+    alpha_t = jnp.where(raw_fin_a, jnp.exp(jnp.where(raw_fin_a, log_alpha, f32(-100.0))), z0)
     h_actual = jnp.where(
         elig, jnp.clip(alpha_t / jnp.maximum(f32(1.0) - state.a_cum, f32(1.0e-7)), 0.0, 1.0), z0
     )
+    fin_a = raw_fin_a & (h_actual > z0)
 
     key_trig, key_act = jax.random.split(rng_key)
-    trigger_now = (
-        elig & (~state.intervened) & (jax.random.uniform(key_trig, (b_sz,), f32) < h_actual)
-    )
+    u_trig = (jax.random.bits(key_trig, (b_sz,), jnp.uint32).astype(f32) + f32(0.5)) * f32(2.0**-32)
+    trigger_now = elig & (~state.intervened) & (u_trig < h_actual)
 
     g0, g1 = gate_g01_u8 == jnp.uint8(GATE_G0), gate_g01_u8 == jnp.uint8(GATE_G1)
     log_m0, log_m1, log_half = (
@@ -420,14 +444,14 @@ def sample_single_intervention_dense_bk(
         f32(_LOG_HALF),
     )
     log_b = jnp.where(
-        g1,
+        g1 & lp_ok,
         log_half + lp_norm - log_m1[:, None],
-        jnp.where(g0, log_half + lp_norm - log_m0[:, None], f32(-1.0e30)),
+        jnp.where(g0 & lp_ok, log_half + lp_norm - log_m0[:, None], f32(-1.0e30)),
     )
     beh_lp = jnp.where(trigger_now[:, None], log_b, lp_norm)
     u_act = jax.random.uniform(key_act, lp_norm.shape, f32, minval=1.0e-7, maxval=1.0 - 1.0e-7)
     noisy = jnp.where(
-        jnp.where(trigger_now[:, None], g0 | g1, lp_ok),
+        jnp.where(trigger_now[:, None], (g0 | g1) & lp_ok, lp_ok),
         beh_lp - jnp.log(-jnp.log(u_act)),
         f32(-1.0e30),
     )
@@ -546,12 +570,23 @@ def compute_balanced_gate_delta_hat(
 
 def _within_arm_reverse_kl(
     old_lp: jax.Array, ema_lp: jax.Array, mask: jax.Array, lm_old: jax.Array, lm_ref: jax.Array
-) -> jax.Array:
-    log_q0 = jnp.where(mask, old_lp - lm_old[..., None], jnp.float32(-1.0e30))
-    q0 = jnp.where(mask, jnp.exp(log_q0), jnp.float32(0.0))
-    pos = mask & (q0 > jnp.float32(0.0))
-    log_qr = jnp.where(pos, ema_lp - lm_ref[..., None], jnp.float32(0.0))
-    return jnp.sum(jnp.where(pos, q0 * jnp.where(pos, log_q0 - log_qr, 0.0), 0.0), axis=-1)
+) -> tuple[jax.Array, jax.Array]:
+    floor, z0 = jnp.float32(_FINITE_LOGP_FLOOR), jnp.float32(0.0)
+    lm_old_fin, lm_ref_fin = jnp.isfinite(lm_old), jnp.isfinite(lm_ref)
+    lm_old_s = jnp.where(lm_old_fin, lm_old, z0)
+    lm_ref_s = jnp.where(lm_ref_fin, lm_ref, z0)
+    old_ok = mask & (old_lp > floor) & jnp.isfinite(old_lp) & lm_old_fin[..., None]
+    old_safe = jnp.where(old_ok, old_lp, z0)
+    log_q0 = jnp.where(old_ok, old_safe - lm_old_s[..., None], jnp.float32(-1.0e30))
+    q0 = jnp.where(old_ok, jnp.exp(log_q0), z0)
+    pos = old_ok & (q0 > z0)
+    ref_ok = (ema_lp > floor) & jnp.isfinite(ema_lp) & lm_ref_fin[..., None]
+    support_ok = jnp.all((~pos) | ref_ok, axis=-1)
+    both_ok = pos & ref_ok
+    ema_safe = jnp.where(both_ok, ema_lp, z0)
+    log_qr = jnp.where(both_ok, ema_safe - lm_ref_s[..., None], z0)
+    kl = jnp.sum(jnp.where(both_ok, q0 * jnp.where(both_ok, log_q0 - log_qr, z0), z0), axis=-1)
+    return jnp.where(support_ok, kl, z0), support_ok
 
 
 def compute_rb_gate_surrogate(
@@ -582,19 +617,27 @@ def compute_rb_gate_surrogate(
         if active_mask is None
         else active_mask.astype(jnp.bool_)
     )
-    rv = act & has_both
-
-    z_th = _masked_lse_diff(logits_f, g1) - _masked_lse_diff(logits_f, g0)
-    lm0_0, lm1_0 = _masked_lse_diff(old_lp, g0), _masked_lse_diff(old_lp, g1)
-    lm0_r, lm1_r = _masked_lse_diff(ema_lp, g0), _masked_lse_diff(ema_lp, g1)
-    z_0, z_ref = jnp.where(rv, lm1_0 - lm0_0, z0), jnp.where(rv, lm1_r - lm0_r, z0)
-    k_gate = jnp.where(
-        rv,
-        (z_0 - z_ref)
-        + _within_arm_reverse_kl(old_lp, ema_lp, g1, lm1_0, lm1_r)
-        - _within_arm_reverse_kl(old_lp, ema_lp, g0, lm0_0, lm0_r),
-        z0,
+    lm0_0, lm1_0 = _masked_lse_neg_inf(old_lp, g0), _masked_lse_neg_inf(old_lp, g1)
+    lm0_r, lm1_r = _masked_lse_neg_inf(ema_lp, g0), _masked_lse_neg_inf(ema_lp, g1)
+    fin_lg = lax.stop_gradient(jnp.isfinite(logits_f))
+    rv = (
+        act
+        & has_both
+        & jnp.any(g0 & fin_lg, axis=-1)
+        & jnp.any(g1 & fin_lg, axis=-1)
+        & jnp.isfinite(lm0_0)
+        & jnp.isfinite(lm1_0)
     )
+
+    z_th = _masked_lse_diff(logits_f, g1 & rv[..., None]) - _masked_lse_diff(
+        logits_f, g0 & rv[..., None]
+    )
+    z_0 = jnp.where(rv, lm1_0 - lm0_0, z0)
+    k1, sup1 = _within_arm_reverse_kl(old_lp, ema_lp, g1, lm1_0, lm1_r)
+    k0, sup0 = _within_arm_reverse_kl(old_lp, ema_lp, g0, lm0_0, lm0_r)
+    ref_ok = rv & jnp.isfinite(lm0_r) & jnp.isfinite(lm1_r) & sup0 & sup1
+    z_ref = jnp.where(ref_ok, lm1_r - lm0_r, z0)
+    k_gate = jnp.where(ref_ok, (z_0 - z_ref) + k1 - k0, z0)
     log_m = _safe_logaddexp(
         jnp.where(rv, lm0_0, f32(-jnp.inf)), jnp.where(rv, lm1_0, f32(-jnp.inf))
     )
@@ -606,18 +649,20 @@ def compute_rb_gate_surrogate(
         jnp.asarray(inv_adv_scale, f32),
         jnp.asarray(kl_ema_beta, f32),
     )
+    kl_term = jnp.where(ref_ok & (beta > z0), beta * (c_sc - h_gate) * k_gate, z0)
     raw_c = (
         f32(cfg.rb_kappa)
         * psi_rb.astype(f32)
         * (
             (c_sc * delta_hat_term.astype(f32) - h_gate * delta_hat_prod.astype(f32)) * inv_sc
-            - beta * (c_sc - h_gate) * k_gate
+            - kl_term
         )
     )
-    rb_c = lax.stop_gradient(jnp.where(rv, raw_c, z0))
+    rb_c = lax.stop_gradient(jnp.where(rv & jnp.isfinite(raw_c), raw_c, z0))
 
-    dz, dz_max = jnp.where(rv, z_th - z_0, z0), f32(cfg.rb_delta_z_max)
-    loss_row = jnp.where(rv, -jnp.minimum(rb_c * dz, rb_c * jnp.clip(dz, -dz_max, dz_max)), z0)
+    dz_ok = rv & lax.stop_gradient(jnp.isfinite(z_th))
+    dz, dz_max = jnp.where(dz_ok, z_th - z_0, z0), f32(cfg.rb_delta_z_max)
+    loss_row = jnp.where(dz_ok, -jnp.minimum(rb_c * dz, rb_c * jnp.clip(dz, -dz_max, dz_max)), z0)
     loss_mean = jnp.sum(loss_row) / jnp.maximum(jnp.sum(act.astype(f32)), f32(1.0))
-    tr_clip = rv & (((rb_c > z0) & (dz > dz_max)) | ((rb_c < z0) & (dz < -dz_max)))
+    tr_clip = dz_ok & (((rb_c > z0) & (dz > dz_max)) | ((rb_c < z0) & (dz < -dz_max)))
     return RBGateSurrogateOut(loss_row, loss_mean, rb_c, k_gate, h_gate, dz, tr_clip)

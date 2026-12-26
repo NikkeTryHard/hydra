@@ -509,6 +509,7 @@ class TerminalVerifiedRing:
         self._tmp_p = np.empty((self.Bc,), dtype=np.float32)
         self._tmp_u = np.empty((self.Bc,), dtype=np.float32)
         self._tmp_take = np.empty((self.Bc,), dtype=np.bool_)
+        self._tmp_slots = np.empty((self.Bc,), dtype=np.int32)
         self._empty_i32 = np.empty((0,), dtype=np.int32)
         self._tv_p_max = np.float32(
             max(
@@ -516,6 +517,17 @@ class TerminalVerifiedRing:
                 self.p_calib,
             )
         )
+        # Lazily allocated `[Bc, ...]` C-contiguous scratch for C++ `select_tv_uniform_into`
+        self._cpp_tv_gid: np.ndarray | None = None
+        self._cpp_tv_tok: np.ndarray | None = None
+        self._cpp_tv_priv: np.ndarray | None = None
+        self._cpp_tv_ev: np.ndarray | None = None
+        self._cpp_tv_el: np.ndarray | None = None
+        self._cpp_tv_desc: np.ndarray | None = None
+        self._cpp_tv_seat: np.ndarray | None = None
+        self._cpp_tv_weight: np.ndarray | None = None
+        self._cpp_tv_tok_ext: np.ndarray | None = None
+        self._cpp_tv_ch_cf: np.ndarray | None = None
 
     @property
     def p_valid(self) -> np.ndarray:
@@ -753,7 +765,11 @@ class TerminalVerifiedRing:
         if len(self._free_slots) < n_take:
             self._grow_pool(n_take - len(self._free_slots))
 
-        slots = np.empty((n_take,), dtype=np.int32)
+        slots = (
+            self._tmp_slots[:n_take]
+            if (n_take <= self._tmp_slots.shape[0])
+            else np.empty((n_take,), dtype=np.int32)
+        )
         base = cohort * self.Bc
         for j in range(n_take):
             sl = self._free_slots.pop()
@@ -784,6 +800,110 @@ class TerminalVerifiedRing:
                 self._pool_u4_act[slots] = np.asarray(u4_act_sub, dtype=np.float32)
             else:
                 self._pool_u4_act[slots] = self.u4[None, :]
+
+    def _ensure_cpp_tv_scratch(self) -> None:
+        """Lazily allocate one reusable `[Bc, ...]` C-contiguous scratch set for C++ TV capture."""
+        if self._cpp_tv_gid is not None:
+            return
+        bc = self.Bc
+        self._cpp_tv_gid = np.empty((bc,), dtype=np.int32)
+        self._cpp_tv_tok = np.empty((bc, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16)
+        self._cpp_tv_priv = np.empty((bc, SEQ_LEN, PRIV_EXTRA_COLS), dtype=np.uint16)
+        self._cpp_tv_ev = np.empty((bc, self.max_events), dtype=np.uint32)
+        self._cpp_tv_el = np.empty((bc,), dtype=np.int32)
+        self._cpp_tv_desc = np.empty((bc, 16), dtype=np.int8)
+        self._cpp_tv_seat = np.empty((bc,), dtype=np.int8)
+        self._cpp_tv_weight = np.empty((bc,), dtype=np.float32)
+        self._cpp_tv_tok_ext = (
+            np.empty((bc, SEQ_LEN, TOK_EXT_COLS_V73), dtype=np.uint16) if self.has_tok_ext else None
+        )
+        self._cpp_tv_ch_cf = (
+            np.empty((bc, CAND_FEAT_COLS_V73), dtype=np.uint16) if self.has_cand_feat else None
+        )
+
+    def capture_uniform_cpp_into(
+        self,
+        pool: Any,
+        cohort: int,
+        ch_local: np.ndarray,  # [Bc] i32
+        hero_mask: np.ndarray | None = None,  # optional [Bc] bool
+        *,
+        step_seed: int | None = None,
+        u4_seat_prof_c: np.ndarray | None = None,  # optional [Bc, 4] i32
+        mu_u4_table: np.ndarray | None = None,  # optional [K, 4] f32
+    ) -> int:
+        """Zero-allocation GIL-released C++ uniform TV capture directly into pending pool.
+
+        Calls `pool.select_tv_uniform_into(...)` into preallocated `[Bc, ...]` scratch buffers
+        (eliminating all per-tick NumPy selection ops, fancy-indexed copies, and `tv_worker`
+        Future submissions) and inserts only the `[:n_sel]` selected rows (`~4` rows/tick).
+        """
+        self._ensure_cpp_tv_scratch()
+        assert (
+            self._cpp_tv_gid is not None
+            and self._cpp_tv_tok is not None
+            and self._cpp_tv_priv is not None
+            and self._cpp_tv_ev is not None
+            and self._cpp_tv_el is not None
+            and self._cpp_tv_desc is not None
+            and self._cpp_tv_seat is not None
+            and self._cpp_tv_weight is not None
+        )
+        ch_arg = (
+            ch_local
+            if (ch_local.dtype == np.int32 and ch_local.flags.c_contiguous)
+            else np.ascontiguousarray(ch_local, dtype=np.int32)
+        )
+        hero_arg = (
+            hero_mask
+            if (hero_mask is None or hero_mask.flags.c_contiguous)
+            else np.ascontiguousarray(hero_mask)
+        )
+        seed_u64 = int(self.rng.integers(0, (1 << 63) - 1)) if step_seed is None else int(step_seed)
+        n_sel = int(
+            pool.select_tv_uniform_into(
+                cohort,
+                self.c_tv,
+                self.p_calib,
+                self.crn_group,
+                self.L,
+                seed_u64,
+                self._cpp_tv_gid,
+                hero_mask=hero_arg,
+                ch_local=ch_arg,
+                out_tok_pub=self._cpp_tv_tok,
+                out_priv_extra=self._cpp_tv_priv,
+                out_events=self._cpp_tv_ev,
+                out_event_lens=self._cpp_tv_el,
+                out_ch_desc=self._cpp_tv_desc,
+                out_seat=self._cpp_tv_seat,
+                out_weight=self._cpp_tv_weight,
+                out_tok_ext=self._cpp_tv_tok_ext,
+                out_ch_cand_feat=self._cpp_tv_ch_cf,
+            )
+        )
+        if n_sel <= 0:
+            return 0
+        idx_sub = self._cpp_tv_gid[:n_sel]
+        seat_sub = self._cpp_tv_seat[:n_sel]
+        u4_act_sub: np.ndarray | None = None
+        if (u4_seat_prof_c is not None) and (mu_u4_table is not None):
+            tv_prof_act = u4_seat_prof_c[idx_sub, seat_sub.astype(np.int32) & 3]
+            u4_act_sub = mu_u4_table[tv_prof_act]
+        self.store_captured_rows(
+            cohort,
+            idx_sub,
+            self._cpp_tv_tok[:n_sel],
+            self._cpp_tv_priv[:n_sel],
+            self._cpp_tv_ev[:n_sel],
+            self._cpp_tv_el[:n_sel],
+            self._cpp_tv_desc[:n_sel],
+            seat_sub,
+            self._cpp_tv_tok_ext[:n_sel] if self._cpp_tv_tok_ext is not None else None,
+            self._cpp_tv_ch_cf[:n_sel] if self._cpp_tv_ch_cf is not None else None,
+            u4_act_sub,
+        )
+        return n_sel
 
     def capture_step(
         self,

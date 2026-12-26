@@ -69,8 +69,10 @@ using hydra3::tpu_host::FlatBootBuffer;
 using hydra3::tpu_host::FlatBootLayout;
 using hydra3::tpu_host::FlatPart4Buffer;
 using hydra3::tpu_host::FlatPart4Layout;
+using hydra3::tpu_host::FlatPart4SplitView;
 using hydra3::tpu_host::FlatPartBuffer;
 using hydra3::tpu_host::FlatPartLayout;
+using hydra3::tpu_host::FlatPartSplitView;
 using hydra3::tpu_host::FlatRawKLayout;
 using hydra3::tpu_host::GrpEvalResult;
 using hydra3::tpu_host::H3Grp2Mlp;
@@ -82,6 +84,7 @@ using hydra3::tpu_host::kDefaultPayoffPl120;
 using hydra3::tpu_host::LiveWallLe3BatchResult;
 using hydra3::tpu_host::MahCuTpuPool;
 using hydra3::tpu_host::RawKFlatBuffer;
+using hydra3::tpu_host::RawKStageSpec;
 using hydra3::tpu_host::repair_and_validate_riichi_worlds_batch;
 using hydra3::tpu_host::RepairValidateRiichiBatchResult;
 using hydra3::tpu_host::SafeBayesRiichiBatchResult;
@@ -95,7 +98,12 @@ using hydra3::tpu_host::SliceU32;
 using hydra3::tpu_host::Stage2WaveInput;
 using hydra3::tpu_host::Stage2WaveRaggedInput;
 using hydra3::tpu_host::StepAndPackResult;
+using hydra3::tpu_host::StepEncodeOpts;
+using hydra3::tpu_host::StepPackFlatResult;
+using hydra3::tpu_host::StepPackFlatSplitResult;
 using hydra3::tpu_host::TrueRonSettlementBatchResult;
+using hydra3::tpu_host::TvCaptureOutBufs;
+using hydra3::tpu_host::TvCaptureParams;
 using hydra3::tpu_host::WorldPhysicsBatchResult;
 using hydra3::tpu_host::WorldsPrivAndDealInResult;
 
@@ -601,6 +609,69 @@ nb::ndarray<nb::numpy, T> copy_ptr_nd(
     return nb::ndarray<nb::numpy, T>(data, N, shape, std::move(owner));
 }
 
+template <typename T, std::size_t N>
+nb::ndarray<nb::numpy, T> view_shared_nd_or_empty(
+    T* ptr,
+    const std::shared_ptr<void>& owner_sp,
+    const std::size_t (&shape)[N]
+) {
+    std::size_t total = 1U;
+    for (std::size_t i = 0; i < N; ++i) {
+        total *= shape[i];
+    }
+    if (total == 0U || ptr == nullptr || !owner_sp) {
+        return copy_ptr_nd<T>(nullptr, 0U, shape);
+    }
+    return view_shared_nd(ptr, owner_sp, shape);
+}
+
+inline std::int32_t* parse_opt_comb_out(
+    const nb::object& obj,
+    int expected_len,
+    nb::ndarray<std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>& hold
+) {
+    if (obj.is_none()) {
+        return nullptr;
+    }
+    hold = nb::cast<nb::ndarray<std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>>(obj);
+    if (static_cast<int>(hold.shape(0)) != expected_len) {
+        throw std::invalid_argument("comb_out length must equal batch_per_cohort");
+    }
+    return hold.data();
+}
+
+inline const std::uint8_t* parse_opt_seat_is_minor(
+    const nb::object& obj,
+    int expected_batch,
+    nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>& hold,
+    bool& per_seat_mask
+) {
+    per_seat_mask = false;
+    if (obj.is_none()) {
+        return nullptr;
+    }
+    hold = nb::cast<nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>>(obj);
+    const auto dt = hold.dtype();
+    if (dt.bits != 8U ||
+        (dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::Bool) &&
+         dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::UInt) &&
+         dt.code != static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int))) {
+        throw std::invalid_argument(
+            "seat_is_minor must be 1-byte contiguous bool/uint8/int8 array"
+        );
+    }
+    if (hold.ndim() == 1U && static_cast<int>(hold.shape(0)) == expected_batch) {
+        per_seat_mask = false;
+        return static_cast<const std::uint8_t*>(hold.data());
+    }
+    if (hold.ndim() == 2U && static_cast<int>(hold.shape(0)) == expected_batch &&
+        hold.shape(1) == 4U) {
+        per_seat_mask = true;
+        return static_cast<const std::uint8_t*>(hold.data());
+    }
+    throw std::invalid_argument("seat_is_minor must have shape (B,) or (B, 4)");
+}
+
 nb::ndarray<nb::numpy, std::int32_t> select_tv_capture_py(
     const MahCuTpuPool& pool,
     int cohort,
@@ -609,7 +680,8 @@ nb::ndarray<nb::numpy, std::int32_t> select_tv_capture_py(
     int crn_group,
     int total_lanes,
     std::uint64_t step_seed,
-    const nb::object& hero_mask_obj
+    const nb::object& hero_mask_obj,
+    bool uniform_train
 ) {
     const std::uint8_t* hm_ptr = nullptr;
     nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu> hm_arr;
@@ -627,11 +699,188 @@ nb::ndarray<nb::numpy, std::int32_t> select_tv_capture_py(
             crn_group,
             total_lanes,
             step_seed,
-            hm_ptr
+            hm_ptr,
+            uniform_train
         );
     }
     const std::size_t n = sel.size();
     return copy_ptr_nd(sel.data(), n, {n});
+}
+
+int select_tv_capture_into_py(
+    const MahCuTpuPool& pool,
+    int cohort,
+    float c_tv,
+    float p_calib,
+    int crn_group,
+    int total_lanes,
+    std::uint64_t step_seed,
+    nb::ndarray<std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> out_game_id,
+    const nb::object& hero_mask_obj,
+    const nb::object& ch_local_obj,
+    const nb::object& out_tok_pub_obj,
+    const nb::object& out_priv_extra_obj,
+    const nb::object& out_events_obj,
+    const nb::object& out_event_lens_obj,
+    const nb::object& out_ch_desc_obj,
+    const nb::object& out_seat_obj,
+    const nb::object& out_weight_obj,
+    const nb::object& out_tok_ext_obj,
+    const nb::object& out_ch_cand_feat_obj,
+    bool uniform_train
+) {
+    const int cap = static_cast<int>(out_game_id.shape(0));
+    const int batch = pool.batch_per_cohort();
+    const int max_ev = pool.max_events();
+
+    TvCaptureParams params{};
+    params.c_tv = c_tv;
+    params.p_calib = p_calib;
+    params.crn_group = crn_group;
+    params.total_lanes = total_lanes;
+    params.step_seed = step_seed;
+    params.uniform_train = uniform_train;
+
+    TvCaptureOutBufs out{};
+    out.capacity = cap;
+    out.out_game_id = out_game_id.data();
+
+    nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu> hm_arr;
+    if (!hero_mask_obj.is_none()) {
+        hm_arr = nb::cast<nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu>>(hero_mask_obj);
+        params.hero_mask = require_u8_mask(hm_arr, batch, "hero_mask");
+    }
+
+    nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> ch_arr;
+    if (!ch_local_obj.is_none()) {
+        ch_arr =
+            nb::cast<nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>>(
+                ch_local_obj
+            );
+        if (static_cast<int>(ch_arr.shape(0)) != batch) {
+            throw std::invalid_argument("ch_local length must equal batch_per_cohort");
+        }
+        out.ch_local = ch_arr.data();
+    }
+
+    nb::ndarray<std::uint16_t, nb::shape<-1, 39, 128>, nb::c_contig, nb::device::cpu> tok_arr;
+    if (!out_tok_pub_obj.is_none()) {
+        tok_arr = nb::cast<
+            nb::ndarray<std::uint16_t, nb::shape<-1, 39, 128>, nb::c_contig, nb::device::cpu>>(
+            out_tok_pub_obj
+        );
+        if (static_cast<int>(tok_arr.shape(0)) < cap) {
+            throw std::invalid_argument("out_tok_pub leading dim must be >= len(out_game_id)");
+        }
+        out.out_tok_pub = tok_arr.data();
+    }
+
+    nb::ndarray<std::uint16_t, nb::shape<-1, 39, 16>, nb::c_contig, nb::device::cpu> priv_arr;
+    if (!out_priv_extra_obj.is_none()) {
+        priv_arr = nb::cast<
+            nb::ndarray<std::uint16_t, nb::shape<-1, 39, 16>, nb::c_contig, nb::device::cpu>>(
+            out_priv_extra_obj
+        );
+        if (static_cast<int>(priv_arr.shape(0)) < cap) {
+            throw std::invalid_argument("out_priv_extra leading dim must be >= len(out_game_id)");
+        }
+        out.out_priv_extra = priv_arr.data();
+    }
+
+    nb::ndarray<std::uint32_t, nb::shape<-1, -1>, nb::c_contig, nb::device::cpu> ev_arr;
+    if (!out_events_obj.is_none()) {
+        ev_arr =
+            nb::cast<nb::ndarray<std::uint32_t, nb::shape<-1, -1>, nb::c_contig, nb::device::cpu>>(
+                out_events_obj
+            );
+        if (static_cast<int>(ev_arr.shape(0)) < cap ||
+            static_cast<int>(ev_arr.shape(1)) != max_ev) {
+            throw std::invalid_argument(
+                "out_events shape must be (>= len(out_game_id), max_events)"
+            );
+        }
+        out.out_events = ev_arr.data();
+    }
+
+    nb::ndarray<std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> el_arr;
+    if (!out_event_lens_obj.is_none()) {
+        el_arr = nb::cast<nb::ndarray<std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>>(
+            out_event_lens_obj
+        );
+        if (static_cast<int>(el_arr.shape(0)) < cap) {
+            throw std::invalid_argument("out_event_lens length must be >= len(out_game_id)");
+        }
+        out.out_event_lens = el_arr.data();
+    }
+
+    nb::ndarray<std::int8_t, nb::shape<-1, 16>, nb::c_contig, nb::device::cpu> desc_arr;
+    if (!out_ch_desc_obj.is_none()) {
+        desc_arr =
+            nb::cast<nb::ndarray<std::int8_t, nb::shape<-1, 16>, nb::c_contig, nb::device::cpu>>(
+                out_ch_desc_obj
+            );
+        if (static_cast<int>(desc_arr.shape(0)) < cap) {
+            throw std::invalid_argument("out_ch_desc leading dim must be >= len(out_game_id)");
+        }
+        out.out_ch_desc = desc_arr.data();
+    }
+
+    nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu> seat_arr;
+    if (!out_seat_obj.is_none()) {
+        seat_arr =
+            nb::cast<nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu>>(out_seat_obj);
+        if (static_cast<int>(seat_arr.shape(0)) < cap) {
+            throw std::invalid_argument("out_seat length must be >= len(out_game_id)");
+        }
+        const auto dt = seat_arr.dtype();
+        if (dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int) && dt.bits == 8U) {
+            out.out_seat_i8 = static_cast<std::int8_t*>(seat_arr.data());
+        } else if (
+            dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int) && dt.bits == 32U
+        ) {
+            out.out_seat_i32 = static_cast<std::int32_t*>(seat_arr.data());
+        } else {
+            throw std::invalid_argument("out_seat must have int8 or int32 dtype");
+        }
+    }
+
+    nb::ndarray<float, nb::shape<-1>, nb::c_contig, nb::device::cpu> w_arr;
+    if (!out_weight_obj.is_none()) {
+        w_arr = nb::cast<nb::ndarray<float, nb::shape<-1>, nb::c_contig, nb::device::cpu>>(
+            out_weight_obj
+        );
+        if (static_cast<int>(w_arr.shape(0)) < cap) {
+            throw std::invalid_argument("out_weight length must be >= len(out_game_id)");
+        }
+        out.out_weight = w_arr.data();
+    }
+
+    nb::ndarray<std::uint16_t, nb::shape<-1, 39, 16>, nb::c_contig, nb::device::cpu> ext_arr;
+    if (!out_tok_ext_obj.is_none()) {
+        ext_arr = nb::cast<
+            nb::ndarray<std::uint16_t, nb::shape<-1, 39, 16>, nb::c_contig, nb::device::cpu>>(
+            out_tok_ext_obj
+        );
+        if (static_cast<int>(ext_arr.shape(0)) < cap) {
+            throw std::invalid_argument("out_tok_ext leading dim must be >= len(out_game_id)");
+        }
+        out.out_tok_ext = ext_arr.data();
+    }
+
+    nb::ndarray<std::uint16_t, nb::shape<-1, 16>, nb::c_contig, nb::device::cpu> cf_arr;
+    if (!out_ch_cand_feat_obj.is_none()) {
+        cf_arr =
+            nb::cast<nb::ndarray<std::uint16_t, nb::shape<-1, 16>, nb::c_contig, nb::device::cpu>>(
+                out_ch_cand_feat_obj
+            );
+        if (static_cast<int>(cf_arr.shape(0)) < cap) {
+            throw std::invalid_argument("out_ch_cand_feat leading dim must be >= len(out_game_id)");
+        }
+        out.out_ch_cand_feat = cf_arr.data();
+    }
+
+    nb::gil_scoped_release release;
+    return pool.select_tv_capture_into(cohort, params, out);
 }
 
 std::vector<int> parse_bucket_seq(const nb::object& obj, const char* name) {
@@ -2671,6 +2920,196 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("encode_belief") = true
         )
         .def(
+            "step_encode_and_pack_flat_u32",
+            [](MahCuTpuPool& pool,
+               int cohort,
+               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>
+                   actions,
+               int b_maj,
+               int b_min,
+               const nb::object& seat_is_minor_obj,
+               bool encode_priv,
+               bool auto_reset,
+               bool skip_compact,
+               bool stop_at_kyoku,
+               bool compute_aivat,
+               bool encode_belief,
+               int stage_buf_slot,
+               int stage_k_slot,
+               int stage_k_steps,
+               bool skip_belief_targets,
+               const nb::object& comb_out_obj) {
+                const int batch = pool.batch_per_cohort();
+                if (static_cast<int>(actions.shape(0)) != batch) {
+                    throw std::invalid_argument("actions length must equal batch_per_cohort");
+                }
+                nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> sm_hold;
+                bool per_seat = false;
+                const auto* sm_ptr =
+                    parse_opt_seat_is_minor(seat_is_minor_obj, batch, sm_hold, per_seat);
+                nb::ndarray<std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> comb_hold;
+                auto* comb_ptr = parse_opt_comb_out(comb_out_obj, batch, comb_hold);
+                const auto* act_ptr = actions.data();
+                const StepEncodeOpts opts{
+                    encode_priv,
+                    auto_reset,
+                    skip_compact,
+                    stop_at_kyoku,
+                    compute_aivat,
+                    encode_belief
+                };
+                const RawKStageSpec stage{
+                    stage_buf_slot,
+                    stage_k_slot,
+                    stage_k_steps,
+                    skip_belief_targets
+                };
+                StepPackFlatResult res{};
+                {
+                    nb::gil_scoped_release release;
+                    res = pool.step_encode_and_pack_flat_u32(
+                        cohort,
+                        act_ptr,
+                        sm_ptr,
+                        per_seat,
+                        b_maj,
+                        b_min,
+                        opts,
+                        stage,
+                        comb_ptr
+                    );
+                }
+                auto& fb = *res.fb;
+                const std::size_t tw = fb.layout.total_words;
+                const std::size_t bm = static_cast<std::size_t>(b_maj);
+                const std::size_t bn = static_cast<std::size_t>(b_min);
+                return nb::make_tuple(
+                    nb::int_(res.actual_tc),
+                    view_nd_or_empty(fb.flat_u32, {tw}),
+                    nb::int_(fb.last_n_maj),
+                    nb::int_(fb.last_n_min),
+                    nb::bool_(fb.last_overflow),
+                    view_nd_or_empty(fb.maj_gids, {bm}),
+                    view_nd_or_empty(fb.min_gids, {bn})
+                );
+            },
+            nb::arg("cohort"),
+            nb::arg("actions"),
+            nb::arg("b_maj"),
+            nb::arg("b_min"),
+            nb::arg("seat_is_minor") = nb::none(),
+            nb::arg("encode_priv") = true,
+            nb::arg("auto_reset") = true,
+            nb::arg("skip_compact") = true,
+            nb::arg("stop_at_kyoku") = false,
+            nb::arg("compute_aivat") = true,
+            nb::arg("encode_belief") = true,
+            nb::arg("stage_buf_slot") = -1,
+            nb::arg("stage_k_slot") = 0,
+            nb::arg("stage_k_steps") = 0,
+            nb::arg("skip_belief_targets") = false,
+            nb::arg("comb_out") = nb::none()
+        )
+        .def(
+            "step_encode_and_pack_flat_split",
+            [](MahCuTpuPool& pool,
+               int cohort,
+               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>
+                   actions,
+               int b_maj,
+               int b_min,
+               const nb::object& seat_is_minor_obj,
+               bool encode_priv,
+               bool auto_reset,
+               bool skip_compact,
+               bool stop_at_kyoku,
+               bool compute_aivat,
+               bool encode_belief,
+               int stage_buf_slot,
+               int stage_k_slot,
+               int stage_k_steps,
+               bool skip_belief_targets,
+               const nb::object& comb_out_obj) {
+                const int batch = pool.batch_per_cohort();
+                if (static_cast<int>(actions.shape(0)) != batch) {
+                    throw std::invalid_argument("actions length must equal batch_per_cohort");
+                }
+                nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> sm_hold;
+                bool per_seat = false;
+                const auto* sm_ptr =
+                    parse_opt_seat_is_minor(seat_is_minor_obj, batch, sm_hold, per_seat);
+                nb::ndarray<std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> comb_hold;
+                auto* comb_ptr = parse_opt_comb_out(comb_out_obj, batch, comb_hold);
+                const auto* act_ptr = actions.data();
+                const StepEncodeOpts opts{
+                    encode_priv,
+                    auto_reset,
+                    skip_compact,
+                    stop_at_kyoku,
+                    compute_aivat,
+                    encode_belief
+                };
+                const RawKStageSpec stage{
+                    stage_buf_slot,
+                    stage_k_slot,
+                    stage_k_steps,
+                    skip_belief_targets
+                };
+                StepPackFlatSplitResult res{};
+                {
+                    nb::gil_scoped_release release;
+                    res = pool.step_encode_and_pack_flat_split(
+                        cohort,
+                        act_ptr,
+                        sm_ptr,
+                        per_seat,
+                        b_maj,
+                        b_min,
+                        opts,
+                        stage,
+                        comb_ptr
+                    );
+                }
+                auto& fb = *res.view.fb;
+                const std::size_t bm = static_cast<std::size_t>(b_maj);
+                const std::size_t bn = static_cast<std::size_t>(b_min);
+                return nb::make_tuple(
+                    nb::int_(res.actual_tc),
+                    view_shared_nd_or_empty(
+                        res.view.bf16_u16,
+                        fb.flat_u32.owner,
+                        {res.view.bf16_u16_len}
+                    ),
+                    view_shared_nd_or_empty(
+                        res.view.tail_u32,
+                        fb.flat_u32.owner,
+                        {res.view.tail_u32_len}
+                    ),
+                    nb::int_(fb.last_n_maj),
+                    nb::int_(fb.last_n_min),
+                    nb::bool_(fb.last_overflow),
+                    view_nd_or_empty(fb.maj_gids, {bm}),
+                    view_nd_or_empty(fb.min_gids, {bn})
+                );
+            },
+            nb::arg("cohort"),
+            nb::arg("actions"),
+            nb::arg("b_maj"),
+            nb::arg("b_min"),
+            nb::arg("seat_is_minor") = nb::none(),
+            nb::arg("encode_priv") = true,
+            nb::arg("auto_reset") = true,
+            nb::arg("skip_compact") = true,
+            nb::arg("stop_at_kyoku") = false,
+            nb::arg("compute_aivat") = true,
+            nb::arg("encode_belief") = true,
+            nb::arg("stage_buf_slot") = -1,
+            nb::arg("stage_k_slot") = 0,
+            nb::arg("stage_k_steps") = 0,
+            nb::arg("skip_belief_targets") = false,
+            nb::arg("comb_out") = nb::none()
+        )
+        .def(
             "encode_priv_only",
             [](MahCuTpuPool& self, int cohort, bool encode_belief) {
                 nb::gil_scoped_release release;
@@ -3120,6 +3559,231 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("b_o2")
         )
         .def(
+            "pack_and_stage_flat_u32",
+            [](MahCuTpuPool& pool,
+               int cohort,
+               nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu> use_minor,
+               int b_maj,
+               int b_min,
+               int stage_buf_slot,
+               int stage_k_slot,
+               int stage_k_steps,
+               bool skip_belief_targets,
+               const nb::object& comb_out_obj) {
+                const int batch = pool.batch_per_cohort();
+                const auto* ptr = require_u8_mask(use_minor, batch, "use_minor");
+                nb::ndarray<std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> comb_hold;
+                auto* comb_ptr = parse_opt_comb_out(comb_out_obj, batch, comb_hold);
+                const RawKStageSpec stage{
+                    stage_buf_slot,
+                    stage_k_slot,
+                    stage_k_steps,
+                    skip_belief_targets
+                };
+                FlatPartBuffer* fb_ptr = nullptr;
+                {
+                    nb::gil_scoped_release release;
+                    fb_ptr =
+                        &pool.pack_and_stage_flat_u32(cohort, ptr, b_maj, b_min, stage, comb_ptr);
+                }
+                auto& fb = *fb_ptr;
+                const std::size_t tw = fb.layout.total_words;
+                const std::size_t bm = static_cast<std::size_t>(b_maj);
+                const std::size_t bn = static_cast<std::size_t>(b_min);
+                return nb::make_tuple(
+                    view_nd_or_empty(fb.flat_u32, {tw}),
+                    nb::int_(fb.last_n_maj),
+                    nb::int_(fb.last_n_min),
+                    nb::bool_(fb.last_overflow),
+                    view_nd_or_empty(fb.maj_gids, {bm}),
+                    view_nd_or_empty(fb.min_gids, {bn})
+                );
+            },
+            nb::arg("cohort"),
+            nb::arg("use_minor"),
+            nb::arg("b_maj"),
+            nb::arg("b_min"),
+            nb::arg("stage_buf_slot") = -1,
+            nb::arg("stage_k_slot") = 0,
+            nb::arg("stage_k_steps") = 0,
+            nb::arg("skip_belief_targets") = false,
+            nb::arg("comb_out") = nb::none()
+        )
+        .def(
+            "pack_and_stage_flat_split",
+            [](MahCuTpuPool& pool,
+               int cohort,
+               nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu> use_minor,
+               int b_maj,
+               int b_min,
+               int stage_buf_slot,
+               int stage_k_slot,
+               int stage_k_steps,
+               bool skip_belief_targets,
+               const nb::object& comb_out_obj) {
+                const int batch = pool.batch_per_cohort();
+                const auto* ptr = require_u8_mask(use_minor, batch, "use_minor");
+                nb::ndarray<std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> comb_hold;
+                auto* comb_ptr = parse_opt_comb_out(comb_out_obj, batch, comb_hold);
+                const RawKStageSpec stage{
+                    stage_buf_slot,
+                    stage_k_slot,
+                    stage_k_steps,
+                    skip_belief_targets
+                };
+                FlatPartSplitView sv{};
+                {
+                    nb::gil_scoped_release release;
+                    sv = pool.pack_and_stage_flat_split(cohort, ptr, b_maj, b_min, stage, comb_ptr);
+                }
+                auto& fb = *sv.fb;
+                const std::size_t bm = static_cast<std::size_t>(b_maj);
+                const std::size_t bn = static_cast<std::size_t>(b_min);
+                return nb::make_tuple(
+                    view_shared_nd_or_empty(sv.bf16_u16, fb.flat_u32.owner, {sv.bf16_u16_len}),
+                    view_shared_nd_or_empty(sv.tail_u32, fb.flat_u32.owner, {sv.tail_u32_len}),
+                    nb::int_(fb.last_n_maj),
+                    nb::int_(fb.last_n_min),
+                    nb::bool_(fb.last_overflow),
+                    view_nd_or_empty(fb.maj_gids, {bm}),
+                    view_nd_or_empty(fb.min_gids, {bn})
+                );
+            },
+            nb::arg("cohort"),
+            nb::arg("use_minor"),
+            nb::arg("b_maj"),
+            nb::arg("b_min"),
+            nb::arg("stage_buf_slot") = -1,
+            nb::arg("stage_k_slot") = 0,
+            nb::arg("stage_k_steps") = 0,
+            nb::arg("skip_belief_targets") = false,
+            nb::arg("comb_out") = nb::none()
+        )
+        .def(
+            "pack_and_stage_flat_3opp_u32",
+            [](MahCuTpuPool& pool,
+               int cohort,
+               nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu> bucket_id_u8,
+               int b_h,
+               int b_o0,
+               int b_o1,
+               int b_o2,
+               int stage_buf_slot,
+               int stage_k_slot,
+               int stage_k_steps,
+               bool skip_belief_targets,
+               const nb::object& comb_out_obj) {
+                const int batch = pool.batch_per_cohort();
+                const auto* ptr = require_u8_mask(bucket_id_u8, batch, "bucket_id_u8");
+                nb::ndarray<std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> comb_hold;
+                auto* comb_ptr = parse_opt_comb_out(comb_out_obj, batch, comb_hold);
+                const RawKStageSpec stage{
+                    stage_buf_slot,
+                    stage_k_slot,
+                    stage_k_steps,
+                    skip_belief_targets
+                };
+                FlatPart4Buffer* fb_ptr = nullptr;
+                {
+                    nb::gil_scoped_release release;
+                    fb_ptr = &pool.pack_and_stage_flat_3opp_u32(
+                        cohort,
+                        ptr,
+                        b_h,
+                        b_o0,
+                        b_o1,
+                        b_o2,
+                        stage,
+                        comb_ptr
+                    );
+                }
+                auto& fb = *fb_ptr;
+                const std::size_t tw = fb.layout.total_words;
+                return nb::make_tuple(
+                    view_nd_or_empty(fb.flat_u32, {tw}),
+                    view_nd(fb.counts, {4U}),
+                    nb::bool_(fb.last_overflow),
+                    view_nd_or_empty(fb.gids[0], {static_cast<std::size_t>(b_h)}),
+                    view_nd_or_empty(fb.gids[1], {static_cast<std::size_t>(b_o0)}),
+                    view_nd_or_empty(fb.gids[2], {static_cast<std::size_t>(b_o1)}),
+                    view_nd_or_empty(fb.gids[3], {static_cast<std::size_t>(b_o2)})
+                );
+            },
+            nb::arg("cohort"),
+            nb::arg("bucket_id_u8"),
+            nb::arg("b_h"),
+            nb::arg("b_o0"),
+            nb::arg("b_o1"),
+            nb::arg("b_o2"),
+            nb::arg("stage_buf_slot") = -1,
+            nb::arg("stage_k_slot") = 0,
+            nb::arg("stage_k_steps") = 0,
+            nb::arg("skip_belief_targets") = false,
+            nb::arg("comb_out") = nb::none()
+        )
+        .def(
+            "pack_and_stage_flat_3opp_split",
+            [](MahCuTpuPool& pool,
+               int cohort,
+               nb::ndarray<nb::shape<-1>, nb::c_contig, nb::device::cpu> bucket_id_u8,
+               int b_h,
+               int b_o0,
+               int b_o1,
+               int b_o2,
+               int stage_buf_slot,
+               int stage_k_slot,
+               int stage_k_steps,
+               bool skip_belief_targets,
+               const nb::object& comb_out_obj) {
+                const int batch = pool.batch_per_cohort();
+                const auto* ptr = require_u8_mask(bucket_id_u8, batch, "bucket_id_u8");
+                nb::ndarray<std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> comb_hold;
+                auto* comb_ptr = parse_opt_comb_out(comb_out_obj, batch, comb_hold);
+                const RawKStageSpec stage{
+                    stage_buf_slot,
+                    stage_k_slot,
+                    stage_k_steps,
+                    skip_belief_targets
+                };
+                FlatPart4SplitView sv{};
+                {
+                    nb::gil_scoped_release release;
+                    sv = pool.pack_and_stage_flat_3opp_split(
+                        cohort,
+                        ptr,
+                        b_h,
+                        b_o0,
+                        b_o1,
+                        b_o2,
+                        stage,
+                        comb_ptr
+                    );
+                }
+                auto& fb = *sv.fb;
+                return nb::make_tuple(
+                    view_shared_nd_or_empty(sv.bf16_u16, fb.flat_u32.owner, {sv.bf16_u16_len}),
+                    view_shared_nd_or_empty(sv.tail_u32, fb.flat_u32.owner, {sv.tail_u32_len}),
+                    view_nd(fb.counts, {4U}),
+                    nb::bool_(fb.last_overflow),
+                    view_nd_or_empty(fb.gids[0], {static_cast<std::size_t>(b_h)}),
+                    view_nd_or_empty(fb.gids[1], {static_cast<std::size_t>(b_o0)}),
+                    view_nd_or_empty(fb.gids[2], {static_cast<std::size_t>(b_o1)}),
+                    view_nd_or_empty(fb.gids[3], {static_cast<std::size_t>(b_o2)})
+                );
+            },
+            nb::arg("cohort"),
+            nb::arg("bucket_id_u8"),
+            nb::arg("b_h"),
+            nb::arg("b_o0"),
+            nb::arg("b_o1"),
+            nb::arg("b_o2"),
+            nb::arg("stage_buf_slot") = -1,
+            nb::arg("stage_k_slot") = 0,
+            nb::arg("stage_k_steps") = 0,
+            nb::arg("skip_belief_targets") = false,
+            nb::arg("comb_out") = nb::none()
+        )
+        .def(
             "pack_eval_step_flat_u32",
             [](MahCuTpuPool& pool,
                int cohort,
@@ -3180,7 +3844,94 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("crn_group"),
             nb::arg("total_lanes"),
             nb::arg("step_seed"),
-            nb::arg("hero_mask") = nb::none()
+            nb::arg("hero_mask") = nb::none(),
+            nb::arg("uniform_train") = false
+        )
+        .def(
+            "select_tv_capture_into",
+            &select_tv_capture_into_py,
+            nb::arg("cohort"),
+            nb::arg("c_tv"),
+            nb::arg("p_calib"),
+            nb::arg("crn_group"),
+            nb::arg("total_lanes"),
+            nb::arg("step_seed"),
+            nb::arg("out_game_id"),
+            nb::arg("hero_mask") = nb::none(),
+            nb::arg("ch_local") = nb::none(),
+            nb::arg("out_tok_pub") = nb::none(),
+            nb::arg("out_priv_extra") = nb::none(),
+            nb::arg("out_events") = nb::none(),
+            nb::arg("out_event_lens") = nb::none(),
+            nb::arg("out_ch_desc") = nb::none(),
+            nb::arg("out_seat") = nb::none(),
+            nb::arg("out_weight") = nb::none(),
+            nb::arg("out_tok_ext") = nb::none(),
+            nb::arg("out_ch_cand_feat") = nb::none(),
+            nb::arg("uniform_train") = false
+        )
+        .def(
+            "select_tv_uniform_into",
+            [](const MahCuTpuPool& pool,
+               int cohort,
+               float c_tv,
+               float p_calib,
+               int crn_group,
+               int total_lanes,
+               std::uint64_t step_seed,
+               nb::ndarray<std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> out_game_id,
+               const nb::object& hero_mask_obj,
+               const nb::object& ch_local_obj,
+               const nb::object& out_tok_pub_obj,
+               const nb::object& out_priv_extra_obj,
+               const nb::object& out_events_obj,
+               const nb::object& out_event_lens_obj,
+               const nb::object& out_ch_desc_obj,
+               const nb::object& out_seat_obj,
+               const nb::object& out_weight_obj,
+               const nb::object& out_tok_ext_obj,
+               const nb::object& out_ch_cand_feat_obj) {
+                return select_tv_capture_into_py(
+                    pool,
+                    cohort,
+                    c_tv,
+                    p_calib,
+                    crn_group,
+                    total_lanes,
+                    step_seed,
+                    out_game_id,
+                    hero_mask_obj,
+                    ch_local_obj,
+                    out_tok_pub_obj,
+                    out_priv_extra_obj,
+                    out_events_obj,
+                    out_event_lens_obj,
+                    out_ch_desc_obj,
+                    out_seat_obj,
+                    out_weight_obj,
+                    out_tok_ext_obj,
+                    out_ch_cand_feat_obj,
+                    true
+                );
+            },
+            nb::arg("cohort"),
+            nb::arg("c_tv"),
+            nb::arg("p_calib"),
+            nb::arg("crn_group"),
+            nb::arg("total_lanes"),
+            nb::arg("step_seed"),
+            nb::arg("out_game_id"),
+            nb::arg("hero_mask") = nb::none(),
+            nb::arg("ch_local") = nb::none(),
+            nb::arg("out_tok_pub") = nb::none(),
+            nb::arg("out_priv_extra") = nb::none(),
+            nb::arg("out_events") = nb::none(),
+            nb::arg("out_event_lens") = nb::none(),
+            nb::arg("out_ch_desc") = nb::none(),
+            nb::arg("out_seat") = nb::none(),
+            nb::arg("out_weight") = nb::none(),
+            nb::arg("out_tok_ext") = nb::none(),
+            nb::arg("out_ch_cand_feat") = nb::none()
         )
         .def(
             "init_raw_k_staging",
@@ -3193,14 +3944,20 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         )
         .def(
             "stage_raw_tick",
-            [](MahCuTpuPool& self, int cohort, int buf_slot, int tick_in_k, int k_steps) {
+            [](MahCuTpuPool& self,
+               int cohort,
+               int buf_slot,
+               int tick_in_k,
+               int k_steps,
+               bool skip_belief_targets) {
                 nb::gil_scoped_release release;
-                self.stage_raw_tick(cohort, buf_slot, tick_in_k, k_steps);
+                self.stage_raw_tick(cohort, buf_slot, tick_in_k, k_steps, skip_belief_targets);
             },
             nb::arg("cohort"),
             nb::arg("buf_slot"),
             nb::arg("tick_in_k"),
-            nb::arg("k_steps") = 0
+            nb::arg("k_steps") = 0,
+            nb::arg("skip_belief_targets") = false
         )
         .def(
             "get_raw_k_flat_u32",
@@ -3210,6 +3967,28 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                 return view_nd(rk.flat_u32, {tw});
             },
             nb::arg("buf_slot")
+        )
+        .def(
+            "get_raw_k_split_u16_u32",
+            [](MahCuTpuPool& pool, int buf_slot, bool lean) {
+                RawKFlatBuffer& rk = pool.raw_k_buffer(buf_slot);
+                const std::size_t s_tail = rk.layout.split_tail_u32();
+                const std::size_t end_words =
+                    lean ? rk.layout.lean_total_words() : rk.layout.total_words;
+                const std::size_t tail_len = (end_words > s_tail) ? (end_words - s_tail) : 0U;
+                std::uint16_t* bf16_ptr = (rk.flat_u32.ptr != nullptr && s_tail > 0U)
+                    ? reinterpret_cast<std::uint16_t*>(rk.flat_u32.ptr)
+                    : nullptr;
+                std::uint32_t* tail_ptr = (rk.flat_u32.ptr != nullptr && tail_len > 0U)
+                    ? (rk.flat_u32.ptr + s_tail)
+                    : nullptr;
+                return nb::make_tuple(
+                    view_shared_nd_or_empty(bf16_ptr, rk.flat_u32.owner, {s_tail * 2U}),
+                    view_shared_nd_or_empty(tail_ptr, rk.flat_u32.owner, {tail_len})
+                );
+            },
+            nb::arg("buf_slot"),
+            nb::arg("lean") = false
         )
         .def(
             "get_state_bytes",

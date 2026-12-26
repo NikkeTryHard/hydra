@@ -532,6 +532,8 @@ def compact_partition_sizes(batch_size: int, p_min: float = 0.25) -> tuple[int, 
     """Compute 12-aligned `(B_maj, B_min)` host-partition capacities (`< 3e-7` overflow at `B >= 512`).
 
     For `B=512, p_min=0.25` returns `(432, 180)`; for `B=1024` returns `(840, 336)`;
+    for `B=128, p_min=0.1625` returns `(120, 48)` (`40` SBs = `5` Dual-512 tiles vs `6` for `128`,
+    `+3.07 sigma` = `99.89%` hit rate with exact `full_league_ovf` fallback);
     for `B=64` returns `(60, 36)`; for `B < 64` returns `(B, B)`.
     """
     B = int(batch_size)
@@ -539,7 +541,7 @@ def compact_partition_sizes(batch_size: int, p_min: float = 0.25) -> tuple[int, 
         return B, B
     p = min(max(float(p_min), 0.01), 0.99)
     std = math.sqrt(B * p * (1.0 - p))
-    k_maj = 4.85 if B >= 128 else 3.4
+    k_maj = 4.85 if B >= 256 else (3.0 if B >= 128 else 3.4)
     k_min = 5.2 if B >= 128 else 3.4
     raw_maj = math.ceil(B * (1.0 - p) + k_maj * std)
     raw_min = math.ceil(B * p + k_min * std)
