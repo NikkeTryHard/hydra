@@ -1021,7 +1021,12 @@ _PRESET_CHOICES: tuple[str, ...] = (
 )
 
 
-def _infer_ckpt_model_cfg(ckpt_path: str | Path, *, preset: str = "auto") -> V72ModelConfig:
+def _infer_ckpt_model_cfg(
+    ckpt_path: str | Path,
+    *,
+    preset: str = "auto",
+    is_priv_qcritic: bool = False,
+) -> V72ModelConfig:
     """Infer full `V72ModelConfig` (preset, wire, S3, directed_graph_bias, readout, etc.) from safetensors."""
     with st_safe_open(str(ckpt_path), framework="numpy") as fh:
         keys = list(fh.keys())
@@ -1032,9 +1037,38 @@ def _infer_ckpt_model_cfg(ckpt_path: str | Path, *, preset: str = "auto") -> V72
         keys,
         shapes,
         preset=preset,
-        is_priv_qcritic=False,
+        is_priv_qcritic=is_priv_qcritic,
         metadata=metadata,
     )
+
+
+def resolve_privq_critic_perm24(
+    args: argparse.Namespace,
+    *,
+    init_privq_path: str = "",
+) -> bool:
+    """Resolve effective PrivQ `critic_perm24` from CLI `--critic-perm24` and `--init-privq`."""
+    want_perm24 = bool(getattr(args, "critic_perm24", False))
+    ckpt_str = str(init_privq_path or "").strip()
+    if not ckpt_str or not Path(ckpt_str).is_file():
+        return want_perm24
+    try:
+        ckpt_cfg = _infer_ckpt_model_cfg(ckpt_str, preset="auto", is_priv_qcritic=True)
+    except ValueError:
+        preset_fb = str(getattr(args, "privq_preset", "") or getattr(args, "preset", "")).strip()
+        if preset_fb:
+            ckpt_cfg = _infer_ckpt_model_cfg(ckpt_str, preset=preset_fb, is_priv_qcritic=True)
+        else:
+            raise
+    if ckpt_cfg.critic_perm24 and (not want_perm24):
+        args.critic_perm24 = True
+        print(
+            f"[INIT-PRIVQ] Auto-enabled --critic-perm24=True from checkpoint "
+            f"keys/metadata ({ckpt_str})",
+            flush=True,
+        )
+        return True
+    return want_perm24
 
 
 def resolve_actor_readout_cfg(
@@ -1180,6 +1214,7 @@ def _reconcile_resume_arch_flags(
         ("directed_graph_bias", "directed_graph_bias", "--directed-graph-bias"),
         ("enable_boardmix", "enable_boardmix", "--enable-boardmix"),
         ("cand_direct", "cand_direct", "--cand-direct"),
+        ("critic_perm24", "critic_perm24", "--critic-perm24"),
     )
     for saved_key, attr_name, cli_flag in bool_specs:
         has_flag, saved_raw = _saved(saved_key)
@@ -1270,6 +1305,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         default=False,
         help="Enable 208-param FP32 direct cand_feat linear bypass in Actor EditScorer.",
+    )
+    p.add_argument(
+        "--critic-perm24",
+        action="store_true",
+        default=False,
+        help="Replace PrivQ ValueHead rank4 [16, W] with standalone 24-perm Birkhoff head [24, W] (doubly-stochastic marginals + 24-way joint terminal CE).",
     )
     p.add_argument(
         "--readout-mode",
@@ -1387,6 +1428,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--league-pfsp-lam-shor-end", type=float, default=0.95)
     p.add_argument("--league-min-anchor-weight", type=float, default=0.04)
     p.add_argument("--league-min-dynamic-weight", type=float, default=0.0)
+    p.add_argument(
+        "--league-anchor-relax-pl",
+        type=float,
+        default=25.0,
+        help="Anchor PL120 threshold above which adaptive PFSP relaxes pinned anchor mass (default 25.0)",
+    )
+    p.add_argument(
+        "--league-anchor-weight-floor",
+        type=float,
+        default=0.40,
+        help="Minimum pinned anchor probability mass after adaptive PFSP relaxation (default 0.40)",
+    )
     p.add_argument("--league-deficit-draw-prob", type=float, default=0.50)
     p.add_argument("--league-snapshot-every", type=int, default=160)
     p.add_argument("--league-max-pool", type=int, default=8)
@@ -2415,6 +2468,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         ("directed_graph_bias", "--directed-graph-bias"),
         ("enable_boardmix", "--enable-boardmix"),
         ("cand_direct", "--cand-direct"),
+        ("critic_perm24", "--critic-perm24"),
         ("readout_mode", "--readout-mode"),
         ("readout_tile_slots", "--readout-tile-slots"),
     ):
@@ -2513,6 +2567,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         )
     if float(args.league_min_anchor_weight) < 0.0 or float(args.league_min_dynamic_weight) < 0.0:
         raise ValueError("league min anchor/dynamic weights must be >= 0")
+    if not np.isfinite(float(args.league_anchor_relax_pl)):
+        raise ValueError(
+            f"--league-anchor-relax-pl must be finite, got {args.league_anchor_relax_pl}"
+        )
+    if not (0.0 <= float(args.league_anchor_weight_floor) <= 1.0):
+        raise ValueError(
+            f"--league-anchor-weight-floor must be in [0, 1], got {args.league_anchor_weight_floor}"
+        )
     if not (0.0 <= float(args.league_deficit_draw_prob) <= 1.0):
         raise ValueError(
             f"--league-deficit-draw-prob must be in [0, 1], got {args.league_deficit_draw_prob}"
@@ -3035,6 +3097,8 @@ def _cfg_meta_flags(cfg: V72ModelConfig) -> dict[str, Any]:
     if cfg.uses_per_tile_readout:
         flags["readout_mode"] = str(cfg.readout_mode)
         flags["readout_tile_slots"] = int(cfg.readout_tile_slots)
+    if cfg.uses_critic_perm24:
+        flags["critic_perm24"] = True
     return flags
 
 
@@ -3118,6 +3182,7 @@ def _build_ckpt_metadata(
     enable_cand_direct: bool = False,
     readout_mode: str | None = None,
     readout_tile_slots: int | None = None,
+    critic_perm24: bool = False,
     b2_pos_weight: float | None = None,
 ) -> dict[str, str]:
     wv_i = int(wire_version)
@@ -3148,6 +3213,8 @@ def _build_ckpt_metadata(
         meta["readout_mode"] = str(readout_mode)
         if readout_tile_slots is not None:
             meta["readout_tile_slots"] = str(int(readout_tile_slots))
+    if critic_perm24:
+        meta["critic_perm24"] = "1"
     if b2_pos_weight is not None:
         meta["b2_pos_weight"] = str(float(b2_pos_weight))
     if canary_hash:
@@ -3429,6 +3496,7 @@ def main() -> None:
     eff_readout_mode, eff_readout_tile_slots = resolve_actor_readout_cfg(
         args, init_actor_path=init_actor_path
     )
+    eff_critic_perm24 = resolve_privq_critic_perm24(args, init_privq_path=init_privq_path)
     if eff_readout_mode == READOUT_MODE_PER_TILE and bool(args.cand_direct):
         raise ValueError("--cand-direct is incompatible with per_tile actor readout.")
     if eff_readout_mode == READOUT_MODE_PER_TILE and float(args.cand_target_weight) > 0.0:
@@ -3459,6 +3527,7 @@ def main() -> None:
         enable_boardmix=bool(args.enable_boardmix),
         enable_cand_direct=False,
         enable_draw_cv37_head=want_draw_cv37,
+        critic_perm24=eff_critic_perm24,
     )
     if args.no_event_gru:
         actor_cfg = dataclasses.replace(actor_cfg, enable_event_gru=False)
@@ -3789,6 +3858,8 @@ def main() -> None:
             )
     if privq_cfg.enable_qboost_4seat:
         extra_flags.append("qboost4=1")
+    if privq_cfg.uses_critic_perm24:
+        extra_flags.append("critic_perm24=1")
     if rl_cfg.s3_privq_replay:
         extra_flags.append("s3_privq_replay=1")
     if privq_preset != args.preset:
@@ -4737,6 +4808,7 @@ def main() -> None:
             "directed_graph_bias": bool(args.directed_graph_bias),
             "enable_boardmix": bool(args.enable_boardmix),
             "cand_direct": bool(args.cand_direct),
+            "critic_perm24": bool(privq_cfg.critic_perm24),
             "readout_mode": str(actor_cfg.readout_mode),
             "readout_tile_slots": int(actor_cfg.readout_tile_slots),
             "stage_start_gen": int(stage_start_gen),
@@ -4766,6 +4838,7 @@ def main() -> None:
             "directed_graph_bias": bool(args.directed_graph_bias),
             "enable_boardmix": bool(args.enable_boardmix),
             "cand_direct": bool(args.cand_direct),
+            "critic_perm24": bool(privq_cfg.critic_perm24),
             "readout_mode": str(actor_cfg.readout_mode),
             "readout_tile_slots": int(actor_cfg.readout_tile_slots),
             "backend": backend,
@@ -4891,6 +4964,8 @@ def main() -> None:
                     lam_shor=lam_shor_cur,
                     min_anchor_weight=float(rl_cfg.league_min_anchor_weight),
                     min_dynamic_weight=float(rl_cfg.league_min_dynamic_weight),
+                    anchor_relax_pl=float(args.league_anchor_relax_pl),
+                    anchor_weight_floor=float(args.league_anchor_weight_floor),
                 )
                 if league_pool
                 else None

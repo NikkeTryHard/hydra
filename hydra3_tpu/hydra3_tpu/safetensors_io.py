@@ -343,8 +343,12 @@ def expected_param_specs(
     specs["critic.b_in"] = (W,)
     specs["critic.alpha_sb1"] = (1,)
     specs["critic.alpha_sb2"] = (1,)
-    specs["critic.w_rank4"] = (16, W)
-    specs["critic.b_rank4"] = (16,)
+    if cfg.uses_critic_perm24:
+        specs["critic.w_perm24"] = (24, W)
+        specs["critic.b_perm24"] = (24,)
+    else:
+        specs["critic.w_rank4"] = (16, W)
+        specs["critic.b_rank4"] = (16,)
     specs["critic.w_hlgauss"] = (HL_GAUSS_BINS, W)
     specs["critic.b_hlgauss"] = (HL_GAUSS_BINS,)
 
@@ -440,6 +444,7 @@ def init_model_params(
                     ".b_out",
                     ".b_in",
                     ".b_rank4",
+                    ".b_perm24",
                     ".b_hlgauss",
                     ".b_q_rank4",
                     ".b_q_rank4_opp",
@@ -462,6 +467,7 @@ def init_model_params(
                 "scorer.w_q_rank4",
                 "scorer.w_q_rank4_opp",
                 "scorer.w_q_pub_rank4",
+                "critic.w_perm24",
                 "stem.bm_ext",
                 "stem.bm_out",
                 CAND_DIRECT_KEY,
@@ -1052,6 +1058,8 @@ def save_safetensors_numpy(
         if cfg.uses_per_tile_readout:
             meta_out["readout_mode"] = str(cfg.readout_mode)
             meta_out["readout_tile_slots"] = str(int(cfg.readout_tile_slots))
+        if cfg.uses_critic_perm24:
+            meta_out["critic_perm24"] = "true"
         if cfg.rec_core_len > 0 or cfg.rec_loops > 1 or cfg.rec_core_start != 0:
             meta_out["rec_core_start"] = str(int(cfg.rec_core_start))
             meta_out["rec_core_len"] = str(int(cfg.rec_core_len))
@@ -1069,6 +1077,8 @@ def save_safetensors_numpy(
         if "readout.w_tile" in c_dict:
             meta_out.setdefault("readout_mode", READOUT_MODE_PER_TILE)
             meta_out.setdefault("readout_tile_slots", str(int(c_dict["readout.w_tile"].shape[0])))
+        if "critic.w_perm24" in c_dict:
+            meta_out.setdefault("critic_perm24", "true")
     if privq_factorization_a is not None:
         meta_out["privq_factorization_a"] = "true" if privq_factorization_a else "false"
     _atomic_save_safetensors(path, c_dict, metadata=meta_out)

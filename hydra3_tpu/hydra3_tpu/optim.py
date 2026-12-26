@@ -72,11 +72,13 @@ def is_simbav2_row_unit(key: str) -> bool:
 
 
 def param_allows_wd(key: str) -> bool:
-    """Return False for RMSNorm gammas, biases (including readout.b_*), AttnRes queries, recurrent params, scalar gates, and CUDA-exempt embeddings.
+    """Return False for RMSNorm gammas, biases (including readout.b_*), AttnRes queries, recurrent params, scalar gates, SimBaV2 unit-sphere weights, and CUDA-exempt embeddings.
 
     Note: `readout.w_tile` and `readout.w_glob` return True (normal Region-B AdamW WD), while
     `readout.b_tile` and `readout.b_glob` match `leaf.startswith("b_")` and return False (0 WD).
     """
+    if is_simbav2_row_unit(key):
+        return False
     if key.startswith(("attnres.q.", "rec.")):
         return False
     if key in (
@@ -1542,6 +1544,65 @@ def scheduled_kl_unif(
     return kl_end + (kl_start - kl_end) * cos_e
 
 
+def scheduled_kl_ema_beta(
+    rl_cfg: V72RlConfig,
+    *,
+    rl_gen: int,
+    critic_only: bool,
+    cos_e: float = 1.0,
+    kickstart_beta: float = 0.0,
+) -> float:
+    """Single source of truth for scheduled KL-anchor weight alpha(gen).
+
+    Supports v8 power-law ``kl_ema_g0 > 0`` decay ``alpha_0 / (1 + g_post / g_0)^p`` (with
+    ``g_post = max(0, rl_gen - lr_warmup_gens)`` or ``max(0, rl_gen - 1)`` when
+    ``lr_warmup_gens <= 0``, holding peak ``alpha_0`` while ``critic_only=True``), legacy
+    ``kl_ema_power > 0``, cosine ``kl_ema_end >= 0``, constant fallback, and optional
+    kickstarting suppression.
+    """
+    kl_ema_end = float(getattr(rl_cfg, "kl_ema_end", -1.0))
+    kl_ema_power = float(getattr(rl_cfg, "kl_ema_power", 0.0))
+    kl_ema_g0 = float(getattr(rl_cfg, "kl_ema_g0", 0.0))
+    kl_ema_start = float(rl_cfg.kl_ema_beta)
+    w_ref = max(1, int(rl_cfg.lr_warmup_gens))
+    if kl_ema_g0 > 0.0 and kl_ema_power > 0.0:
+        if kl_ema_start <= 0.0:
+            kl_ema_cur = 0.0
+        elif critic_only:
+            kl_ema_cur = kl_ema_start
+        else:
+            lr_w = int(rl_cfg.lr_warmup_gens)
+            g_post = max(0, int(rl_gen) - lr_w) if lr_w > 0 else max(0, int(rl_gen) - 1)
+            kl_ema_cur = max(
+                max(0.0, kl_ema_end),
+                kl_ema_start / ((1.0 + float(g_post) / kl_ema_g0) ** kl_ema_power),
+            )
+    elif kl_ema_power > 0.0:
+        if kl_ema_start <= 0.0:
+            kl_ema_cur = 0.0
+        else:
+            r_ema = (
+                (float(w_ref) / float(rl_gen)) ** kl_ema_power
+                if (not critic_only) and (int(rl_gen) > w_ref)
+                else 1.0
+            )
+            kl_ema_cur = max(max(0.0, kl_ema_end), kl_ema_start * r_ema)
+    elif kl_ema_end >= 0.0:
+        kl_ema_cur = max(0.0, kl_ema_end + (kl_ema_start - kl_ema_end) * float(cos_e))
+    else:
+        kl_ema_cur = max(0.0, kl_ema_start)
+
+    ks_beta_start = float(getattr(rl_cfg, "kickstart_beta_start", 0.0))
+    if (
+        bool(getattr(rl_cfg, "kickstart_suppress_kl_ema", True))
+        and (ks_beta_start > 0.0)
+        and (float(kickstart_beta) > 0.0)
+    ):
+        ks_frac = min(1.0, max(0.0, float(kickstart_beta) / ks_beta_start))
+        kl_ema_cur = kl_ema_cur * (1.0 - ks_frac)
+    return float(kl_ema_cur)
+
+
 def generation_schedule(
     gen: int,
     rl_cfg: V72RlConfig,
@@ -1663,25 +1724,7 @@ def generation_schedule(
     else:
         kl_unif_fwd_scale = max(0.0, fwd_scale_end + (1.0 - fwd_scale_end) * cos_e)
 
-    kl_ema_end = float(getattr(rl_cfg, "kl_ema_end", -1.0))
-    kl_ema_power = float(getattr(rl_cfg, "kl_ema_power", 0.0))
-    if kl_ema_power > 0.0:
-        kl_ema_start = float(rl_cfg.kl_ema_beta)
-        if kl_ema_start <= 0.0:
-            kl_ema_cur = 0.0
-        else:
-            r_ema = (
-                (float(w_ref) / float(rl_gen)) ** kl_ema_power
-                if (not critic_only) and (rl_gen > w_ref)
-                else 1.0
-            )
-            kl_ema_cur = max(max(0.0, kl_ema_end), kl_ema_start * r_ema)
-    elif kl_ema_end >= 0.0:
-        kl_ema_cur = max(0.0, kl_ema_end + (float(rl_cfg.kl_ema_beta) - kl_ema_end) * cos_e)
-    else:
-        kl_ema_cur = max(0.0, float(rl_cfg.kl_ema_beta))
-
-    # Online Forward-KL Kickstarting beta schedule + optional kl_ema suppression during decay
+    # Online Forward-KL Kickstarting beta schedule + single-source kl_ema schedule
     ks_ckpt = str(getattr(rl_cfg, "kickstart_teacher_ckpt", "") or "").strip()
     ks_beta_start = float(getattr(rl_cfg, "kickstart_beta_start", 0.0))
     ks_decay_gens = int(getattr(rl_cfg, "kickstart_decay_gens", 0))
@@ -1701,13 +1744,14 @@ def generation_schedule(
         else:
             kickstart_beta = ks_beta_start * (1.0 - ks_frac_t)
         kickstart_beta = max(0.0, kickstart_beta)
-    if (
-        bool(getattr(rl_cfg, "kickstart_suppress_kl_ema", True))
-        and (ks_beta_start > 0.0)
-        and (kickstart_beta > 0.0)
-    ):
-        ks_frac = min(1.0, max(0.0, kickstart_beta / ks_beta_start))
-        kl_ema_cur = kl_ema_cur * (1.0 - ks_frac)
+
+    kl_ema_cur = scheduled_kl_ema_beta(
+        rl_cfg,
+        rl_gen=rl_gen,
+        critic_only=critic_only,
+        cos_e=cos_e,
+        kickstart_beta=kickstart_beta,
+    )
 
     reading_w_start = max(0.0, float(getattr(rl_cfg, "reading_target_weight", 0.0)))
     reading_w_end = float(getattr(rl_cfg, "reading_target_end", -1.0))

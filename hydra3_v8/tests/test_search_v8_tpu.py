@@ -27,7 +27,12 @@ from hydra3_v8._runtime import (  # noqa: E402
     DESC_COL_PRIMARY_FACE,
     DESC_COL_PRIMARY_RED,
     INFONCE_G_BUCKETS,
+    KIND_ANKAN,
+    KIND_CHI,
+    KIND_DAIMINKAN,
     KIND_DISCARD,
+    KIND_KAKAN,
+    KIND_PON,
     KIND_RIICHI_DISCARD,
     KIND_RON,
     KIND_TSUMO,
@@ -37,16 +42,26 @@ from hydra3_v8._runtime import (  # noqa: E402
     TOK_MATCH_COL_CERT_BOTTOM,
     TOK_MATCH_COL_CERT_TOP,
     TOK_MATCH_COL_IS_HAITEI,
+    TOK_MATCH_COL_IS_OORASU,
+    TOK_MATCH_COL_IS_OVERTIME,
+    TOK_MATCH_COL_IS_SOUTH4_PLUS,
     TOK_MATCH_COL_STILL_4TH_ENDS,
     TOK_MATCH_ROW,
     TOK_OPP_SEAT_SLICE,
+    TOK_SEAT_COL_MELD_COUNT,
+    TOK_SEAT_COL_OPEN_MELD_COUNT,
     TOK_SEAT_COL_RIICHI,
     _van_der_corput_perm_np,
+    _van_der_corput_phi2_np,
+    apply_prior_kl_floor_np,
     apply_root_agari_and_twin_gate_np,
     asympcs_prune_survivors,
     build_v8_summary_dict,
     compute_world_threat_keys_np,
+    create_belief_search_pool,
+    detect_threat_turns_np,
     infonce_systematic_resample_np,
+    inject_safe_shortlist_cand_np,
     pick_bucket,
     plan_adaptive_k_stages,
     plan_crn_waves,
@@ -55,6 +70,7 @@ from hydra3_v8._runtime import (  # noqa: E402
     same_tile_discard_twin_mask_np,
     sample_hard_worlds,
     score_safebayes_riichi_batched,
+    select_hard_turn_shortlists_np,
     warmup_v8_tpu_buckets,
 )
 from hydra3_v8.search_v8_tpu import (  # noqa: E402
@@ -209,8 +225,8 @@ def test_cli_cleanliness_zero_legacy_flags_and_portfolio_crn_invariance() -> Non
     non_help_actions = [a for a in parser._actions if a.dest != "help"]
     all_opt_strings = {opt for a in non_help_actions for opt in a.option_strings}
 
-    # Strict zero-bloat CLI: only the 33 explicit Hydra v8 flags, zero legacy bloat flags.
-    assert len(non_help_actions) == 33
+    # Strict zero-bloat CLI: only the 37 explicit Hydra v8 flags, zero legacy bloat flags.
+    assert len(non_help_actions) == 37
     legacy_forbidden = (
         "--privq-ckpt",
         "--vpub-ckpt",
@@ -237,17 +253,37 @@ def test_cli_cleanliness_zero_legacy_flags_and_portfolio_crn_invariance() -> Non
     assert cfg.k_worlds == 64
     assert cfg.shortlist_m == 4
     assert math.isclose(cfg.tau, 0.025)
-    assert cfg.max_rollout_ply == 128
+    assert cfg.max_rollout_ply == 256
     assert cfg.seq_halving is False
     assert cfg.agari_certified is True
     assert cfg.sqmc_stage0 is False
+    assert cfg.constructive_tenpai is False
     assert cfg.adaptive_k is False
     assert math.isclose(cfg.adaptive_alpha, 0.05)
     assert cfg.adaptive_k_min == 32
     assert math.isclose(cfg.safebayes_eta, 0.0)
     assert math.isclose(cfg.safebayes_eps, 1.0e-4)
     assert math.isclose(cfg.safebayes_ess_floor, 0.25)
+    assert math.isclose(cfg.threat_margin_thr, -1.0)
+    assert cfg.inject_safe_shortlist is False
+    assert math.isclose(cfg.prior_kl_floor, 0.0)
     assert cfg.portfolio_paths() == ("a.st",)
+
+    _assert_raises(
+        ValueError,
+        "--threat-margin-thr",
+        V8SearchConfig(cand_ckpt="a.st", opp_ckpt="b.st", threat_margin_thr=float("nan")).validate,
+    )
+    _assert_raises(
+        ValueError,
+        "--prior-kl-floor",
+        V8SearchConfig(cand_ckpt="a.st", opp_ckpt="b.st", prior_kl_floor=0.1).validate,
+    )
+    _assert_raises(
+        ValueError,
+        "--prior-kl-floor",
+        V8SearchConfig(cand_ckpt="a.st", opp_ckpt="b.st", prior_kl_floor=-float("inf")).validate,
+    )
 
     _assert_raises(
         ValueError,
@@ -466,8 +502,26 @@ def test_engine_portfolio_crn_and_open_leaf_vgrp_fallback() -> None:
 
 
 def test_midpoint_buckets_and_model_grouped_balanced_waves() -> None:
-    """Verify 1.5x midpoint buckets (up to 6144), model-grouped P=1 CRN waves, and balanced splits."""
-    assert ROLLOUT_BUCKETS == (128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144)
+    """Verify 256-aligned hot-range buckets (up to 6144), model-grouped P=1 CRN waves, and splits."""
+    assert ROLLOUT_BUCKETS == (
+        128,
+        256,
+        384,
+        512,
+        768,
+        1024,
+        1536,
+        2048,
+        2560,
+        3072,
+        3584,
+        4096,
+        4608,
+        5120,
+        5632,
+        6144,
+    )
+    assert all((b % 128) == 0 for b in ROLLOUT_BUCKETS)
     expected_picks = (
         (1, 128),
         (128, 128),
@@ -478,10 +532,16 @@ def test_midpoint_buckets_and_model_grouped_balanced_waves() -> None:
         (769, 1024),
         (1025, 1536),
         (1537, 2048),
-        (2049, 3072),
-        (3073, 4096),
+        (2049, 2560),
+        (2560, 2560),
+        (2561, 3072),
+        (3073, 3584),
+        (3585, 4096),
         (4096, 4096),
-        (4097, 6144),
+        (4097, 4608),
+        (4609, 5120),
+        (5121, 5632),
+        (5633, 6144),
         (6144, 6144),
         (7000, 6144),
     )
@@ -2523,6 +2583,733 @@ def test_p1_4_twin_collapse_logaddexp_mass_preservation() -> None:
         assert math.isclose(float(eff_p[2]), float(raw_p[2]), abs_tol=1.0e-6)
 
 
+def test_wave6a_four_slot_default_and_small_bucket_inline_h2d() -> None:
+    """Verify 4-slot default, 2-worker H2D executor, and inline B<=512 dispatch (no starvation)."""
+    seen_pool_kwargs: list[dict[str, Any]] = []
+
+    class _MockPoolFactory:
+        def BeliefSearchPool(self, tables_dir: str, **kw: Any) -> Any:
+            seen_pool_kwargs.append({"tables_dir": tables_dir, **kw})
+            return types.SimpleNamespace(num_slots=kw["num_slots"])
+
+    sp4 = create_belief_search_pool(
+        _MockPoolFactory(), "mahcu/assets", batch_size=6144, num_threads=16, wire_version=6
+    )
+    assert sp4.num_slots == 4
+    assert seen_pool_kwargs[0]["num_slots"] == 4
+
+    import threading
+
+    big_started = threading.Event()
+    release_big = threading.Event()
+    small_thread_ids: list[int] = []
+    big_thread_ids: list[int] = []
+    main_tid = threading.get_ident()
+
+    def _big_jit(inf_p: Any, bf16_1d: np.ndarray, tail_u32: np.ndarray) -> np.ndarray:
+        del inf_p, bf16_1d
+        big_thread_ids.append(threading.get_ident())
+        big_started.set()
+        assert release_big.wait(timeout=5.0)
+        return np.zeros((int(tail_u32.size),), dtype=np.int32)
+
+    def _small_jit(inf_p: Any, bf16_1d: np.ndarray, tail_u32: np.ndarray) -> np.ndarray:
+        del inf_p, bf16_1d
+        small_thread_ids.append(threading.get_ident())
+        return np.ones((int(tail_u32.size),), dtype=np.int32)
+
+    fake_jnp = types.ModuleType("jax.numpy")
+    fake_jnp.bfloat16 = np.uint16  # type: ignore[attr-defined]
+    fake_jax = types.ModuleType("jax")
+    fake_jax.numpy = fake_jnp  # type: ignore[attr-defined]
+    fake_jax.device_put = lambda x, sh: x  # type: ignore[attr-defined]
+
+    cfg = V8SearchConfig(cand_ckpt="a.st", opp_ckpt="b.st")
+    with patch.dict(sys.modules, {"jax": fake_jax, "jax.numpy": fake_jnp}):
+        eng = V8SearchEngine(
+            cfg=cfg,
+            mext=None,
+            eval_pool=None,
+            sp=types.SimpleNamespace(num_slots=4),
+            root_actor_fn=lambda *a: {},
+            portfolio_infer_params=("p0",),
+            portfolio_rollout_jits=({256: _small_jit, 512: _small_jit, 6144: _big_jit},),
+            pub_splits={256: (256, 512), 512: (512, 1024), 6144: (6144, 12288)},
+            rollout_buckets=(256, 512, 6144),
+            wave_cap=6144,
+            u4_payoff=np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32),
+            sharding="fake_tpu_sharding",
+            b2_logit_bias=-math.log(4.0),
+            is_cpu=False,
+        )
+        try:
+            assert eng.num_slots == 4
+            assert eng._h2d_exec is not None
+            assert eng._h2d_exec._max_workers == 2
+
+            # Saturate BOTH H2D workers with blocked B=6144 jobs; B=256 and B=512 MUST complete
+            # immediately inline on the calling thread without waiting behind B=6144!
+            fut_big1 = eng._submit_flat(np.zeros((12288,), dtype=np.uint32), 6144, 0)
+            fut_big2 = eng._submit_flat(np.zeros((12288,), dtype=np.uint32), 6144, 0)
+            assert isinstance(fut_big1, Future) and isinstance(fut_big2, Future)
+            assert big_started.wait(timeout=5.0)
+
+            res_256 = eng._submit_flat(np.zeros((512,), dtype=np.uint32), 256, 0)
+            res_512 = eng._submit_flat(np.zeros((1024,), dtype=np.uint32), 512, 0)
+            assert not isinstance(res_256, Future) and not isinstance(res_512, Future)
+            assert int(np.sum(res_256)) == 256 and int(np.sum(res_512)) == 512
+            assert small_thread_ids == [main_tid, main_tid]
+
+            release_big.set()
+            assert int(fut_big1.result(timeout=5.0).size) == 6144
+            assert int(fut_big2.result(timeout=5.0).size) == 6144
+            assert all(tid != main_tid for tid in big_thread_ids)
+        finally:
+            release_big.set()
+            eng.close()
+
+
+def test_wave5a_randomly_shifted_van_der_corput_prefix_stratification() -> None:
+    """Verify Randomly Shifted Van der Corput covers BOTH even & odd strata on K, K/2, K/4."""
+    np.testing.assert_allclose(
+        _van_der_corput_phi2_np(8), [0.0, 0.5, 0.25, 0.75, 0.125, 0.625, 0.375, 0.875], atol=1e-15
+    )
+    np.testing.assert_allclose(_van_der_corput_phi2_np(1), [0.0], atol=1e-15)
+    np.testing.assert_allclose(
+        _van_der_corput_phi2_np(6), [0.0, 0.5, 0.25, 0.75, 0.125, 0.625], atol=1e-15
+    )
+
+    # 64 uniform worlds labeled 0..63 (each represents interval [j/64, (j+1)/64) in [0, 1)).
+    # Under legacy u0 ~ [0, 1/64) + bit-reversal, odd worlds (1, 3, 5, ..., 63) had ZERO
+    # probability in the K/2=32 prefix and 3/4 of worlds had ZERO probability in K/4=16!
+    k_out = 64
+    worlds = np.zeros((1, k_out, 4, 37), dtype=np.uint8)
+    for j in range(k_out):
+        worlds[0, j, 0, 0] = j
+    wv = np.ones((1, k_out), dtype=np.uint8)
+    scores = np.zeros((1, k_out), dtype=np.float64)
+    sort_keys = np.arange(k_out, dtype=np.float64)[None, :]
+
+    n_trials = 2000
+    counts_full = np.zeros((k_out,), dtype=np.float64)
+    counts_half = np.zeros((k_out,), dtype=np.float64)
+    counts_qtr = np.zeros((k_out,), dtype=np.float64)
+
+    for s_i in range(n_trials):
+        w_res, _, _ = infonce_systematic_resample_np(
+            worlds, wv, scores, k_out, temp=1.0, seed=70000 + s_i * 4099, sort_keys=sort_keys
+        )
+        ids = w_res[0, :, 0, 0].astype(np.int32)
+        # Exact 1-point-per-stratum check on EVERY single trial for K=64, K/2=32, K/4=16!
+        assert np.unique(ids).size == 64
+        assert np.unique(ids[:32] // 2).size == 32
+        assert np.unique(ids[:16] // 4).size == 16
+
+        counts_full += np.bincount(ids, minlength=k_out)
+        counts_half += np.bincount(ids[:32], minlength=k_out)
+        counts_qtr += np.bincount(ids[:16], minlength=k_out)
+
+    # Marginal probability across BOTH even and odd subintervals must equal 1/64 for K, K/2, K/4!
+    p_full = counts_full / float(n_trials * 64)
+    p_half = counts_half / float(n_trials * 32)
+    p_qtr = counts_qtr / float(n_trials * 16)
+    np.testing.assert_allclose(p_full, 1.0 / 64.0, atol=1.0e-12)
+    assert float(np.min(p_half[1::2])) > 0.011 and float(np.max(np.abs(p_half - 1.0 / 64.0))) < 4e-3
+    assert float(np.min(p_qtr[1::2])) > 0.010 and float(np.max(np.abs(p_qtr - 1.0 / 64.0))) < 5e-3
+
+    # Non-power-of-2 K (K=6 and K=48): exact unbiasedness E[count_i] = K * p_i!
+    rng = np.random.default_rng(202609)
+    for k_np2 in (6, 48):
+        k_p = 64
+        sc_np2 = rng.normal(0.0, 0.7, size=(1, k_p))
+        ex = np.exp(sc_np2[0] - np.max(sc_np2[0]))
+        p_true = ex / np.sum(ex)
+        cnt_np2 = np.zeros((k_p,), dtype=np.float64)
+        for s_i in range(n_trials):
+            wr, _, _ = infonce_systematic_resample_np(
+                worlds, wv, sc_np2, k_np2, temp=1.0, seed=90000 + s_i * 65537, sort_keys=sort_keys
+            )
+            cnt_np2 += np.bincount(wr[0, :, 0, 0].astype(np.int32), minlength=k_p)
+        emp = cnt_np2 / float(n_trials * k_np2)
+        assert float(np.max(np.abs(emp - p_true))) < 6.0e-3
+
+
+def test_wave6b_threat_aware_gate() -> None:
+    """Verify --threat-margin-thr widens threat turns (Riichi/2-meld/S4-West/Call) & skips calm."""
+    bf1 = _f32_to_bf16_u16(1.0)
+    bf05 = _f32_to_bf16_u16(0.5)
+    bf025 = _f32_to_bf16_u16(0.25)
+
+    # 8 roots all with logit margin = 3.0 (between margin_thr=2.0 and threat_margin_thr=4.5):
+    # 0: Calm East-1 discard, 0 opp Riichi, 1 opp meld (0.25 < 0.5) -> MUST NOT trigger!
+    # 1: Opp 1 in Riichi (Seat[36] col 94 = 1.0) -> MUST trigger!
+    # 2: Opp 2 has 2 melds (Seat[37] col 93 = 0.5) -> MUST trigger!
+    # 3: Opp 0 has 2 open melds (Seat[35] col 33 = 0.5) -> MUST trigger!
+    # 4: South-4 Oorasu (Match[38] col 9 = 1.0) -> MUST trigger!
+    # 5: West overtime (Match[38] col 10 = 1.0) -> MUST trigger!
+    # 6: Hero has legal Riichi (desc_bk kind = KIND_RIICHI_DISCARD) -> MUST trigger!
+    # 7: Hero has legal Call (desc_bk kind = KIND_PON) -> MUST trigger!
+    b_sz = 8
+    tok = np.zeros((b_sz, 39, 128), dtype=np.uint16)
+    desc = np.full((b_sz, 32, 16), -1, dtype=np.int8)
+    lc = np.full((b_sz,), 2, dtype=np.int32)
+    logits = np.full((b_sz, 32), -9.0, dtype=np.float32)
+    logits[:, 0] = 4.0
+    logits[:, 1] = 1.0  # margin = 3.0; p_1 = exp(-3)/(1+exp(-3)) = 0.0474 >= min_prior=0.01
+
+    for r in range(b_sz):
+        desc[r, 0, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED]] = [
+            KIND_DISCARD,
+            1,
+            0,
+        ]
+        desc[r, 1, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED]] = [
+            KIND_DISCARD,
+            2,
+            0,
+        ]
+
+    tok[0, TOK_OPP_SEAT_SLICE.start, TOK_SEAT_COL_MELD_COUNT] = bf025  # only 1 meld (calm)
+    tok[1, TOK_OPP_SEAT_SLICE.start + 1, TOK_SEAT_COL_RIICHI] = bf1
+    tok[2, TOK_OPP_SEAT_SLICE.start + 2, TOK_SEAT_COL_MELD_COUNT] = bf05
+    tok[3, TOK_OPP_SEAT_SLICE.start, TOK_SEAT_COL_OPEN_MELD_COUNT] = bf05
+    tok[4, TOK_MATCH_ROW, TOK_MATCH_COL_IS_OORASU] = bf1
+    tok[5, TOK_MATCH_ROW, TOK_MATCH_COL_IS_OVERTIME] = bf1
+    desc[6, 1, DESC_COL_KIND] = KIND_RIICHI_DISCARD
+    desc[7, 0, DESC_COL_KIND] = 0
+    desc[7, 1, DESC_COL_KIND] = KIND_PON
+
+    is_t, o_rii, o_m2, _, _ = detect_threat_turns_np(tok, desc, lc)
+    assert is_t.tolist() == [False, True, True, True, True, True, True, True]
+    assert o_rii[1].tolist() == [False, True, False]
+    assert o_m2[0].tolist() == [False, False, False]
+    assert o_m2[2].tolist() == [False, False, True]
+    assert o_m2[3].tolist() == [True, False, False]
+
+    # Also verify KIND_CHI, KIND_DAIMINKAN, KIND_ANKAN, KIND_KAKAN & col 107 South-4+ trigger.
+    for extra_k in (KIND_CHI, KIND_DAIMINKAN, KIND_ANKAN, KIND_KAKAN):
+        d_k = desc[:1].copy()
+        d_k[0, 1, DESC_COL_KIND] = extra_k
+        assert detect_threat_turns_np(np.zeros((1, 39, 128), dtype=np.uint16), d_k, lc[:1])[0][0]
+    t_s4 = np.zeros((1, 39, 128), dtype=np.uint16)
+    t_s4[0, TOK_MATCH_ROW, TOK_MATCH_COL_IS_SOUTH4_PLUS] = bf1
+    assert detect_threat_turns_np(t_s4, desc[:1], lc[:1])[0][0]
+
+    eff_lg, _, has_ct, eff_cnt = apply_root_agari_and_twin_gate_np(logits, desc, lc, tok)
+
+    # Default threat_margin_thr=-1.0: margin 3.0 >= margin_thr=2.0 -> ZERO roots searched!
+    slots_off, _, _, _ = select_hard_turn_shortlists_np(
+        eff_lg, desc, lc, tok, has_ct, eff_cnt, margin_thr=2.0, shortlist_m=4, min_prior=0.01
+    )
+    assert slots_off == []
+
+    # Active threat_margin_thr=4.5: roots 1..7 trigger search, calm root 0 stays untouched!
+    slots_on, _, _, _ = select_hard_turn_shortlists_np(
+        eff_lg,
+        desc,
+        lc,
+        tok,
+        has_ct,
+        eff_cnt,
+        margin_thr=2.0,
+        shortlist_m=4,
+        min_prior=0.01,
+        threat_margin_thr=4.5,
+    )
+    assert slots_on == [1, 2, 3, 4, 5, 6, 7]
+
+    # Calm turn with narrow margin < 2.0 STILL triggers normally.
+    logits_narrow = logits[:1].copy()
+    logits_narrow[0, 1] = 2.5  # margin = 1.5 < 2.0
+    eff_n, _, ct_n, cnt_n = apply_root_agari_and_twin_gate_np(
+        logits_narrow, desc[:1], lc[:1], tok[:1]
+    )
+    slots_n, _, _, _ = select_hard_turn_shortlists_np(
+        eff_n,
+        desc[:1],
+        lc[:1],
+        tok[:1],
+        ct_n,
+        cnt_n,
+        margin_thr=2.0,
+        shortlist_m=4,
+        min_prior=0.01,
+        threat_margin_thr=4.5,
+    )
+    assert slots_n == [0]
+
+
+def test_wave6b_inject_safe_shortlist() -> None:
+    """Verify guaranteed genbutsu injection (bypassing min_prior & mass_target) and no-op cases."""
+    bf1 = _f32_to_bf16_u16(1.0)
+    bf05 = _f32_to_bf16_u16(0.5)
+
+    # Case 1: Opp 0 in Riichi. Top-4 moves (slots 0..3, faces 1..4) are non-genbutsu pushes.
+    # Slot 4 (face 27) and Slot 5 (face 28) are BOTH genbutsu to Opp 0 (tile col 28 = 1.0),
+    # with p_4 ~ 0.001 < min_prior=0.01 and p_5 ~ 0.0002 < p_4.
+    # -> Must inject slot 4 (highest-prior legal genbutsu), replacing slot 3 (shortlist_m - 1),
+    #    keeping slot 0 intact!
+    tok = np.zeros((1, 39, 128), dtype=np.uint16)
+    tok[0, TOK_OPP_SEAT_SLICE.start, TOK_SEAT_COL_RIICHI] = bf1
+    tok[0, 27, 28] = bf1  # face 27 genbutsu vs opp 0 (col 28)
+    tok[0, 28, 96] = bf1  # face 28 passed-this-cycle genbutsu vs opp 0 (col 96)
+
+    desc = np.full((1, 32, 16), -1, dtype=np.int8)
+    faces = (1, 2, 3, 4, 27, 28)
+    for s, f in enumerate(faces):
+        desc[0, s, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED]] = [
+            KIND_DISCARD,
+            f,
+            0,
+        ]
+    lc = np.array([6], dtype=np.int32)
+    # p = [0.40, 0.25, 0.20, 0.1488, 0.001, 0.0002]
+    probs = np.array([0.40, 0.25, 0.20, 0.1488, 0.001, 0.0002], dtype=np.float64)
+    logits = np.full((1, 32), -9.0, dtype=np.float32)
+    logits[0, :6] = np.log(probs).astype(np.float32)
+
+    eff_lg, _, has_ct, eff_cnt = apply_root_agari_and_twin_gate_np(logits, desc, lc, tok)
+
+    # Disabled -> top-4 pushes only [0, 1, 2, 3].
+    hs_off, hc_off, _, inj_off = select_hard_turn_shortlists_np(
+        eff_lg, desc, lc, tok, has_ct, eff_cnt, margin_thr=2.0, shortlist_m=4, min_prior=0.01
+    )
+    assert hs_off == [0] and hc_off[0].tolist() == [0, 1, 2, 3] and inj_off == 0
+
+    # Enabled -> injects slot 4 replacing slot 3 -> [0, 1, 2, 4]!
+    hs_on, hc_on, hl_on, inj_on = select_hard_turn_shortlists_np(
+        eff_lg,
+        desc,
+        lc,
+        tok,
+        has_ct,
+        eff_cnt,
+        margin_thr=2.0,
+        shortlist_m=4,
+        min_prior=0.01,
+        inject_safe_shortlist=True,
+    )
+    assert hs_on == [0] and hc_on[0].tolist() == [0, 1, 2, 4] and inj_on == 1
+    assert math.isclose(float(hl_on[0][3]), math.log(0.001), abs_tol=1.0e-4)
+
+    # Case 2: No-op when a genbutsu discard (slot 2, face 3) is ALREADY in the shortlist!
+    tok_cov = tok.copy()
+    tok_cov[0, 3, 28] = bf1
+    _, hc_cov, _, inj_cov = select_hard_turn_shortlists_np(
+        eff_lg,
+        desc,
+        lc,
+        tok_cov,
+        has_ct,
+        eff_cnt,
+        margin_thr=2.0,
+        shortlist_m=4,
+        min_prior=0.01,
+        inject_safe_shortlist=True,
+    )
+    assert hc_cov[0].tolist() == [0, 1, 2, 3] and inj_cov == 0
+
+    # Case 3: No-op when NO opp threat exists (even on South-4 without opp Riichi/2-meld).
+    tok_calm = np.zeros((1, 39, 128), dtype=np.uint16)
+    tok_calm[0, 27, 28] = bf1
+    tok_calm[0, TOK_MATCH_ROW, TOK_MATCH_COL_IS_OORASU] = bf1
+    _, hc_calm, _, inj_calm = select_hard_turn_shortlists_np(
+        eff_lg,
+        desc,
+        lc,
+        tok_calm,
+        has_ct,
+        eff_cnt,
+        margin_thr=2.0,
+        shortlist_m=4,
+        min_prior=0.01,
+        inject_safe_shortlist=True,
+    )
+    assert hc_calm[0].tolist() == [0, 1, 2, 3] and inj_calm == 0
+
+    # Case 4: Bypass mass_target=0.98 early-exit on opp threat + append when len < shortlist_m!
+    # Top-2 cover 0.982 > 0.98, slot 2 has p=0.017 >= min_prior=0.01 (would be dropped by 0.98),
+    # slot 3 is genbutsu with p=0.001 < min_prior -> must keep [0, 1, 2, 3]!
+    p4 = np.array([0.80, 0.182, 0.017, 0.001], dtype=np.float64)
+    lg4 = np.full((1, 32), -9.0, dtype=np.float32)
+    lg4[0, :4] = np.log(p4).astype(np.float32)
+    desc4 = np.full((1, 32, 16), -1, dtype=np.int8)
+    for s, f in enumerate((1, 2, 3, 27)):
+        desc4[0, s, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED]] = [
+            KIND_DISCARD,
+            f,
+            0,
+        ]
+    lc4 = np.array([4], dtype=np.int32)
+    eff4, _, ct4, cnt4 = apply_root_agari_and_twin_gate_np(lg4, desc4, lc4, tok)
+    _, hc4_off, _, _ = select_hard_turn_shortlists_np(
+        eff4, desc4, lc4, tok, ct4, cnt4, margin_thr=2.0, shortlist_m=4, min_prior=0.01
+    )
+    assert hc4_off[0].tolist() == [0, 1]  # mass_target=0.98 stopped at 2!
+    _, hc4_on, _, inj4 = select_hard_turn_shortlists_np(
+        eff4,
+        desc4,
+        lc4,
+        tok,
+        ct4,
+        cnt4,
+        margin_thr=2.0,
+        shortlist_m=4,
+        min_prior=0.01,
+        inject_safe_shortlist=True,
+    )
+    assert hc4_on[0].tolist() == [0, 1, 2, 3] and inj4 == 1
+
+    # Case 5: Sharp prior where only slot 0 has p >= min_prior (len=1) + threat_margin_thr=99.0:
+    # injecting genbutsu slot 1 appends -> len=2, unlocking search without touching slot 0!
+    p2 = np.array([0.995, 0.005], dtype=np.float64)
+    lg2 = np.full((1, 32), -9.0, dtype=np.float32)
+    lg2[0, :2] = np.log(p2).astype(np.float32)
+    desc2 = np.full((1, 32, 16), -1, dtype=np.int8)
+    desc2[0, 0, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED]] = [KIND_DISCARD, 1, 0]
+    desc2[0, 1, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED]] = [
+        KIND_DISCARD,
+        27,
+        0,
+    ]
+    lc2 = np.array([2], dtype=np.int32)
+    eff2, _, ct2, cnt2 = apply_root_agari_and_twin_gate_np(lg2, desc2, lc2, tok)
+    hs2, hc2, _, inj2 = select_hard_turn_shortlists_np(
+        eff2,
+        desc2,
+        lc2,
+        tok,
+        ct2,
+        cnt2,
+        margin_thr=2.0,
+        shortlist_m=4,
+        min_prior=0.01,
+        threat_margin_thr=99.0,
+        inject_safe_shortlist=True,
+    )
+    assert hs2 == [0] and hc2[0].tolist() == [0, 1] and inj2 == 1
+
+    # Case 6: Multi-threat priority (Opp 0 has 2 melds, Opp 1 in Riichi).
+    # Face 27 safe vs Opp 0 only (higher prior); face 28 safe vs Opp 1 only (lower prior);
+    # face 29 safe vs BOTH (lowest prior) -> universal genbutsu (face 29) wins first;
+    # without face 29, Riichi opp 1 (face 28) takes priority over 2-meld opp 0 (face 27)!
+    genb_multi = np.zeros((3, 34), dtype=np.uint8)
+    genb_multi[0, 27] = 1
+    genb_multi[1, 28] = 1
+    genb_multi[0, 29] = 1
+    genb_multi[1, 29] = 1
+    desc_m = np.full((32, 16), -1, dtype=np.int8)
+    for s, f in enumerate((1, 2, 27, 28, 29)):
+        desc_m[s, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED]] = [
+            KIND_DISCARD,
+            f,
+            0,
+        ]
+    lg_m = np.full((32,), -9.0, dtype=np.float32)
+    lg_m[:5] = np.array([2.0, 1.5, -4.0, -5.0, -6.0], dtype=np.float32)
+    sl_init = np.array([0, 1], dtype=np.int32)
+    lp_init = np.array([-0.5, -1.0], dtype=np.float64)
+    sl_u, _, inj_u = inject_safe_shortlist_cand_np(
+        sl_init,
+        lp_init,
+        lg_m,
+        desc_m,
+        5,
+        4,
+        genb_multi,
+        opp_riichi_3=np.array([False, True, False]),
+        opp_meld2_3=np.array([True, False, False]),
+    )
+    assert inj_u and sl_u.tolist() == [0, 1, 4]  # universal genbutsu face 29!
+
+    # Remove face 29 -> Riichi opp 1 (slot 3, face 28) beats 2-meld opp 0 (slot 2, face 27)!
+    sl_r, _, inj_r = inject_safe_shortlist_cand_np(
+        sl_init,
+        lp_init,
+        lg_m,
+        desc_m,
+        4,
+        4,
+        genb_multi,
+        opp_riichi_3=np.array([False, True, False]),
+        opp_meld2_3=np.array([True, False, False]),
+        opp_dealer_3=np.array([True, False, False]),
+        opp_meld_cnt_3=np.array([bf05, 0.0, 0.0], dtype=np.float32),
+    )
+    assert inj_r and sl_r.tolist() == [0, 1, 3]
+
+    # Case 7: KIND_RIICHI_DISCARD of genbutsu tile does NOT block injecting dama KIND_DISCARD!
+    desc_rd = np.full((32, 16), -1, dtype=np.int8)
+    desc_rd[0, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE]] = [KIND_RIICHI_DISCARD, 28]
+    desc_rd[1, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE]] = [KIND_DISCARD, 28]
+    lg_rd = np.full((32,), -9.0, dtype=np.float32)
+    lg_rd[:2] = [3.0, -4.0]
+    sl_rd, _, inj_rd = inject_safe_shortlist_cand_np(
+        np.array([0], dtype=np.int32),
+        np.array([0.0], dtype=np.float64),
+        lg_rd,
+        desc_rd,
+        2,
+        4,
+        genb_multi,
+        opp_riichi_3=np.array([False, True, False]),
+        opp_meld2_3=np.array([False, False, False]),
+    )
+    assert inj_rd and sl_rd.tolist() == [0, 1]
+
+
+def test_wave6b_ataraxos_prior_kl_floor() -> None:
+    """Verify prior_kl_floor=-3.0 bounds rare safe-fold KL without disturbing top-2 moves."""
+    tau = 0.025
+    # Direct helper check: p = [0.85, 0.149, 0.001].
+    # Top-2 relative log-prior is ln(0.149/0.85) = -1.7413 > -3.0 (untouched!).
+    # Safe fold p=0.001 has ln(0.001/0.85) = -6.7452 -> floored at -3.0!
+    probs = np.array([0.85, 0.149, 0.001], dtype=np.float64)
+    log_pi = np.log(probs)
+    lp_fl = apply_prior_kl_floor_np(log_pi, -3.0)
+    assert math.isclose(float(lp_fl[0]), 0.0, abs_tol=1.0e-12)
+    assert math.isclose(float(lp_fl[1]), float(log_pi[1] - log_pi[0]), abs_tol=1.0e-12)
+    assert math.isclose(float(lp_fl[2]), -3.0, abs_tol=1.0e-12)
+    np.testing.assert_array_equal(apply_prior_kl_floor_np(log_pi, 0.0), log_pi)
+
+    # 2-cand test matching exact KL penalty numbers: p = [0.999, 0.001], Q_CRN advantage = +0.10.
+    # Unfloored penalty = 0.025 * ln(999) = 0.17267 > 0.10 -> blueprint push wins!
+    # Floored (-3.0) penalty = 0.025 * 3.0 = 0.075 < 0.10 -> safe fold wins!
+    lp2 = np.log(np.array([0.999, 0.001], dtype=np.float64))
+    q2 = np.array([[0.0, 0.0, 0.0, 0.0], [0.10, 0.10, 0.10, 0.10]], dtype=np.float64)
+    w2 = np.ones((4,), dtype=np.float64)
+    dec_off = select_v8_search_action(lp2, q2, w2, tau=tau, prior_kl_floor=0.0)
+    dec_on = select_v8_search_action(lp2, q2, w2, tau=tau, prior_kl_floor=-3.0)
+    assert dec_off.best_m == 0
+    assert dec_on.best_m == 1
+    assert math.isclose(float(dec_on.scores[1] - dec_on.scores[0]), 0.10 - 0.075, abs_tol=1.0e-12)
+
+    # Top-2 moves within 3.0 nats keep IDENTICAL relative score gap with prior_kl_floor=-3.0!
+    q3 = np.array(
+        [
+            [0.00, 0.00, 0.00, 0.00],
+            [0.04, 0.04, 0.04, 0.04],  # delta_Q=0.04 < tau*1.7413=0.0435 -> slot 0 still beats 1
+            [0.10, 0.10, 0.10, 0.10],  # delta_Q=0.10 > tau*3.0=0.075 -> wins ONLY when floored!
+        ],
+        dtype=np.float64,
+    )
+    d3_off = select_v8_search_action(log_pi, q3, w2, tau=tau, prior_kl_floor=0.0)
+    d3_on = select_v8_search_action(log_pi, q3, w2, tau=tau, prior_kl_floor=-3.0)
+    assert d3_off.best_m == 0
+    assert d3_on.best_m == 2
+    assert math.isclose(
+        float(d3_on.scores[1] - d3_on.scores[0]),
+        float(d3_off.scores[1] - d3_off.scores[0]),
+        abs_tol=1.0e-12,
+    )
+
+    # SeqHalving coherence when prior slot 0 is eliminated in Stage 1: floor stays anchored to
+    # root log_pi[0] across Stage 2 (not re-anchored to surv[0]!).
+    lp4 = np.log(np.array([0.80, 0.19, 0.009, 0.001], dtype=np.float64))
+    # Cand 0 crushed (-0.50); Cand 1 = 0.00 (rel -1.4375); Cand 3 = +0.05 (rel floored -3.0).
+    # Root-anchored gap between cand 3 and cand 1 = 0.05 + 0.025 * (-3.0 - (-1.4375)) = +0.0109 > 0!
+    # Re-anchoring to surv[0]=1 would wrongly penalize cand 3 by -0.075 -> -0.025 < 0!
+    k_sh = 32
+    q4 = np.zeros((4, k_sh), dtype=np.float64)
+    q4[0, :] = -0.50
+    q4[1, :] = 0.00
+    q4[2, :] = -0.40
+    q4[3, :] = 0.05
+    dec_sh = select_v8_seq_halving(
+        lp4,
+        lambda c, ws, we: q4[c, ws:we],
+        np.ones((k_sh,), dtype=np.float64),
+        tau=tau,
+        seq_halving=True,
+        prior_kl_floor=-3.0,
+    )
+    assert dec_sh.best_m == 3
+
+    # End-to-end V8SearchEngine combining ALL 3 Wave-6B flags (threat_margin_thr=4.5,
+    # inject_safe_shortlist=True, prior_kl_floor=-3.0) on an opp-Riichi turn!
+    bf1 = _f32_to_bf16_u16(1.0)
+    tok = np.zeros((1, 39, 128), dtype=np.uint16)
+    tok[0, TOK_OPP_SEAT_SLICE.start, TOK_SEAT_COL_RIICHI] = bf1
+    tok[0, 27, 28] = bf1  # face 27 genbutsu vs opp 0
+    desc = np.full((1, 32, 16), -1, dtype=np.int8)
+    for s, f in enumerate((1, 2, 3, 4, 27)):
+        desc[0, s, [DESC_COL_KIND, DESC_COL_PRIMARY_FACE, DESC_COL_PRIMARY_RED]] = [
+            KIND_DISCARD,
+            f,
+            0,
+        ]
+    lc = np.array([5], dtype=np.int32)
+    # Margin = log(0.95) - log(0.03) = 3.455 (between 2.0 and 4.5); safe slot 4 has p = 0.001!
+    p5 = np.array([0.95, 0.03, 0.015, 0.004, 0.001], dtype=np.float64)
+    lg5 = np.full((1, 32), -9.0, dtype=np.float32)
+    lg5[0, :5] = np.log(p5).astype(np.float32)
+
+    class _W6BExtPool:
+        def get_hero_state_bytes_and_actions(
+            self, cohort: int, slots: np.ndarray
+        ) -> tuple[list[bytes], np.ndarray]:
+            del cohort
+            n = int(slots.size)
+            return [b"W6B0" for _ in range(n)], np.tile(
+                np.arange(32, dtype=np.int32)[None, :], (n, 1)
+            )
+
+    class _W6BMext:
+        def sample_conserved_worlds_b1_b2_batch(
+            self, sp: Any, sb_list: list[bytes], *args: Any, K: int, **kw: Any
+        ) -> dict[str, Any]:
+            del sp, args, kw
+            g = len(sb_list)
+            return {
+                "worlds_4x37": np.zeros((g, K, 4, 37), dtype=np.uint8),
+                "world_valid": np.ones((g, K), dtype=np.uint8),
+                "log_lik_delta": np.zeros((g, K), dtype=np.float32),
+                "raw_riichi_invalid": 0,
+            }
+
+    class _W6BSearchPool:
+        def __init__(self) -> None:
+            self.num_slots = 4
+            self.slots: list[dict[str, Any]] = [{}, {}, {}, {}]
+
+        def load_stage2_wave_ragged(
+            self,
+            sid: int,
+            sb_w: list[bytes],
+            w_arr: np.ndarray,
+            pair_root_local: np.ndarray,
+            pair_cand_act_id: np.ndarray,
+            **kw: Any,
+        ) -> int:
+            del sb_w, pair_root_local, kw
+            k_w = int(w_arr.shape[1])
+            n_lanes = int(pair_cand_act_id.size) * k_w
+            act_ids = np.repeat(pair_cand_act_id, k_w)
+            # Safe fold (action 4) beats push (action 0) by +0.10 Q_CRN across all worlds!
+            leaf_u = np.where(act_ids == 4, 0.10, 0.0).astype(np.float32)
+            self.slots[sid] = {
+                "active": np.zeros((n_lanes,), dtype=np.uint8),
+                "latched": np.ones((n_lanes,), dtype=np.uint8),
+                "leaf_util": leaf_u,
+            }
+            return 0
+
+        def get_slot_views(self, sid: int) -> dict[str, Any]:
+            return self.slots[sid]
+
+    prep = {
+        "n_hero": 1,
+        "hero_tok_pad128_u16": tok,
+        "hero_events_u32": np.zeros((1, 72), dtype=np.uint32),
+        "hero_event_lens": np.zeros((1,), dtype=np.int32),
+        "hero_desc_bk": desc,
+        "hero_legal_counts": lc,
+    }
+
+    def _run_e2e(*, kl_floor: float) -> tuple[np.ndarray, dict[str, Any], V8SearchConfig]:
+        cfg = V8SearchConfig(
+            cand_ckpt="a.st",
+            opp_ckpt="b.st",
+            k_worlds=16,
+            shortlist_m=4,
+            tau=tau,
+            margin_thr=2.0,
+            threat_margin_thr=4.5,
+            inject_safe_shortlist=True,
+            prior_kl_floor=kl_floor,
+        )
+        cfg.validate()
+        eng = V8SearchEngine(
+            cfg=cfg,
+            mext=_W6BMext(),
+            eval_pool=_W6BExtPool(),
+            sp=_W6BSearchPool(),
+            root_actor_fn=lambda *a: {"action_logits": lg5},
+            portfolio_infer_params=("p0",),
+            portfolio_rollout_jits=({},),
+            pub_splits={},
+            rollout_buckets=(128,),
+            wave_cap=128,
+            u4_payoff=np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32),
+            sharding=None,
+            b2_logit_bias=-math.log(4.0),
+            is_cpu=True,
+        )
+        return eng.select_cohort_actions(0, prep), eng.telemetry.to_dict(), cfg
+
+    out_veto, td_veto, _ = _run_e2e(kl_floor=0.0)
+    out_win, td_win, cfg_win = _run_e2e(kl_floor=-3.0)
+    assert out_veto.tolist() == [0] and td_veto["safe_shortlist_injections"] == 1
+    assert out_win.tolist() == [4] and td_win["safe_shortlist_injections"] == 1
+    assert td_win["search_overrides"] == 1
+
+    summ = build_v8_summary_dict(
+        {"arena_pl_raw": 0.1},
+        td_win,
+        cfg_win,
+        vgrp_path=Path("vgrp.bin"),
+        portfolio_paths=("a.st",),
+        infonce_use_physics=False,
+        b2_bias=-math.log(4.0),
+    )
+    assert math.isclose(summ["search_threat_margin_thr"], 4.5)
+    assert summ["search_inject_safe_shortlist"] is True
+    assert math.isclose(summ["search_prior_kl_floor"], -3.0)
+    assert summ["search_constructive_tenpai"] is False
+
+    # Verify constructive_tenpai kwarg forwarding: omitted when False, forwarded when True.
+    seen_sw_kw: list[dict[str, Any]] = []
+
+    class _MockMextCT:
+        def sample_conserved_worlds_b1_b2_batch(
+            self, sp: Any, sb_list: list[bytes], *args: Any, **kw: Any
+        ) -> dict[str, Any]:
+            del sp, args
+            seen_sw_kw.append(dict(kw))
+            g, k_i = len(sb_list), int(kw["K"])
+            return {
+                "worlds_4x37": np.zeros((g, k_i, 4, 37), dtype=np.uint8),
+                "world_valid": np.ones((g, k_i), dtype=np.uint8),
+                "log_lik_delta": np.zeros((g, k_i), dtype=np.float32),
+                "raw_riichi_invalid": 0,
+            }
+
+    for flag in (False, True):
+        cfg_ct = V8SearchConfig(
+            cand_ckpt="a.st", opp_ckpt="b.st", k_worlds=8, constructive_tenpai=flag
+        )
+        cfg_ct.validate()
+        sample_hard_worlds(
+            cfg=cfg_ct,
+            mext=_MockMextCT(),
+            sp=None,
+            telemetry=V8SearchTelemetry(),
+            b2_logit_bias=-math.log(4.0),
+            infonce_score_fn=None,
+            infonce_params=None,
+            infonce_use_physics=False,
+            sharding=None,
+            sb_list=[b"CT0"],
+            tok_h=np.zeros((1, 39, 128), dtype=np.uint16),
+            b1_h=None,
+            b2_h=None,
+            enc_h=None,
+            seed_u64=7,
+        )
+    assert "constructive_tenpai" not in seen_sw_kw[0]
+    assert seen_sw_kw[1].get("constructive_tenpai") is True
+    summ_ct = build_v8_summary_dict(
+        {"arena_pl_raw": 0.1},
+        td_win,
+        V8SearchConfig(cand_ckpt="a.st", opp_ckpt="b.st", constructive_tenpai=True),
+        vgrp_path=Path("vgrp.bin"),
+        portfolio_paths=("a.st",),
+        infonce_use_physics=False,
+        b2_bias=-math.log(4.0),
+    )
+    assert summ_ct["search_constructive_tenpai"] is True
+
+
 def main() -> int:
     tests = (
         test_god_equation_arithmetic_kl_anchor_crn_and_strategy_fusion,
@@ -2544,6 +3331,11 @@ def main() -> int:
         test_p1_2_safebayes_target_k_worlds_no_shutoff_under_infonce,
         test_p1_3_asympcs_bounded_range_variance_floor,
         test_p1_4_twin_collapse_logaddexp_mass_preservation,
+        test_wave6a_four_slot_default_and_small_bucket_inline_h2d,
+        test_wave5a_randomly_shifted_van_der_corput_prefix_stratification,
+        test_wave6b_threat_aware_gate,
+        test_wave6b_inject_safe_shortlist,
+        test_wave6b_ataraxos_prior_kl_floor,
     )
     for fn in tests:
         fn()

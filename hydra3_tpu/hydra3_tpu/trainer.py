@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import inspect
 import math
+import os
 import re
 import time
 from collections import deque
@@ -98,6 +99,7 @@ from .optim import (
     recover_gpa_primal_x,
     region_a_slice_counts,
     resolve_opt_mode,
+    scheduled_kl_ema_beta,
     update_ema,
 )
 from .rl_loss import (
@@ -708,6 +710,19 @@ _CRITIC_HEAD_KEYS: tuple[str, ...] = (
     "critic.w_hlgauss",
     "critic.b_hlgauss",
 )
+_CRITIC_HEAD_KEYS_PERM24: tuple[str, ...] = (
+    "critic.pma_seeds",
+    "critic.w_in",
+    "critic.b_in",
+    "critic.w_sb1",
+    "critic.alpha_sb1",
+    "critic.w_sb2",
+    "critic.alpha_sb2",
+    "critic.w_perm24",
+    "critic.b_perm24",
+    "critic.w_hlgauss",
+    "critic.b_hlgauss",
+)
 
 
 class BootValInferParams(NamedTuple):
@@ -750,7 +765,8 @@ def pack_boot_val_infer_params(
     bm_ext: jax.Array | None = (
         params.get("stem.bm_ext") if (bm is not None and cfg.enable_boardmix) else None
     )
-    crit_h = tuple(params[k] for k in _CRITIC_HEAD_KEYS)
+    crit_keys = _CRITIC_HEAD_KEYS_PERM24 if cfg.uses_critic_perm24 else _CRITIC_HEAD_KEYS
+    crit_h = tuple(params[k] for k in crit_keys)
     return BootValInferParams(
         stacked_w=sw,
         raw_backbone=raw_bb,
@@ -785,7 +801,12 @@ def boot_val_infer_params_to_dict(inf: BootValInferParams) -> ParamsDict:
     if inf.event_gru is not None:
         for k, arr in zip(_EVENT_GRU_KEYS, inf.event_gru):
             d[k] = arr
-    for k, arr in zip(_CRITIC_HEAD_KEYS, inf.critic_head):
+    crit_keys = (
+        _CRITIC_HEAD_KEYS_PERM24
+        if (len(inf.critic_head) >= 9 and int(inf.critic_head[7].shape[0]) == 24)
+        else _CRITIC_HEAD_KEYS
+    )
+    for k, arr in zip(crit_keys, inf.critic_head, strict=True):
         d[k] = arr
     return d
 
@@ -2894,41 +2915,173 @@ def _kl_ema_for_gen(
     *,
     sched: Mapping[str, float | bool | int] | None = None,
 ) -> float:
-    """Compute scheduled KL-anchor weight alpha(gen) with optional v8 power-law g0 decay.
+    """Return scheduled KL-anchor weight alpha(gen) via `optim.generation_schedule`.
 
-    When ``kl_ema_g0 > 0.0`` and ``kl_ema_power > 0.0``, holds peak ``alpha_0`` while
-    ``critic_only=True``, and otherwise evaluates
-    ``max(alpha_end, alpha_0 / (1 + g_post / g_0) ** p)`` with
-    ``g_post = max(0, rl_gen - lr_warmup_gens)`` (or ``max(0, rl_gen - 1)`` when
-    ``lr_warmup_gens <= 0``), matching all other post-warmup actor schedules in ``optim.py``.
-    When ``kl_ema_g0 <= 0.0``, preserves legacy ``generation_schedule`` behavior unchanged.
+    Delegates directly to `optim.generation_schedule` / `optim.scheduled_kl_ema_beta`
+    so every caller shares a single source of truth for `kl_ema_g0`, legacy power-law,
+    cosine, and kickstarting suppression schedules.
     """
-    sc = generation_schedule(gen, rl_cfg) if sched is None else sched
-    kl_ema_g0 = float(getattr(rl_cfg, "kl_ema_g0", 0.0))
-    kl_ema_power = float(getattr(rl_cfg, "kl_ema_power", 0.0))
-    if kl_ema_g0 <= 0.0 or kl_ema_power <= 0.0:
-        return float(sc["kl_ema_beta"])
-    alpha_0 = float(rl_cfg.kl_ema_beta)
-    if alpha_0 <= 0.0:
-        return 0.0
-    if bool(sc.get("critic_only", False)):
-        kl_ema_cur = alpha_0
-    else:
-        rl_gen = int(sc["rl_gen"])
-        lr_w = int(rl_cfg.lr_warmup_gens)
-        g_post = max(0, rl_gen - lr_w) if lr_w > 0 else max(0, rl_gen - 1)
-        alpha_end = max(0.0, float(getattr(rl_cfg, "kl_ema_end", -1.0)))
-        kl_ema_cur = max(alpha_end, alpha_0 / ((1.0 + float(g_post) / kl_ema_g0) ** kl_ema_power))
-    ks_beta_start = float(getattr(rl_cfg, "kickstart_beta_start", 0.0))
-    ks_beta_cur = float(sc.get("kickstart_beta", 0.0))
-    if (
-        bool(getattr(rl_cfg, "kickstart_suppress_kl_ema", True))
-        and (ks_beta_start > 0.0)
-        and (ks_beta_cur > 0.0)
+    if sched is None:
+        return float(generation_schedule(gen, rl_cfg)["kl_ema_beta"])
+    if ("kl_ema_beta" in sched) and not (
+        float(getattr(rl_cfg, "kl_ema_g0", 0.0)) > 0.0
+        and float(getattr(rl_cfg, "kl_ema_power", 0.0)) > 0.0
     ):
-        ks_frac = min(1.0, max(0.0, ks_beta_cur / ks_beta_start))
-        kl_ema_cur = kl_ema_cur * (1.0 - ks_frac)
-    return float(kl_ema_cur)
+        return float(sched["kl_ema_beta"])
+    return scheduled_kl_ema_beta(
+        rl_cfg,
+        rl_gen=int(sched["rl_gen"]),
+        critic_only=bool(sched.get("critic_only", False)),
+        kickstart_beta=float(sched.get("kickstart_beta", 0.0)),
+    )
+
+
+def _actor_minibatch_group_indices(
+    n_grp_total: int,
+    num_minibatches: int,
+    *,
+    seed: int,
+    gen: int,
+    epoch: int,
+) -> list[np.ndarray]:
+    """Return `num_minibatches` disjoint `int32[n_grp_mb]` slices over `[0, n_grp_total)`.
+
+    When `num_minibatches > 1`, deterministically Fisher-Yates shuffles all
+    `(cohort, time_block)` groups per `(gen, epoch)` so every minibatch mixes cohorts
+    and time blocks evenly; when `num_minibatches == 1`, returns identity order.
+    """
+    n_grp_mb = n_grp_total // num_minibatches
+    if num_minibatches <= 1:
+        return [np.arange(n_grp_total, dtype=np.int32)]
+    perm = (
+        np.random.default_rng(int(seed) + int(gen) * 0x9E3779B1 + int(epoch))
+        .permutation(n_grp_total)
+        .astype(np.int32)
+    )
+    return [
+        np.ascontiguousarray(perm[mb * n_grp_mb : (mb + 1) * n_grp_mb])
+        for mb in range(num_minibatches)
+    ]
+
+
+def _aggregate_actor_aux_host(
+    step_dicts: list[dict[str, float]],
+    *,
+    ppo_epochs: int,
+    num_minibatches: int,
+) -> dict[str, float]:
+    """Average per-minibatch actor aux scalars on host with zero extra TPU dispatches."""
+    if not step_dicts:
+        return {}
+    if len(step_dicts) == 1:
+        return dict(step_dicts[0])
+
+    n_steps = float(len(step_dicts))
+    n_mb = max(1, int(num_minibatches))
+    n_ep_eff = (
+        float(max(1, len(step_dicts) // n_mb))
+        if (len(step_dicts) % n_mb == 0)
+        else float(max(1, int(ppo_epochs)))
+    )
+    opd_cal_keys = ("opd_cal_n", "opd_cal_sx", "opd_cal_sy", "opd_cal_sxx", "opd_cal_sxy")
+    opd_weighted_keys = {
+        "loss_opd",
+        "opd_kl_rev",
+        "opd_kl_fwd",
+        "opd_top1_overlap",
+        "opd_override_rate",
+        "opd_jensen_gap",
+        "opd_purif_gamma",
+        "opd_ts_fkl_rate",
+    }
+    mb_sum_ep_mean_keys = {
+        "opd_active_rows",
+        "opd_active_weight",
+        "opd_g_opd_sq",
+        "opd_g_pg_sq",
+        "ks_g_ks_sq",
+        "ks_g_pg_sq",
+    }
+    keys = list(step_dicts[0].keys())
+    has_opd_w = ("opd_active_rows" in step_dicts[0]) or ("opd_active_weight" in step_dicts[0])
+    opd_w_list: list[float] = []
+    opd_w_sum = 0.0
+    if has_opd_w:
+        for d in step_dicts:
+            r_v = max(float(d.get("opd_active_rows", 0.0)), 0.0)
+            w_v = max(float(d.get("opd_active_weight", r_v)), 0.0)
+            w_eff = (w_v if w_v > 0.0 else r_v) if r_v > 0.0 else 0.0
+            opd_w_list.append(w_eff)
+        opd_w_sum = sum(opd_w_list)
+
+    out: dict[str, float] = {}
+    for k in keys:
+        if k in opd_cal_keys:
+            out[k] = float(sum(float(d[k]) for d in step_dicts[:n_mb] if k in d))
+        elif k in mb_sum_ep_mean_keys:
+            out[k] = float(sum(float(d[k]) for d in step_dicts if k in d) / n_ep_eff)
+        elif has_opd_w and (k in opd_weighted_keys) and opd_w_sum > 0.0:
+            out[k] = float(
+                sum(w_i * float(d[k]) for w_i, d in zip(opd_w_list, step_dicts, strict=True))
+                / opd_w_sum
+            )
+        else:
+            out[k] = float(sum(float(d[k]) for d in step_dicts if k in d) / n_steps)
+
+    if ("opd_g_opd_sq" in out) and ("opd_g_pg_sq" in out):
+        g_opd_rms = math.sqrt(max(out["opd_g_opd_sq"], 0.0))
+        g_pg_rms = math.sqrt(max(out["opd_g_pg_sq"], 0.0))
+        out["opd_grad_ratio"] = (
+            float(g_opd_rms / max(g_pg_rms, 1.0e-12)) if opd_w_sum > 0.0 else 0.0
+        )
+    if ("ks_g_ks_sq" in out) and ("ks_g_pg_sq" in out):
+        g_ks_rms = math.sqrt(max(out["ks_g_ks_sq"], 0.0))
+        g_pg_rms_ks = math.sqrt(max(out["ks_g_pg_sq"], 0.0))
+        out["ks_grad_ratio"] = (
+            float(g_ks_rms / max(g_pg_rms_ks, 1.0e-12)) if g_ks_rms > 0.0 else 0.0
+        )
+    return out
+
+
+def _reset_opt_first_moments(opt_state: OptState) -> OptState:
+    """Zero actor first-moment momentum buffers (`adam_m`, `muon_m`) on periodic KL-ref reset.
+
+    Per ProRL section 3.2, zeroing first moments while preserving second moments (`adam_v`),
+    `step`, `hyperball_r`, and `gpa_z` prevents post-reset momentum overshoot when the KL
+    anchor gradient drops to zero. Works safely for both AdamW and Muon/Pion hybrid states.
+    """
+
+    def _zero_same_device(x: jax.Array) -> jax.Array:
+        return jax.device_put(jnp.zeros(x.shape, dtype=x.dtype), x.sharding)
+
+    return opt_state._replace(
+        muon_m=jax.tree.map(_zero_same_device, opt_state.muon_m),
+        adam_m=jax.tree.map(_zero_same_device, opt_state.adam_m),
+    )
+
+
+def _project_v4_constant_sum(
+    rp4: jax.Array,
+    u4_vec: jax.Array,
+    u4_seat_b44: jax.Array | None = None,
+) -> jax.Array:
+    """Project 4-seat expected utilities onto the exact constant-sum hyperplane sum_s V_s == sum(u4).
+
+    Applies `v4 - (mean(v4, axis=-1, keepdims=True) - mean(u4))` to `[B, 4, 4]` rank
+    probabilities. Under multi-utility (`u4_seat_b44` provided), guards the projection
+    strictly to homogeneous-payoff rows where all 4 seats share the same payoff vector.
+    """
+    rp4_f = rp4.astype(jnp.float32)
+    if u4_seat_b44 is not None:
+        u4_s_f = u4_seat_b44.astype(jnp.float32)
+        v4 = jnp.sum(rp4_f * u4_s_f, axis=-1)
+        mean_u4 = jnp.mean(u4_s_f[:, 0, :], axis=-1, keepdims=True)
+        v4_proj = v4 - (jnp.mean(v4, axis=-1, keepdims=True) - mean_u4)
+        uniform_u4 = jnp.all(u4_s_f == u4_s_f[:, 0:1, :], axis=(1, 2))
+        return jnp.where(uniform_u4[:, None], v4_proj, v4)
+    u4_f = u4_vec.astype(jnp.float32)
+    v4 = jnp.sum(rp4_f * u4_f[None, None, :], axis=-1)
+    return v4 - (jnp.mean(v4, axis=-1, keepdims=True) - jnp.mean(u4_f))
 
 
 class Hydra3TpuTrainer:
@@ -3095,13 +3248,24 @@ class Hydra3TpuTrainer:
         self._flat_pack_jit_cache: dict[tuple[Any, ...], Any] = {}
         self._eog_finalize_cache: dict[tuple[bool, ...], Any] = {}
 
+        self._sync_phase_timers: bool = os.environ.get(
+            "HYDRA3_SYNC_PHASE_TIMERS", "0"
+        ).strip().lower() in ("1", "true", "yes")
         n_steps = rl_cfg.num_cohorts * rl_cfg.horizon
         steps_per_mb = n_steps // rl_cfg.num_minibatches
         assert steps_per_mb % pack_steps == 0
         n_grp_total = n_steps // pack_steps
         n_grp_mb_init = steps_per_mb // pack_steps
+        self._actor_n_grp_mb: int = n_grp_mb_init
         self._mb_starts_d: list[jax.Array] = [
             jax.device_put(np.int32(mb * n_grp_mb_init), self._sharding)
+            for mb in range(rl_cfg.num_minibatches)
+        ]
+        self._mb_grp_indices_ident_d: list[jax.Array] = [
+            jax.device_put(
+                np.arange(mb * n_grp_mb_init, (mb + 1) * n_grp_mb_init, dtype=np.int32),
+                self._sharding,
+            )
             for mb in range(rl_cfg.num_minibatches)
         ]
         B_micro_init = pack_steps * rl_cfg.batch_per_cohort
@@ -4069,9 +4233,21 @@ class Hydra3TpuTrainer:
             return self._actor_kl_ref
         if rl_cfg.ref_reset_every > 0:
             if (self._actor_kl_ref is None) and (not critic_only):
-                self._actor_kl_ref = jax.tree.map(jnp.copy, state.actor_ema)
-            return self._actor_kl_ref if self._actor_kl_ref is not None else state.actor_ema
+                self._actor_kl_ref = jax.tree.map(jnp.copy, state.actor)
+            return self._actor_kl_ref if self._actor_kl_ref is not None else state.actor
         return state.actor_ema
+
+    def _apply_periodic_kl_ref_reset(
+        self,
+        *,
+        actor_p: ParamsDict,
+        actor_opt: OptState,
+        gen: int,
+    ) -> OptState:
+        """Snapshot current iterate `actor_p` into `_actor_kl_ref` and zero actor first moments."""
+        self._actor_kl_ref = jax.tree.map(jnp.copy, actor_p)
+        self._last_kl_ref_gen = int(gen)
+        return _reset_opt_first_moments(actor_opt)
 
     def _should_sync_kl_ref(self, *, actor_stepped: bool, gen: int) -> bool:
         """Return True iff the KL reference weights & packed caches should refresh after `gen`."""
@@ -5936,21 +6112,11 @@ class Hydra3TpuTrainer:
                         rk4_probs_m = jax.nn.softmax(
                             q_out.rank4_logits.astype(jnp.float32), axis=-1
                         )
-                        if u4_rel4_m.ndim >= 2:
-                            u4_r4_f = u4_rel4_m.astype(jnp.float32)
-                            v4_m = jnp.sum(rk4_probs_m * u4_r4_f, axis=-1)
-                            v_proj_m = v4_m[:, 0] - (
-                                jnp.mean(v4_m, axis=-1)
-                                - jnp.mean(u4_act_m.astype(jnp.float32), axis=-1)
-                            )
-                            uniform_u4_m = jnp.all(u4_r4_f == u4_r4_f[:, 0:1, :], axis=(1, 2))
-                            v_state_m: jax.Array | None = jnp.where(
-                                uniform_u4_m, v_proj_m, v4_m[:, 0]
-                            )
-                        else:
-                            u4_f = u4_rel4_m.astype(jnp.float32)
-                            v4_m = jnp.sum(rk4_probs_m * u4_f[None, None, :], axis=-1)
-                            v_state_m = v4_m[:, 0] - (jnp.mean(v4_m, axis=-1) - jnp.mean(u4_f))
+                        v_state_m: jax.Array | None = _project_v4_constant_sum(
+                            rk4_probs_m,
+                            u4_rel4_m,
+                            u4_rel4_m if u4_rel4_m.ndim >= 2 else None,
+                        )[:, 0]
                     else:
                         u4_vs = (
                             u4_act_m
@@ -6313,7 +6479,7 @@ class Hydra3TpuTrainer:
                 actor_seat_ns = pkts_all.actor_seat.reshape(n_steps, Bc)
                 if (not rl_cfg.use_q_boost) and (v_state_g is not None):
                     v_exp_all = v_state_g.reshape(n_steps, Bc)
-                    boot_v_exp_abs = None
+                    boot_v_exp_abs = _project_v4_constant_sum(boot_rp_tot, u4, boot_u4_seat_tot)
                 else:
                     v_exp_all = v_exp_g.reshape(n_steps, Bc)
                 q_ch_all = q_ch_g.reshape(n_steps, Bc)
@@ -7283,7 +7449,11 @@ class Hydra3TpuTrainer:
             ks_teacher_logp_all: jax.Array | None = None,
             ks_beta: jax.Array | None = None,
         ) -> tuple[ParamsDict, dict[str, jax.Array]]:
-            grp_indices = jnp.arange(n_grp_mb, dtype=jnp.int32) + mb_start
+            grp_indices = (
+                jnp.arange(n_grp_mb, dtype=jnp.int32) + mb_start
+                if mb_start.ndim == 0
+                else mb_start.astype(jnp.int32)
+            )
             # P0-02 FIX: precompute global OPD weight denominator across all groups BEFORE
             # lax.scan so a sparse 1-root microbatch group never gets 17.3x inflated gradient.
             opd_inv_global_w: jax.Array | None = None
@@ -11444,7 +11614,7 @@ class Hydra3TpuTrainer:
                     _sds((n_grp_total, B_micro, 4, 4), jnp.float32),
                     _sds((n_grp_total, B_micro), jnp.float32),
                     _sds((n_grp_total, B_micro), jnp.float32),
-                    s_i32,
+                    _sds((self._actor_n_grp_mb,), jnp.int32),
                     s_f32,
                     s_f32,
                     s_f32,
@@ -11494,7 +11664,7 @@ class Hydra3TpuTrainer:
                 _sds((n_grp_total, B_micro, 4, 4), jnp.float32),
                 _sds((n_grp_total, B_micro), jnp.float32),
                 _sds((n_grp_total, B_micro), jnp.float32),
-                s_i32,
+                _sds((self._actor_n_grp_mb,), jnp.int32),
                 s_f32,
                 s_f32,
                 s_f32,
@@ -14751,8 +14921,6 @@ class Hydra3TpuTrainer:
         N_steps = C * T
         n_grp_total = N_steps // K
         sched = generation_schedule(gen, rl_cfg)
-        if float(getattr(rl_cfg, "kl_ema_g0", 0.0)) > 0.0 and float(rl_cfg.kl_ema_power) > 0.0:
-            sched = {**sched, "kl_ema_beta": _kl_ema_for_gen(gen, rl_cfg, sched=sched)}
 
         opp_list: list[ParamsDict] = (
             list(league_pool)
@@ -17799,7 +17967,8 @@ class Hydra3TpuTrainer:
             aivat_ms = (time.perf_counter() - t_vr2_0 + t_imag_host_s) * 1000.0
         vr2_pre_dev = None
 
-        jax.block_until_ready(sweep_adv_mean_d)
+        if getattr(self, "_sync_phase_timers", False):
+            jax.block_until_ready(sweep_adv_mean_d)
         del sweep_adv_mean_d
         t_sweep_s = time.perf_counter() - t_sw0
 
@@ -17959,7 +18128,7 @@ class Hydra3TpuTrainer:
         t_act0 = time.perf_counter()
         actor_p = state.actor
         actor_opt = state.actor_opt
-        actor_aux: dict[str, jax.Array] = {}
+        actor_aux_steps: list[dict[str, jax.Array]] = []
         opd_buf_aux: dict[str, jax.Array] = {}
         opd_buf_tel: dict[str, float | int] = {}
         t_opd_buf_s = 0.0
@@ -18098,7 +18267,7 @@ class Hydra3TpuTrainer:
                     a_scalars_np, self._sharding
                 )
                 cstar_cat_d = None
-            mb_starts = self._mb_starts_d
+            mb_ident_indices = self._mb_grp_indices_ident_d
 
             if rl_cfg.actor_accum_gens > 1:
                 abc_grad_tail: tuple[Any, ...] = (
@@ -18141,7 +18310,7 @@ class Hydra3TpuTrainer:
                         rk4_all,
                         hlg_all,
                         hlgm_all,
-                        mb_starts[0],
+                        mb_ident_indices[0],
                         a_aq,
                         a_es,
                         a_ku,
@@ -18162,7 +18331,7 @@ class Hydra3TpuTrainer:
                         rk4_all,
                         hlg_all,
                         hlgm_all,
-                        mb_starts[0],
+                        mb_ident_indices[0],
                         a_aq,
                         a_es,
                         a_ku,
@@ -18172,7 +18341,7 @@ class Hydra3TpuTrainer:
                 if rl_cfg.adaptive_dr_cstar:
                     cstar_nums.append(mb_aux["cstar_num4"])
                     cstar_dens.append(mb_aux["cstar_den4"])
-                actor_aux = (
+                actor_aux_steps.append(
                     {k: v for k, v in mb_aux.items() if k not in ("cstar_num4", "cstar_den4")}
                     if rl_cfg.adaptive_dr_cstar
                     else mb_aux
@@ -18210,20 +18379,25 @@ class Hydra3TpuTrainer:
                     actor_gnbs.append(gnb_e)
                     actor_nfs.append(nf_e)
             else:
-                opd_cal_ep0: dict[str, list[jax.Array]] = {
-                    k_c: []
-                    for k_c in (
-                        "opd_cal_n",
-                        "opd_cal_sx",
-                        "opd_cal_sy",
-                        "opd_cal_sxx",
-                        "opd_cal_sxy",
-                    )
-                }
                 for ep in range(rl_cfg.ppo_epochs):
                     ep0_flag = (
                         (self._true_d if ep == 0 else self._false_d) if need_kuba_ep0 else None
                     )
+                    if n_mb > 1:
+                        ep_mb_indices = _put_tuple(
+                            tuple(
+                                _actor_minibatch_group_indices(
+                                    n_grp_total,
+                                    n_mb,
+                                    seed=self.seed,
+                                    gen=gen,
+                                    epoch=ep,
+                                )
+                            ),
+                            self._sharding,
+                        )
+                    else:
+                        ep_mb_indices = mb_ident_indices
                     for mb in range(n_mb):
                         a_reset_m = (
                             (
@@ -18279,7 +18453,7 @@ class Hydra3TpuTrainer:
                                 rk4_all,
                                 hlg_all,
                                 hlgm_all,
-                                mb_starts[mb],
+                                ep_mb_indices[mb],
                                 a_aq,
                                 a_es,
                                 a_ku,
@@ -18302,7 +18476,7 @@ class Hydra3TpuTrainer:
                                 rk4_all,
                                 hlg_all,
                                 hlgm_all,
-                                mb_starts[mb],
+                                ep_mb_indices[mb],
                                 a_aq,
                                 a_es,
                                 a_ku,
@@ -18314,13 +18488,9 @@ class Hydra3TpuTrainer:
                         if rl_cfg.adaptive_dr_cstar and ep == 0:
                             cstar_nums.append(mb_aux["cstar_num4"])
                             cstar_dens.append(mb_aux["cstar_den4"])
-                        if ep == 0 and n_mb > 1 and ("opd_cal_n" in mb_aux):
-                            for k_c, vals_c in opd_cal_ep0.items():
-                                if k_c in mb_aux:
-                                    vals_c.append(mb_aux[k_c])
                         self.actor_opt_steps += 1
                         actor_stepped = True
-                        actor_aux = (
+                        actor_aux_steps.append(
                             {
                                 k: v
                                 for k, v in mb_aux.items()
@@ -18333,11 +18503,6 @@ class Hydra3TpuTrainer:
                         actor_gnas.append(gna_e)
                         actor_gnbs.append(gnb_e)
                         actor_nfs.append(nf_e)
-                if n_mb > 1 and opd_cal_ep0["opd_cal_n"]:
-                    actor_aux = dict(actor_aux)
-                    for k_c, vals_c in opd_cal_ep0.items():
-                        if vals_c:
-                            actor_aux[k_c] = sum(vals_c[1:], vals_c[0])
 
             # Stage S3 Periodic-Refresh Semi-Online Buffer-OPD consumer (1 dense microbatch/gen)
             if (
@@ -18500,7 +18665,8 @@ class Hydra3TpuTrainer:
             crit_source_slab = crit_slab
             onpol_mb_indices = self._onpol_mb_indices_by_slot[0]
 
-        jax.block_until_ready(actor_p)
+        if getattr(self, "_sync_phase_timers", False):
+            jax.block_until_ready(actor_p)
         t_actor_s = time.perf_counter() - t_act0
 
         # PrivQCritic updates (Hoisted backbone + Unified Replay/TV fori_loop + 7/8 compacted slab!)
@@ -18696,10 +18862,11 @@ class Hydra3TpuTrainer:
 
         # Hit #5C: Fused end-of-gen EMA + canaries + ALL rollout/infer weight packs + ONE D2H scalar transfer!
         # Update actor_ema continuously every gen (matching CUDA v72_rl_trainer.cu:7293-7307),
-        # keep frozen BC anchor untouched when kl_ref_frozen_bc=True, and sync kl_ref from
-        # actor_ema every ref_reset_every gens when ref_reset_every > 0.
+        # keep frozen BC anchor untouched when kl_ref_frozen_bc=True, and on periodic ref_reset_every > 0
+        # snapshot current iterate actor_p into _actor_kl_ref + zero actor first moments (NashPG/ProRL).
         update_actor_ema = bool(actor_stepped)
         sync_kl_ref = self._should_sync_kl_ref(actor_stepped=actor_stepped, gen=gen)
+        ref_reset_sync = bool(sync_kl_ref and rl_cfg.ref_reset_every > 0)
         if sync_kl_ref:
             self._actor_ema_ro_cache = None
             self._actor_ema_infer_cache = None
@@ -18738,8 +18905,12 @@ class Hydra3TpuTrainer:
             extra_spec.append(("opp_cv_cov", None))
             extra_leaves.append(opp_cv_var_d)
             extra_spec.append(("opp_cv_var", None))
+        n_actor_aux_steps = len(actor_aux_steps)
+        for mb_idx_s, mb_d in enumerate(actor_aux_steps):
+            for k in sorted(mb_d):
+                extra_leaves.append(mb_d[k])
+                extra_spec.append(("actor_aux_step", f"{mb_idx_s}:{k}"))
         for d_name, d_obj in (
-            ("actor_aux", actor_aux),
             ("opd_buf_aux", opd_buf_aux),
             ("crit_aux", crit_aux),
             ("tv_aux", tv_aux),
@@ -18773,7 +18944,7 @@ class Hydra3TpuTrainer:
             actor_stepped=actor_stepped,
             update_eval_ema=update_eval_ema,
             update_actor_ema=update_actor_ema,
-            pack_actor_ema=sync_kl_ref,
+            pack_actor_ema=bool(sync_kl_ref and (not ref_reset_sync)),
             update_edm2_ema=update_edm2_ema,
         )
         (
@@ -18835,19 +19006,27 @@ class Hydra3TpuTrainer:
                     ),
                 )
             if sync_kl_ref:
-                if rl_cfg.ref_reset_every > 0:
-                    self._actor_kl_ref = jax.tree.map(jnp.copy, actor_ema)
-                    self._last_kl_ref_gen = int(gen)
+                if ref_reset_sync:
+                    actor_opt = self._apply_periodic_kl_ref_reset(
+                        actor_p=actor_p,
+                        actor_opt=actor_opt,
+                        gen=gen,
+                    )
+                    assert self._actor_kl_ref is not None
                     kl_ref_next = self._actor_kl_ref
+                    kl_ref_ro_w = actor_ro_w
+                    kl_ref_s35 = actor_s35
                 else:
                     kl_ref_next = actor_ema
-                if actor_ema_ro_w is not None:
-                    self._actor_ema_ro_cache = (kl_ref_next, actor_ema_ro_w)
-                if (actor_ema_s35 is not None) or self.actor_cfg.uses_per_tile_readout:
+                    kl_ref_ro_w = actor_ema_ro_w
+                    kl_ref_s35 = actor_ema_s35
+                if kl_ref_ro_w is not None:
+                    self._actor_ema_ro_cache = (kl_ref_next, kl_ref_ro_w)
+                if (kl_ref_s35 is not None) or self.actor_cfg.uses_per_tile_readout:
                     self._actor_ema_infer_cache = (
                         kl_ref_next,
                         _build_rollout_infer_from_packed(
-                            kl_ref_next, self.actor_cfg, actor_ema_ro_w, actor_ema_s35
+                            kl_ref_next, self.actor_cfg, kl_ref_ro_w, kl_ref_s35
                         ),
                     )
         if privq_ro_w is not None:
@@ -18884,7 +19063,7 @@ class Hydra3TpuTrainer:
 
         # Free ALL temporary JAX buffers WHILE TPU is busy executing the 2,750 ms critic queue
         # (moves ~1,200 PjRtBuffer destructor WaitForDonationHolds (~3.4 ms) off the post-gen idle gap!)
-        del fork_batch, extra_leaves, actor_aux, opd_buf_aux, crit_aux, tv_aux, fork_aux
+        del fork_batch, extra_leaves, actor_aux_steps, opd_buf_aux, crit_aux, tv_aux, fork_aux
         del actor_gns, actor_gnas, actor_gnbs, actor_nfs
         del privq_gns, privq_gnas, privq_gnbs, privq_nfs
         del cstar_nums, cstar_dens, packed_scalars_d, crit_source_slab
@@ -19037,13 +19216,23 @@ class Hydra3TpuTrainer:
             v_pos += 4
             hs["cstar_den4"] = hs_vec[v_pos : v_pos + 4].copy()
             v_pos += 4
+        raw_actor_aux_steps: list[dict[str, float]] = [{} for _ in range(n_actor_aux_steps)]
         for dst_k, sub_k in extra_spec:
             val_f = float(hs_vec[v_pos])
             v_pos += 1
-            if sub_k is None:
+            if dst_k == "actor_aux_step":
+                assert sub_k is not None
+                step_s, key_s = sub_k.split(":", 1)
+                raw_actor_aux_steps[int(step_s)][key_s] = val_f
+            elif sub_k is None:
                 hs[dst_k] = val_f
             else:
                 hs[dst_k][sub_k] = val_f
+        hs["actor_aux"] = _aggregate_actor_aux_host(
+            raw_actor_aux_steps,
+            ppo_epochs=rl_cfg.ppo_epochs,
+            num_minibatches=n_mb,
+        )
         if run_tv_unif:
             hs["tv_unif_aux"] = {
                 "tv_q_mse": float(hs_vec[v_pos]),

@@ -11,7 +11,10 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-# Safely disable CUDA and ThinLTO for portable fast C++23 linking across Clang & Colab/Kaggle GCC
+# Keep CUDA disabled and MAHCU_THIN_LTO off for portable C++23 linking across local Clang and
+# Colab/Kaggle GCC (mahcu's -flto=thin is Clang-only, all hot host paths are already single-TU
+# header-only inside mahcu_tpu_nb.cpp and test_*_host.cpp, and disabling cross-TU LTO avoids
+# GCC/Clang/mold/Rust-staticlib LTO plugin conflicts).
 set(MAHCU_ENABLE_CUDA OFF CACHE BOOL "" FORCE)
 set(MAHCU_THIN_LTO OFF CACHE BOOL "" FORCE)
 set(MAHCU_NATIVE ON CACHE BOOL "" FORCE)
@@ -19,6 +22,16 @@ set(MAHCU_NATIVE ON CACHE BOOL "" FORCE)
 set(MAHCU_TPU_NATIVE_FLAGS)
 if(MAHCU_NATIVE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND NOT APPLE)
     list(APPEND MAHCU_TPU_NATIVE_FLAGS -march=native -mtune=native)
+endif()
+
+# Strict IEEE-754 compliant Release math flags (never -ffast-math): allow inline sqrt/log/exp
+# without errno/trapping barriers while preserving bit-exact floating-point parity.
+set(MAHCU_TPU_RELEASE_MATH_FLAGS)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    list(APPEND MAHCU_TPU_RELEASE_MATH_FLAGS
+        $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:-fno-math-errno>
+        $<$<OR:$<CONFIG:Release>,$<CONFIG:RelWithDebInfo>>:-fno-trapping-math>
+    )
 endif()
 
 # Optional fast local toolchain (mold + ccache); falls back cleanly on Colab/Kaggle.
@@ -47,26 +60,27 @@ endif()
 
 get_filename_component(REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 add_subdirectory("${REPO_ROOT}/mahcu" "${CMAKE_CURRENT_BINARY_DIR}/mahcu_build")
+target_compile_options(mahcu_rules PRIVATE ${MAHCU_TPU_RELEASE_MATH_FLAGS})
 
 add_executable(test_mahcu_tpu_host test_mahcu_tpu_host.cpp)
 target_include_directories(test_mahcu_tpu_host PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(test_mahcu_tpu_host PRIVATE mahcu_rules pthread)
-target_compile_options(test_mahcu_tpu_host PRIVATE -O3 ${MAHCU_TPU_NATIVE_FLAGS} -Wall -Wextra -Werror)
+target_compile_options(test_mahcu_tpu_host PRIVATE -O3 ${MAHCU_TPU_NATIVE_FLAGS} ${MAHCU_TPU_RELEASE_MATH_FLAGS} -Wall -Wextra -Werror)
 
 add_executable(test_ext_mortal_host test_ext_mortal_host.cpp)
 target_include_directories(test_ext_mortal_host PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(test_ext_mortal_host PRIVATE mahcu_rules pthread)
-target_compile_options(test_ext_mortal_host PRIVATE -O3 ${MAHCU_TPU_NATIVE_FLAGS} -Wall -Wextra -Werror)
+target_compile_options(test_ext_mortal_host PRIVATE -O3 ${MAHCU_TPU_NATIVE_FLAGS} ${MAHCU_TPU_RELEASE_MATH_FLAGS} -Wall -Wextra -Werror)
 
 add_executable(test_ext_epsilon_host test_ext_epsilon_host.cpp)
 target_include_directories(test_ext_epsilon_host PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(test_ext_epsilon_host PRIVATE mahcu_rules pthread)
-target_compile_options(test_ext_epsilon_host PRIVATE -O3 ${MAHCU_TPU_NATIVE_FLAGS} -Wall -Wextra -Werror)
+target_compile_options(test_ext_epsilon_host PRIVATE -O3 ${MAHCU_TPU_NATIVE_FLAGS} ${MAHCU_TPU_RELEASE_MATH_FLAGS} -Wall -Wextra -Werror)
 
 add_executable(test_belief_search_host test_belief_search_host.cpp)
 target_include_directories(test_belief_search_host PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(test_belief_search_host PRIVATE mahcu_rules pthread)
-target_compile_options(test_belief_search_host PRIVATE -O3 ${MAHCU_TPU_NATIVE_FLAGS} -Wall -Wextra -Werror)
+target_compile_options(test_belief_search_host PRIVATE -O3 ${MAHCU_TPU_NATIVE_FLAGS} ${MAHCU_TPU_RELEASE_MATH_FLAGS} -Wall -Wextra -Werror)
 
 set(HYDRA3_TPU_ENABLE_BC_RUST "AUTO" CACHE STRING
     "Link Rust BC streamer libhydra3_bc.a into _mahcu_tpu_ext (AUTO|ON|OFF)")
@@ -109,12 +123,12 @@ if(HYDRA3_TPU_HAS_BC_RUST)
         ${CMAKE_DL_LIBS}
     )
     target_compile_definitions(hydra3_tpu_bc_bridge PUBLIC HYDRA3_HAS_BC_RUST=1)
-    target_compile_options(hydra3_tpu_bc_bridge PRIVATE -O3 ${MAHCU_TPU_NATIVE_FLAGS} -Wall -Wextra -Werror)
+    target_compile_options(hydra3_tpu_bc_bridge PRIVATE -O3 ${MAHCU_TPU_NATIVE_FLAGS} ${MAHCU_TPU_RELEASE_MATH_FLAGS} -Wall -Wextra -Werror)
 
     add_executable(test_mahcu_tpu_bc_host test_mahcu_tpu_bc_host.cpp)
     target_include_directories(test_mahcu_tpu_bc_host PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(test_mahcu_tpu_bc_host PRIVATE hydra3_tpu_bc_bridge mahcu_rules pthread)
-    target_compile_options(test_mahcu_tpu_bc_host PRIVATE -O3 ${MAHCU_TPU_NATIVE_FLAGS} -Wall -Wextra -Werror)
+    target_compile_options(test_mahcu_tpu_bc_host PRIVATE -O3 ${MAHCU_TPU_NATIVE_FLAGS} ${MAHCU_TPU_RELEASE_MATH_FLAGS} -Wall -Wextra -Werror)
     message(STATUS "HYDRA3_TPU_ENABLE_BC_RUST=ON: linking ${HYDRA3_TPU_BC_STATICLIB} + building test_mahcu_tpu_bc_host")
 else()
     message(STATUS "HYDRA3_TPU_ENABLE_BC_RUST=OFF (${HYDRA3_TPU_BC_STATICLIB} not enabled/found)")
@@ -140,7 +154,7 @@ if(HYDRA3_TPU_BUILD_PYTHON)
             if(HYDRA3_TPU_HAS_BC_RUST)
                 target_link_libraries(_mahcu_tpu_ext PRIVATE hydra3_tpu_bc_bridge)
             endif()
-            target_compile_options(_mahcu_tpu_ext PRIVATE -O3 ${MAHCU_TPU_NATIVE_FLAGS} -Wall -Wextra -Werror)
+            target_compile_options(_mahcu_tpu_ext PRIVATE -O3 ${MAHCU_TPU_NATIVE_FLAGS} ${MAHCU_TPU_RELEASE_MATH_FLAGS} -Wall -Wextra -Werror)
             message(STATUS "Building _mahcu_tpu_ext with nanobind from ${NB_DIR}")
         else()
             message(STATUS "nanobind not installed in ${Python_EXECUTABLE}; skipping _mahcu_tpu_ext (test_mahcu_tpu_host will still build)")

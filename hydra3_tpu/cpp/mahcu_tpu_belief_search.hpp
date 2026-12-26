@@ -984,6 +984,14 @@ inline float non_riichi_tenpai_u01(u64 seed, int kw, int z) noexcept {
     return rng_u01(st);
 }
 
+inline constexpr float kRepairGumbelTemp = 0.35F;
+
+inline float gumbel01_from_hash(u64 h) noexcept {
+    const float u_raw = static_cast<float>((h >> 9U) & 0x7FFFFFU) * (1.0F / 8388608.0F);
+    const float u = std::clamp(u_raw, 1.0e-6F, 1.0F - 1.0e-6F);
+    return -std::log(-std::log(u));
+}
+
 inline bool repair_riichi_world_swar(
     const Tables& tb,
     u8 w4[4][37],
@@ -1111,8 +1119,15 @@ inline bool repair_riichi_world_swar(
                             if (rc > br) {
                                 continue;
                             }
+                            const u64 km = splitmix64(
+                                seed ^ (static_cast<u64>(kw) * 0x9E3779B97F4A7C15ULL) ^
+                                (static_cast<u64>(z) << 56U) ^ (static_cast<u64>(dp) << 52U) ^
+                                (static_cast<u64>(st) << 40U) ^ (static_cast<u64>(of) << 8U) ^
+                                static_cast<u64>(inf)
+                            );
                             float bcost = 0.0F;
-                            if (use_b2 && sh == 0 && cw != 0ULL) {
+                            const bool has_b2_term = (use_b2 && sh == 0 && cw != 0ULL);
+                            if (has_b2_term) {
                                 const u64 live_cw =
                                     ((cw & ~genb[z]) != 0ULL) ? (cw & ~genb[z]) : cw;
                                 float max_bw = 1.0e-4F;
@@ -1125,15 +1140,13 @@ inline bool repair_riichi_world_swar(
                             if (use_b1) {
                                 bcost -= alpha_b1 * (log_b1_z[inf] - log_b1_z[of]);
                             }
+                            if (use_b1 || has_b2_term) {
+                                const u64 gh = splitmix64(km ^ 0xA24BAED4963EE407ULL);
+                                bcost -= kRepairGumbelTemp * gumbel01_from_hash(gh);
+                            }
                             if (rc == br && bcost > best_cost + 1.0e-5F) {
                                 continue;
                             }
-                            const u64 km = splitmix64(
-                                seed ^ (static_cast<u64>(kw) * 0x9E3779B97F4A7C15ULL) ^
-                                (static_cast<u64>(z) << 56U) ^ (static_cast<u64>(dp) << 52U) ^
-                                (static_cast<u64>(st) << 40U) ^ (static_cast<u64>(of) << 8U) ^
-                                static_cast<u64>(inf)
-                            );
                             const bool better = (rc < br) ||
                                 (rc == br &&
                                  (bcost < best_cost - 1.0e-5F ||
@@ -1409,8 +1422,14 @@ inline void refine_non_riichi_shanten_swar(
                     if (rc > best_rc) {
                         continue;
                     }
+                    const u64 km = splitmix64(
+                        seed ^ (static_cast<u64>(kw) * 0x9E3779B97F4A7C15ULL) ^
+                        (static_cast<u64>(z) << 56U) ^ (static_cast<u64>(sw) << 44U) ^
+                        (static_cast<u64>(of) << 8U) ^ static_cast<u64>(inf)
+                    );
                     float bcost = use_b1 ? (-kAlphaB1 * (log_b1_z[inf] - log_b1_z[of])) : 0.0F;
-                    if (use_b2 && sh == 0 && live_cw != 0ULL) {
+                    const bool has_b2_term = (use_b2 && sh == 0 && live_cw != 0ULL);
+                    if (has_b2_term) {
                         float max_bw = 1.0e-4F;
                         for (u64 wm = live_cw; wm != 0ULL; wm &= wm - 1ULL) {
                             const int wf = std::countr_zero(wm);
@@ -1418,14 +1437,13 @@ inline void refine_non_riichi_shanten_swar(
                         }
                         bcost -= kAlphaB2 * std::log(std::max(max_bw, 1.0e-4F));
                     }
+                    if (use_b1 || has_b2_term) {
+                        const u64 gh = splitmix64(km ^ 0xA24BAED4963EE407ULL);
+                        bcost -= kRepairGumbelTemp * gumbel01_from_hash(gh);
+                    }
                     if (rc == best_rc && bcost > best_cost + 1.0e-5F) {
                         continue;
                     }
-                    const u64 km = splitmix64(
-                        seed ^ (static_cast<u64>(kw) * 0x9E3779B97F4A7C15ULL) ^
-                        (static_cast<u64>(z) << 56U) ^ (static_cast<u64>(sw) << 44U) ^
-                        (static_cast<u64>(of) << 8U) ^ static_cast<u64>(inf)
-                    );
                     const bool better = (rc < best_rc) ||
                         (rc == best_rc &&
                          (bcost < best_cost - 1.0e-5F ||
@@ -1613,6 +1631,400 @@ inline int default_search_threads() noexcept {
     return (hw >= 24) ? std::min(24, std::max(4, hw - 8)) : std::min(24, std::max(1, hw));
 }
 
+inline u64 compute_opp_pass_furiten_mask(const State& s, int opp) noexcept {
+    const int tgt = static_cast<int>(s.round.target);
+    const bool has_tgt = (tgt >= 0 && tgt < kTileTypesWithRed);
+    const bool kan_decl = s.round.kan_declared;
+    const int last_p = static_cast<int>(s.round.last_player);
+    const int rstep = std::min<int>(s.round.round_step, kActionHistoryLength);
+    // Locate the live claim trigger in action_history, skipping any intervening kActionRon
+    // entries appended during post-Ron Double/Triple-Ron windows.
+    int live_claim_hi = -1;
+    if (has_tgt) {
+        for (int hi = rstep - 1; hi >= 0; --hi) {
+            const int ep = static_cast<int>(s.round.action_history[0][hi]);
+            const int ea = static_cast<int>(s.round.action_history[1][hi]) & 0x7F;
+            if (ea == kActionRon) {
+                continue;
+            }
+            if (ep == last_p &&
+                (kan_decl ? is_self_kan_action(ea) : (ea >= 0 && ea < kTileTypesWithRed))) {
+                live_claim_hi = hi;
+            }
+            break;
+        }
+    }
+    auto is_open_kakan_entry = [&](int ep, int ea) noexcept -> bool {
+        if (ep < 0 || ep >= kPlayers || !is_self_kan_action(ea)) {
+            return false;
+        }
+        const int f = ea - kTileTypesWithRed;
+        const int mc = std::min<int>(s.players.meld_counts[ep], kMaxMelds);
+        for (int mi = 0; mi < mc; ++mi) {
+            const u16 m = s.players.melds[ep][mi];
+            if (meld_is_added_kan(m) && meld_target_type(m) == f) {
+                return true;
+            }
+        }
+        return false;
+    };
+    u64 pr_disc = 0ULL;
+    if (s.players.riichi[opp] || s.players.riichi_declared[opp]) {
+        const int h_lim = (live_claim_hi >= 0) ? live_claim_hi : rstep;
+        bool seen = false;
+        for (int hi = 0; hi < h_lim; ++hi) {
+            const int ep = static_cast<int>(s.round.action_history[0][hi]);
+            const int ea = static_cast<int>(s.round.action_history[1][hi]) & 0x7F;
+            if (!seen) {
+                seen = (ep == opp && ea == kActionRiichi);
+            } else if (ea >= 0 && ea < kTileTypesWithRed) {
+                pr_disc |= 1ULL << static_cast<u32>(to_tile_type(ea));
+            } else if (ep != opp && is_open_kakan_entry(ep, ea)) {
+                pr_disc |= 1ULL << static_cast<u32>(ea - kTileTypesWithRed);
+            }
+        }
+        return pr_disc;
+    }
+    // Non-Riichi same-cycle temporary pass-furiten: scan backwards from round_step - 1 until
+    // opp's most recent discard or call (which clears furiten_by_pass in mahcu::rules).
+    // The currently live claim trigger at live_claim_hi (even after a prior kActionRon in a
+    // Double/Triple-Ron window) is left to the caller's live-claim ron_open / yaku logic, while
+    // still terminating the scan when opp is the discarder/caller.
+    for (int hi = rstep - 1; hi >= 0; --hi) {
+        const int ep = static_cast<int>(s.round.action_history[0][hi]);
+        if (ep < 0 || ep >= kPlayers) {
+            continue;
+        }
+        const int ea = static_cast<int>(s.round.action_history[1][hi]) & 0x7F;
+        const bool is_disc = (ea >= 0 && ea < kTileTypesWithRed);
+        const bool is_call = (ea >= kActionPon && ea <= kActionChiRRed) || is_self_kan_action(ea);
+        if (ep == opp) {
+            if (is_disc || is_call) {
+                break;
+            }
+            continue;
+        }
+        if (hi == live_claim_hi) {
+            continue;
+        }
+        if (is_disc) {
+            pr_disc |= 1ULL << static_cast<u32>(to_tile_type(ea));
+        } else if (is_open_kakan_entry(ep, ea)) {
+            pr_disc |= 1ULL << static_cast<u32>(ea - kTileTypesWithRed);
+        }
+    }
+    return pr_disc;
+}
+
+// Zero-heap-alloc constructive direct tenpai sampler: draws target wait face from calibrated
+// non-furiten B2, samples a legal non-furiten wait shape (or ~8% chiitoi on closed hands), and
+// sequentially samples the remaining complete melds (from 21 sequences + 34 triplets) + pair
+// weighted by hypergeometric availability * B1 with proportional red-5 allocation. Commits
+// atomically only after verifying exact tile count, non-furiten waits, and SWAR tenpai legality.
+inline bool sample_constructive_tenpai_hand(
+    const Tables* tb_opt,
+    int rc_o,
+    u64 genb_o,
+    const float wb1_o[37],
+    const float wp_34[34],
+    int ru[37],
+    u8 w4_o[37],
+    u64& rng,
+    int& out_wf
+) noexcept {
+    if (rc_o <= 0 || rc_o > 13 || (rc_o % 3) != 1) {
+        return false;
+    }
+    const int mc = clamp_int((13 - rc_o + 1) / 3, 0, 4);
+    const int need_melds_base = (rc_o - 1) / 3;
+    static constexpr float kComb2[5] = {0.0F, 0.0F, 1.0F, 3.0F, 6.0F};
+    static constexpr float kComb3[5] = {0.0F, 0.0F, 0.0F, 1.0F, 4.0F};
+
+    auto av_of = [](const int pool[37], int f) noexcept -> int {
+        const int rf = red_slot(f);
+        return pool[f] + ((rf >= 0) ? pool[rf] : 0);
+    };
+
+    // Normalize per-face B1 belief weights around mean 1.0 so 1/2/3/4-tile shapes stay balanced.
+    float bf[34] = {};
+    float bf_sum = 0.0F;
+    int bf_cnt = 0;
+    int n_pair_faces = 0;
+    int n_nf_pair_faces = 0;
+    for (int f = 0; f < 34; ++f) {
+        const int rf = red_slot(f);
+        const int cb = ru[f];
+        const int cr = (rf >= 0) ? ru[rf] : 0;
+        const int c = cb + cr;
+        if (c > 0) {
+            const float w = (static_cast<float>(cb) * wb1_o[f] +
+                             ((rf >= 0) ? static_cast<float>(cr) * wb1_o[rf] : 0.0F)) /
+                static_cast<float>(c);
+            bf[f] = std::max(w, 1.0e-5F);
+            bf_sum += bf[f];
+            ++bf_cnt;
+            if (c >= 2) {
+                ++n_pair_faces;
+                if (((genb_o >> static_cast<u32>(f)) & 1ULL) == 0ULL) {
+                    ++n_nf_pair_faces;
+                }
+            }
+        }
+    }
+    if (bf_cnt <= 0) {
+        return false;
+    }
+    const float inv_mean_bf = static_cast<float>(bf_cnt) / std::max(bf_sum, 1.0e-12F);
+    for (int f = 0; f < 34; ++f) {
+        bf[f] *= inv_mean_bf;
+    }
+
+    float cand_wp[34] = {};
+    float cand_wsum = 0.0F;
+    for (int f = 0; f < 34; ++f) {
+        if (((genb_o >> static_cast<u32>(f)) & 1ULL) != 0ULL) {
+            continue;
+        }
+        const int cf = av_of(ru, f);
+        bool feasible = (cf >= 1);
+        if (!feasible && f < 27 && rc_o >= 4) {
+            const int rk = f % 9;
+            if (rk >= 2 && av_of(ru, f - 2) >= 1 && av_of(ru, f - 1) >= 1 &&
+                (rk == 2 || ((genb_o >> static_cast<u32>(f - 3)) & 1ULL) == 0ULL)) {
+                feasible = true;
+            } else if (
+                rk <= 6 && av_of(ru, f + 1) >= 1 && av_of(ru, f + 2) >= 1 &&
+                (rk == 6 || ((genb_o >> static_cast<u32>(f + 3)) & 1ULL) == 0ULL)
+            ) {
+                feasible = true;
+            } else if (rk >= 1 && rk <= 7 && av_of(ru, f - 1) >= 1 && av_of(ru, f + 1) >= 1) {
+                feasible = true;
+            }
+        }
+        if (feasible) {
+            const float base_w = std::max(wp_34[f], 1.0e-5F);
+            cand_wp[f] = (cf > 0) ? base_w : (base_w * 0.10F);
+            cand_wsum += cand_wp[f];
+        }
+    }
+    if (cand_wsum <= 1.0e-12F) {
+        return false;
+    }
+
+    auto pick_idx = [&](const float* w, int n, float total) noexcept -> int {
+        float u = rng_u01(rng) * total;
+        int pk = -1;
+        for (int i = 0; i < n; ++i) {
+            if (w[i] > 0.0F) {
+                pk = i;
+                if ((u -= w[i]) <= 0.0F) {
+                    break;
+                }
+            }
+        }
+        return pk;
+    };
+
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const int wf = pick_idx(cand_wp, 34, cand_wsum);
+        if (wf < 0) {
+            return false;
+        }
+
+        int loc_ru[37];
+        std::memcpy(loc_ru, ru, sizeof(loc_ru));
+        u8 loc_w37[37] = {};
+        u8 loc_h34[34] = {};
+        int loc_cnt = 0;
+        auto loc_take_f = [&](int f) noexcept -> bool {
+            const int rf = red_slot(f);
+            const int cb = loc_ru[f];
+            const int cr = (rf >= 0) ? loc_ru[rf] : 0;
+            if (cb + cr <= 0 || loc_h34[f] >= 4U) {
+                return false;
+            }
+            const int t =
+                (cr > 0 &&
+                 (cb == 0 || rng_u01(rng) * static_cast<float>(cb + cr) < static_cast<float>(cr)))
+                ? rf
+                : f;
+            --loc_ru[t];
+            ++loc_w37[t];
+            ++loc_h34[f];
+            ++loc_cnt;
+            return true;
+        };
+
+        bool ok = true;
+        const int c_wf = av_of(loc_ru, wf);
+        const int other_pairs = n_pair_faces - ((c_wf >= 2) ? 1 : 0);
+        if (mc == 0 && rc_o == 13 && c_wf >= 1 && other_pairs >= 6 && rng_u01(rng) < 0.08F) {
+            ok = loc_take_f(wf);
+            u64 used = 1ULL << static_cast<u32>(wf);
+            for (int pi = 0; pi < 6 && ok; ++pi) {
+                float pw[34] = {};
+                float psum = 0.0F;
+                for (int f = 0; f < 34; ++f) {
+                    const int c = av_of(loc_ru, f);
+                    if (((used >> static_cast<u32>(f)) & 1ULL) == 0ULL && c >= 2) {
+                        pw[f] = kComb2[std::min(c, 4)] * bf[f] * bf[f];
+                        psum += pw[f];
+                    }
+                }
+                const int pf = (psum > 1.0e-12F) ? pick_idx(pw, 34, psum) : -1;
+                ok = pf >= 0 && loc_take_f(pf) && loc_take_f(pf);
+                if (ok) {
+                    used |= 1ULL << static_cast<u32>(pf);
+                }
+            }
+        } else {
+            // Wait shapes: 0=low-ryan/pen, 1=hi-ryan/pen, 2=kanchan, 3=shanpon, 4=tanki.
+            float sw[5] = {};
+            float ssum = 0.0F;
+            if (wf < 27 && rc_o >= 4) {
+                const int rk = wf % 9;
+                if (rk >= 2 && (rk == 2 || ((genb_o >> static_cast<u32>(wf - 3)) & 1ULL) == 0ULL)) {
+                    const int c1 = av_of(loc_ru, wf - 2), c2 = av_of(loc_ru, wf - 1);
+                    if (c1 >= 1 && c2 >= 1) {
+                        sw[0] = ((rk == 2) ? 0.35F : 1.40F) * static_cast<float>(c1 * c2) *
+                            bf[wf - 2] * bf[wf - 1];
+                        ssum += sw[0];
+                    }
+                }
+                if (rk <= 6 && (rk == 6 || ((genb_o >> static_cast<u32>(wf + 3)) & 1ULL) == 0ULL)) {
+                    const int c1 = av_of(loc_ru, wf + 1), c2 = av_of(loc_ru, wf + 2);
+                    if (c1 >= 1 && c2 >= 1) {
+                        sw[1] = ((rk == 6) ? 0.35F : 1.40F) * static_cast<float>(c1 * c2) *
+                            bf[wf + 1] * bf[wf + 2];
+                        ssum += sw[1];
+                    }
+                }
+                if (rk >= 1 && rk <= 7) {
+                    const int c1 = av_of(loc_ru, wf - 1), c2 = av_of(loc_ru, wf + 1);
+                    if (c1 >= 1 && c2 >= 1) {
+                        sw[2] = 0.45F * static_cast<float>(c1 * c2) * bf[wf - 1] * bf[wf + 1];
+                        ssum += sw[2];
+                    }
+                }
+            }
+            if (rc_o >= 4 && c_wf >= 2 && (n_nf_pair_faces - 1) >= 1) {
+                sw[3] = 0.75F * kComb2[std::min(c_wf, 4)] * bf[wf] * bf[wf];
+                ssum += sw[3];
+            }
+            if (c_wf >= 1) {
+                sw[4] = 0.45F * static_cast<float>(c_wf) * bf[wf];
+                ssum += sw[4];
+            }
+            const int shape = (ssum > 1.0e-12F) ? pick_idx(sw, 5, ssum) : -1;
+            if (shape < 0) {
+                continue;
+            }
+            int melds_rem = need_melds_base;
+            bool need_pair = false;
+            if (shape == 0) {
+                ok = loc_take_f(wf - 2) && loc_take_f(wf - 1);
+                melds_rem = need_melds_base - 1;
+                need_pair = true;
+            } else if (shape == 1) {
+                ok = loc_take_f(wf + 1) && loc_take_f(wf + 2);
+                melds_rem = need_melds_base - 1;
+                need_pair = true;
+            } else if (shape == 2) {
+                ok = loc_take_f(wf - 1) && loc_take_f(wf + 1);
+                melds_rem = need_melds_base - 1;
+                need_pair = true;
+            } else if (shape == 3) {
+                ok = loc_take_f(wf) && loc_take_f(wf);
+                float p2w[34] = {};
+                float p2sum = 0.0F;
+                for (int f = 0; f < 34; ++f) {
+                    const int c = av_of(loc_ru, f);
+                    if (f != wf && ((genb_o >> static_cast<u32>(f)) & 1ULL) == 0ULL && c >= 2) {
+                        p2w[f] = kComb2[std::min(c, 4)] * bf[f] * bf[f] * (0.25F + cand_wp[f]);
+                        p2sum += p2w[f];
+                    }
+                }
+                const int wf2 = (p2sum > 1.0e-12F) ? pick_idx(p2w, 34, p2sum) : -1;
+                ok = ok && wf2 >= 0 && loc_take_f(wf2) && loc_take_f(wf2);
+                melds_rem = need_melds_base - 1;
+            } else {
+                ok = loc_take_f(wf);
+            }
+
+            // Sample remaining complete 3-tile melds from 55 legal melds (21 seq + 34 trips).
+            for (int mi = 0; mi < melds_rem && ok; ++mi) {
+                float mw[55] = {};
+                float msum = 0.0F;
+                for (int s = 0; s < 3; ++s) {
+                    for (int r = 0; r < 7; ++r) {
+                        const int f0 = s * 9 + r;
+                        const int c0 = av_of(loc_ru, f0);
+                        const int c1 = av_of(loc_ru, f0 + 1);
+                        const int c2 = av_of(loc_ru, f0 + 2);
+                        if (c0 < 1 || c1 < 1 || c2 < 1 ||
+                            ((wf == f0 || wf == f0 + 1 || wf == f0 + 2) && loc_h34[wf] >= 3U)) {
+                            continue;
+                        }
+                        const float w =
+                            static_cast<float>(c0 * c1 * c2) * bf[f0] * bf[f0 + 1] * bf[f0 + 2];
+                        mw[s * 7 + r] = w;
+                        msum += w;
+                    }
+                }
+                for (int f = 0; f < 34; ++f) {
+                    const int c = av_of(loc_ru, f);
+                    if (c < 3 || (f == wf && loc_h34[wf] >= 1U)) {
+                        continue;
+                    }
+                    const float w = kComb3[std::min(c, 4)] * bf[f] * bf[f] * bf[f];
+                    mw[21 + f] = w;
+                    msum += w;
+                }
+                const int mp = (msum > 1.0e-12F) ? pick_idx(mw, 55, msum) : -1;
+                if (mp < 0) {
+                    ok = false;
+                } else if (mp < 21) {
+                    const int f0 = (mp / 7) * 9 + (mp % 7);
+                    ok = loc_take_f(f0) && loc_take_f(f0 + 1) && loc_take_f(f0 + 2);
+                } else {
+                    const int f = mp - 21;
+                    ok = loc_take_f(f) && loc_take_f(f) && loc_take_f(f);
+                }
+            }
+
+            if (ok && need_pair) {
+                float pw[34] = {};
+                float psum = 0.0F;
+                for (int f = 0; f < 34; ++f) {
+                    const int c = av_of(loc_ru, f);
+                    if (c >= 2 && !(f == wf && loc_h34[wf] >= 2U)) {
+                        pw[f] = kComb2[std::min(c, 4)] * bf[f] * bf[f];
+                        psum += pw[f];
+                    }
+                }
+                const int pf = (psum > 1.0e-12F) ? pick_idx(pw, 34, psum) : -1;
+                ok = pf >= 0 && loc_take_f(pf) && loc_take_f(pf);
+            }
+        }
+
+        if (!ok || loc_cnt != rc_o) {
+            continue;
+        }
+        if (tb_opt != nullptr) {
+            const u64 cw = tenpai_mask_u8(*tb_opt, loc_h34, mc);
+            if (cw == 0ULL || ((cw >> static_cast<u32>(wf)) & 1ULL) == 0ULL ||
+                (cw & genb_o) != 0ULL) {
+                continue;
+            }
+        }
+        std::memcpy(ru, loc_ru, sizeof(loc_ru));
+        std::memcpy(w4_o, loc_w37, 37U);
+        out_wf = wf;
+        return true;
+    }
+    return false;
+}
+
 inline void sample_one_conserved_world_raw(
     const BeliefGameMeta& meta,
     const float* b1_4x37,
@@ -1623,21 +2035,36 @@ inline void sample_one_conserved_world_raw(
     float def_inv_t,
     float b2_logit_bias,
     u8 w4[4][37],
-    i8* sampled_waits_3_opt = nullptr
+    i8* sampled_waits_3_opt = nullptr,
+    const Tables* tables_opt = nullptr,
+    bool constructive_tenpai = false
 ) noexcept {
     u64 rng =
         splitmix64(splitmix64(seed) ^ splitmix64(static_cast<u64>(kw) * 0x9E3779B97F4A7C15ULL));
     const float inv_t = is_def ? def_inv_t : 1.0F;
+    const bool pow_b1 = is_def && (inv_t != 1.0F);
     int ru[37], rc[4];
     std::memcpy(ru, meta.unseen_37, sizeof(ru));
     std::memcpy(rc, meta.zone_sz, sizeof(rc));
     std::memset(w4, 0, 148U);
     float wb1[4][37];
     for (int z = 0; z < 4; ++z) {
-        const float ic = 1.0F / std::max(1.0F, static_cast<float>(rc[z]));
-        for (int t = 0; t < 37; ++t) {
-            wb1[z][t] =
-                std::pow(b1_4x37 ? std::max(b1_4x37[z * 37 + t] * ic, 1.0e-5F) : 1.0F, inv_t);
+        if (b1_4x37 == nullptr) {
+            for (int t = 0; t < 37; ++t) {
+                wb1[z][t] = 1.0F;
+            }
+        } else {
+            const float ic = 1.0F / std::max(1.0F, static_cast<float>(rc[z]));
+            const float* b1_row = b1_4x37 + static_cast<std::size_t>(z) * 37U;
+            if (!pow_b1) {
+                for (int t = 0; t < 37; ++t) {
+                    wb1[z][t] = std::max(b1_row[t] * ic, 1.0e-5F);
+                }
+            } else {
+                for (int t = 0; t < 37; ++t) {
+                    wb1[z][t] = std::pow(std::max(b1_row[t] * ic, 1.0e-5F), inv_t);
+                }
+            }
         }
     }
     auto take_f = [&](int z, int f) {
@@ -1685,8 +2112,32 @@ inline void sample_one_conserved_world_raw(
             if (((meta.genb[o] >> static_cast<u32>(f)) & 1ULL) == 0ULL) {
                 first_ok = (first_ok < 0) ? f : first_ok;
                 const float raw_w = (b2_3x34 != nullptr) ? b2_cal[f] : 1.0F;
-                wp[f] = is_def ? std::pow(std::max(raw_w, 1.0e-5F), inv_t) : raw_w;
+                wp[f] = is_def ? (pow_b1 ? std::pow(std::max(raw_w, 1.0e-5F), inv_t)
+                                         : std::max(raw_w, 1.0e-5F))
+                               : raw_w;
                 wsum += wp[f];
+            }
+        }
+        // Gate constructive direct tenpai strictly to Riichi seats (guaranteed Riichi yaku);
+        // non-Riichi seats stay on the yaku-aware refine_non_riichi_shanten_swar path.
+        if (constructive_tenpai && is_r) {
+            int cwf = -1;
+            if (sample_constructive_tenpai_hand(
+                    tables_opt,
+                    rc[o],
+                    meta.genb[o],
+                    wb1[o],
+                    wp,
+                    ru,
+                    w4[o],
+                    rng,
+                    cwf
+                )) {
+                rc[o] = 0;
+                if (sampled_waits_3_opt != nullptr) {
+                    sampled_waits_3_opt[o] = static_cast<i8>(cwf);
+                }
+                continue;
             }
         }
         int wf = is_r ? first_ok : -1;
@@ -1827,7 +2278,8 @@ inline SampledWorldsResult sample_conserved_worlds_b1_b2(
     int defensive_count = 0,
     const RuleConfig& rules = RuleConfig::tenhou_houou(),
     bool enable_non_riichi_shanten_match = true,
-    float b2_logit_bias = 0.0F
+    float b2_logit_bias = 0.0F,
+    bool constructive_tenpai = false
 ) {
     if (K < 0) {
         throw std::invalid_argument("sample_conserved_worlds_b1_b2: K must be >= 0");
@@ -1862,7 +2314,9 @@ inline SampledWorldsResult sample_conserved_worlds_b1_b2(
             def_inv_t,
             b2_logit_bias,
             w4,
-            out.sampled_waits.data() + static_cast<std::size_t>(kw) * 3U
+            out.sampled_waits.data() + static_cast<std::size_t>(kw) * 3U,
+            &tables,
+            constructive_tenpai
         );
         out.world_valid[static_cast<std::size_t>(kw)] = belief_detail::repair_riichi_world_swar(
                                                             tables,
@@ -1910,8 +2364,6 @@ inline bool inject_world_into_state_cpu(
 ) noexcept {
     const int hero = hero_seat & 3, tgt = s.round.target;
     const bool has_tgt = (tgt >= 0 && tgt < kTileTypesWithRed), kan_decl = s.round.kan_declared;
-    const int rstep = std::min<int>(s.round.round_step, kActionHistoryLength);
-    const int h_lim = (has_tgt && !kan_decl && rstep > 0) ? (rstep - 1) : rstep;
 
     for (int rel = 1; rel <= 3; ++rel) {
         const int opp = (hero + rel) & 3;
@@ -1928,7 +2380,7 @@ inline bool inject_world_into_state_cpu(
             }
         }
         hand_can_win_all(tables, s.players.hand_with_red[opp], s.players.can_win[opp]);
-        u64 rmask = 0ULL, pr_disc = 0ULL;
+        u64 rmask = 0ULL;
         for (int i = 0; i < std::min<int>(s.players.discard_counts[opp], kMaxRiverTiles); ++i) {
             const u16 e = s.players.river[opp][i];
             if (e != kEmptyRiver) {
@@ -1939,17 +2391,7 @@ inline bool inject_world_into_state_cpu(
         belief_detail::for_each_river_overflow_discard(s, opp, [&](int t, bool /*claimed*/) {
             rmask |= 1ULL << static_cast<u32>(to_tile_type(t));
         });
-        if (s.players.riichi[opp] || s.players.riichi_declared[opp]) {
-            bool seen = false;
-            for (int hi = 0; hi < h_lim; ++hi) {
-                const int ep = s.round.action_history[0][hi], ea = s.round.action_history[1][hi];
-                if (!seen) {
-                    seen = (ep == opp && ea == kActionRiichi);
-                } else if (ea >= 0 && ea < kTileTypesWithRed) {
-                    pr_disc |= 1ULL << static_cast<u32>(to_tile_type(ea));
-                }
-            }
-        }
+        const u64 pr_disc = belief_detail::compute_opp_pass_furiten_mask(s, opp);
         s.players.furiten_by_discard[opp] = s.players.furiten_by_pass[opp] = false;
         for (int f = 0; f < kTileTypes; ++f) {
             if (s.players.can_win[opp][f]) {
@@ -2965,7 +3407,8 @@ public:
                     pf,
                     final_leaf_ply,
                     skip_hero_turn,
-                    auto_step_forced
+                    auto_step_forced,
+                    false
                 );
                 bk.ply_done.ptr[lane] = next_ply;
                 loc += still_active ? 1 : 0;
@@ -3351,7 +3794,8 @@ public:
                         pf,
                         final_leaf_ply,
                         false,
-                        auto_step_forced
+                        auto_step_forced,
+                        false
                     );
                     bk.ply_done.ptr[orig] = next_ply;
                     loc += still_active ? 1 : 0;
@@ -4217,7 +4661,8 @@ private:
         const float pf[4],
         bool final_leaf_ply = false,
         bool skip_hero_cleanup = false,
-        bool auto_step_forced = false
+        bool auto_step_forced = false,
+        bool zero_latch_payload = true
     ) noexcept {
         const auto lu = static_cast<std::size_t>(orig_lane);
         State& s = bk.states[lu];
@@ -4227,7 +4672,7 @@ private:
             bk.latched_term.ptr[lu] = s.terminated ? 1U : 0U;
             bk.leaf_util.ptr[lu] = u_val;
             std::memcpy(bk.leaf_rank4.ptr + lu * 4U, r4_val, 4U * sizeof(float));
-            clear_lane_pub_into(bk, orig_lane, pub, pub_slot);
+            clear_lane_pub_into(bk, orig_lane, pub, pub_slot, zero_latch_payload);
         };
         auto step_and_maybe_latch = [&](int step_act) noexcept -> bool {
             const bool maybe_win =
@@ -4306,7 +4751,8 @@ private:
         const float pf[4],
         bool final_leaf_ply = false,
         bool skip_hero_cleanup = false,
-        bool auto_step_forced = false
+        bool auto_step_forced = false,
+        bool zero_latch_payload = true
     ) noexcept {
         return step_and_check_latch_into(
             bk,
@@ -4318,7 +4764,8 @@ private:
             pf,
             final_leaf_ply,
             skip_hero_cleanup,
-            auto_step_forced
+            auto_step_forced,
+            zero_latch_payload
         );
     }
 
@@ -4326,25 +4773,28 @@ private:
         SearchSlotBank& bk,
         int orig_lane,
         const PubBufPtrs& pub,
-        int pub_slot
+        int pub_slot,
+        bool zero_payload = true
     ) noexcept {
         const auto lu = static_cast<std::size_t>(orig_lane);
         const auto pu = static_cast<std::size_t>(pub_slot);
-        std::memset(pub.tok + pu * 39U * 128U, 0, 39U * 128U * sizeof(u16));
-        if (pub.is_v73) {
-            std::memset(
-                pub.ext + pu * static_cast<std::size_t>(kTpuTokExtFloatsV73),
-                0,
-                static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(u16)
-            );
-            std::memset(
-                pub.cf + pu * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
-                0,
-                static_cast<std::size_t>(kTpuCandFeatFloatsV73) * sizeof(u16)
-            );
+        if (zero_payload) {
+            std::memset(pub.tok + pu * 39U * 128U, 0, 39U * 128U * sizeof(u16));
+            if (pub.is_v73) {
+                std::memset(
+                    pub.ext + pu * static_cast<std::size_t>(kTpuTokExtFloatsV73),
+                    0,
+                    static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(u16)
+                );
+                std::memset(
+                    pub.cf + pu * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
+                    0,
+                    static_cast<std::size_t>(kTpuCandFeatFloatsV73) * sizeof(u16)
+                );
+            }
+            std::memset(pub.ev + pu * pub.evu, 0, pub.evu * sizeof(u32));
+            std::memset(pub.db + pu * 32U * 16U, 0, 32U * 16U);
         }
-        std::memset(pub.ev + pu * pub.evu, 0, pub.evu * sizeof(u32));
-        std::memset(pub.db + pu * 32U * 16U, 0, 32U * 16U);
         std::fill_n(bk.cand_action_id_bk.ptr + lu * 32U, 32U, -1);
         pub.el[pu] = 0;
         pub.lc[pu] = 1;
@@ -4694,8 +5144,6 @@ inline void build_fast_priv_extra_root_ctx(
     const int tgt = root.round.target;
     const bool has_tgt = (tgt >= 0 && tgt < kTileTypesWithRed);
     const bool kan_decl = root.round.kan_declared;
-    const int rstep = std::min<int>(root.round.round_step, kActionHistoryLength);
-    const int h_lim = (has_tgt && !kan_decl && rstep > 0) ? (rstep - 1) : rstep;
     const int last_p = root.round.last_player;
     const bool post_ron = root.pending_winners[0] || root.pending_winners[1] ||
         root.pending_winners[2] || root.pending_winners[3];
@@ -4756,19 +5204,7 @@ inline void build_fast_priv_extra_root_ctx(
         for_each_river_overflow_discard(root, op, [&](int t, bool /*claimed*/) {
             rmask |= 1ULL << static_cast<u32>(to_tile_type(t));
         });
-        u64 pr_disc = 0ULL;
-        if (root.players.riichi[op] || root.players.riichi_declared[op]) {
-            bool seen = false;
-            for (int hi = 0; hi < h_lim; ++hi) {
-                const int ep = root.round.action_history[0][hi];
-                const int ea = root.round.action_history[1][hi];
-                if (!seen) {
-                    seen = (ep == op && ea == kActionRiichi);
-                } else if (ea >= 0 && ea < kTileTypesWithRed) {
-                    pr_disc |= 1ULL << static_cast<u32>(to_tile_type(ea));
-                }
-            }
-        }
+        const u64 pr_disc = compute_opp_pass_furiten_mask(root, op);
         ctx.opp_base_fur_mask[o] = rmask | pr_disc;
         ctx.has_claim_fur_check[o] = claim_valid && op != last_p && !root.pending_winners[op];
         ctx.claim_ron_open[o] =
@@ -6217,6 +6653,7 @@ struct SampleWorldsBatchOpts {
     float defensive_anchor_frac = 0.15F;
     bool enable_non_riichi_shanten_match = true;
     float b2_logit_bias = 0.0F;
+    bool constructive_tenpai = false;
 };
 
 struct SampleWorldsBatchResult {
@@ -6239,7 +6676,8 @@ inline SampleWorldsBatchResult sample_conserved_worlds_b1_b2_batch(
     const float* b2_g_3x34,
     int K,
     const SampleWorldsBatchOpts& opts = SampleWorldsBatchOpts{},
-    const u8* genbutsu_g_3x34 = nullptr
+    const u8* genbutsu_g_3x34 = nullptr,
+    bool constructive_tenpai = false
 ) {
     if (G < 0 || K < 0) {
         throw std::invalid_argument("sample_conserved_worlds_b1_b2_batch: G and K must be >= 0");
@@ -6257,6 +6695,24 @@ inline SampleWorldsBatchResult sample_conserved_worlds_b1_b2_batch(
     out.zone_sz.allocate(static_cast<std::size_t>(G) * 4U);
     out.unseen_37.allocate(static_cast<std::size_t>(G) * 37U);
 
+    const int def_n = (opts.defensive_count < 0)
+        ? ((K >= 4 && opts.defensive_anchor_frac > 0.0F)
+               ? clamp_int(
+                     static_cast<int>(
+                         std::lround(static_cast<float>(K) * opts.defensive_anchor_frac)
+                     ),
+                     1,
+                     K - 1
+                 )
+               : 0)
+        : clamp_int(opts.defensive_count, 0, K);
+    const int k_main = K - def_n;
+    const float safe_temp = std::max(opts.defensive_temp, 1.0e-3F);
+    const float def_inv_t = 1.0F / safe_temp;
+    const bool has_mis = (K > 0) && (b1_g_4x37 != nullptr) && (def_n > 0) &&
+        (std::fabs(static_cast<double>(safe_temp) - 1.0) > 1.0e-6);
+    const bool use_constructive = opts.constructive_tenpai || constructive_tenpai;
+
     const Tables& tables = sp.tables();
     const RuleConfig& rules = sp.rules();
     std::vector<belief_detail::BeliefGameMeta> metas(static_cast<std::size_t>(G));
@@ -6264,7 +6720,7 @@ inline SampleWorldsBatchResult sample_conserved_worlds_b1_b2_batch(
         for (int g = lo; g < hi; ++g) {
             const auto gu = static_cast<std::size_t>(g);
             const u8* gb_g = genbutsu_g_3x34 ? (genbutsu_g_3x34 + gu * 102U) : nullptr;
-            const float* b1_g = b1_g_4x37 ? (b1_g_4x37 + gu * 148U) : nullptr;
+            const float* b1_g = (has_mis && b1_g_4x37) ? (b1_g_4x37 + gu * 148U) : nullptr;
             belief_detail::build_belief_game_meta(roots[g], rules, gb_g, b1_g, metas[gu]);
             out.riichi_mask.ptr[gu] = static_cast<i32>(metas[gu].riichi_mask);
             i32* z_dst = out.zone_sz.ptr + gu * 4U;
@@ -6296,23 +6752,7 @@ inline SampleWorldsBatchResult sample_conserved_worlds_b1_b2_batch(
     out.world_valid.allocate(total_u);
     out.log_lik_delta.allocate(total_u);
 
-    const int def_n = (opts.defensive_count < 0)
-        ? ((K >= 4 && opts.defensive_anchor_frac > 0.0F)
-               ? clamp_int(
-                     static_cast<int>(
-                         std::lround(static_cast<float>(K) * opts.defensive_anchor_frac)
-                     ),
-                     1,
-                     K - 1
-                 )
-               : 0)
-        : clamp_int(opts.defensive_count, 0, K);
-    const int k_main = K - def_n;
-    const float safe_temp = std::max(opts.defensive_temp, 1.0e-3F);
-    const float def_inv_t = 1.0F / safe_temp;
-
-    std::vector<double> s_b1_buf(total_u, 0.0);
-    std::vector<float> fur_buf(total_u, 0.0F);
+    std::vector<double> s_b1_buf(has_mis ? total_u : 0U, 0.0);
     std::atomic<std::int64_t> raw_inv_total{0};
 
     const int total = G * K;
@@ -6343,7 +6783,9 @@ inline SampleWorldsBatchResult sample_conserved_worlds_b1_b2_batch(
                     def_inv_t,
                     opts.b2_logit_bias,
                     w4,
-                    nullptr
+                    nullptr,
+                    &tables,
+                    use_constructive
                 );
                 const bool raw_inv =
                     belief_detail::has_any_riichi_invalid(tables, w4, meta.riichi_mask);
@@ -6392,8 +6834,8 @@ inline SampleWorldsBatchResult sample_conserved_worlds_b1_b2_batch(
                     );
                 std::memcpy(out.worlds_4x37.ptr + idx_u * 148U, w4, 148U);
                 out.world_valid.ptr[idx_u] = valid ? 1U : 0U;
-                fur_buf[idx_u] = valid ? fur_pen : 0.0F;
-                if (valid && b1_g != nullptr) {
+                out.log_lik_delta.ptr[idx_u] = valid ? fur_pen : 0.0F;
+                if (has_mis && valid) {
                     double sb = 0.0;
                     for (int z = 0; z < 4; ++z) {
                         for (int t = 0; t < 37; ++t) {
@@ -6412,27 +6854,21 @@ inline SampleWorldsBatchResult sample_conserved_worlds_b1_b2_batch(
     );
     out.raw_riichi_invalid = raw_inv_total.load(std::memory_order_relaxed);
 
+    if (!has_mis) {
+        return out;
+    }
+
     // Exact balance-heuristic MIS defensive IS weight + exact partial furiten penalty
     // (P1-02 + P1-03 + P2-04: zero B1^1.25 global double-counting).
     const double inv_t_d = 1.0 / static_cast<double>(safe_temp);
     const double gap_d = 1.0 - inv_t_d;
-    const bool has_mis = (b1_g_4x37 != nullptr) && (def_n > 0) &&
-        (std::fabs(static_cast<double>(safe_temp) - 1.0) > 1.0e-6);
 
     auto fill_ll = [&](int lo, int hi) {
         for (int g = lo; g < hi; ++g) {
             const std::size_t base = static_cast<std::size_t>(g) * static_cast<std::size_t>(K);
             const u8* wv_g = out.world_valid.ptr + base;
             const double* sb_g = s_b1_buf.data() + base;
-            const float* fur_g = fur_buf.data() + base;
             float* ll_g = out.log_lik_delta.ptr + base;
-
-            if (!has_mis) {
-                for (int kw = 0; kw < K; ++kw) {
-                    ll_g[kw] = (wv_g[kw] != 0U) ? fur_g[kw] : 0.0F;
-                }
-                continue;
-            }
 
             int n_main_v = 0;
             double max_d = -std::numeric_limits<double>::infinity();
@@ -6464,7 +6900,7 @@ inline SampleWorldsBatchResult sample_conserved_worlds_b1_b2_batch(
                     }
                     const double diff = -gap_d * sb_g[kw] - log_z_ratio;
                     const double ll_mis = -belief_detail::logaddexp_d(log_1mr, log_r + diff);
-                    ll_g[kw] = static_cast<float>(ll_mis + static_cast<double>(fur_g[kw]));
+                    ll_g[kw] = static_cast<float>(ll_mis + static_cast<double>(ll_g[kw]));
                 }
             } else {
                 int n_v = 0;
@@ -6484,7 +6920,7 @@ inline SampleWorldsBatchResult sample_conserved_worlds_b1_b2_batch(
                         continue;
                     }
                     const double ll_is = gap_d * (sb_g[kw] - mean_s);
-                    ll_g[kw] = static_cast<float>(ll_is + static_cast<double>(fur_g[kw]));
+                    ll_g[kw] = static_cast<float>(ll_is + static_cast<double>(ll_g[kw]));
                 }
             }
         }

@@ -187,6 +187,7 @@ class V72ModelConfig:
     enable_cand_direct: bool = False
     enable_actor_q_pub_rank4: bool = False  # ABC-1b: Actor [4, W] on-policy Q_pub rank4 aux head
     enable_draw_cv37_head: bool = False  # VR-3 A6c: PrivQ detached 37-tile next-draw CV head
+    critic_perm24: bool = False  # Opt-in PrivQ standalone 24-perm Birkhoff doubly-stochastic V head
     readout_mode: str = READOUT_MODE_EDIT  # "edit_scorer" or "per_tile" (Mikiri shared readout)
     readout_tile_slots: int = 20  # Supported values: 16 or 20
 
@@ -213,6 +214,10 @@ class V72ModelConfig:
     @property
     def uses_per_tile_readout(self) -> bool:
         return (not self.is_priv_qcritic) and (self.readout_mode == READOUT_MODE_PER_TILE)
+
+    @property
+    def uses_critic_perm24(self) -> bool:
+        return bool(self.is_priv_qcritic and self.critic_perm24)
 
     @property
     def graph_edge_types(self) -> int:
@@ -383,6 +388,7 @@ class V72ModelConfig:
         enable_cand_direct: bool | None = None,
         enable_actor_q_pub_rank4: bool = False,
         enable_draw_cv37_head: bool = False,
+        critic_perm24: bool = False,
         untie_loop_norms: bool | None = None,
         attnres_max_sources: int | None = None,
         pin_prelude_attnres: bool | None = None,
@@ -426,6 +432,7 @@ class V72ModelConfig:
             enable_boardmix=bool(enable_boardmix),
             enable_actor_q_pub_rank4=bool(enable_actor_q_pub_rank4),
             enable_draw_cv37_head=bool(enable_draw_cv37_head),
+            critic_perm24=bool(critic_perm24),
             **spec,
         )
 
@@ -683,6 +690,7 @@ def infer_model_cfg_from_ckpt(
     wire_version: int | None = None,
     enable_s3_equiv: bool | None = None,
     enable_qboost_4seat: bool | None = None,
+    critic_perm24: bool | None = None,
     enable_graph_bias: bool = True,
     metadata: Mapping[str, Any] | None = None,
 ) -> V72ModelConfig:
@@ -727,6 +735,15 @@ def infer_model_cfg_from_ckpt(
         if enable_qboost_4seat is not None
         else ("scorer.w_q_rank4_opp" in key_set)
     )
+    has_perm24_key = "critic.w_perm24" in key_set
+    meta_perm24 = metadata is not None and str(
+        metadata.get("critic_perm24", "")
+    ).strip().lower() in ("1", "true", "yes")
+    perm24_eff = (
+        bool(critic_perm24)
+        if critic_perm24 is not None
+        else bool(has_perm24_key or (is_priv_qcritic and meta_perm24))
+    )
     s3_eq_override: bool | None
     if enable_s3_equiv is not None:
         s3_eq_override = bool(enable_s3_equiv)
@@ -745,6 +762,7 @@ def infer_model_cfg_from_ckpt(
         enable_qboost_4seat=qb4,
         enable_graph_bias=enable_graph_bias,
         wire_version=wire_v,
+        critic_perm24=perm24_eff,
     )
     overrides: dict[str, Any] = {}
     if base.enable_event_gru != has_gru:

@@ -238,6 +238,17 @@ def _pack_desc_4words_u32(
     return w0, w1, w2, w3
 
 
+def _pack_desc_4words_from_u32(
+    desc_u32: jax.Array,  # [..., 4] u32 (little-endian 4-word view of 16 i8 bytes)
+    valid_mask: jax.Array,  # [...] bool
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Zero-i8 direct 32-bit pack of little-endian `[..., 4]` u32 descriptors + valid_bit (byte 0)."""
+    d_u = desc_u32 if desc_u32.dtype == jnp.uint32 else desc_u32.astype(jnp.uint32)
+    u32 = jnp.uint32
+    w0 = (d_u[..., 0] & u32(0xFFFFFF00)) | valid_mask.astype(u32)
+    return w0, d_u[..., 1], d_u[..., 2], d_u[..., 3]
+
+
 def _pack_encoded_all_k(
     encoded: jax.Array, n_tiles: int, mat_dtype: Any, *, n_sb: int = _SB_PER_TILE_K
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -324,12 +335,25 @@ def _unpack_d_encoded_all_k(
 
 
 def _pack_desc_all_k(
-    desc_bk: jax.Array, valid_bk: jax.Array, n_tiles: int, *, n_sb: int = _SB_PER_TILE_K
+    desc_bk: jax.Array | None,
+    valid_bk: jax.Array,
+    n_tiles: int,
+    *,
+    n_sb: int = _SB_PER_TILE_K,
+    desc_u32: jax.Array | None = None,
 ) -> jax.Array:
-    """Pack `desc_bk [B, 32, 16]` i8 + `valid_bk [B, 32]` bool -> `[n_tiles, 4, 2*n_sb, 128]` uint32."""
-    B = desc_bk.shape[0]
+    """Pack `desc_bk [B, 32, 16]` i8 (or direct `desc_u32 [B, 32, 4]` u32) + `valid_bk [B, 32]` bool -> `[n_tiles, 4, 2*n_sb, 128]` uint32."""
+    if desc_u32 is not None:
+        assert desc_u32.ndim == 3 and desc_u32.shape[1:] == (_K_MAX, 4), (
+            f"Expected desc_u32 shape (B, {_K_MAX}, 4), got {desc_u32.shape}"
+        )
+        B = desc_u32.shape[0]
+        w0, w1, w2, w3 = _pack_desc_4words_from_u32(desc_u32, valid_bk)
+    else:
+        assert desc_bk is not None, "_pack_desc_all_k requires desc_bk or desc_u32."
+        B = desc_bk.shape[0]
+        w0, w1, w2, w3 = _pack_desc_4words_u32(desc_bk, valid_bk)  # each [B, 32] u32
     b_pad = n_tiles * n_sb * _G_SUB
-    w0, w1, w2, w3 = _pack_desc_4words_u32(desc_bk, valid_bk)  # each [B, 32] u32
     w_all = jnp.stack([w0, w1, w2, w3], axis=0)  # [4, B, 32] u32
     if b_pad > B:
         w_all = jnp.pad(w_all, ((0, 0), (0, b_pad - B), (0, 0)), constant_values=jnp.uint32(0))
@@ -340,6 +364,15 @@ def _pack_desc_all_k(
     )
     w_all = jnp.swapaxes(w_all, 0, 1).reshape(n_tiles, 4, 2 * n_sb, 128)
     return w_all
+
+
+def _pack_desc_all_k_auto(
+    desc_in: jax.Array, valid_bk: jax.Array, n_tiles: int, *, n_sb: int = _SB_PER_TILE_K
+) -> jax.Array:
+    """Dispatch `_pack_desc_all_k` on static input shape/dtype (`u32 [B,32,4]` vs `i8 [B,32,16]`)."""
+    if desc_in.dtype == jnp.uint32 and desc_in.ndim == 3 and desc_in.shape[-1] == 4:
+        return _pack_desc_all_k(None, valid_bk, n_tiles, n_sb=n_sb, desc_u32=desc_in)
+    return _pack_desc_all_k(desc_in, valid_bk, n_tiles, n_sb=n_sb)
 
 
 def _unpack_head_out_all_k(
@@ -1832,7 +1865,7 @@ def _make_all_k_core_op(
             W = encoded.shape[2]
             n_tiles = (B + bg - 1) // bg
             tiles_p, seats_p, glob_p = _pack_encoded_all_k(encoded, n_tiles, mat_dtype, n_sb=n_sb)
-            desc_w4 = _pack_desc_all_k(desc_bk, valid_bk, n_tiles, n_sb=n_sb)
+            desc_w4 = _pack_desc_all_k_auto(desc_bk, valid_bk, n_tiles, n_sb=n_sb)
             bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
             b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
             w_tpe_m = jnp.concatenate([w_tp.astype(mat_dtype), w_te.astype(mat_dtype)], axis=0)
@@ -1871,7 +1904,7 @@ def _make_all_k_core_op(
             W = encoded.shape[2]
             n_tiles = (B + bg - 1) // bg
             tiles_p, seats_p, glob_p = _pack_encoded_all_k(encoded, n_tiles, mat_dtype, n_sb=n_sb)
-            desc_w4 = _pack_desc_all_k(desc_bk, valid_bk, n_tiles, n_sb=n_sb)
+            desc_w4 = _pack_desc_all_k_auto(desc_bk, valid_bk, n_tiles, n_sb=n_sb)
             bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
             b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
             w_tpe_m = jnp.concatenate([w_tp.astype(mat_dtype), w_te.astype(mat_dtype)], axis=0)
@@ -1999,7 +2032,7 @@ def _make_all_k_core_op(
         tiles_p, seats_p, glob_p = _pack_encoded_all_k(encoded, n_tiles, mat_dtype, n_sb=n_sb)
         hero_p = _pack_hero_all_k(encoded, n_tiles, mat_dtype, n_sb=n_sb)
         cf_p = _pack_cand_feat_all_k(cand_feat_bk, valid_bk, n_tiles, mat_dtype, n_sb=n_sb)
-        desc_w4 = _pack_desc_all_k(desc_bk, valid_bk, n_tiles, n_sb=n_sb)
+        desc_w4 = _pack_desc_all_k_auto(desc_bk, valid_bk, n_tiles, n_sb=n_sb)
         bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
         b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
         w_tpe_m = jnp.concatenate([w_tp.astype(mat_dtype), w_te.astype(mat_dtype)], axis=0)
@@ -2048,7 +2081,7 @@ def _make_all_k_core_op(
         tiles_p, seats_p, glob_p = _pack_encoded_all_k(encoded, n_tiles, mat_dtype, n_sb=n_sb)
         hero_p = _pack_hero_all_k(encoded, n_tiles, mat_dtype, n_sb=n_sb)
         cf_p = _pack_cand_feat_all_k(cand_feat_bk, valid_bk, n_tiles, mat_dtype, n_sb=n_sb)
-        desc_w4 = _pack_desc_all_k(desc_bk, valid_bk, n_tiles, n_sb=n_sb)
+        desc_w4 = _pack_desc_all_k_auto(desc_bk, valid_bk, n_tiles, n_sb=n_sb)
         bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
         b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
         w_tpe_m = jnp.concatenate([w_tp.astype(mat_dtype), w_te.astype(mat_dtype)], axis=0)
@@ -2202,15 +2235,28 @@ def _make_all_k_core_op(
 
 
 def _pack_desc_all_k_sb(
-    desc_bk: jax.Array, valid_bk: jax.Array, n_tiles: int, *, n_sub: int
+    desc_bk: jax.Array | None,
+    valid_bk: jax.Array,
+    n_tiles: int,
+    *,
+    n_sub: int,
+    desc_u32: jax.Array | None = None,
 ) -> jax.Array:
-    """Contiguously pack `desc_bk [orig_B, 32, 16]` + `valid_bk` -> `[n_tiles, 4, r_desc_pad, 128]` u32 (zero dead 192->256 pad!)."""
-    orig_B = desc_bk.shape[0]
+    """Contiguously pack `desc_bk [orig_B, 32, 16]` i8 (or direct `desc_u32 [orig_B, 32, 4]` u32) + `valid_bk` -> `[n_tiles, 4, r_desc_pad, 128]` u32."""
+    if desc_u32 is not None:
+        assert desc_u32.ndim == 3 and desc_u32.shape[1:] == (_K_MAX, 4), (
+            f"Expected desc_u32 shape (B, {_K_MAX}, 4), got {desc_u32.shape}"
+        )
+        orig_B = desc_u32.shape[0]
+        w0, w1, w2, w3 = _pack_desc_4words_from_u32(desc_u32, valid_bk)
+    else:
+        assert desc_bk is not None, "_pack_desc_all_k_sb requires desc_bk or desc_u32."
+        orig_B = desc_bk.shape[0]
+        w0, w1, w2, w3 = _pack_desc_4words_u32(desc_bk, valid_bk)
     b_pad = n_tiles * n_sub * _G_SUB_SB
     n_cand = n_sub * _G_SUB_SB * _K_MAX
     r_desc_raw = (n_cand + 127) // 128
     r_desc_pad = ((r_desc_raw + 7) // 8) * 8
-    w0, w1, w2, w3 = _pack_desc_4words_u32(desc_bk, valid_bk)
     w_all = jnp.stack([w0, w1, w2, w3], axis=0)  # [4, orig_B, 32] u32
     if b_pad > orig_B:
         w_all = jnp.pad(w_all, ((0, 0), (0, b_pad - orig_B), (0, 0)), constant_values=jnp.uint32(0))
@@ -2219,6 +2265,15 @@ def _pack_desc_all_k_sb(
     if pad_c > 0:
         w_all = jnp.pad(w_all, ((0, 0), (0, 0), (0, pad_c)), constant_values=jnp.uint32(0))
     return jnp.swapaxes(w_all, 0, 1).reshape(n_tiles, 4, r_desc_pad, 128)
+
+
+def _pack_desc_all_k_sb_auto(
+    desc_in: jax.Array, valid_bk: jax.Array, n_tiles: int, *, n_sub: int
+) -> jax.Array:
+    """Dispatch `_pack_desc_all_k_sb` on static input shape/dtype (`u32 [B,32,4]` vs `i8 [B,32,16]`)."""
+    if desc_in.dtype == jnp.uint32 and desc_in.ndim == 3 and desc_in.shape[-1] == 4:
+        return _pack_desc_all_k_sb(None, valid_bk, n_tiles, n_sub=n_sub, desc_u32=desc_in)
+    return _pack_desc_all_k_sb(desc_in, valid_bk, n_tiles, n_sub=n_sub)
 
 
 def _unpack_head_out_all_k_sb(
@@ -3552,7 +3607,7 @@ def _make_all_k_sb_core_op(
             orig_B = valid_bk.shape[0]
             n_tiles = n_sb // sb_tile
             enc_m = enc_sb if enc_sb.dtype == mat_dtype else enc_sb.astype(mat_dtype)
-            desc_w4 = _pack_desc_all_k_sb(desc_bk, valid_bk, n_tiles, n_sub=n_sub)
+            desc_w4 = _pack_desc_all_k_sb_auto(desc_bk, valid_bk, n_tiles, n_sub=n_sub)
             bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
             b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
             w_tpe_m = jnp.concatenate([w_tp.astype(mat_dtype), w_te.astype(mat_dtype)], axis=0)
@@ -3584,7 +3639,7 @@ def _make_all_k_sb_core_op(
             orig_B = valid_bk.shape[0]
             n_tiles = n_sb // sb_tile
             enc_m = enc_sb if enc_sb.dtype == mat_dtype else enc_sb.astype(mat_dtype)
-            desc_w4 = _pack_desc_all_k_sb(desc_bk, valid_bk, n_tiles, n_sub=n_sub)
+            desc_w4 = _pack_desc_all_k_sb_auto(desc_bk, valid_bk, n_tiles, n_sub=n_sub)
             bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
             b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
             w_tpe_m = jnp.concatenate([w_tp.astype(mat_dtype), w_te.astype(mat_dtype)], axis=0)
@@ -3704,7 +3759,7 @@ def _make_all_k_sb_core_op(
         orig_B = valid_bk.shape[0]
         n_tiles = n_sb // sb_tile
         enc_m = enc_sb if enc_sb.dtype == mat_dtype else enc_sb.astype(mat_dtype)
-        desc_w4 = _pack_desc_all_k_sb(desc_bk, valid_bk, n_tiles, n_sub=n_sub)
+        desc_w4 = _pack_desc_all_k_sb_auto(desc_bk, valid_bk, n_tiles, n_sub=n_sub)
         cf_p = _pack_cand_feat_all_k_sb(cand_feat_bk, valid_bk, n_tiles, mat_dtype, n_sub=n_sub)
         bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
         b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
@@ -3755,7 +3810,7 @@ def _make_all_k_sb_core_op(
         orig_B = valid_bk.shape[0]
         n_tiles = n_sb // sb_tile
         enc_m = enc_sb if enc_sb.dtype == mat_dtype else enc_sb.astype(mat_dtype)
-        desc_w4 = _pack_desc_all_k_sb(desc_bk, valid_bk, n_tiles, n_sub=n_sub)
+        desc_w4 = _pack_desc_all_k_sb_auto(desc_bk, valid_bk, n_tiles, n_sub=n_sub)
         cf_p = _pack_cand_feat_all_k_sb(cand_feat_bk, valid_bk, n_tiles, mat_dtype, n_sub=n_sub)
         bm_src = _f32(b_mid) if fp32_matmul else _f32(_bf16(b_mid))
         b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
@@ -3920,7 +3975,7 @@ def _get_all_k_sb_core_op(*, fp32_matmul: bool, interpret: bool, n_sub: int, has
 
 def _run_all_k_qb4_fwd(
     encoded: jax.Array,
-    desc_bk: jax.Array,
+    desc_bk: jax.Array | None,
     valid_bk: jax.Array,
     params: ParamsDict,
     shared_40: jax.Array,
@@ -3931,6 +3986,7 @@ def _run_all_k_qb4_fwd(
     interpret: bool,
     has_v73: bool,
     cand_feat_bk: jax.Array | None = None,
+    desc_u32: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Forward-only 24-ch 7-game VMEM All-K dispatch (1+4+12+7 head channels, +144 KiB VMEM)."""
     B, _, W = encoded.shape
@@ -3938,7 +3994,7 @@ def _run_all_k_qb4_fwd(
     bg = n_sb * _G_SUB
     n_tiles = (B + bg - 1) // bg
     tiles_p, seats_p, glob_p = _pack_encoded_all_k(encoded, n_tiles, mat_dtype, n_sb=n_sb)
-    desc_w4 = _pack_desc_all_k(desc_bk, valid_bk, n_tiles, n_sb=n_sb)
+    desc_w4 = _pack_desc_all_k(desc_bk, valid_bk, n_tiles, n_sb=n_sb, desc_u32=desc_u32)
     bm_src = _f32(params["scorer.b_mid"]) if fp32_matmul else _f32(_bf16(params["scorer.b_mid"]))
     b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
     w_tpe_m = jnp.concatenate(
@@ -3984,7 +4040,7 @@ def _run_all_k_qb4_fwd(
 
 def _run_all_k_sb_qb4_fwd(
     enc_sb: jax.Array,
-    desc_bk: jax.Array,
+    desc_bk: jax.Array | None,
     valid_bk: jax.Array,
     params: ParamsDict,
     shared_40: jax.Array,
@@ -3995,6 +4051,7 @@ def _run_all_k_sb_qb4_fwd(
     interpret: bool,
     has_v73: bool,
     cand_feat_bk: jax.Array | None = None,
+    desc_u32: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Forward-only 24-ch zero-copy `enc_sb` VMEM All-K dispatch (1+4+12+7 head channels)."""
     n_sb, _, W = enc_sb.shape
@@ -4003,7 +4060,7 @@ def _run_all_k_sb_qb4_fwd(
     n_tiles = n_sb // sb_tile
     mat_dtype = jnp.float32 if fp32_matmul else jnp.bfloat16
     enc_m = enc_sb if enc_sb.dtype == mat_dtype else enc_sb.astype(mat_dtype)
-    desc_w4 = _pack_desc_all_k_sb(desc_bk, valid_bk, n_tiles, n_sub=n_sub)
+    desc_w4 = _pack_desc_all_k_sb(desc_bk, valid_bk, n_tiles, n_sub=n_sub, desc_u32=desc_u32)
     bm_src = _f32(params["scorer.b_mid"]) if fp32_matmul else _f32(_bf16(params["scorer.b_mid"]))
     b_mid_8 = jnp.broadcast_to(bm_src[None, :], (8, W))
     w_tpe_m = jnp.concatenate(
@@ -4072,6 +4129,7 @@ def edit_scorer_all_k_vmem(
     cand_game_id: jax.Array | None = None,
     *,
     desc_bk: jax.Array | None = None,
+    desc_u32: jax.Array | None = None,
     cand_feat_bf16: jax.Array | None = None,
     cand_offsets: jax.Array | None = None,
     legal_counts: jax.Array | None = None,
@@ -4102,6 +4160,7 @@ def edit_scorer_all_k_vmem(
     cand_game_id: jax.Array | None = None,
     *,
     desc_bk: jax.Array | None = None,
+    desc_u32: jax.Array | None = None,
     cand_feat_bf16: jax.Array | None = None,
     cand_offsets: jax.Array | None = None,
     legal_counts: jax.Array | None = None,
@@ -4128,10 +4187,11 @@ def edit_scorer_all_k_vmem(
     cfg: V72ModelConfig,
     encoded: jax.Array | None = None,  # [B, 39, W] bf16/f32 (optional when enc_sb given)
     desc_i8: jax.Array
-    | None = None,  # [TC, 16] i8 (legacy compact buffer; optional if desc_bk given)
+    | None = None,  # [TC, 16] i8 (legacy compact buffer; optional if desc_bk/desc_u32 given)
     cand_game_id: jax.Array | None = None,  # [TC] i32 (only used if falling back to ragged)
     *,
     desc_bk: jax.Array | None = None,  # [B, 32, 16] i8 (Wave-8 host-preformatted fast path!)
+    desc_u32: jax.Array | None = None,  # [B, 32, 4] u32 (zero-i8 direct 32-bit fast path!)
     cand_feat_bf16: jax.Array | None = None,  # [B, 32, 16] bf16/u16 (Stage S4 v7.3 cand features)
     cand_offsets: jax.Array | None = None,  # [B] i32
     legal_counts: jax.Array | None = None,  # [B] i32
@@ -4178,6 +4238,8 @@ def edit_scorer_all_k_vmem(
     if enc_sb is not None:
         if orig_B is not None:
             B = int(orig_B)
+        elif desc_u32 is not None:
+            B = int(desc_u32.shape[0])
         elif desc_bk is not None:
             B = int(desc_bk.shape[0])
         elif legal_mask is not None:
@@ -4190,9 +4252,18 @@ def edit_scorer_all_k_vmem(
         assert encoded is not None, "edit_scorer_all_k_vmem requires either `encoded` or `enc_sb`."
         B = int(encoded.shape[0])
 
-    if desc_bk is None:
+    desc_u32_use: jax.Array | None = None
+    if desc_u32 is not None:
+        assert desc_u32.ndim == 3 and desc_u32.shape == (B, _K_MAX, 4), (
+            f"desc_u32 shape {desc_u32.shape} != {(B, _K_MAX, 4)}"
+        )
+        desc_u32_use = desc_u32 if desc_u32.dtype == jnp.uint32 else desc_u32.astype(jnp.uint32)
+        desc_bk_use = desc_u32_use
+    elif desc_bk is None:
         if desc_i8 is None:
-            raise ValueError("edit_scorer_all_k_vmem requires either `desc_bk` or `desc_i8`.")
+            raise ValueError(
+                "edit_scorer_all_k_vmem requires one of `desc_u32`, `desc_bk`, or `desc_i8`."
+            )
         if cand_offsets is None or legal_counts is None:
             assert cand_game_id is not None, "Ragged fallback requires `cand_game_id`."
             enc_fallback = (
@@ -4312,7 +4383,7 @@ def edit_scorer_all_k_vmem(
             )
             raw_out_bk, q_rk4_raw_bk, q_opp_rk4_raw_bk = _run_all_k_sb_qb4_fwd(
                 enc_sb,
-                desc_bk_use,
+                None if desc_u32_use is not None else desc_bk_use,
                 valid_bk,
                 params,
                 shared_40,
@@ -4322,6 +4393,7 @@ def edit_scorer_all_k_vmem(
                 interpret=interpret,
                 has_v73=has_v73,
                 cand_feat_bk=cf_use,
+                desc_u32=desc_u32_use,
             )
         else:
             assert encoded is not None
@@ -4331,7 +4403,7 @@ def edit_scorer_all_k_vmem(
             )
             raw_out_bk, q_rk4_raw_bk, q_opp_rk4_raw_bk = _run_all_k_qb4_fwd(
                 encoded,
-                desc_bk_use,
+                None if desc_u32_use is not None else desc_bk_use,
                 valid_bk,
                 params,
                 shared_40,
@@ -4341,6 +4413,7 @@ def edit_scorer_all_k_vmem(
                 interpret=interpret,
                 has_v73=has_v73,
                 cand_feat_bk=cf_use,
+                desc_u32=desc_u32_use,
             )
     else:
         w_head_8 = _pack_w_head_8(
@@ -4510,6 +4583,7 @@ def edit_scorer_all_k_qboost4_vmem(
     cand_game_id: jax.Array | None = None,
     *,
     desc_bk: jax.Array | None = None,
+    desc_u32: jax.Array | None = None,
     cand_feat_bf16: jax.Array | None = None,
     cand_offsets: jax.Array | None = None,
     legal_counts: jax.Array | None = None,
@@ -4535,6 +4609,7 @@ def edit_scorer_all_k_qboost4_vmem(
         desc_i8,
         cand_game_id,
         desc_bk=desc_bk,
+        desc_u32=desc_u32,
         cand_feat_bf16=cand_feat_bf16,
         cand_offsets=cand_offsets,
         legal_counts=legal_counts,

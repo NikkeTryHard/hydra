@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import sys
 import time
 from collections import deque
@@ -28,9 +29,11 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from hydra3_v8._runtime import (
     PlannedWave,
+    apply_prior_kl_floor_np,
     apply_root_agari_and_twin_gate_np,
     asympcs_prune_survivors,
     build_ext_eval_config,
+    build_shortlist_np,
     build_v8_summary_dict,
     create_belief_search_pool,
     detect_pool_num_slots,
@@ -51,6 +54,7 @@ from hydra3_v8._runtime import (
     resolve_b2_logit_bias,
     resolve_vgrp_ckpt_path,
     sample_hard_worlds,
+    select_hard_turn_shortlists_np,
     validate_v8_config,
     warmup_loaded_tpu_models,
     weighted_pair_se_np,
@@ -80,11 +84,15 @@ class V8SearchConfig:
     shortlist_m: int = 4
     tau: float = 0.025
     margin_thr: float = 2.0
+    threat_margin_thr: float = -1.0
+    inject_safe_shortlist: bool = False
+    prior_kl_floor: float = 0.0
     min_prior: float = 0.01
-    max_rollout_ply: int = 128
+    max_rollout_ply: int = 256
     seq_halving: bool = False
     agari_certified: bool = True
     sqmc_stage0: bool = False
+    constructive_tenpai: bool = False
     adaptive_k: bool = False
     adaptive_alpha: float = 0.05
     adaptive_k_min: int = 32
@@ -130,6 +138,7 @@ class V8SearchTelemetry:
     forced_turns: int = 0
     hard_turns: int = 0
     search_overrides: int = 0
+    safe_shortlist_injections: int = 0
     latched_lanes: int = 0
     total_lanes: int = 0
     open_leaf_vgrp_evals: int = 0
@@ -205,27 +214,7 @@ def build_shortlist(
     mass_target: float = 0.98,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Select up to `shortlist_m` top legal actions with prior >= `min_prior` covering mass."""
-    lc = min(max(int(legal_count), 0), int(logits_32.shape[-1]))
-    if lc <= 0:
-        return np.zeros((0,), dtype=np.int32), np.zeros((0,), dtype=np.float64)
-    lg = np.asarray(logits_32[:lc], dtype=np.float64)
-    mx = float(np.max(lg))
-    log_pi = lg - (mx + math.log(float(np.sum(np.exp(np.maximum(lg - mx, -80.0))))))
-    pi = np.exp(np.maximum(log_pi, -80.0))
-
-    order = np.argsort(-lg, kind="stable")
-    chosen = [int(order[0])]
-    cum = float(pi[order[0]])
-    for idx_np in order[1 : min(max(int(shortlist_m), 1), lc)]:
-        idx = int(idx_np)
-        if float(lg[idx]) <= -1.0e20 or float(pi[idx]) < float(min_prior):
-            break
-        chosen.append(idx)
-        cum += float(pi[idx])
-        if len(chosen) >= 2 and cum >= float(mass_target):
-            break
-    slots = np.asarray(chosen, dtype=np.int32)
-    return slots, log_pi[slots]
+    return build_shortlist_np(logits_32, legal_count, shortlist_m, min_prior, mass_target)
 
 
 def select_v8_search_action(
@@ -233,6 +222,8 @@ def select_v8_search_action(
     q_worlds: np.ndarray,
     w_worlds: np.ndarray,
     tau: float,
+    *,
+    prior_kl_floor: float = 0.0,
 ) -> V8SearchDecision:
     """Hydra v8 God Equation: `argmax_m [ E_w[Q(m, w)] + tau * log pi_0(m) ]`.
 
@@ -252,9 +243,10 @@ def select_v8_search_action(
     if (not bool(np.all(np.isfinite(ww)))) or bool(np.any(ww < 0.0)) or float(np.sum(ww)) <= 0.0:
         raise ValueError("w_worlds must be finite, non-negative, and sum to > 0")
 
+    lp_eff = apply_prior_kl_floor_np(lp, prior_kl_floor)
     p_w = ww / float(np.sum(ww))
     q_bar = qw @ p_w
-    scores = q_bar + tau_f * lp
+    scores = q_bar + tau_f * lp_eff
     best_m = int(np.argmax(scores))
 
     n_eff = 1.0 / max(float(np.sum(p_w * p_w)), 1.0e-30)
@@ -293,9 +285,10 @@ def select_v8_seq_halving(
     tau: float,
     *,
     seq_halving: bool = True,
+    prior_kl_floor: float = 0.0,
 ) -> V8SearchDecision:
     """Run exact CRN Sequential Halving using lazy shared-world stage evaluations."""
-    lp = np.asarray(log_pi_cands, dtype=np.float64)
+    lp = apply_prior_kl_floor_np(np.asarray(log_pi_cands, dtype=np.float64), prior_kl_floor)
     ww = np.asarray(w_worlds, dtype=np.float64)
     m_tot, k_tot = int(lp.shape[0]), int(ww.shape[0])
     surv = np.arange(m_tot, dtype=np.int32)
@@ -324,7 +317,7 @@ def select_v8_seq_halving(
 
 @dataclass
 class V8SearchEngine:
-    """Mega-batched 3-slot lockstep God-Equation full-kyoku CRN search engine."""
+    """Mega-batched 4-slot lockstep God-Equation full-kyoku CRN search engine."""
 
     cfg: V8SearchConfig
     mext: Any
@@ -343,7 +336,7 @@ class V8SearchEngine:
     infonce_params: Any = None
     infonce_use_physics: bool = False
     is_cpu: bool = False
-    num_slots: int = 3
+    num_slots: int = 4
     hero_buckets: tuple[int, ...] = ()
     telemetry: V8SearchTelemetry = field(default_factory=V8SearchTelemetry)
     _call_seq: int = 0
@@ -360,7 +353,7 @@ class V8SearchEngine:
         self._acts_bufs = [np.zeros((buf_cap,), dtype=np.int32) for _ in range(self.num_slots)]
         self._has_fused_step_pack = hasattr(self.sp, "step_wave_and_pack_pub")
         if (not self.is_cpu) and (self.sharding is not None):
-            self._h2d_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v8-h2d")
+            self._h2d_exec = ThreadPoolExecutor(max_workers=2, thread_name_prefix="v8-h2d")
 
     def close(self) -> None:
         if self._h2d_exec is not None:
@@ -417,8 +410,10 @@ class V8SearchEngine:
         views = (flat_np[:s_tail].view(self._bf16_dt()), flat_np[s_tail:total_w])
         inf_p = self.portfolio_infer_params[m_idx]
         jit_fn = self.portfolio_rollout_jits[m_idx][bucket]
+        use_async = self._h2d_exec is not None and int(bucket) > 512
         if self.sharding is None:
-            if self._h2d_exec is not None:
+            if use_async:
+                assert self._h2d_exec is not None
                 return self._h2d_exec.submit(jit_fn, inf_p, views[0], views[1])
             return jit_fn(inf_p, *views)
 
@@ -429,7 +424,10 @@ class V8SearchEngine:
             prefetch_d2h(out_d)
             return out_d
 
-        return self._h2d_exec.submit(_run) if self._h2d_exec is not None else _run()
+        if use_async:
+            assert self._h2d_exec is not None
+            return self._h2d_exec.submit(_run)
+        return _run()
 
     def _enqueue_slot_ply(
         self, sid: int, n_lanes: int, init_b: int, n_act: int, m_idx: int
@@ -665,24 +663,26 @@ class V8SearchEngine:
         self.telemetry.forced_turns += n_forced
         self.telemetry.decision_turns += n_hero - n_forced
 
-        top2 = np.partition(eff_logits, 30, axis=-1)[:, 30:32]
-        m_thr = float(self.cfg.margin_thr)
-        cand_m = (eff_cnt >= 2) & (~has_ct) & ((m_thr <= 0.0) | ((top2[:, 1] - top2[:, 0]) < m_thr))
-        h_slots_l: list[int] = []
-        h_cands: list[np.ndarray] = []
-        h_lps: list[np.ndarray] = []
-        for i in np.flatnonzero(cand_m).tolist():
-            cs, lpc = build_shortlist(
-                eff_logits[i], int(lc[i]), self.cfg.shortlist_m, self.cfg.min_prior
-            )
-            if cs.size >= 2:
-                h_slots_l.append(i)
-                h_cands.append(cs)
-                h_lps.append(lpc)
+        h_slots_l, h_cands, h_lps, n_inj = select_hard_turn_shortlists_np(
+            eff_logits,
+            desc_h,
+            lc,
+            tok[:n_hero],
+            has_ct,
+            eff_cnt,
+            margin_thr=self.cfg.margin_thr,
+            shortlist_m=self.cfg.shortlist_m,
+            min_prior=self.cfg.min_prior,
+            threat_margin_thr=self.cfg.threat_margin_thr,
+            inject_safe_shortlist=self.cfg.inject_safe_shortlist,
+        )
         n_hard = len(h_slots_l)
         if n_hard == 0:
             return chosen
         self.telemetry.hard_turns += n_hard
+        self.telemetry.safe_shortlist_injections += n_inj
+        if float(self.cfg.prior_kl_floor) < 0.0:
+            h_lps = [apply_prior_kl_floor_np(lp, self.cfg.prior_kl_floor) for lp in h_lps]
 
         h_slots = np.asarray(h_slots_l, dtype=np.int32)
         sb_raw, aids_32 = self.eval_pool.get_hero_state_bytes_and_actions(cohort_idx, h_slots)
@@ -801,6 +801,11 @@ def evaluate_search_v8_tpu(
     cfg.validate()
     vgrp_path = resolve_vgrp_ckpt_path(cfg.vgrp_ckpt)
     ensure_tpu_import_path()
+    cur_libtpu = os.environ.get("LIBTPU_INIT_ARGS", "")
+    if "xla_tpu_scoped_vmem_limit_kib" not in cur_libtpu:
+        os.environ["LIBTPU_INIT_ARGS"] = (
+            cur_libtpu + " --xla_tpu_scoped_vmem_limit_kib=98304"
+        ).strip()
 
     import _mahcu_tpu_ext as mext  # type: ignore[import-not-found]
     import jax
@@ -834,15 +839,16 @@ def evaluate_search_v8_tpu(
             batch_size=models.wave_cap,
             num_threads=cfg.num_threads,
             wire_version=wire_v,
-            num_slots=3,
+            num_slots=4,
         )
     )
     sp_cpp.load_vgrp(str(vgrp_path))
     print(
         f"[search-v8] V_GRP={vgrp_path} portfolio={len(portfolio_paths)} k={cfg.k_worlds} "
         f"M={cfg.shortlist_m} tau={cfg.tau} sh={cfg.seq_halving} ak={cfg.adaptive_k} "
-        f"cert={cfg.agari_certified} sqmc0={cfg.sqmc_stage0} sb_eta={cfg.safebayes_eta} "
-        f"b2_bias={b2_bias:.4f}",
+        f"cert={cfg.agari_certified} sqmc0={cfg.sqmc_stage0} ctenp={cfg.constructive_tenpai} "
+        f"sb_eta={cfg.safebayes_eta} t_thr={cfg.threat_margin_thr} "
+        f"safe_sl={cfg.inject_safe_shortlist} kl_fl={cfg.prior_kl_floor} b2_bias={b2_bias:.4f}",
         flush=True,
     )
 
@@ -942,11 +948,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--shortlist-m", type=int, default=4)
     ap.add_argument("--tau", type=float, default=0.025)
     ap.add_argument("--margin-thr", type=float, default=2.0)
+    ap.add_argument("--threat-margin-thr", type=float, default=-1.0)
+    ap.add_argument("--inject-safe-shortlist", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--prior-kl-floor", type=float, default=0.0)
     ap.add_argument("--min-prior", type=float, default=0.01)
-    ap.add_argument("--max-rollout-ply", type=int, default=128)
+    ap.add_argument("--max-rollout-ply", type=int, default=256)
     ap.add_argument("--seq-halving", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--agari-certified", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--sqmc-stage0", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--constructive-tenpai", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--adaptive-k", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--adaptive-alpha", type=float, default=0.05)
     ap.add_argument("--adaptive-k-min", type=int, default=32)

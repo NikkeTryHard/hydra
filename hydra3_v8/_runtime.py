@@ -26,8 +26,13 @@ ROLLOUT_BUCKETS: tuple[int, ...] = (
     1024,
     1536,
     2048,
+    2560,
     3072,
+    3584,
     4096,
+    4608,
+    5120,
+    5632,
     6144,
 )
 INFONCE_G_BUCKETS: tuple[int, ...] = (16, 32, 64, 128)
@@ -44,13 +49,26 @@ DESC_COL_PRIMARY_RED: int = 4
 KIND_DISCARD: int = 1
 KIND_TSUMOGIRI: int = 2
 KIND_RIICHI_DISCARD: int = 3
+KIND_CHI: int = 4
+KIND_PON: int = 5
+KIND_DAIMINKAN: int = 6
+KIND_ANKAN: int = 7
+KIND_KAKAN: int = 8
 KIND_RON: int = 9
 KIND_TSUMO: int = 10
 TOK_HERO_SEAT_ROW: int = 34
 TOK_OPP_SEAT_SLICE: slice = slice(35, 38)
+TOK_SEAT_COL_IS_DEALER: int = 4
+TOK_SEAT_COL_RIICHI_V71: int = 26
+TOK_SEAT_COL_MELD_COUNT_V71: int = 32
+TOK_SEAT_COL_OPEN_MELD_COUNT: int = 33
+TOK_SEAT_COL_MELD_COUNT: int = 93
 TOK_SEAT_COL_RIICHI: int = 94
 TOK_MATCH_ROW: int = 38
+TOK_MATCH_COL_IS_OORASU: int = 9
+TOK_MATCH_COL_IS_OVERTIME: int = 10
 TOK_MATCH_COL_IS_HAITEI: int = 17
+TOK_MATCH_COL_IS_SOUTH4_PLUS: int = 107
 TOK_MATCH_COL_CERT_BOTTOM: int = 114
 TOK_MATCH_COL_CERT_TOP: int = 115
 TOK_MATCH_COL_STILL_4TH_ENDS: int = 116
@@ -490,6 +508,289 @@ def extract_genbutsu_np(tok_pub_128: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(np.swapaxes(hi[:, :, 0:3] | hi[:, :, 3:6], 1, 2), dtype=np.uint8)
 
 
+def apply_prior_kl_floor_np(log_pi: np.ndarray, prior_kl_floor: float = 0.0) -> np.ndarray:
+    """Apply Ataraxos uniform-magnet KL floor relative to top-1 prior when `prior_kl_floor < 0`."""
+    lp = np.asarray(log_pi, dtype=np.float64)
+    fl = float(prior_kl_floor)
+    if (not math.isfinite(fl)) or fl > 0.0:
+        raise ValueError(f"prior_kl_floor must be finite and <= 0.0, got {prior_kl_floor!r}")
+    if fl == 0.0 or lp.size == 0:
+        return lp
+    return np.maximum(lp - float(np.max(lp)), fl)
+
+
+def build_shortlist_np(
+    logits_32: np.ndarray,
+    legal_count: int,
+    shortlist_m: int,
+    min_prior: float,
+    mass_target: float = 0.98,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Select up to `shortlist_m` top legal actions with prior >= `min_prior` covering mass."""
+    lc = min(max(int(legal_count), 0), int(logits_32.shape[-1]))
+    if lc <= 0:
+        return np.zeros((0,), dtype=np.int32), np.zeros((0,), dtype=np.float64)
+    lg = np.asarray(logits_32[:lc], dtype=np.float64)
+    mx = float(np.max(lg))
+    log_pi = lg - (mx + math.log(float(np.sum(np.exp(np.maximum(lg - mx, -80.0))))))
+    pi = np.exp(np.maximum(log_pi, -80.0))
+
+    order = np.argsort(-lg, kind="stable")
+    chosen = [int(order[0])]
+    cum = float(pi[order[0]])
+    for idx_np in order[1 : min(max(int(shortlist_m), 1), lc)]:
+        idx = int(idx_np)
+        if float(lg[idx]) <= -1.0e20 or float(pi[idx]) < float(min_prior):
+            break
+        chosen.append(idx)
+        cum += float(pi[idx])
+        if len(chosen) >= 2 and cum >= float(mass_target):
+            break
+    slots = np.asarray(chosen, dtype=np.int32)
+    return slots, log_pi[slots]
+
+
+def detect_threat_turns_np(
+    tok_pub_128: np.ndarray,
+    desc_bk: np.ndarray,
+    legal_counts: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Detect per-root threat flags from strictly public v6/v7 tokens and legal descriptors.
+
+    Returns `(is_threat [B], opp_riichi [B, 3], opp_meld2 [B, 3], opp_dealer [B, 3], opp_mc [B, 3])`.
+    Threat turns include: any opp in Riichi (`Seat[35..37]` col 94/26), any opp `meld_counts >= 2`
+    (`Seat[35..37]` col 93/32/33 >= 0.5), Hero legal Riichi or Call/Kan (`desc_bk[..., 1] in 3..8`),
+    or South-4 / West (`Match[38]` col 9, 10, or 107).
+    """
+    tok = np.asarray(tok_pub_128)
+    b_sz = int(tok.shape[0])
+    if b_sz == 0:
+        return (
+            np.zeros((0,), dtype=bool),
+            np.zeros((0, 3), dtype=bool),
+            np.zeros((0, 3), dtype=bool),
+            np.zeros((0, 3), dtype=bool),
+            np.zeros((0, 3), dtype=np.float32),
+        )
+    w_tok = int(tok.shape[-1]) if tok.ndim == 3 else 0
+    if w_tok > TOK_SEAT_COL_RIICHI:
+        opp_rii = (_bf16_u16_to_f32(tok[:, TOK_OPP_SEAT_SLICE, TOK_SEAT_COL_RIICHI]) > 0.5) | (
+            _bf16_u16_to_f32(tok[:, TOK_OPP_SEAT_SLICE, TOK_SEAT_COL_RIICHI_V71]) > 0.5
+        )
+        opp_mc = np.maximum(
+            _bf16_u16_to_f32(tok[:, TOK_OPP_SEAT_SLICE, TOK_SEAT_COL_MELD_COUNT]),
+            np.maximum(
+                _bf16_u16_to_f32(tok[:, TOK_OPP_SEAT_SLICE, TOK_SEAT_COL_MELD_COUNT_V71]),
+                _bf16_u16_to_f32(tok[:, TOK_OPP_SEAT_SLICE, TOK_SEAT_COL_OPEN_MELD_COUNT]),
+            ),
+        )
+        opp_dlr = _bf16_u16_to_f32(tok[:, TOK_OPP_SEAT_SLICE, TOK_SEAT_COL_IS_DEALER]) > 0.5
+    elif w_tok > TOK_SEAT_COL_OPEN_MELD_COUNT:
+        opp_rii = _bf16_u16_to_f32(tok[:, TOK_OPP_SEAT_SLICE, TOK_SEAT_COL_RIICHI_V71]) > 0.5
+        opp_mc = np.maximum(
+            _bf16_u16_to_f32(tok[:, TOK_OPP_SEAT_SLICE, TOK_SEAT_COL_MELD_COUNT_V71]),
+            _bf16_u16_to_f32(tok[:, TOK_OPP_SEAT_SLICE, TOK_SEAT_COL_OPEN_MELD_COUNT]),
+        )
+        opp_dlr = _bf16_u16_to_f32(tok[:, TOK_OPP_SEAT_SLICE, TOK_SEAT_COL_IS_DEALER]) > 0.5
+    else:
+        opp_rii = np.zeros((b_sz, 3), dtype=bool)
+        opp_mc = np.zeros((b_sz, 3), dtype=np.float32)
+        opp_dlr = np.zeros((b_sz, 3), dtype=bool)
+    opp_m2 = opp_mc > np.float32(0.375)
+
+    if w_tok > TOK_MATCH_COL_IS_OVERTIME:
+        is_s4w = (_bf16_u16_to_f32(tok[:, TOK_MATCH_ROW, TOK_MATCH_COL_IS_OORASU]) > 0.5) | (
+            _bf16_u16_to_f32(tok[:, TOK_MATCH_ROW, TOK_MATCH_COL_IS_OVERTIME]) > 0.5
+        )
+        if w_tok > TOK_MATCH_COL_IS_SOUTH4_PLUS:
+            is_s4w = is_s4w | (
+                _bf16_u16_to_f32(tok[:, TOK_MATCH_ROW, TOK_MATCH_COL_IS_SOUTH4_PLUS]) > 0.5
+            )
+    else:
+        is_s4w = np.zeros((b_sz,), dtype=bool)
+
+    lc = np.asarray(legal_counts, dtype=np.int32)
+    kind = np.asarray(desc_bk[:, :, DESC_COL_KIND], dtype=np.int32)
+    valid_k = np.arange(int(kind.shape[1]), dtype=np.int32)[None, :] < lc[:, None]
+    hero_rc = np.any(valid_k & (kind >= KIND_RIICHI_DISCARD) & (kind <= KIND_KAKAN), axis=-1)
+    is_threat = np.any(opp_rii, axis=-1) | np.any(opp_m2, axis=-1) | is_s4w | hero_rc
+    return is_threat, opp_rii, opp_m2, opp_dlr, opp_mc
+
+
+def inject_safe_shortlist_cand_np(
+    slots: np.ndarray,
+    lps: np.ndarray,
+    eff_logits_32: np.ndarray,
+    desc_32x16: np.ndarray,
+    legal_count: int,
+    shortlist_m: int,
+    genbutsu_3x34: np.ndarray,
+    opp_riichi_3: np.ndarray,
+    opp_meld2_3: np.ndarray,
+    opp_dealer_3: np.ndarray | None = None,
+    opp_meld_cnt_3: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Guarantee at least one 100% genbutsu discard in shortlist against active opp threat(s).
+
+    Checks universal genbutsu against all threatening opponents first, falling back to all
+    Riichi opponents and then the highest-priority single threatening opponent (Riichi before
+    >=2-meld). Bypasses `min_prior` when injecting, appends if `len < shortlist_m`, otherwise
+    replaces `shortlist_m - 1`, and never replaces `slots[0]`.
+    """
+    m_cap = max(int(shortlist_m), 1)
+    if slots.size == 0 or m_cap < 2:
+        return slots, lps, False
+    rii_opps = [o for o in range(3) if bool(opp_riichi_3[o])]
+    m2_opps = [o for o in range(3) if bool(opp_meld2_3[o]) and (not bool(opp_riichi_3[o]))]
+    if not rii_opps and not m2_opps:
+        return slots, lps, False
+
+    lc = min(max(int(legal_count), 0), int(eff_logits_32.shape[-1]))
+    if lc <= 0:
+        return slots, lps, False
+    lg = np.asarray(eff_logits_32[:lc], dtype=np.float64)
+    kind = np.asarray(desc_32x16[:lc, DESC_COL_KIND], dtype=np.int32)
+    face = np.asarray(desc_32x16[:lc, DESC_COL_PRIMARY_FACE], dtype=np.int32)
+    disc_ok = (
+        (lg > -1.0e20)
+        & ((kind == KIND_DISCARD) | (kind == KIND_TSUMOGIRI))
+        & (face >= 0)
+        & (face < 34)
+    )
+    disc_slots = np.flatnonzero(disc_ok).tolist()
+    if not disc_slots:
+        return slots, lps, False
+
+    genb = np.asarray(genbutsu_3x34, dtype=np.uint8)
+    dlr = (
+        np.zeros((3,), dtype=bool) if opp_dealer_3 is None else np.asarray(opp_dealer_3, dtype=bool)
+    )
+    mc3 = (
+        np.zeros((3,), dtype=np.float32)
+        if opp_meld_cnt_3 is None
+        else np.asarray(opp_meld_cnt_3, dtype=np.float32)
+    )
+    rii_sorted = sorted(rii_opps, key=lambda o: (not bool(dlr[o]), o))
+    m2_sorted = sorted(m2_opps, key=lambda o: (-float(mc3[o]), not bool(dlr[o]), o))
+    all_threats = rii_sorted + m2_sorted
+
+    target_groups: list[list[int]] = [all_threats]
+    if len(rii_sorted) >= 2 and m2_sorted:
+        target_groups.append(rii_sorted)
+    if len(all_threats) > 1:
+        for o in all_threats:
+            target_groups.append([o])
+
+    chosen_safe_pool: list[int] | None = None
+    for grp in target_groups:
+        pool = [s for s in disc_slots if all(int(genb[o, int(face[s])]) > 0 for o in grp)]
+        if pool:
+            chosen_safe_pool = pool
+            break
+    if chosen_safe_pool is None:
+        return slots, lps, False
+
+    safe_set = set(chosen_safe_pool)
+    if any(int(s) in safe_set for s in slots.tolist()):
+        return slots, lps, False
+
+    best_safe = max(chosen_safe_pool, key=lambda s: (float(lg[s]), -int(s)))
+    mx = float(np.max(lg))
+    log_z = mx + math.log(float(np.sum(np.exp(np.maximum(lg - mx, -80.0)))))
+    lp_safe = float(lg[best_safe]) - log_z
+
+    if int(slots.size) < m_cap:
+        new_slots = np.append(slots, np.int32(best_safe)).astype(np.int32)
+        new_lps = np.append(lps, np.float64(lp_safe)).astype(np.float64)
+    else:
+        new_slots = slots.copy()
+        new_lps = lps.copy()
+        new_slots[m_cap - 1] = np.int32(best_safe)
+        new_lps[m_cap - 1] = np.float64(lp_safe)
+    return new_slots, new_lps, True
+
+
+def select_hard_turn_shortlists_np(
+    eff_logits: np.ndarray,
+    desc_h: np.ndarray,
+    lc: np.ndarray,
+    tok_h: np.ndarray,
+    has_ct: np.ndarray,
+    eff_cnt: np.ndarray,
+    *,
+    margin_thr: float,
+    shortlist_m: int,
+    min_prior: float,
+    threat_margin_thr: float = -1.0,
+    inject_safe_shortlist: bool = False,
+) -> tuple[list[int], list[np.ndarray], list[np.ndarray], int]:
+    """Gate hard turns and build shortlists with optional threat gate and safe-tile injection."""
+    top2 = np.partition(eff_logits, 30, axis=-1)[:, 30:32]
+    margins = top2[:, 1] - top2[:, 0]
+    m_thr = float(margin_thr)
+    t_thr = float(threat_margin_thr)
+    need_threat = (t_thr >= 0.0) or bool(inject_safe_shortlist)
+    if need_threat:
+        is_threat, opp_rii, opp_m2, opp_dlr, opp_mc = detect_threat_turns_np(tok_h, desc_h, lc)
+        if t_thr >= 0.0:
+            threat_eff = 0.0 if (m_thr <= 0.0 or t_thr <= 0.0) else max(m_thr, t_thr)
+            eff_thr = np.where(is_threat, threat_eff, m_thr)
+            cand_m = (eff_cnt >= 2) & (~has_ct) & ((eff_thr <= 0.0) | (margins < eff_thr))
+        else:
+            cand_m = (eff_cnt >= 2) & (~has_ct) & ((m_thr <= 0.0) | (margins < m_thr))
+    else:
+        opp_rii = opp_m2 = opp_dlr = opp_mc = None
+        cand_m = (eff_cnt >= 2) & (~has_ct) & ((m_thr <= 0.0) | (margins < m_thr))
+
+    cand_indices = np.flatnonzero(cand_m)
+    genb_cand = (
+        extract_genbutsu_np(tok_h[cand_indices])
+        if (bool(inject_safe_shortlist) and cand_indices.size > 0)
+        else None
+    )
+
+    h_slots_l: list[int] = []
+    h_cands: list[np.ndarray] = []
+    h_lps: list[np.ndarray] = []
+    n_injected = 0
+    for loc_j, i in enumerate(cand_indices.tolist()):
+        has_opp_threat = bool(
+            inject_safe_shortlist
+            and opp_rii is not None
+            and opp_m2 is not None
+            and (bool(np.any(opp_rii[i])) or bool(np.any(opp_m2[i])))
+        )
+        cs, lpc = build_shortlist_np(
+            eff_logits[i],
+            int(lc[i]),
+            shortlist_m,
+            min_prior,
+            mass_target=1.01 if has_opp_threat else 0.98,
+        )
+        if has_opp_threat and genb_cand is not None:
+            assert opp_rii is not None and opp_m2 is not None
+            cs, lpc, did_inj = inject_safe_shortlist_cand_np(
+                cs,
+                lpc,
+                eff_logits[i],
+                desc_h[i],
+                int(lc[i]),
+                shortlist_m,
+                genb_cand[loc_j],
+                opp_rii[i],
+                opp_m2[i],
+                opp_dealer_3=None if opp_dlr is None else opp_dlr[i],
+                opp_meld_cnt_3=None if opp_mc is None else opp_mc[i],
+            )
+            if did_inj:
+                n_injected += 1
+        if cs.size >= 2:
+            h_slots_l.append(i)
+            h_cands.append(cs)
+            h_lps.append(lpc)
+    return h_slots_l, h_cands, h_lps, n_injected
+
+
 def unpack_encoded_b39(enc: Any, b_sz: int) -> Any:
     """Unpack 3-game tiled `enc_sb [n_sb, 128, W]` into `[b_sz, 39, W]`."""
     import jax.numpy as jnp
@@ -520,6 +821,24 @@ def _van_der_corput_perm_np(k_o: int) -> np.ndarray:
     return perm
 
 
+@lru_cache(maxsize=64)
+def _van_der_corput_phi2_np(k_o: int) -> np.ndarray:
+    """Return base-2 Van der Corput radical inverse `phi_2(k)` in `[0, 1)` for `k = 0..k_o-1`."""
+    n = max(1, int(k_o))
+    if n == 1:
+        phi = np.zeros((1,), dtype=np.float64)
+        phi.setflags(write=False)
+        return phi
+    bits = (n - 1).bit_length()
+    idx = np.arange(n, dtype=np.uint64)
+    rev = np.zeros((n,), dtype=np.uint64)
+    for b in range(bits):
+        rev = (rev << np.uint64(1)) | ((idx >> np.uint64(b)) & np.uint64(1))
+    phi = rev.astype(np.float64) / float(1 << bits)
+    phi.setflags(write=False)
+    return phi
+
+
 def infonce_systematic_resample_np(
     worlds_4x37: np.ndarray,
     world_valid: np.ndarray,
@@ -529,12 +848,13 @@ def infonce_systematic_resample_np(
     seed: int,
     sort_keys: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Deterministic systematic resampling `[G, K_prop] -> [G, k_out]` via softmax(scores / temp).
+    """Deterministic Randomly Shifted Van der Corput resampling `[G, K_prop] -> [G, k_out]`.
 
-    When `sort_keys [G, K_prop]` is provided, valid proposal worlds are stably sorted by
-    `sort_keys` prior to cumulative-sum systematic resampling (SQMC), then reordered via
-    the dyadic Van der Corput permutation so every prefix `[0:K/4)`, `[0:K/2)`, `[0:K)`
-    spans the full `[0, 1)` threat distribution with exact unbiasedness (`E[count_i] = k_out * p_i`).
+    Draws `u_full ~ Uniform[0, 1)` per root and evaluates `u[g, k] = (u_full[g] + phi_2(k)) % 1.0`
+    so every individual sample is exact `Uniform[0, 1)` (`E[count_i] = k_out * p_i`) and every
+    dyadic prefix `[0:2^m)` (`K/4`, `K/2`, `K`) is an exact uniformly stratified sample on `[0, 1)`.
+    When `sort_keys [G, K_prop]` is provided, valid proposal worlds are stably sorted by `sort_keys`
+    prior to CDF inversion (Gerber & Chopin SQMC).
     """
     w_in = np.asarray(worlds_4x37, dtype=np.uint8)
     wv_in = np.asarray(world_valid, dtype=np.uint8)
@@ -568,10 +888,9 @@ def infonce_systematic_resample_np(
         z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
         z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
         z = z ^ (z >> np.uint64(31))
-        u0 = (z >> np.uint64(11)).astype(np.float64) / (float(1 << 53) * float(k_o))
+        u_full = (z >> np.uint64(11)).astype(np.float64) / float(1 << 53)
 
-    u_grid = np.arange(k_o, dtype=np.float64) / float(k_o)
-    vdc_perm = _van_der_corput_perm_np(k_o) if keys_in is not None else None
+    phi2 = _van_der_corput_phi2_np(k_o)
     for g in range(g_sz):
         vi = np.flatnonzero(valid[g])
         if vi.size == 0:
@@ -584,9 +903,8 @@ def infonce_systematic_resample_np(
             p_g = np.full((vi.size,), 1.0 / float(vi.size), dtype=np.float64)
         cdf = np.cumsum(p_g)
         cdf[-1] = 1.0
-        sel = np.clip(np.searchsorted(cdf, u0[g] + u_grid, side="right"), 0, vi.size - 1)
-        if vdc_perm is not None:
-            sel = sel[vdc_perm]
+        u_g = np.mod(u_full[g] + phi2, 1.0)
+        sel = np.clip(np.searchsorted(cdf, u_g, side="right"), 0, vi.size - 1)
         w_out[g] = w_in[g, vi[sel]]
         wv_out[g] = 1
     return w_out, wv_out, ess_f
@@ -1173,6 +1491,10 @@ def validate_v8_config(cfg: Any, valid_opp_types: tuple[str, ...]) -> None:
         raise ValueError(f"--tau must be finite and >= 0.0, got {cfg.tau}")
     if not (0.0 <= float(cfg.min_prior) < 1.0):
         raise ValueError(f"--min-prior must lie in [0.0, 1.0), got {cfg.min_prior}")
+    if not math.isfinite(float(cfg.threat_margin_thr)):
+        raise ValueError(f"--threat-margin-thr must be finite, got {cfg.threat_margin_thr}")
+    if (not math.isfinite(float(cfg.prior_kl_floor))) or float(cfg.prior_kl_floor) > 0.0:
+        raise ValueError(f"--prior-kl-floor must be finite and <= 0.0, got {cfg.prior_kl_floor}")
     if (not math.isfinite(cfg.infonce_temp)) or cfg.infonce_temp <= 0.0:
         raise ValueError(f"--infonce-temp must be finite and > 0.0, got {cfg.infonce_temp}")
     if (not math.isfinite(cfg.safebayes_eta)) or float(cfg.safebayes_eta) < 0.0:
@@ -1500,18 +1822,17 @@ def sample_hard_worlds(
     k_sample = int(cfg.k_prop) if (use_ic or use_sqmc_s0) else k_w
     b1_in = None if b1_h is None else np.ascontiguousarray(b1_h, dtype=np.float32)
     b2_in = None if b2_h is None else np.ascontiguousarray(b2_h, dtype=np.float32)
-    sw = mext.sample_conserved_worlds_b1_b2_batch(
-        sp,
-        sb_list,
-        b1_in,
-        b2_in,
-        K=k_sample,
-        seed=seed_u64,
-        defensive_temp=1.35,
-        defensive_count=0,
-        genbutsu_3x34=extract_genbutsu_np(tok_h),
-        b2_logit_bias=b2_logit_bias,
-    )
+    sw_kw: dict[str, Any] = {
+        "K": k_sample,
+        "seed": seed_u64,
+        "defensive_temp": 1.35,
+        "defensive_count": 0,
+        "genbutsu_3x34": extract_genbutsu_np(tok_h),
+        "b2_logit_bias": b2_logit_bias,
+    }
+    if bool(getattr(cfg, "constructive_tenpai", False)):
+        sw_kw["constructive_tenpai"] = True
+    sw = mext.sample_conserved_worlds_b1_b2_batch(sp, sb_list, b1_in, b2_in, **sw_kw)
     telemetry.riichi_invalid_worlds += int(sw.get("raw_riichi_invalid", 0))
     w_raw = np.ascontiguousarray(sw["worlds_4x37"], dtype=np.uint8)
     wv_raw = np.ascontiguousarray(sw["world_valid"], dtype=np.uint8)
@@ -1649,6 +1970,9 @@ def build_v8_summary_dict(
         "shortlist_m",
         "tau",
         "margin_thr",
+        "threat_margin_thr",
+        "inject_safe_shortlist",
+        "prior_kl_floor",
         "min_prior",
         "max_rollout_ply",
         "seq_halving",
@@ -1656,6 +1980,7 @@ def build_v8_summary_dict(
         "adaptive_alpha",
         "adaptive_k_min",
         "sqmc_stage0",
+        "constructive_tenpai",
         "safebayes_eta",
         "safebayes_eps",
         "safebayes_ess_floor",
@@ -1709,7 +2034,7 @@ def create_belief_search_pool(
     batch_size: int,
     num_threads: int,
     wire_version: int,
-    num_slots: int = 3,
+    num_slots: int = 4,
 ) -> Any:
     """Construct `BeliefSearchPool` with `num_slots` and graceful fallback for older pools."""
     try:

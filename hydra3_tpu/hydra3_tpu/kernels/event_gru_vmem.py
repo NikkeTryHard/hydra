@@ -1003,6 +1003,15 @@ def _gru_fused_fwd_vpu_step(
         h_out_target[t_abs, s_b, :] = h_m
 
 
+def _tile_active_chunks_i32(lens_128: jax.Array, *, n_b: int, bt: int, n_chunks: int) -> jax.Array:
+    """Compute per-tile active 8-step chunk count `[n_b]` i32 in `[0, n_chunks]` for SMEM."""
+    tile_max_len = jnp.max(lens_128[:, 0].reshape(n_b, bt), axis=1)
+    return jnp.minimum(
+        jnp.int32(n_chunks),
+        (jnp.maximum(tile_max_len, jnp.int32(0)) + jnp.int32(_T_CHUNK - 1)) >> jnp.int32(3),
+    )
+
+
 def _fused_event_gru_fwd_pallas(
     ev_bt_128: jax.Array,  # [B_pad, 128] u32
     lens_128: jax.Array,  # [B_pad, 128] i32
@@ -1037,6 +1046,7 @@ def _fused_event_gru_fwd_pallas(
         if fp32_matmul
         else {"preferred_element_type": jnp.float32}
     )
+    tile_n_act = _tile_active_chunks_i32(lens_128, n_b=n_b, bt=bt, n_chunks=n_chunks)
 
     def _fwd_kernel(*refs):
         if emit_h_all:
@@ -1053,6 +1063,7 @@ def _fused_event_gru_fwd_pallas(
                 bx_ref,
                 bh_ref,
                 wout_ref,
+                tile_n_act_ref,
                 out_ref,
                 h_all_out_ref,
                 ev_tb_buf,
@@ -1086,6 +1097,7 @@ def _fused_event_gru_fwd_pallas(
                 bx_ref,
                 bh_ref,
                 wout_ref,
+                tile_n_act_ref,
                 out_ref,
                 ev_tb_buf,
                 oh128_chunk_buf,
@@ -1105,6 +1117,9 @@ def _fused_event_gru_fwd_pallas(
                 h_buf,
             ) = refs
             h_target = h_buf
+
+        bi = pl.program_id(0)
+        n_act_chunks = tile_n_act_ref[bi]
 
         # Transpose events [bt, 128] -> [128, bt] once in VMEM (zero HBM transpose)
         for c0 in range(0, bt, 128):
@@ -1230,8 +1245,21 @@ def _fused_event_gru_fwd_pallas(
                     mat_dtype=mat_dtype,
                 )
 
-        # Phase 1: n_chunks x 8 unrolled full-MXU steps = t_total timesteps
-        lax.fori_loop(0, n_chunks, _chunk_fwd_body, None)
+        # Phase 1: dynamic n_act_chunks x 8 unrolled full-MXU steps (skips inactive tail chunks)
+        lax.fori_loop(0, n_act_chunks, _chunk_fwd_body, None)
+
+        # Zero inactive h_target tail [n_act_chunks * 8, t_total) so Phase-2 scatter and
+        # emit_h_all=True HBM output are bit-exact and immune to uninitialized VMEM NaNs.
+        z64_m = jnp.zeros((64, 128), dtype=mat_dtype)
+
+        def _zero_h_chunk_body(ci, _):
+            t_base = ci * _T_CHUNK
+            for k in range(_T_CHUNK):
+                t_abs = t_base + k
+                for r0 in range(0, bt, 64):
+                    h_target[t_abs, r0 : r0 + 64, :] = z64_m
+
+        lax.fori_loop(n_act_chunks, n_chunks, _zero_h_chunk_body, None)
 
         # Phase 2: 1-XLU Paired 3-Game Dual-MXU Scatter + Batched 24-Game w_out_proj (auto-pipelined BlockSpec DMA)
         sc_shift, sc_mask, sc_target, gm0_f, gm1_f, gm2_f = _build_3g_scatter_tables()
@@ -1448,6 +1476,7 @@ def _fused_event_gru_fwd_pallas(
         pl.BlockSpec((8, 384), lambda bi: (0, 0)),
         pl.BlockSpec((8, 384), lambda bi: (0, 0)),
         pl.BlockSpec((W, 256), lambda bi: (0, 0)),
+        pl.BlockSpec(memory_space=pltpu.SMEM),
     ]
     if emit_h_all:
         out_shape: Any = (
@@ -1512,6 +1541,7 @@ def _fused_event_gru_fwd_pallas(
         bx_8,
         bh_8,
         wout_m,
+        tile_n_act,
     )
     if emit_h_all:
         return res[0], res[1]
@@ -1619,6 +1649,7 @@ def _fused_event_gru_bwd_pallas(
         if fp32_matmul
         else {"preferred_element_type": jnp.float32}
     )
+    tile_n_act = _tile_active_chunks_i32(lens_128, n_b=n_b, bt=bt, n_chunks=n_chunks)
 
     def _bwd_kernel(
         ev_ref,
@@ -1635,6 +1666,7 @@ def _fused_event_gru_bwd_pallas(
         bx_ref,
         bh_ref,
         wout_ref,
+        tile_n_act_ref,
         demb_out,
         ddw1w_out,
         ddw1b_out,
@@ -1690,6 +1722,7 @@ def _fused_event_gru_bwd_pallas(
         dma_sems,
     ):
         bi = pl.program_id(0)
+        n_act_chunks = tile_n_act_ref[bi]
 
         @pl.when(bi == 0)
         def _init_global():
@@ -2084,9 +2117,9 @@ def _fused_event_gru_bwd_pallas(
 
             lax.fori_loop(0, bt // 32, _remat_conv_stripe, None)
 
-        lax.fori_loop(0, n_chunks, _remat_chunk_body, None)
+        lax.fori_loop(0, n_act_chunks, _remat_chunk_body, None)
 
-        # Phase 3: Reverse n_chunks Single-Cohort Full-MXU GRU + wx + 2x DWConv1d + Emb Backward
+        # Phase 3: Reverse n_act_chunks Single-Cohort Full-MXU GRU + wx + 2x DWConv1d + Emb Backward
         for j in range(4):
             _zero_2d_tiled(hist_a.at[j], bt, 128, jnp.float32)
             _zero_2d_tiled(hist_b.at[j], bt, 128, jnp.float32)
@@ -2095,7 +2128,7 @@ def _fused_event_gru_bwd_pallas(
         z64_m = jnp.zeros((64, 128), dtype=mat_dtype)
 
         def _chunk_bwd_body(rc, _):
-            t_base = (n_chunks - 1 - rc) * _T_CHUNK
+            t_base = (n_act_chunks - 1 - rc) * _T_CHUNK
             prev_idx = jnp.maximum(t_base - 1, 0)
 
             # Prepare contiguous single-cohort c2_buf & hprev_buf [8*bt, 128]
@@ -2260,7 +2293,7 @@ def _fused_event_gru_bwd_pallas(
                 **dot_kw,
             )
 
-        lax.fori_loop(0, n_chunks, _chunk_bwd_body, None)
+        lax.fori_loop(0, n_act_chunks, _chunk_bwd_body, None)
 
         @pl.when(bi == n_b - 1)
         def _flush():
@@ -2306,6 +2339,7 @@ def _fused_event_gru_bwd_pallas(
         pl.BlockSpec((8, 384), lambda bi: (0, 0)),
         pl.BlockSpec((8, 384), lambda bi: (0, 0)),
         pl.BlockSpec((W, 256), lambda bi: (0, 0)),
+        pl.BlockSpec(memory_space=pltpu.SMEM),
     ]
     out_shape = (
         jax.ShapeDtypeStruct((128, 128), jnp.float32),
@@ -2397,6 +2431,7 @@ def _fused_event_gru_bwd_pallas(
         bx_8,
         bh_8,
         wout_m,
+        tile_n_act,
     )
 
 

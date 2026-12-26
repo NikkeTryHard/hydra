@@ -54,6 +54,7 @@ from .model import (
 )
 from .s3_symmetry import sanitize_tok_pub_s3
 from .tpu_buffers import solve_vr2_ridge_by_profile  # noqa: F401
+from .vgrp_h3grp2 import ranks4_to_perm_index
 
 # Static-shape ragged segment primitives (cand_game_id == B is padding bucket)
 
@@ -250,6 +251,9 @@ def hlgauss_soft_blend_ce_loss(
     return jnp.sum(jnp.where(w > 0.0, w * per_row, jnp.float32(0.0))) * inv_denom
 
 
+PERM24_LOSS_SCALE: float = math.log(4.0) / math.log(24.0)
+
+
 def rank4_soft_ce_loss(logits: jax.Array, soft_targets: jax.Array) -> jax.Array:
     """Exact 4-seat simultaneous rank4 soft-CE normalized by active seat count (CUDA parity)."""
     # logits: [B, 4, 4], soft_targets: [B, 4, 4]
@@ -261,6 +265,59 @@ def rank4_soft_ce_loss(logits: jax.Array, soft_targets: jax.Array) -> jax.Array:
     active_m = active[..., 0]
     n_active = jnp.maximum(jnp.sum(active_m.astype(jnp.float32)), 1.0)
     return jnp.sum(jnp.where(active_m, per_seat, 0.0)) / n_active
+
+
+def critic_perm24_ce_loss(
+    rank4_logits: jax.Array,
+    perm24_logits: jax.Array,
+    rank4_targets: jax.Array,
+) -> jax.Array:
+    """Exact 24-perm joint terminal CE on exact permutation rows with marginal soft-CE fallback.
+
+    Exact permutation rows (`100%` of `tv_ring` uniform terminal rows) have 4 active one-hot seat
+    rows forming a valid bijection of `{0, 1, 2, 3}` and use `-log_softmax(perm24_logits)[b, pi]`
+    scaled by `PERM24_LOSS_SCALE = ln(4) / ln(24) ~= 0.436208`. This matches BOTH the uniform
+    loss (`ln(4) = 1.3863`, `1.000x`) and uniform logit gradient L2 norm (`0.4270` vs `0.4330`,
+    `0.986x`) of 4-seat mean `rank4_soft_ce_loss`, keeping `rank4_weight`, `hlgauss_weight`,
+    `max_grad_norm`, and mixed exact/soft batches seamlessly calibrated. Non-exact soft rows
+    fall back cleanly to marginal soft-CE on `rank4_logits`, and all-zero held-out rows contribute
+    exact `0.0` loss and gradient.
+    """
+    tgt_f = rank4_targets.astype(jnp.float32)  # [B, 4, 4]
+    row_sum = jnp.sum(tgt_f, axis=-1)  # [B, 4]
+    row_max = jnp.max(tgt_f, axis=-1)  # [B, 4]
+    row_min = jnp.min(tgt_f, axis=-1)  # [B, 4]
+    ranks4 = jnp.argmax(tgt_f, axis=-1).astype(jnp.int32)  # [B, 4]
+    col_counts = jnp.sum(jax.nn.one_hot(ranks4, 4, dtype=jnp.int32), axis=-2)  # [B, 4]
+
+    all_rows_onehot = jnp.all(
+        (row_max > 0.999) & (row_min >= -1.0e-5) & (jnp.abs(row_sum - 1.0) < 1.0e-3),
+        axis=-1,
+    )
+    is_bijection = jnp.all(col_counts == 1, axis=-1)
+    is_exact_perm = all_rows_onehot & is_bijection  # [B] bool
+
+    perm_idx = ranks4_to_perm_index(ranks4)  # [B] int32 in 0..23
+    perm_idx_safe = jnp.clip(jnp.where(is_exact_perm, perm_idx, 0), 0, 23)
+    log_q24 = jax.nn.log_softmax(perm24_logits.astype(jnp.float32), axis=-1)  # [B, 24]
+    ce_24 = -jnp.take_along_axis(log_q24, perm_idx_safe[:, None], axis=-1)[:, 0]  # [B]
+    exact_row_loss = jnp.float32(PERM24_LOSS_SCALE) * ce_24  # [B]
+
+    soft_active = (~is_exact_perm[:, None]) & (row_sum > 0.5)  # [B, 4]
+    q_soft = jnp.where(
+        soft_active[..., None],
+        tgt_f / jnp.maximum(row_sum[..., None], 1.0e-30),
+        0.0,
+    )
+    log_p4 = jax.nn.log_softmax(rank4_logits.astype(jnp.float32), axis=-1)  # [B, 4, 4]
+    per_seat_soft = -jnp.sum(q_soft * log_p4, axis=-1)  # [B, 4]
+
+    exact_sum = jnp.sum(jnp.where(is_exact_perm, jnp.float32(4.0) * exact_row_loss, 0.0))
+    soft_sum = jnp.sum(jnp.where(soft_active, per_seat_soft, 0.0))
+    n_active_seats = jnp.float32(4.0) * jnp.sum(is_exact_perm.astype(jnp.float32)) + jnp.sum(
+        soft_active.astype(jnp.float32)
+    )
+    return (exact_sum + soft_sum) / jnp.maximum(n_active_seats, jnp.float32(1.0))
 
 
 def rank4_soft_blend_ce_loss(
@@ -3031,6 +3088,10 @@ def actor_minibatch_loss(
         logp_rag = logp
         pi_rag = pi
 
+    if float(rl_cfg.adv_clip) > 0.0:
+        adv_clip_f = jnp.float32(rl_cfg.adv_clip)
+        adv_eff = jnp.clip(adv_eff, -adv_clip_f, adv_clip_f)
+
     if use_hbspo:
         dual_clipped = jnp.zeros_like(active_b)
         h_dapo = _eval_hbspo_surr(ch_ratio, adv_eff, hbspo_eps_lo, hbspo_eps_hi, hbspo_r_max)
@@ -3052,6 +3113,11 @@ def actor_minibatch_loss(
 
     n_act = jnp.maximum(jnp.sum(active_b.astype(jnp.float32)), 1.0)
     n_hero = jnp.maximum(jnp.sum(hero_f), jnp.float32(1.0))
+    # When belief heads are disabled (skip_bh), normalize both l_pg and l_reg by active decision
+    # count n_act (hero_b & lc >= 2) to eliminate lc=1 forced-turn LR jitter while keeping the
+    # l_reg / l_pg equilibrium ratio (kl_ema_beta tau_eff) invariant; keep n_hero when belief
+    # heads are active so league hero_frac never inflates B1/B2 balance.
+    pg_denom = n_act if skip_bh else n_hero
     use_opd = (opd_sigma_star is not None) and (float(rl_cfg.opd_lambda) > 0.0)
     use_ks = (ks_teacher_logp is not None) and (ks_beta is not None)
     opd_aux_extra: dict[str, jax.Array] = {}
@@ -3082,7 +3148,7 @@ def actor_minibatch_loss(
         a_q_sg_l = lax.stop_gradient(a_q_bk)
         p_old_sg_l = lax.stop_gradient(p_old_bk)
         pg_scale_sg_l = lax.stop_gradient(pg_scale_b)
-        n_hero_sg_l = lax.stop_gradient(n_hero)
+        pg_denom_sg_l = lax.stop_gradient(pg_denom)
         if use_hbspo:
             hq_z = _eval_hbspo_surr(rat_z, a_q_sg_l, hbspo_eps_lo, hbspo_eps_hi, hbspo_r_max)
             h_dapo_z = _eval_hbspo_surr(
@@ -3108,7 +3174,7 @@ def actor_minibatch_loss(
         else:
             sum_pold_hq_z = jnp.sum(jnp.where(valid_bk, p_old_sg_l * hq_z, 0.0), axis=-1)
             pg_b_z = -(1.0 - alpha_q_sg_l) * rho_off_sg_l * h_dapo_z - alpha_q_sg_l * sum_pold_hq_z
-        return jnp.sum(pg_scale_sg_l * pg_b_z) / n_hero_sg_l
+        return jnp.sum(pg_scale_sg_l * pg_b_z) / pg_denom_sg_l
 
     cached_g_pg_sq: jax.Array | None = None
     pg_row_scale: jax.Array = active_b.astype(jnp.float32)
@@ -3201,7 +3267,7 @@ def actor_minibatch_loss(
         # OPD-P1-6: mask kl_ema_b by (1 - opd_lam * opd_hard_f) so actor_ema does not fight search
         kl_ema_opd_scale = jnp.float32(1.0) - opd_lam * opd_hard_f
         pg_opd_scale = jnp.where(active_b, kl_ema_opd_scale, 0.0)
-        l_pg = jnp.sum(pg_opd_scale * pg_per_b) / n_hero
+        l_pg = jnp.sum(pg_opd_scale * pg_per_b) / pg_denom
         adv_spread_keep_frac = jnp.float32(1.0)
         # P0-02 FIX: normalize OPD loss globally across all microbatch groups when opd_inv_global_w
         # is provided (preventing 17.3x sparse-group explosion) and scale by advantage-matched
@@ -3356,14 +3422,14 @@ def actor_minibatch_loss(
         )
         w_pg_act = jnp.where(active_b, w_pg, 0.0)
         pg_row_scale = w_pg_act
-        # Normalize both PG and KL by n_hero (== B in self-play) so league never inflates B1/B2 by 1/hero_frac.
-        l_pg = jnp.sum(w_pg_act * pg_per_b) / n_hero
+        # Normalize both PG and KL by pg_denom (n_act under skip_bh, else n_hero for B1/B2 balance).
+        l_pg = jnp.sum(w_pg_act * pg_per_b) / pg_denom
         adv_spread_keep_frac = (
             jnp.sum(jnp.where(active_b, keep_pg.astype(jnp.float32), 0.0)) / n_act
         )
     else:
         w_pg = None
-        l_pg = jnp.sum(jnp.where(active_b, pg_per_b, 0.0)) / n_hero
+        l_pg = jnp.sum(jnp.where(active_b, pg_per_b, 0.0)) / pg_denom
         adv_spread_keep_frac = jnp.float32(1.0)
 
     ks_aux_extra: dict[str, jax.Array] = {}
@@ -3487,7 +3553,7 @@ def actor_minibatch_loss(
         + (ke_b * kl_ema_opd_scale * kl_ema_b if use_kl_ema else 0.0)
         + rl_cfg.kl_old_beta * kl_old_b
     )
-    l_reg = jnp.sum(jnp.where(active_b, reg_per_b, 0.0)) / n_hero
+    l_reg = jnp.sum(jnp.where(active_b, reg_per_b, 0.0)) / pg_denom
 
     # Auxiliary losses (hero-masked B1_CD1 + B2a/b + optional ReadingTarget + ABC-1b/ABC-2)
     qpub_gate = jnp.clip(
@@ -4330,7 +4396,10 @@ def privq_minibatch_loss(
 
     # PrivQCritic ValueHead enforces rank4_weight floor of 1.0 (v72_rl_trainer.cu:3379)!
     crit_rk4_w = max(rl_cfg.rank4_weight, 1.0)
-    l_v_rk4 = rank4_soft_ce_loss(out.rank4_logits, rank4_soft_tgt)
+    if cfg.uses_critic_perm24 and (out.perm24_logits is not None):
+        l_v_rk4 = critic_perm24_ce_loss(out.rank4_logits, out.perm24_logits, rank4_soft_tgt)
+    else:
+        l_v_rk4 = rank4_soft_ce_loss(out.rank4_logits, rank4_soft_tgt)
     if float(rl_cfg.hlgauss_weight) > 0.0:
         assert out.hlgauss_logits is not None
         l_v_hlg = hlgauss_ce_loss(out.hlgauss_logits, hlgauss_tgt, hlgauss_mask)
@@ -4491,7 +4560,10 @@ def privq_tv_loss(
     ret_raw_tv = lax.stop_gradient(term_returns.astype(jnp.float32))
     t_ret = jnp.clip(ret_raw_tv, u4_min, u4_max) if rl_cfg.fix_qmse_jacobian else ret_raw_tv
     crit_rk4_w = max(rl_cfg.rank4_weight, 1.0)
-    l_v_rk4 = rank4_soft_ce_loss(out.rank4_logits, term_rank4_onehot)
+    if cfg.uses_critic_perm24 and (out.perm24_logits is not None):
+        l_v_rk4 = critic_perm24_ce_loss(out.rank4_logits, out.perm24_logits, term_rank4_onehot)
+    else:
+        l_v_rk4 = rank4_soft_ce_loss(out.rank4_logits, term_rank4_onehot)
     if pure_vhead:
         v0_logits = out.rank4_logits[:, 0, :].astype(jnp.float32)
         log_pv0 = jax.nn.log_softmax(v0_logits, axis=-1)

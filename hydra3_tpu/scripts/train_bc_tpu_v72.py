@@ -2055,8 +2055,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--save-every", type=int, default=500)
     p.add_argument("--reservoir-decisions", type=int, default=2097152)
     p.add_argument("--chunk-decisions", type=int, default=65536)
-    p.add_argument("--rust-workers", type=int, default=14)
-    p.add_argument("--encode-workers", type=int, default=16)
+    p.add_argument(
+        "--rust-workers",
+        type=int,
+        default=6,
+        help="Rust replay worker threads (default 6; <=0 auto-tunes reserving 6 vCPUs for PJRT + main).",
+    )
+    p.add_argument(
+        "--encode-workers",
+        type=int,
+        default=10,
+        help="C++ feature encode worker threads (default 10; <=0 auto-tunes reserving 6 vCPUs for PJRT + main).",
+    )
     p.add_argument("--tenhou-00a9-only", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--critic-subsample-kyoku", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--seed", type=int, default=742026)
@@ -2254,6 +2264,23 @@ def create_bc_train_prefetcher(
                 "BcTpuPrefetcher(..., augment_mode=...); rebuild hydra3_tpu/cpp."
             ) from exc
         return prefetcher_cls(**kwargs)
+
+
+def _resolve_bc_worker_counts(
+    rust_workers: int,
+    encode_workers: int,
+    *,
+    cpu_count: int | None = None,
+) -> tuple[int, int]:
+    """Resolve BC host worker counts, auto-tuning when `<= 0` without oversubscribing PJRT."""
+    n_cpus = max(1, int(cpu_count if cpu_count is not None else (os.cpu_count() or 22)))
+    reserve = 6 if n_cpus >= 16 else max(2, n_cpus // 4)
+    budget = max(2, min(30, n_cpus - reserve))
+    auto_rust = max(1, (budget * 6 + 8) // 16)
+    auto_encode = max(1, budget - auto_rust)
+    eff_rust = int(rust_workers) if int(rust_workers) > 0 else auto_rust
+    eff_encode = int(encode_workers) if int(encode_workers) > 0 else auto_encode
+    return max(1, eff_rust), max(1, eff_encode)
 
 
 def run_validation(
@@ -2528,6 +2555,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         mext: Any = None
         train_games = 0
         val_games = 0
+        eff_rust_workers, eff_encode_workers = _resolve_bc_worker_counts(
+            int(args.rust_workers), int(args.encode_workers)
+        )
         if args.synthetic_bench:
             max_steps = int(args.max_steps) if int(args.max_steps) > 0 else 40
             sched_total_steps = (
@@ -2549,8 +2579,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 max_cands=K_MAX,
                 reservoir_decisions=int(args.reservoir_decisions),
                 chunk_decisions=int(args.chunk_decisions),
-                rust_workers=max(1, int(args.rust_workers)),
-                encode_workers=max(1, int(args.encode_workers)),
+                rust_workers=eff_rust_workers,
+                encode_workers=eff_encode_workers,
                 seed=int(args.seed),
                 tenhou_00a9_only=bool(args.tenhou_00a9_only),
                 privq_factorization_a=bool(bc_cfg.privq_factorization_a),
@@ -2592,6 +2622,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"cd={int(actor_cfg.enable_cand_direct)} "
             f"readout={actor_cfg.readout_mode}({actor_cfg.readout_tile_slots}) "
             f"aug={int(args.augment_mode)} fact_a={int(bc_cfg.privq_factorization_a)} "
+            f"workers={eff_rust_workers}+{eff_encode_workers} "
             f"train_games={train_games} val_games={val_games} sched_steps={sched_total_steps}",
             flush=True,
         )
@@ -3043,8 +3074,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         train_dirs=train_dirs,
                         val_dirs=val_dirs,
                         manifest_cache=str(args.manifest_cache),
-                        rust_workers=int(args.rust_workers),
-                        encode_workers=int(args.encode_workers),
+                        rust_workers=eff_rust_workers,
+                        encode_workers=eff_encode_workers,
                         tenhou_00a9_only=bool(args.tenhou_00a9_only),
                         val_max_decisions=int(args.val_max_decisions),
                         seed=int(args.seed),

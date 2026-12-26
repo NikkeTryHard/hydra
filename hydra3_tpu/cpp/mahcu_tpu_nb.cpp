@@ -3975,7 +3975,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
            const nb::object& genbutsu_3x34,
            float defensive_anchor_frac,
            bool enable_non_riichi_shanten_match,
-           float b2_logit_bias) {
+           float b2_logit_bias,
+           bool constructive_tenpai) {
             const std::vector<mahcu::State> roots =
                 parse_state_bytes_list(state_bytes_list, "sample_conserved_worlds_b1_b2_batch");
             const int G = static_cast<int>(roots.size());
@@ -4001,6 +4002,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             opts.defensive_anchor_frac = defensive_anchor_frac;
             opts.enable_non_riichi_shanten_match = enable_non_riichi_shanten_match;
             opts.b2_logit_bias = b2_logit_bias;
+            opts.constructive_tenpai = constructive_tenpai;
             SampleWorldsBatchResult res;
             {
                 nb::gil_scoped_release release;
@@ -4028,7 +4030,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("genbutsu_3x34") = nb::none(),
         nb::arg("defensive_anchor_frac") = 0.15F,
         nb::arg("enable_non_riichi_shanten_match") = true,
-        nb::arg("b2_logit_bias") = 0.0F
+        nb::arg("b2_logit_bias") = 0.0F,
+        nb::arg("constructive_tenpai") = false
     );
 
     m.def(
