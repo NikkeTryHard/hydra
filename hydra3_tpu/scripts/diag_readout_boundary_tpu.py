@@ -815,33 +815,40 @@ def fit_bregman_boundary_readout(
             method="L-BFGS-B",
             jac=True,
             bounds=bounds,
-            options={"maxiter": iters, "ftol": 1e-13, "gtol": float(tol)},
+            options={"maxiter": iters, "ftol": 1e-14, "gtol": float(tol)},
         )
 
     res = _run_lbfgs(params, 0.0, 0.0, int(maxiter))
     params = np.asarray(res.x, dtype=np.float64)
     total_nit = int(res.nit)
-    converged = bool(res.success)
+    lbfgs_ok = bool(res.success)
+    al_comp_ok = True
 
-    # Enforce Euclidean ball ||d||_2 <= r via Augmented Lagrangian only if active.
+    # Enforce Euclidean ball ||d||_2 <= r via Rockafellar Augmented Lagrangian only if active.
     d_norm_raw = float(np.linalg.norm(params[:dim]))
     if d_norm_raw > r_val * (1.0 + 1e-9):
         al_nu = 0.0
         al_rho = max(1.0 / max(r_val * r_val, 1e-8), 1.0)
-        prev_viol = d_norm_raw * d_norm_raw - r_val * r_val
-        for _ in range(10):
-            res = _run_lbfgs(params, al_nu, al_rho, max(int(maxiter) // 2, 100))
+        prev_viol = abs(d_norm_raw * d_norm_raw - r_val * r_val)
+        al_comp_tol = min(1.0e-10 * max(r_val * r_val, 1.0), 1.0e-8 * r_val * r_val)
+        al_inner_maxiter = min(int(maxiter), max(int(maxiter) // 2, 120))
+        al_comp_ok = False
+        for _ in range(32):
+            res = _run_lbfgs(params, al_nu, al_rho, al_inner_maxiter)
             params = np.asarray(res.x, dtype=np.float64)
             total_nit += int(res.nit)
-            converged = bool(res.success)
+            lbfgs_ok = bool(res.success)
             d_sq = float(np.dot(params[:dim], params[:dim]))
             viol = d_sq - r_val * r_val
-            if viol <= 1e-9 * max(r_val * r_val, 1.0):
+            # Rockafellar primal + complementary-slackness residual (prevents premature interior break when al_nu > 0).
+            comp_viol = max(viol, -al_nu / al_rho) if al_rho > 0.0 else viol
+            if lbfgs_ok and abs(comp_viol) <= al_comp_tol:
+                al_comp_ok = True
                 break
             al_nu = max(0.0, al_nu + al_rho * viol)
-            if viol > 0.25 * prev_viol:
+            if abs(comp_viol) > 0.25 * prev_viol:
                 al_rho = min(al_rho * 5.0, 1e10)
-            prev_viol = max(viol, 0.0)
+            prev_viol = abs(comp_viol)
 
     d_sol = params[:dim].copy()
     raw_norm = float(np.linalg.norm(d_sol))
@@ -896,6 +903,10 @@ def fit_bregman_boundary_readout(
         al_rho=0.0,
     )
 
+    kkt_final = _kkt_proj_grad_inf(d_sol, float(params[dim]), grad_final)
+    kkt_tol = max(1.0e-5, 10.0 * float(tol))
+    converged = bool(lbfgs_ok and al_comp_ok and math.isfinite(kkt_final) and kkt_final <= kkt_tol)
+
     return BregmanBoundaryResult(
         mode=mode,
         d=d_sol,
@@ -910,7 +921,7 @@ def fit_bregman_boundary_readout(
         loss_final=data_loss_final,
         reg_loss_final=reg_loss_final,
         grad_norm_inf=float(np.max(np.abs(grad_final))),
-        kkt_proj_grad_norm_inf=_kkt_proj_grad_inf(d_sol, float(params[dim]), grad_final),
+        kkt_proj_grad_norm_inf=kkt_final,
         constraint_violation=viol_before_proj,
         nit=total_nit,
         converged=converged,
@@ -994,7 +1005,7 @@ def _prepare_un_adpo_arrays(
     p_pos = p_arr[pos]
 
     s_eff = np.hypot(sigma_arr, sigma_0_val)
-    med_s_eff = float(np.median(s_eff))
+    med_s_eff = float(np.median(s_eff[pos]))
     tau_eff = tau_val * (s_eff / med_s_eff)
     inv_tau_eff = 1.0 / tau_eff
 
@@ -1356,27 +1367,34 @@ def fit_un_adpo_dr_dpo_readout(
     res = _run_lbfgs(d0, 0.0, 0.0, int(maxiter))
     d_cur = np.asarray(res.x, dtype=np.float64)
     total_nit = int(res.nit)
-    converged = bool(res.success)
+    lbfgs_ok = bool(res.success)
+    al_comp_ok = True
 
     if r_lim is not None:
         d_norm_raw = float(np.linalg.norm(d_cur))
         if d_norm_raw > r_lim * (1.0 + 1.0e-9):
             al_nu = 0.0
             al_rho = max(1.0 / max(r_lim * r_lim, 1.0e-8), 1.0)
-            prev_viol = d_norm_raw * d_norm_raw - r_lim * r_lim
-            for _ in range(16):
-                res = _run_lbfgs(d_cur, al_nu, al_rho, max(int(maxiter) // 2, 120))
+            prev_viol = abs(d_norm_raw * d_norm_raw - r_lim * r_lim)
+            al_comp_tol = min(1.0e-10 * max(r_lim * r_lim, 1.0), 1.0e-8 * r_lim * r_lim)
+            al_inner_maxiter = min(int(maxiter), max(int(maxiter) // 2, 120))
+            al_comp_ok = False
+            for _ in range(32):
+                res = _run_lbfgs(d_cur, al_nu, al_rho, al_inner_maxiter)
                 d_cur = np.asarray(res.x, dtype=np.float64)
                 total_nit += int(res.nit)
-                converged = bool(res.success)
+                lbfgs_ok = bool(res.success)
                 d_sq = float(np.dot(d_cur, d_cur))
                 viol = d_sq - r_lim * r_lim
-                if viol <= 1.0e-10 * max(r_lim * r_lim, 1.0):
+                # Rockafellar primal + complementary-slackness residual (prevents premature interior break when al_nu > 0).
+                comp_viol = max(viol, -al_nu / al_rho) if al_rho > 0.0 else viol
+                if lbfgs_ok and abs(comp_viol) <= al_comp_tol:
+                    al_comp_ok = True
                     break
                 al_nu = max(0.0, al_nu + al_rho * viol)
-                if viol > 0.25 * prev_viol:
+                if abs(comp_viol) > 0.25 * prev_viol:
                     al_rho = min(al_rho * 5.0, 1.0e10)
-                prev_viol = max(viol, 0.0)
+                prev_viol = abs(comp_viol)
 
     d_sol = d_cur.copy()
     viol_before_proj = 0.0
@@ -1400,6 +1418,9 @@ def fit_un_adpo_dr_dpo_readout(
         beta_dro=beta_val,
         l2_anchor=l2_val,
     )
+    kkt_final = _kkt_proj_grad_inf(d_sol, grad_final)
+    kkt_tol = max(1.0e-5, 10.0 * float(tol))
+    converged = bool(lbfgs_ok and al_comp_ok and math.isfinite(kkt_final) and kkt_final <= kkt_tol)
     return _pack_result(
         d_sol,
         dro_loss_final=dro_loss_final,
@@ -2508,6 +2529,30 @@ def _test_bregman_boundary_and_grads() -> dict[str, Any]:
     if not (lse_res.loss_final < lse_res.loss_initial and lse_res.d_norm <= 0.30 + 1e-9):
         raise AssertionError(f"LSE Bregman fit failed: {lse_res.to_summary_dict()}")
 
+    # 4. Active-ball Rockafellar AL regression on non-convex Bregman pairwise fit (Wave-99A P1-4).
+    rng_al = np.random.default_rng(501)
+    x_al = rng_al.normal(scale=3.0, size=(200, 32))
+    w0_al = rng_al.standard_normal((32,))
+    w0_al /= np.linalg.norm(w0_al)
+    y_al = rng_al.normal(scale=3.0, size=(200,))
+    r_al = 0.2
+    breg_al = fit_bregman_boundary_readout(
+        x_al,
+        y_al,
+        w0_al,
+        r=r_al,
+        eps=0.5,
+        l2_reg=1e-2,
+        mode="pairwise",
+    )
+    breg_al_rel = abs(breg_al.d_norm - r_al) / r_al
+    if (not breg_al.converged) or breg_al.kkt_proj_grad_norm_inf >= 1.0e-5 or breg_al_rel >= 1.0e-6:
+        raise AssertionError(
+            f"Bregman active-ball AL regression failed: conv={breg_al.converged}, "
+            f"d_norm={breg_al.d_norm:.8f} (rel={breg_al_rel:.3e}), "
+            f"kkt={breg_al.kkt_proj_grad_norm_inf:.3e}"
+        )
+
     return {
         "fd_err_pairwise": fd_pw,
         "fd_err_lse_mean_consistent": fd_lse_mc,
@@ -2519,6 +2564,8 @@ def _test_bregman_boundary_and_grads() -> dict[str, Any]:
         "bregman_d_norm": breg_res.d_norm,
         "bregman_grad_norm_inf": breg_res.grad_norm_inf,
         "bregman_kkt_proj_grad_norm_inf": breg_res.kkt_proj_grad_norm_inf,
+        "bregman_al_kkt_proj_grad_norm_inf": breg_al.kkt_proj_grad_norm_inf,
+        "bregman_al_rel_radius_err": breg_al_rel,
         "lse_loss_init": lse_res.loss_initial,
         "lse_loss_final": lse_res.loss_final,
     }
@@ -2922,6 +2969,147 @@ def _test_un_adpo_dr_dpo_d256() -> dict[str, Any]:
     sanitized_summary = _sanitize_json(res_un_adpo.to_summary_dict())
     json.dumps(sanitized_summary, allow_nan=False)
 
+    # 3. Wave-99A P1-4 regression: Mahjong-scale active ball (`dim=32`, `||X|| ~ 35`, `r_max=0.05` & `0.5`).
+    mahjong_ball_metrics: dict[str, dict[str, float | bool]] = {}
+    for case_seed, r_case, tau_case, beta_case in (
+        (7, 0.05, 0.5, 1.0),
+        (3, 0.05, 1.0, 0.5),
+        (8, 0.5, 2.0, 0.5),
+    ):
+        rng_m = np.random.default_rng(case_seed)
+        n_m, d_m = 200, 32
+        x_m = rng_m.normal(scale=35.0 / math.sqrt(float(d_m)), size=(n_m, d_m))
+        w0_m = rng_m.normal(scale=0.1, size=(d_m,))
+        du_m = rng_m.normal(scale=5.0, size=(n_m,))
+        sig_m = rng_m.uniform(0.05, 0.5, size=(n_m,))
+        res_m_unc = fit_un_adpo_dr_dpo_readout(
+            x_m,
+            du_m,
+            w0_m,
+            sigma=sig_m,
+            sigma_0=0.05,
+            tau=tau_case,
+            alpha=1.0,
+            beta_dro=beta_case,
+            l2_anchor=1e-2,
+            r_max=None,
+            use_soft_target=True,
+        )
+        if res_m_unc.d_norm <= r_case * 1.05:
+            raise AssertionError(
+                f"Expected active ball for seed={case_seed}, r={r_case}, got unc d_norm={res_m_unc.d_norm:.6f}"
+            )
+        res_m = fit_un_adpo_dr_dpo_readout(
+            x_m,
+            du_m,
+            w0_m,
+            sigma=sig_m,
+            sigma_0=0.05,
+            tau=tau_case,
+            alpha=1.0,
+            beta_dro=beta_case,
+            l2_anchor=1e-2,
+            r_max=r_case,
+            use_soft_target=True,
+        )
+        rel_r_err = abs(res_m.d_norm - r_case) / r_case
+        if (
+            (not res_m.converged)
+            or res_m.kkt_proj_grad_norm_inf >= 1.0e-5
+            or rel_r_err >= 1.0e-6
+            or res_m.d_norm > r_case + 1.0e-9
+        ):
+            raise AssertionError(
+                f"Mahjong-scale active ball regression failed (seed={case_seed}, r={r_case}): "
+                f"conv={res_m.converged}, d_norm={res_m.d_norm:.8f} (rel={rel_r_err:.3e}), "
+                f"kkt={res_m.kkt_proj_grad_norm_inf:.3e}"
+            )
+        mahjong_ball_metrics[f"seed{case_seed}_r{r_case}"] = {
+            "d_norm": res_m.d_norm,
+            "rel_radius_err": rel_r_err,
+            "kkt_proj_grad_norm_inf": res_m.kkt_proj_grad_norm_inf,
+            "converged": res_m.converged,
+        }
+
+    # Verify `converged` is never falsely True when optimization stops early with large KKT residual.
+    rng_nc = np.random.default_rng(7)
+    x_nc = rng_nc.normal(scale=35.0 / math.sqrt(32.0), size=(200, 32))
+    w0_nc = rng_nc.normal(scale=0.1, size=(32,))
+    du_nc = rng_nc.normal(scale=5.0, size=(200,))
+    sig_nc = rng_nc.uniform(0.05, 0.5, size=(200,))
+    res_nc = fit_un_adpo_dr_dpo_readout(
+        x_nc,
+        du_nc,
+        w0_nc,
+        sigma=sig_nc,
+        sigma_0=0.05,
+        tau=0.5,
+        beta_dro=1.0,
+        l2_anchor=1e-2,
+        r_max=0.05,
+        maxiter=1,
+    )
+    if res_nc.converged or res_nc.kkt_proj_grad_norm_inf <= 1.0e-5:
+        raise AssertionError(
+            f"Truncated fit should report converged=False with large KKT, got "
+            f"conv={res_nc.converged}, kkt={res_nc.kkt_proj_grad_norm_inf:.3e}"
+        )
+
+    # 4. Wave-99A P1-5 regression: zero-weight masked rows (`sigma=1e6, w=0`) must not alter fit.
+    rng_mask = np.random.default_rng(995)
+    n_act_m, n_zero_m, d_mask = 6, 8, 8
+    x_act_m = rng_mask.standard_normal((n_act_m, d_mask))
+    du_act_m = rng_mask.normal(scale=1.5, size=(n_act_m,))
+    w0_mask = rng_mask.standard_normal((d_mask,))
+    w0_mask /= np.linalg.norm(w0_mask)
+    sig_act_m = np.full((n_act_m,), 0.1, dtype=np.float64)
+    w_act_m = np.ones((n_act_m,), dtype=np.float64)
+
+    x_all_m = np.vstack([x_act_m, rng_mask.standard_normal((n_zero_m, d_mask))])
+    du_all_m = np.concatenate([du_act_m, rng_mask.normal(scale=1.5, size=(n_zero_m,))])
+    sig_all_m = np.concatenate([sig_act_m, np.full((n_zero_m,), 1.0e6, dtype=np.float64)])
+    w_all_m = np.concatenate([w_act_m, np.zeros((n_zero_m,), dtype=np.float64)])
+
+    fit_act_m = fit_un_adpo_dr_dpo_readout(
+        x_act_m,
+        du_act_m,
+        w0_mask,
+        sigma=sig_act_m,
+        weights=w_act_m,
+        sigma_0=0.05,
+        tau=1.0,
+        beta_dro=0.8,
+        l2_anchor=1e-2,
+    )
+    fit_all_m = fit_un_adpo_dr_dpo_readout(
+        x_all_m,
+        du_all_m,
+        w0_mask,
+        sigma=sig_all_m,
+        weights=w_all_m,
+        sigma_0=0.05,
+        tau=1.0,
+        beta_dro=0.8,
+        l2_anchor=1e-2,
+    )
+    mask_d_diff = float(np.max(np.abs(fit_all_m.d - fit_act_m.d)))
+    mask_loss_diff = abs(fit_all_m.loss_final - fit_act_m.loss_final)
+    mask_omega_diff = float(np.max(np.abs(fit_all_m.omega[:n_act_m] - fit_act_m.omega)))
+    mask_zero_omega = float(np.max(np.abs(fit_all_m.omega[n_act_m:])))
+    if (
+        (not fit_act_m.converged)
+        or (not fit_all_m.converged)
+        or mask_d_diff >= 1.0e-10
+        or mask_loss_diff >= 1.0e-10
+        or mask_omega_diff >= 1.0e-10
+        or mask_zero_omega > 0.0
+    ):
+        raise AssertionError(
+            f"Zero-weight masked-row regression failed: d_diff={mask_d_diff:.3e}, "
+            f"loss_diff={mask_loss_diff:.3e}, omega_diff={mask_omega_diff:.3e}, "
+            f"zero_omega={mask_zero_omega:.3e}"
+        )
+
     return {
         "fd_err_soft_dro": fd_soft_dro,
         "fd_err_soft_beta_inf": fd_soft_inf,
@@ -2939,6 +3127,9 @@ def _test_un_adpo_dr_dpo_d256() -> dict[str, Any]:
         "util_binary_ce": util_bin_ce,
         "ball_d_norm": res_ball.d_norm,
         "ball_kkt_proj_grad_norm_inf": res_ball.kkt_proj_grad_norm_inf,
+        "mahjong_ball_regression": mahjong_ball_metrics,
+        "masked_row_d_diff": mask_d_diff,
+        "masked_row_loss_diff": mask_loss_diff,
         "summary": sanitized_summary,
     }
 

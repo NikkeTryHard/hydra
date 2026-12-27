@@ -97,6 +97,23 @@ def _masked_log_softmax_and_probs(
     return log_probs, probs
 
 
+def _masked_logsumexp(log_x: jax.Array, mask: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Exact masked `logsumexp` along the last axis with smooth, NaN-free VJP."""
+    dtype = log_x.dtype
+    finite_m = jnp.asarray(mask, dtype=jnp.bool_) & jnp.isfinite(log_x)
+    safe_x = jnp.where(finite_m, log_x, 0.0)
+    raw_max = jnp.max(jnp.where(finite_m, safe_x, jnp.asarray(-jnp.inf, dtype=dtype)), axis=-1)
+    has_finite = jnp.isfinite(raw_max)
+    # Shift invariance makes stop_gradient on u_max exact while avoiding -inf VJP hazards.
+    u_max = jax.lax.stop_gradient(jnp.where(has_finite, raw_max, 0.0))
+    shifted = jnp.where(finite_m, safe_x - u_max[..., None], 0.0)
+    u_sum = jnp.sum(jnp.where(finite_m, jnp.exp(shifted), 0.0), axis=-1)
+    valid = has_finite & (u_sum > 0.0)
+    safe_sum = jnp.where(valid, u_sum, 1.0)
+    lse = jnp.where(valid, u_max + jnp.log(safe_sum), 0.0)
+    return lse, valid
+
+
 def build_ar_opd_target(
     log_pi_ref: ArrayLike,
     log_q_search: ArrayLike,
@@ -157,7 +174,7 @@ def _aed_terms_on_partition(
     h_s = -jnp.sum(jnp.where(s_mask & (q_s_sg > 0.0), q_s_sg * log_q_s_sg, 0.0), axis=-1)
     h_tail = jnp.where(has_tail & (q_tail_sg > 0.0), -q_tail_sg * log_q_tail_sg, 0.0)
     n_bins = jnp.sum(s_mask.astype(dtype), axis=-1) + has_tail.astype(dtype)
-    has_choice = n_bins >= 2.0
+    has_choice = any_valid & (n_bins >= 2.0)
     raw_lam = 1.0 - (h_s + h_tail) / jnp.log(jnp.where(has_choice, n_bins, 2.0))
     cert_lam = jax.lax.stop_gradient(
         jnp.where(has_choice, jnp.clip(raw_lam, 0.0, _AED_LAM_MAX), 0.0)
@@ -168,17 +185,23 @@ def _aed_terms_on_partition(
     slp, slq = jnp.where(p_pos, log_p_s, 0.0), jnp.where(p_pos, log_q_s_sg, 0.0)
     aed_term = -cert_lam[..., None] * slq + oml[..., None] * slp
     aed_s = jnp.sum(jnp.where(p_pos, p_s * aed_term, 0.0), axis=-1)
-    aed_tail = jnp.where(has_tail, p_tail * (-cert_lam * log_q_tail_sg + oml * log_p_tail), 0.0)
+    p_tail_pos = has_tail & (p_tail > 0.0)
+    safe_log_p_tail = jnp.where(p_tail_pos, log_p_tail, 0.0)
+    safe_log_q_tail = jnp.where(has_tail, log_q_tail_sg, 0.0)
+    aed_tail = jnp.where(
+        p_tail_pos, p_tail * (-cert_lam * safe_log_q_tail + oml * safe_log_p_tail), 0.0
+    )
     aed = jnp.where(any_valid, aed_s + aed_tail, 0.0)
 
     # Overflow/underflow-safe `(1 - lam) * log Z` with `alpha = lam / (1 - lam)`.
     alpha = cert_lam / oml
     m_s = jnp.max(jnp.where(s_mask, log_q_s_sg, jnp.asarray(-jnp.inf, dtype=dtype)), axis=-1)
-    m_all = jnp.where(has_tail, jnp.maximum(m_s, log_q_tail_sg), m_s)
+    m_all = jnp.where(has_tail, jnp.maximum(m_s, safe_log_q_tail), m_s)
     m_safe = jnp.where(jnp.isfinite(m_all), m_all, 0.0)
-    exp_q = jnp.exp(alpha[..., None] * (log_q_s_sg - m_safe[..., None]))
-    z_s = jnp.sum(jnp.where(s_mask, exp_q, 0.0), axis=-1)
-    z_shifted = z_s + jnp.where(has_tail, jnp.exp(alpha * (log_q_tail_sg - m_safe)), 0.0)
+    exp_arg_s = jnp.where(s_mask, alpha[..., None] * (log_q_s_sg - m_safe[..., None]), 0.0)
+    z_s = jnp.sum(jnp.where(s_mask, jnp.exp(exp_arg_s), 0.0), axis=-1)
+    exp_arg_tail = jnp.where(has_tail, alpha * (safe_log_q_tail - m_safe), 0.0)
+    z_shifted = z_s + jnp.where(has_tail, jnp.exp(exp_arg_tail), 0.0)
     safe_z = jnp.where(any_valid & (z_shifted > 0.0), z_shifted, 1.0)
     oml_log_z = jnp.where(any_valid, cert_lam * m_safe + oml * jnp.log(safe_z), 0.0)
     return aed, jnp.where(any_valid, aed + oml_log_z, 0.0), cert_lam, oml_log_z
@@ -203,7 +226,6 @@ def tail_aware_rkl_step(
     dtype = jnp.result_type(log_p_student, log_q_target, jnp.float32)
     l_mask = jnp.asarray(legal_mask, dtype=jnp.bool_)
     floor = jnp.asarray(tail_prob_floor, dtype=dtype)
-    zero = jnp.asarray(0.0, dtype=dtype)
 
     if searched_mask is None:
         s_mask, u_mask, tail_mode = l_mask, jnp.zeros_like(l_mask), False
@@ -217,41 +239,66 @@ def tail_aware_rkl_step(
     if searched_mask is not None and not use_tail_bin:
         log_p, p_probs = _masked_log_softmax_and_probs(log_p_in, s_mask)
         log_q_s, q_probs = _masked_log_softmax_and_probs(log_q_in, s_mask)
-        any_valid = jnp.any(s_mask, axis=-1)
+        teacher_has_mass = jnp.any(
+            s_mask & jnp.isfinite(log_q_in) & (log_q_in > _UNSCORED_THRESHOLD), axis=-1
+        ) & (jnp.sum(q_probs, axis=-1) > 0.0)
+        any_valid = jnp.any(s_mask, axis=-1) & teacher_has_mass
         has_tail = jnp.zeros_like(any_valid)
         p_tail = jnp.zeros_like(any_valid, dtype=dtype)
         q_tail = jnp.zeros_like(any_valid, dtype=dtype)
-        log_p_tail, log_q_tail = zero, zero
+        p_tail_pos = jnp.zeros_like(any_valid)
+        log_p_tail = jnp.zeros_like(any_valid, dtype=dtype)
+        log_q_tail = jnp.zeros_like(any_valid, dtype=dtype)
     else:
         log_p, p_probs = _masked_log_softmax_and_probs(log_p_in, l_mask)
-        any_valid = jnp.any(l_mask, axis=-1)
-        has_tail = jnp.any(u_mask, axis=-1) if tail_mode else jnp.zeros_like(any_valid)
+        any_legal = jnp.any(l_mask, axis=-1)
+        has_tail = jnp.any(u_mask, axis=-1) if tail_mode else jnp.zeros_like(any_legal)
 
-        # Support both full-legal log_q_target and partial top-k targets (`q_u == 0`).
+        # Support both full-legal log_q_target and partial top-k targets (`log_q_u <= -1e20`).
         log_q_clamped = jnp.clip(log_q_in, _LOG_PROB_FLOOR, 10.0)
         q_s_raw = jnp.where(s_mask, jnp.exp(jnp.where(s_mask, log_q_clamped, 0.0)), 0.0)
-        q_u_raw = jnp.where(u_mask, jnp.exp(jnp.where(u_mask, log_q_clamped, 0.0)), 0.0)
-        q_s_sum, q_u_sum = jnp.sum(q_s_raw, axis=-1), jnp.sum(q_u_raw, axis=-1)
-        is_part = has_tail & (q_u_sum <= 0.0) & (q_s_sum > 0.0) & (q_s_sum <= 1.0 + 1.0e-5)
+        q_s_sum = jnp.sum(q_s_raw, axis=-1)
+        u_unscored = jnp.all(jnp.where(u_mask, log_q_in <= _UNSCORED_THRESHOLD, True), axis=-1)
+        is_part = has_tail & u_unscored & (q_s_sum > 0.0) & (q_s_sum <= 1.0 + 1.0e-5)
 
         log_q_full, q_full = _masked_log_softmax_and_probs(log_q_in, l_mask)
+        q_full_has_mass = jnp.any(
+            l_mask & jnp.isfinite(log_q_in) & (log_q_in > _UNSCORED_THRESHOLD), axis=-1
+        ) & (jnp.sum(q_full, axis=-1) > 0.0)
+        teacher_has_mass = jnp.where(is_part, q_s_sum > 0.0, q_full_has_mass)
+        any_valid = any_legal & teacher_has_mass
+
         log_q_part = jnp.where(s_mask, jnp.clip(log_q_in, _LOG_PROB_FLOOR, 0.0), _MASKED_LOG_PROB)
         log_q_s = jnp.where(is_part[..., None], log_q_part, log_q_full)
         q_probs = jnp.where(is_part[..., None], q_s_raw, q_full)
 
+        # Exact tail log-probabilities via masked logsumexp; `tail_prob_floor` guards only
+        # partial top-k residual `1 - sum_S q_target` when it is <= 0 or underflows.
         p_tail = jnp.where(has_tail, jnp.sum(jnp.where(u_mask, p_probs, 0.0), axis=-1), 0.0)
+        log_p_tail_raw, p_tail_lse_valid = _masked_logsumexp(log_p, u_mask)
+        p_tail_pos = has_tail & (p_tail > 0.0) & p_tail_lse_valid
+        log_p_tail = jnp.where(p_tail_pos, log_p_tail_raw, 0.0)
+
         q_tail_full = jnp.sum(jnp.where(u_mask, q_full, 0.0), axis=-1)
-        q_tail = jnp.where(
-            has_tail, jnp.where(is_part, jnp.maximum(1.0 - q_s_sum, 0.0), q_tail_full), 0.0
+        q_tail_part = jnp.maximum(1.0 - q_s_sum, 0.0)
+        q_tail = jnp.where(any_valid & has_tail, jnp.where(is_part, q_tail_part, q_tail_full), 0.0)
+
+        log_q_tail_lse, q_tail_lse_valid = _masked_logsumexp(
+            log_q_full, u_mask & (log_q_full > _UNSCORED_THRESHOLD)
         )
-        log_p_tail = jnp.log(jnp.clip(p_tail, floor, 1.0))
-        log_q_tail = jnp.log(jnp.clip(q_tail, floor, 1.0))
+        log_q_tail_full = jnp.where(
+            q_tail_lse_valid, jnp.clip(log_q_tail_lse, _LOG_PROB_FLOOR, 0.0), _LOG_PROB_FLOOR
+        )
+        log_q_tail_part = jnp.log(jnp.where(q_tail_part > 0.0, q_tail_part, floor))
+        log_q_tail = jnp.where(
+            any_valid & has_tail, jnp.where(is_part, log_q_tail_part, log_q_tail_full), 0.0
+        )
 
     log_q_safe = jnp.where(s_mask, jnp.clip(log_q_s, _LOG_PROB_FLOOR, 0.0), 0.0)
     p_pos = s_mask & (p_probs > 0.0)
     diff_s = jnp.where(p_pos, log_p, 0.0) - jnp.where(p_pos, log_q_safe, 0.0)
     rkl_s = jnp.sum(jnp.where(p_pos, p_probs * diff_s, 0.0), axis=-1)
-    rkl_tail = jnp.where(has_tail, p_tail * (log_p_tail - log_q_tail), 0.0)
+    rkl_tail = jnp.where(p_tail_pos, p_tail * (log_p_tail - log_q_tail), 0.0)
     rkl = jnp.where(any_valid, rkl_s + rkl_tail, 0.0)
 
     tail_pack = (p_tail, log_p_tail, q_tail, log_q_tail)
@@ -355,11 +402,46 @@ def ta_aed_ar_opd_trajectory_loss(
     any_legal = jnp.any(l_mask, axis=-1)
     step_valid = any_legal if sv_2d is None else (sv_2d & any_legal)
     log_p_student, _ = _masked_log_softmax_and_probs(s_logits, l_mask)
-    log_pi_ref, _ = _masked_log_softmax_and_probs(jax.lax.stop_gradient(r_logits), l_mask)
+    log_pi_ref, pi_ref_probs = _masked_log_softmax_and_probs(
+        jax.lax.stop_gradient(r_logits), l_mask
+    )
     q_sg = jax.lax.stop_gradient(q_in)
     if sm_3d is not None:
-        unscored_u = l_mask & (~sm_3d) & (q_sg <= _UNSCORED_THRESHOLD)
-        q_filled = jnp.where(unscored_u, log_pi_ref, q_sg)
+        s_mask = l_mask & sm_3d
+        u_mask = l_mask & (~sm_3d)
+        unscored_u = u_mask & (q_sg <= _UNSCORED_THRESHOLD)
+        has_unscored_u = jnp.any(unscored_u, axis=-1)
+        has_scored_s = jnp.any(s_mask & (q_sg > _UNSCORED_THRESHOLD), axis=-1)
+        merge_active = has_unscored_u & has_scored_s
+
+        pi_ref_s_mass = jnp.sum(jnp.where(s_mask, pi_ref_probs, 0.0), axis=-1)
+        pi_ref_u_mass = jnp.sum(jnp.where(u_mask, pi_ref_probs, 0.0), axis=-1)
+        q_s_safe = jnp.where(s_mask, jnp.clip(q_sg, _LOG_PROB_FLOOR, 20.0), 0.0)
+        q_s_mass = jnp.sum(jnp.where(s_mask, jnp.exp(q_s_safe), 0.0), axis=-1)
+        is_cond_s = q_s_mass >= (1.0 - 1.0e-4)
+
+        eps_mass = jnp.asarray(1.0e-12, dtype=dtype)
+        floor_val = jnp.asarray(cfg.tail_prob_floor, dtype=dtype)
+        one = jnp.asarray(1.0, dtype=dtype)
+
+        # Conditional top-k target on S: scale S by pi_ref_s_mass so merging with log_pi_ref
+        # on U preserves pi_ref's exact tail mass when q_search | S == pi_ref | S.
+        log_q_s_cond, _ = _masked_log_softmax_and_probs(q_sg, s_mask)
+        s_shift = jnp.log(jnp.clip(pi_ref_s_mass, eps_mass, one))
+        q_cond_merged = jnp.where(
+            s_mask, log_q_s_cond + s_shift[..., None], jnp.where(unscored_u, log_pi_ref, q_sg)
+        )
+
+        # Unnormalized sub-distribution on S carrying mass q_s_mass: rescale log_pi_ref on U
+        # to carry residual mass (1 - q_s_mass).
+        u_shift = jnp.log(jnp.clip(one - q_s_mass, floor_val, one)) - jnp.log(
+            jnp.clip(pi_ref_u_mass, eps_mass, one)
+        )
+        q_sub_merged = jnp.where(unscored_u, log_pi_ref + u_shift[..., None], q_sg)
+
+        q_merged = jnp.where(is_cond_s[..., None], q_cond_merged, q_sub_merged)
+        q_fallback = jnp.where(unscored_u, log_pi_ref, q_sg)
+        q_filled = jnp.where(merge_active[..., None], q_merged, q_fallback)
     else:
         q_filled = q_sg
 
