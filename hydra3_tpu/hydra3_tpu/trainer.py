@@ -76,6 +76,12 @@ from .credit_exposure_diag import (
     compute_learner_exposure_ledger,
     theoretical_equal_rate_exposure,
 )
+from .decoupled_hlgauss_nap import (
+    apply_nap_and_readout_cap_jax,
+    apply_singular_clip_jax,
+    extract_frob_norms_jax,
+    safe_frob_norm_jax,
+)
 from .eval_tpu import (
     _EVENT_GRU_KEYS,
     _NON_BACKBONE_PREFIXES,
@@ -4574,6 +4580,12 @@ class Hydra3TpuTrainer:
         self._actor_l2_init_wd: float = float(getattr(rl_cfg, "actor_l2_init_wd", 0.0))
         self.privq_init_params: ParamsDict | None = None
         self.actor_init_params: ParamsDict | None = None
+        self._actor_nap_init_norms: dict[str, jax.Array] | None = None
+        self._privq_nap_init_norms: dict[str, jax.Array] | None = None
+        self._nap_project_actor_fn: Any = None
+        self._nap_project_privq_fn: Any = None
+        self._singular_clip_actor_fn: Any = None
+        self._singular_clip_privq_fn: Any = None
         self._cstar_opp: float = 0.0
         self._ema_cstar_opp_cov: float = 0.0
         self._ema_cstar_opp_var: float = 0.0
@@ -6273,6 +6285,195 @@ class Hydra3TpuTrainer:
         if actor_init is not None:
             self.set_actor_init_params(actor_init, force=force)
 
+    def set_nap_init_norms(
+        self,
+        *,
+        actor_norms: Mapping[str, Any] | None = None,
+        privq_norms: Mapping[str, Any] | None = None,
+        force: bool = True,
+    ) -> None:
+        """Install or restore per-leaf float32 Frobenius norm targets for periodic NaP projection."""
+        if actor_norms is not None and (force or self._actor_nap_init_norms is None):
+            self._actor_nap_init_norms = {
+                k: jax.device_put(jnp.asarray(float(v), dtype=jnp.float32), self._sharding)
+                for k, v in actor_norms.items()
+                if not str(k).startswith("_")
+            }
+        if privq_norms is not None and (force or self._privq_nap_init_norms is None):
+            self._privq_nap_init_norms = {
+                k: jax.device_put(jnp.asarray(float(v), dtype=jnp.float32), self._sharding)
+                for k, v in privq_norms.items()
+                if not str(k).startswith("_")
+            }
+
+    def _ensure_nap_init_norms(
+        self, norms: dict[str, jax.Array] | None, cur_params: ParamsDict
+    ) -> dict[str, jax.Array]:
+        """Ensure per-leaf float32 Frobenius norm targets match `cur_params` keys on `self._sharding`."""
+        if norms is None:
+            raw = extract_frob_norms_jax(cur_params)
+            return {
+                k: jax.device_put(jnp.asarray(v, dtype=jnp.float32), self._sharding)
+                for k, v in raw.items()
+            }
+        cur_keys = list(cur_params.keys())
+        if len(norms) == len(cur_keys) and all(
+            (k in norms)
+            and isinstance(norms[k], jax.Array)
+            and (norms[k].ndim == 0)
+            and (norms[k].dtype == jnp.float32)
+            and (norms[k].sharding == self._sharding)
+            for k in cur_keys
+        ):
+            return norms
+        out: dict[str, jax.Array] = {}
+        for k, cur_v in cur_params.items():
+            nv = norms.get(k)
+            if nv is not None and jnp.asarray(nv).ndim == 0:
+                out[k] = jax.device_put(jnp.asarray(nv, dtype=jnp.float32), self._sharding)
+            else:
+                out[k] = jax.device_put(
+                    safe_frob_norm_jax(jnp.asarray(cur_v, dtype=jnp.float32)), self._sharding
+                )
+        return out
+
+    def _nap_exclude_prefixes(self, *, is_privq: bool) -> tuple[str, ...]:
+        """Return frozen subtree prefixes excluded from periodic NaP and SingularClip."""
+        rl_cfg = self.rl_cfg
+        if is_privq:
+            if (
+                (not bool(rl_cfg.use_q_boost))
+                and float(rl_cfg.q_rk4_weight) <= 0.0
+                and float(rl_cfg.q_mse_weight) <= 0.0
+            ):
+                return ("scorer.",)
+            return ()
+        skip_bh = (float(rl_cfg.b1_weight) <= 0.0) and (float(rl_cfg.b2_weight) <= 0.0)
+        act_rk4_w = (
+            float(rl_cfg.actor_rank4_weight)
+            if float(getattr(rl_cfg, "actor_rank4_weight", -1.0)) >= 0.0
+            else float(rl_cfg.rank4_weight)
+        )
+        act_hlg_w = (
+            float(rl_cfg.actor_hlgauss_weight)
+            if float(getattr(rl_cfg, "actor_hlgauss_weight", -1.0)) >= 0.0
+            else float(rl_cfg.hlgauss_weight)
+        )
+        skip_vh = bool(rl_cfg.skip_actor_value_head or (act_rk4_w <= 0.0 and act_hlg_w <= 0.0))
+        ex_list: list[str] = []
+        if skip_bh:
+            ex_list.append("belief.")
+        if skip_vh:
+            ex_list.append("critic.")
+        return tuple(ex_list)
+
+    def _get_nap_project_fn(self, *, is_privq: bool) -> Any:
+        """Build cached donated JIT for periodic NaP 2D trunk projection (`readout_max_norm=None`)."""
+        cached = self._nap_project_privq_fn if is_privq else self._nap_project_actor_fn
+        if cached is not None:
+            return cached
+        rl_cfg = self.rl_cfg
+        shrink_beta = float(rl_cfg.nap_shrink_beta)
+        enable_s3 = bool(
+            self.privq_cfg.enable_s3_equiv if is_privq else self.actor_cfg.enable_s3_equiv
+        )
+        ex_prefixes = self._nap_exclude_prefixes(is_privq=is_privq)
+
+        def _post_s3_rescale(out_p: ParamsDict, init_n: dict[str, jax.Array]) -> ParamsDict:
+            if not enable_s3:
+                return out_p
+            out_s3 = project_s3_equiv_params(out_p)
+            if (
+                ("belief." not in ex_prefixes)
+                and ("belief.w_b1_red5" in out_s3)
+                and ("belief.w_b1_red5" in init_n)
+            ):
+                w_r5 = out_s3["belief.w_b1_red5"]
+                tn_r5 = jnp.asarray(init_n["belief.w_b1_red5"], dtype=jnp.float32)
+                cur_n = safe_frob_norm_jax(w_r5)
+                ok_r5 = (
+                    jnp.isfinite(tn_r5)
+                    & (tn_r5 > jnp.float32(1.0e-12))
+                    & (cur_n > jnp.float32(1.0e-12))
+                )
+                scaled = (
+                    w_r5.astype(jnp.float32) * (tn_r5 / jnp.where(ok_r5, cur_n, jnp.float32(1.0)))
+                ).astype(w_r5.dtype)
+                out_s3 = {**out_s3, "belief.w_b1_red5": jnp.where(ok_r5, scaled, w_r5)}
+            return out_s3
+
+        if shrink_beta > 0.0:
+
+            @jax.jit(donate_argnums=(0,))
+            def _nap_proj_sp(
+                params: ParamsDict,
+                init_norms: dict[str, jax.Array],
+                rng_k: jax.Array,
+            ) -> ParamsDict:
+                out = apply_nap_and_readout_cap_jax(
+                    params,
+                    init_norms,
+                    readout_max_norm=None,
+                    exclude_prefixes=ex_prefixes,
+                    shrink_beta=shrink_beta,
+                    rng_key=rng_k,
+                )
+                return _post_s3_rescale(out, init_norms)
+
+            fn: Any = _nap_proj_sp
+        else:
+
+            @jax.jit(donate_argnums=(0,))
+            def _nap_proj_det(
+                params: ParamsDict,
+                init_norms: dict[str, jax.Array],
+            ) -> ParamsDict:
+                out = apply_nap_and_readout_cap_jax(
+                    params,
+                    init_norms,
+                    readout_max_norm=None,
+                    exclude_prefixes=ex_prefixes,
+                    shrink_beta=0.0,
+                    rng_key=None,
+                )
+                return _post_s3_rescale(out, init_norms)
+
+            fn = _nap_proj_det
+
+        if is_privq:
+            self._nap_project_privq_fn = fn
+        else:
+            self._nap_project_actor_fn = fn
+        return fn
+
+    def _get_singular_clip_fn(self, *, is_privq: bool) -> Any:
+        """Build cached donated JIT for periodic SVD SingularClip on 2D trunk matrices."""
+        cached = self._singular_clip_privq_fn if is_privq else self._singular_clip_actor_fn
+        if cached is not None:
+            return cached
+        c_max = float(self.rl_cfg.singular_clip_cmax)
+        enable_s3 = bool(
+            self.privq_cfg.enable_s3_equiv if is_privq else self.actor_cfg.enable_s3_equiv
+        )
+        ex_prefixes = self._nap_exclude_prefixes(is_privq=is_privq)
+
+        @jax.jit(donate_argnums=(0,))
+        def _sclip_proj(params: ParamsDict) -> ParamsDict:
+            out = apply_singular_clip_jax(
+                params,
+                c_max=c_max,
+                exclude_prefixes=ex_prefixes,
+            )
+            if enable_s3:
+                out = project_s3_equiv_params(out)
+            return out
+
+        if is_privq:
+            self._singular_clip_privq_fn = _sclip_proj
+        else:
+            self._singular_clip_actor_fn = _sclip_proj
+        return _sclip_proj
+
     def _prepare_l2_init_params(
         self, init_params: ParamsDict | None, cur_params: ParamsDict
     ) -> ParamsDict:
@@ -6708,6 +6909,18 @@ class Hydra3TpuTrainer:
             out["init_dw1_w"] = self._init_dw1_np.tolist()
         if self._init_dw2_np is not None:
             out["init_dw2_w"] = self._init_dw2_np.tolist()
+        if self._actor_nap_init_norms is not None:
+            out["actor_nap_init_norms"] = {
+                k: float(v)
+                for k, v in self._actor_nap_init_norms.items()
+                if not str(k).startswith("_") and jnp.asarray(v).ndim == 0
+            }
+        if self._privq_nap_init_norms is not None:
+            out["privq_nap_init_norms"] = {
+                k: float(v)
+                for k, v in self._privq_nap_init_norms.items()
+                if not str(k).startswith("_") and jnp.asarray(v).ndim == 0
+            }
         if self._vr2_estimator is not None:
             out.update(self._vr2_estimator.export_state())
         if self._opd_buffer is not None:
@@ -6912,6 +7125,12 @@ class Hydra3TpuTrainer:
             w2 = np.ascontiguousarray(np.asarray(data["init_dw2_w"], dtype=np.float32))
             self._init_dw2_np = w2
             self._init_dw2_d = jax.device_put(jnp.asarray(w2, dtype=jnp.float32), self._sharding)
+        raw_actor_nap = data.get("actor_nap_init_norms")
+        if isinstance(raw_actor_nap, dict) and raw_actor_nap:
+            self.set_nap_init_norms(actor_norms=raw_actor_nap, force=True)
+        raw_privq_nap = data.get("privq_nap_init_norms")
+        if isinstance(raw_privq_nap, dict) and raw_privq_nap:
+            self.set_nap_init_norms(privq_norms=raw_privq_nap, force=True)
         if self._vr2_estimator is not None:
             self._vr2_estimator.restore_state(data)
         if self._opd_buffer is not None and isinstance(data.get("opd_buffer_state"), dict):
@@ -8803,6 +9022,7 @@ class Hydra3TpuTrainer:
                         u4=u4,
                         gamma=rl_cfg.gamma,
                         gae_lambda=rl_cfg.gae_lambda,
+                        gae_lambda_critic=rl_cfg.gae_lambda_critic,
                         gae_lam_inter=outcomes_tb.gae_lam_inter,
                         use_q_boost=rl_cfg.use_q_boost,
                         boot_v_exp_abs=boot_v_exp_abs,
@@ -8830,6 +9050,7 @@ class Hydra3TpuTrainer:
                         u4=u4,
                         gamma=rl_cfg.gamma,
                         gae_lambda=rl_cfg.gae_lambda,
+                        gae_lambda_critic=rl_cfg.gae_lambda_critic,
                         gae_lam_inter=outcomes_tb.gae_lam_inter,
                         use_q_boost=rl_cfg.use_q_boost,
                         boot_v_exp_abs=boot_v_exp_abs,
@@ -19325,6 +19546,16 @@ class Hydra3TpuTrainer:
         N_steps = C * T
         n_grp_total = N_steps // K
         sched = generation_schedule(gen, rl_cfg)
+        stage_gen = int(sched.get("stage_gen", gen))
+        if rl_cfg.nap_every > 0 and stage_gen > rl_cfg.nap_start_gen:
+            if rl_cfg.nap_target in ("actor", "both"):
+                self._actor_nap_init_norms = self._ensure_nap_init_norms(
+                    self._actor_nap_init_norms, state.actor
+                )
+            if rl_cfg.nap_target in ("critic", "both"):
+                self._privq_nap_init_norms = self._ensure_nap_init_norms(
+                    self._privq_nap_init_norms, state.privq
+                )
 
         opp_list: list[ParamsDict] = (
             list(league_pool)
@@ -19391,7 +19622,6 @@ class Hydra3TpuTrainer:
             and hasattr(pool, "stage_raw_tick")
             and hasattr(pool, "get_raw_k_flat_u32")
         )
-        stage_gen = int(sched.get("stage_gen", gen))
         fork_start_gen = int(getattr(rl_cfg, "fork_start_gen", 0))
         fork_ramp_gens = max(0, int(getattr(rl_cfg, "fork_ramp_gens", 0)))
         fork_min_critic_ev = float(getattr(rl_cfg, "fork_min_critic_ev", 0.0))
@@ -25753,6 +25983,47 @@ class Hydra3TpuTrainer:
                 privq_gnbs.append(gnb_r)
                 privq_nfs.append(nf_r)
 
+        # Periodic SVD SingularClip + NaP 2D trunk projection strictly BEFORE eog_fn so EMA,
+        # eval_ema, edm2_ema, rollout caches, and R-NaD _actor_kl_ref consume post-projection
+        # weights. Running SingularClip before NaP preserves BOTH kappa <= c_max^2 and exact NaP norm.
+        privq_stepped = len(privq_gns) > 0
+        if (
+            rl_cfg.singular_clip_every > 0
+            and stage_gen > rl_cfg.nap_start_gen
+            and (stage_gen % rl_cfg.singular_clip_every == 0)
+        ):
+            if actor_stepped and rl_cfg.nap_target in ("actor", "both"):
+                actor_p = self._get_singular_clip_fn(is_privq=False)(actor_p)
+            if privq_stepped and rl_cfg.nap_target in ("critic", "both"):
+                privq_p = self._get_singular_clip_fn(is_privq=True)(privq_p)
+        if (
+            rl_cfg.nap_every > 0
+            and stage_gen > rl_cfg.nap_start_gen
+            and (stage_gen % rl_cfg.nap_every == 0)
+        ):
+            if (
+                actor_stepped
+                and rl_cfg.nap_target in ("actor", "both")
+                and self._actor_nap_init_norms is not None
+            ):
+                nap_actor_fn = self._get_nap_project_fn(is_privq=False)
+                if rl_cfg.nap_shrink_beta > 0.0:
+                    rng_key, nap_a_rng = jax.random.split(rng_key)
+                    actor_p = nap_actor_fn(actor_p, self._actor_nap_init_norms, nap_a_rng)
+                else:
+                    actor_p = nap_actor_fn(actor_p, self._actor_nap_init_norms)
+            if (
+                privq_stepped
+                and rl_cfg.nap_target in ("critic", "both")
+                and self._privq_nap_init_norms is not None
+            ):
+                nap_privq_fn = self._get_nap_project_fn(is_privq=True)
+                if rl_cfg.nap_shrink_beta > 0.0:
+                    rng_key, nap_q_rng = jax.random.split(rng_key)
+                    privq_p = nap_privq_fn(privq_p, self._privq_nap_init_norms, nap_q_rng)
+                else:
+                    privq_p = nap_privq_fn(privq_p, self._privq_nap_init_norms)
+
         # Hit #5C: Fused end-of-gen EMA + canaries + ALL rollout/infer weight packs + ONE D2H scalar transfer!
         # Update actor_ema continuously every gen (matching CUDA v72_rl_trainer.cu:7293-7307),
         # keep frozen BC anchor untouched when kl_ref_frozen_bc=True, and on periodic ref_reset_every > 0
@@ -26449,6 +26720,8 @@ class Hydra3TpuTrainer:
             metrics["kl_ema"] = metrics["actor/kl_ema"]
             metrics["approx_kl"] = metrics["actor/approx_kl"]
             metrics["clip_frac"] = metrics["actor/clip_frac"]
+            metrics["clip_frac_low"] = metrics.get("actor/clip_frac_low", 0.0)
+            metrics["clip_frac_high"] = metrics.get("actor/clip_frac_high", 0.0)
             metrics["dual_clip_frac"] = metrics.get("actor/dual_clip_frac", 0.0)
             metrics["ratio_dev_mean"] = metrics.get("actor/ratio_dev_mean", 0.0)
             self._win_clip.append(metrics["clip_frac"])

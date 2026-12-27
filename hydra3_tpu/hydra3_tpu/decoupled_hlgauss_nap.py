@@ -22,6 +22,9 @@ DEFAULT_READOUT_KEYS: tuple[str, ...] = (
     "w_out",
     "w_hlgauss",
     "w_rank4",
+    "w_q_rank4",
+    "w_q_rank4_opp",
+    "w_q_pub_rank4",
     "w_perm24",
     "w_b2_danger",
     "w_b2_wait",
@@ -382,6 +385,7 @@ def apply_nap_and_readout_cap_jax(
     readout_key_substrings: tuple[str, ...] = DEFAULT_READOUT_KEYS,
     exclude_leaf_names: tuple[str, ...] = DEFAULT_EXCLUDE_LEAF_NAMES,
     exclude_key_substrings: tuple[str, ...] = ("embed", "emb"),
+    exclude_prefixes: tuple[str, ...] = (),
     readout_max_norm: float | None = None,
     shrink_beta: float = 0.0,
     rng_key: jax.Array | None = None,
@@ -404,6 +408,7 @@ def apply_nap_and_readout_cap_jax(
     ro_keys = tuple(s.lower() for s in readout_key_substrings)
     ex_leaves = frozenset(s.lower() for s in exclude_leaf_names)
     ex_subs = tuple(s.lower() for s in exclude_key_substrings)
+    ex_prefixes = tuple(s.lower() for s in exclude_prefixes if s)
     b_c, omb = _F32(beta_f), _F32(1.0 - beta_f)
 
     def _sp(wf: jax.Array, ref: Any, tn: jax.Array, key: jax.Array | None, ps: str) -> jax.Array:
@@ -424,6 +429,9 @@ def apply_nap_and_readout_cap_jax(
         segs = tuple(s for s in ps.split(".") if s)
         leaf_name, wf = (segs[-1] if segs else ""), arr.astype(_F32)
 
+        if any(ps.startswith(p) for p in ex_prefixes) or any(s in ps for s in ex_subs):
+            return leaf
+
         if _matches_readout(segs, leaf_name, ro_keys):
             tn = _resolve_target_norm(ref, arr.shape, ps)
             out = wf
@@ -435,7 +443,7 @@ def apply_nap_and_readout_cap_jax(
             return out.astype(arr.dtype)
 
         skip = arr.ndim < min_ndim or _is_bias_leaf(leaf_name) or leaf_name in ex_leaves
-        if skip or any(s in ps for s in ex_subs):
+        if skip:
             return leaf
 
         tn = _resolve_target_norm(ref, arr.shape, ps)
@@ -452,6 +460,71 @@ def apply_nap_and_readout_cap_jax(
     return jax.tree_util.tree_map_with_path(
         _leaf, params, init_norms_or_params, jax.tree_util.tree_unflatten(treedef, subkeys)
     )
+
+
+def apply_singular_clip_jax(
+    params: Any,
+    *,
+    c_max: float = 2.0,
+    c_min: float | None = None,
+    readout_key_substrings: tuple[str, ...] = DEFAULT_READOUT_KEYS,
+    exclude_leaf_names: tuple[str, ...] = DEFAULT_EXCLUDE_LEAF_NAMES,
+    exclude_key_substrings: tuple[str, ...] = ("embed", "emb"),
+    exclude_prefixes: tuple[str, ...] = (),
+    eps: float = 1e-12,
+) -> Any:
+    """Exact scale-guarded SVD SingularClip (`arXiv:2608.18319` Thm. 4.2) on 2D trunk weights."""
+    cmax_f = _check_float(c_max, "c_max", lo=0.0, strict_lo=True)
+    if c_min is None:
+        if cmax_f < 1.0:
+            raise ValueError(f"c_max must be >= 1.0 when c_min is None, got {c_max!r}")
+        cmin_f = 1.0 / cmax_f
+    else:
+        cmin_f = _check_float(c_min, "c_min", lo=0.0, strict_lo=True)
+        if cmin_f > cmax_f:
+            raise ValueError(f"c_min ({cmin_f}) must be <= c_max ({cmax_f})")
+    eps_f = _F32(_check_float(eps, "eps", lo=0.0, strict_lo=True))
+
+    treedef = jax.tree_util.tree_structure(params)
+    if treedef.num_leaves == 0:
+        raise ValueError("params must be non-empty")
+
+    ro_keys = tuple(s.lower() for s in readout_key_substrings)
+    ex_leaves = frozenset(s.lower() for s in exclude_leaf_names)
+    ex_subs = tuple(s.lower() for s in exclude_key_substrings)
+    ex_prefixes = tuple(s.lower() for s in exclude_prefixes if s)
+    cmin_c, cmax_c, z0, z1 = _F32(cmin_f), _F32(cmax_f), _F32(0.0), _F32(1.0)
+
+    def _leaf(kp: Any, leaf: Any) -> Any:
+        if not _is_array_like(leaf):
+            return leaf
+        arr = jnp.asarray(leaf)
+        if arr.size == 0 or not jnp.issubdtype(arr.dtype, jnp.floating) or arr.ndim != 2:
+            return leaf
+        ps = jax.tree_util.keystr(kp, simple=True, separator=".").lower()
+        segs = tuple(s for s in ps.split(".") if s)
+        leaf_name = segs[-1] if segs else ""
+        if (
+            any(ps.startswith(p) for p in ex_prefixes)
+            or any(s in ps for s in ex_subs)
+            or _matches_readout(segs, leaf_name, ro_keys)
+            or _is_bias_leaf(leaf_name)
+            or leaf_name in ex_leaves
+        ):
+            return leaf
+
+        wf = arr.astype(_F32)
+        max_abs = jnp.max(jnp.abs(wf))
+        ok = (max_abs > eps_f) & jnp.isfinite(max_abs)
+        safe_s = jnp.where(ok, max_abs, z1)
+        wu = jnp.where(ok, wf / safe_s, z0)
+        u, s_u, vh = jnp.linalg.svd(wu, full_matrices=False)
+        s_true = jnp.where(s_u > z0, safe_s * s_u, z0)
+        s_clip = jnp.clip(s_true, cmin_c, cmax_c)
+        proj = (u * s_clip[None, :]) @ vh
+        return jnp.where(ok, proj, wf).astype(arr.dtype)
+
+    return jax.tree_util.tree_map_with_path(_leaf, params)
 
 
 def _policy_prep(

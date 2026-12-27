@@ -4632,7 +4632,7 @@ struct SearchSlotBank {
     AlignedSlab<i32> event_lens, legal_counts, cand_action_id_bk, root_seat, actor_seat;
     AlignedSlab<i32> max_ply, ply_done, scratch_act_ids, active_orig_idx;
     AlignedSlab<u8> active, latched, latched_term;
-    AlignedSlab<float> leaf_util, leaf_rank4;
+    AlignedSlab<float> leaf_util, leaf_util4, leaf_rank4;
 
     void bind_pub_layout(int eff_bucket) {
         if (eff_bucket <= 0 || eff_bucket > capacity) {
@@ -4738,6 +4738,7 @@ struct SearchSlotBank {
         latched.allocate(cu);
         latched_term.allocate(cu);
         leaf_util.allocate(cu);
+        leaf_util4.allocate(cu * 4U);
         leaf_rank4.allocate(cu * 4U);
     }
 
@@ -4898,6 +4899,7 @@ public:
                 bk.leaf_util.ptr[lane] = 0.0F;
                 bk.max_ply.ptr[lane] = 0;
                 bk.ply_done.ptr[lane] = 0;
+                std::memset(bk.leaf_util4.ptr + static_cast<std::size_t>(lane) * 4U, 0, 16U);
                 std::memset(bk.leaf_rank4.ptr + static_cast<std::size_t>(lane) * 4U, 0, 16U);
                 if (lane >= total) {
                     bk.active.ptr[lane] = 0U;
@@ -4952,6 +4954,7 @@ public:
             std::memset(bk.latched.ptr + eb, 0, rem);
             std::memset(bk.latched_term.ptr + eb, 0, rem);
             std::memset(bk.leaf_util.ptr + eb, 0, rem * sizeof(float));
+            std::memset(bk.leaf_util4.ptr + eb * 4U, 0, rem * 4U * sizeof(float));
             std::memset(bk.leaf_rank4.ptr + eb * 4U, 0, rem * 4U * sizeof(float));
             std::memset(bk.root_seat.ptr + eb, 0, rem * sizeof(i32));
             std::memset(bk.actor_seat.ptr + eb, 0, rem * sizeof(i32));
@@ -5012,6 +5015,7 @@ public:
                 bk.leaf_util.ptr[lane] = 0.0F;
                 bk.max_ply.ptr[lane] = 0;
                 bk.ply_done.ptr[lane] = 0;
+                std::memset(bk.leaf_util4.ptr + static_cast<std::size_t>(lane) * 4U, 0, 16U);
                 std::memset(bk.leaf_rank4.ptr + static_cast<std::size_t>(lane) * 4U, 0, 16U);
                 if (lane >= total) {
                     bk.active.ptr[lane] = 0U;
@@ -5072,6 +5076,7 @@ public:
             std::memset(bk.latched.ptr + eb, 0, rem);
             std::memset(bk.latched_term.ptr + eb, 0, rem);
             std::memset(bk.leaf_util.ptr + eb, 0, rem * sizeof(float));
+            std::memset(bk.leaf_util4.ptr + eb * 4U, 0, rem * 4U * sizeof(float));
             std::memset(bk.leaf_rank4.ptr + eb * 4U, 0, rem * 4U * sizeof(float));
             std::memset(bk.root_seat.ptr + eb, 0, rem * sizeof(i32));
             std::memset(bk.actor_seat.ptr + eb, 0, rem * sizeof(i32));
@@ -5238,6 +5243,10 @@ public:
                 );
                 const GrpEvalResult ev = vgrp_.eval_state(s, pf, lane_cr);
                 bk.leaf_util.ptr[lu] = ev.util[hero];
+                float* u4_dst = bk.leaf_util4.ptr + lu * 4U;
+                for (int rel = 0; rel < 4; ++rel) {
+                    u4_dst[rel] = ev.util[(hero + rel) & 3];
+                }
                 std::memcpy(bk.leaf_rank4.ptr + lu * 4U, ev.probs[hero], 4U * sizeof(float));
             }
         });
@@ -6187,7 +6196,7 @@ private:
         const RiichiUraRbPre& pre,
         int hero,
         const float pf[4],
-        float& out_util,
+        float out_util4[4],
         float out_rank4[4]
     ) const noexcept {
         if (!pre.eligible) {
@@ -6336,7 +6345,7 @@ private:
             agari_cert_rules_from_rule_config(rules_, pre.pre_round_limit, kTargetScore * 100);
         const int hero_idx = hero & 3;
         const double inv_tot = 1.0 / static_cast<double>(total_unseen);
-        double exp_u = 0.0;
+        double exp_u4[4] = {};
         double exp_r4[4] = {};
         for (int i = 0; i < n_uniq; ++i) {
             i32 sc100[kPlayers];
@@ -6357,12 +6366,16 @@ private:
                 lane_cr
             );
             const double prob = static_cast<double>(uniq_cnt[i]) * inv_tot;
-            exp_u += prob * static_cast<double>(ev_d.util[hero_idx]);
+            for (int rel = 0; rel < 4; ++rel) {
+                exp_u4[rel] += prob * static_cast<double>(ev_d.util[(hero_idx + rel) & 3]);
+            }
             for (int r = 0; r < 4; ++r) {
                 exp_r4[r] += prob * static_cast<double>(ev_d.probs[hero_idx][r]);
             }
         }
-        out_util = static_cast<float>(exp_u);
+        for (int rel = 0; rel < 4; ++rel) {
+            out_util4[rel] = static_cast<float>(exp_u4[rel]);
+        }
         for (int r = 0; r < 4; ++r) {
             out_rank4[r] = static_cast<float>(exp_r4[r]);
         }
@@ -6439,14 +6452,25 @@ private:
         bool zero_latch_payload = true
     ) noexcept {
         const auto lu = static_cast<std::size_t>(orig_lane);
+        const int hero_idx = hero & 3;
         State& s = bk.states[lu];
-        auto finish_latch = [&](float u_val, const float r4_val[4]) noexcept {
+        auto finish_latch = [&](const float u4_rel[4], const float r4_val[4]) noexcept {
             bk.active.ptr[lu] = 0U;
             bk.latched.ptr[lu] = 1U;
             bk.latched_term.ptr[lu] = s.terminated ? 1U : 0U;
-            bk.leaf_util.ptr[lu] = u_val;
+            bk.leaf_util.ptr[lu] = u4_rel[0];
+            std::memcpy(bk.leaf_util4.ptr + lu * 4U, u4_rel, 4U * sizeof(float));
             std::memcpy(bk.leaf_rank4.ptr + lu * 4U, r4_val, 4U * sizeof(float));
             clear_lane_pub_into(bk, orig_lane, pub, pub_slot, zero_latch_payload);
+        };
+        auto finish_latch_ev = [&](const GrpEvalResult& ev) noexcept {
+            const float u4_rel[4] = {
+                ev.util[hero_idx],
+                ev.util[(hero_idx + 1) & 3],
+                ev.util[(hero_idx + 2) & 3],
+                ev.util[(hero_idx + 3) & 3],
+            };
+            finish_latch(u4_rel, ev.probs[hero_idx]);
         };
         auto step_and_maybe_latch = [&](int step_act) noexcept -> bool {
             const bool maybe_win =
@@ -6464,17 +6488,17 @@ private:
                     kTargetScore * 100
                 );
                 const GrpEvalResult ev = vgrp_.eval_state(s, pf, lane_cr);
-                finish_latch(ev.util[hero & 3], ev.probs[hero & 3]);
+                finish_latch_ev(ev);
                 return true;
             }
             const RiichiUraRbPre rb_pre = capture_riichi_ura_rb_pre(s, step_act);
             if (!step_one_for_latch(s, step_act, bk.seeds[lu], bk.deals[lu])) {
                 return false;
             }
-            float u_out = 0.0F;
+            float u4_out[4] = {};
             float r4_out[4] = {};
-            if (try_eval_riichi_ura_rb(s, rb_pre, hero, pf, u_out, r4_out)) {
-                finish_latch(u_out, r4_out);
+            if (try_eval_riichi_ura_rb(s, rb_pre, hero_idx, pf, u4_out, r4_out)) {
+                finish_latch(u4_out, r4_out);
             } else {
                 const AgariCertRuleParams lane_cr = agari_cert_rules_from_rule_config(
                     rules_,
@@ -6482,7 +6506,7 @@ private:
                     kTargetScore * 100
                 );
                 const GrpEvalResult ev = vgrp_.eval_state(s, pf, lane_cr);
-                finish_latch(ev.util[hero & 3], ev.probs[hero & 3]);
+                finish_latch_ev(ev);
             }
             return true;
         };

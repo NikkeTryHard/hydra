@@ -1664,6 +1664,12 @@ def _reconcile_resume_arch_flags(
         print(f"[RESUME] Restored arch flags from checkpoint: {', '.join(restored)}", flush=True)
 
 
+def _normalize_optional_ckpt_path(raw: Any) -> str:
+    """Normalize empty / 'none' / 'null' (case-insensitive) optional checkpoint CLI values to ''."""
+    s = str(raw or "").strip()
+    return "" if s.lower() in ("", "none", "null") else s
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     p = argparse.ArgumentParser(description="Hydra3 v7.2-Clean Pure Zero-RL TPU Trainer")
@@ -1946,6 +1952,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--privq-ema-beta", type=float, default=0.95)
     p.add_argument("--clip-lo", type=float, default=0.04)
     p.add_argument("--clip-hi", type=float, default=0.06)
+    p.add_argument(
+        "--cispo-weight",
+        type=float,
+        default=0.0,
+        help="CISPO detached clipped-IS surrogate blend in [0.0, 1.0] (0.0 => pure PPO/DAPO, 1.0 => pure CISPO)",
+    )
+    p.add_argument(
+        "--cispo-eps-lo",
+        type=float,
+        default=-1.0,
+        help="CISPO lower clip epsilon in (0.0, 1.0) (<0.0 => inherit --clip-lo)",
+    )
+    p.add_argument(
+        "--cispo-eps-hi",
+        type=float,
+        default=-1.0,
+        help="CISPO upper clip epsilon >= 0.0 (<0.0 => inherit --clip-hi)",
+    )
     p.add_argument("--decay-clip", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument(
         "--clip-power",
@@ -2410,6 +2434,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--alpha-q-warmup-gens", type=int, default=40)
     p.add_argument("--gae-lambda", type=float, default=0.98)
     p.add_argument(
+        "--gae-lambda-critic",
+        type=float,
+        default=1.0,
+        help="Decoupled-GAE critic lambda_V in [0.0, 1.0] (default 1.0 => unbiased MC)",
+    )
+    p.add_argument(
         "--gae-lam-inter-start",
         type=float,
         default=0.98,
@@ -2601,6 +2631,43 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=float,
         default=0.03,
         help="RMS drift threshold before NaP RMSNorm gamma decay triggers (default 0.03)",
+    )
+    p.add_argument(
+        "--nap-every",
+        type=int,
+        default=0,
+        help=">0 => periodic NaP 2D trunk Frobenius projection every K gens right before EOG finalize (0 => off)",
+    )
+    p.add_argument(
+        "--nap-target",
+        type=str,
+        default="actor",
+        choices=("actor", "critic", "both"),
+        help="Target network(s) for periodic NaP 2D trunk projection (actor | critic | both, default actor)",
+    )
+    p.add_argument(
+        "--nap-shrink-beta",
+        type=float,
+        default=0.0,
+        help="Optional NaP Soft Shrink-and-Perturb beta in [0.0, 1.0) (default 0.0 => deterministic projection)",
+    )
+    p.add_argument(
+        "--nap-start-gen",
+        type=int,
+        default=0,
+        help="Delay periodic NaP norm snapshot & projection until stage_gen > nap_start_gen (default 0)",
+    )
+    p.add_argument(
+        "--singular-clip-every",
+        type=int,
+        default=0,
+        help=">0 => periodic SVD SingularClip every K gens pre-EOG (arXiv:2608.18319, 0 => off)",
+    )
+    p.add_argument(
+        "--singular-clip-cmax",
+        type=float,
+        default=2.0,
+        help="SingularClip upper bound c_max >= 1.0 clamping singular values into [1/c_max, c_max] (default 2.0)",
     )
     p.add_argument(
         "--qboost-4seat", action="store_true", help="Enable 4-seat QBoost head on PrivQCritic"
@@ -2994,6 +3061,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--xprof-start-gen", type=int, default=22)
     p.add_argument("--xprof-end-gen", type=int, default=24)
     args = p.parse_args(raw_argv)
+    for _ckpt_attr in (
+        "init_actor",
+        "init_privq",
+        "init_actor_ema",
+        "init_privq_ema",
+        "init_eval_ema",
+        "init_actor_opt",
+        "init_privq_opt",
+        "kl_ref_ckpt",
+        "eval_ref_ckpt",
+    ):
+        if hasattr(args, _ckpt_attr):
+            setattr(args, _ckpt_attr, _normalize_optional_ckpt_path(getattr(args, _ckpt_attr)))
     explicit_arch_flags: set[str] = set()
     for attr_name, cli_flags in (
         ("preset", ("--preset",)),
@@ -3143,6 +3223,62 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         or float(args.nap_gamma_drift_thr) < 0.0
     ):
         raise ValueError("--nap-* parameters must be >= 0")
+    if int(args.nap_every) < 0:
+        raise ValueError(f"--nap-every must be >= 0, got {args.nap_every}")
+    nap_tgt_arg = str(args.nap_target).strip().lower()
+    if nap_tgt_arg not in ("actor", "critic", "both"):
+        raise ValueError(
+            f"Unsupported --nap-target={args.nap_target!r}; expected actor|critic|both"
+        )
+    args.nap_target = nap_tgt_arg
+    nap_beta_arg = float(args.nap_shrink_beta)
+    if (not np.isfinite(nap_beta_arg)) or nap_beta_arg < 0.0 or nap_beta_arg >= 1.0:
+        raise ValueError(
+            f"--nap-shrink-beta must be finite and in [0, 1), got {args.nap_shrink_beta}"
+        )
+    if int(args.nap_start_gen) < 0:
+        raise ValueError(f"--nap-start-gen must be >= 0, got {args.nap_start_gen}")
+    if int(args.singular_clip_every) < 0:
+        raise ValueError(f"--singular-clip-every must be >= 0, got {args.singular_clip_every}")
+    sc_cmax_arg = float(args.singular_clip_cmax)
+    if (not np.isfinite(sc_cmax_arg)) or sc_cmax_arg < 1.0:
+        raise ValueError(
+            f"--singular-clip-cmax must be finite and >= 1.0, got {args.singular_clip_cmax}"
+        )
+    if int(args.nap_every) > 0:
+        if bool(args.enable_hyperball):
+            raise ValueError("--nap-every > 0 is mutually exclusive with --enable-hyperball")
+        if float(args.actor_gpa_mu_x) > 0.0 and float(args.actor_gpa_mu_y) > 0.0:
+            raise ValueError("--nap-every > 0 is mutually exclusive with Smooth GPA in Stage-1")
+    if int(args.singular_clip_every) > 0:
+        if bool(args.enable_hyperball):
+            raise ValueError(
+                "--singular-clip-every > 0 is mutually exclusive with --enable-hyperball"
+            )
+        if float(args.actor_gpa_mu_x) > 0.0 and float(args.actor_gpa_mu_y) > 0.0:
+            raise ValueError(
+                "--singular-clip-every > 0 is mutually exclusive with Smooth GPA in Stage-1"
+            )
+    gae_lc_arg = float(args.gae_lambda_critic)
+    if (not np.isfinite(gae_lc_arg)) or gae_lc_arg < 0.0 or gae_lc_arg > 1.0:
+        raise ValueError(
+            f"--gae-lambda-critic must be finite and in [0, 1], got {args.gae_lambda_critic}"
+        )
+    cispo_w_arg = float(args.cispo_weight)
+    if (not np.isfinite(cispo_w_arg)) or cispo_w_arg < 0.0 or cispo_w_arg > 1.0:
+        raise ValueError(f"--cispo-weight must be finite and in [0, 1], got {args.cispo_weight}")
+    cispo_elo_arg = float(args.cispo_eps_lo)
+    if not np.isfinite(cispo_elo_arg):
+        raise ValueError(f"--cispo-eps-lo must be finite, got {args.cispo_eps_lo}")
+    if cispo_elo_arg >= 0.0 and not (0.0 < cispo_elo_arg < 1.0):
+        raise ValueError(
+            f"--cispo-eps-lo must be < 0 (inherit --clip-lo) or in (0, 1), got {args.cispo_eps_lo}"
+        )
+    cispo_ehi_arg = float(args.cispo_eps_hi)
+    if not np.isfinite(cispo_ehi_arg):
+        raise ValueError(f"--cispo-eps-hi must be finite, got {args.cispo_eps_hi}")
+    if cispo_w_arg > 0.0 and bool(args.use_hbspo):
+        raise ValueError("--cispo-weight > 0 is mutually exclusive with --use-hbspo")
     if int(args.pion_start_gen) < 0:
         raise ValueError(f"--pion-start-gen must be >= 0, got {args.pion_start_gen}")
     if int(args.hyperball_start_gen) < 0:
@@ -3462,11 +3598,12 @@ def _check_alerts(
 
     if actor_stepped and ent_v is not None and float(ent_v) > 0.0:
         ent = float(ent_v)
+        ent_hi_red = 2.80 if (from_scratch and g < 64) else 2.40
         if ent < 0.18:
             alerts.append({"level": "RED", "rule": "entropy_collapse", "gen": g, "val": ent})
         elif ent < 0.32:
             alerts.append({"level": "YELLOW", "rule": "entropy_low", "gen": g, "val": ent})
-        elif ent > 2.40:
+        elif ent > ent_hi_red:
             alerts.append({"level": "RED", "rule": "entropy_explosion", "gen": g, "val": ent})
         elif g >= 2000 and ent > 1.35:
             alerts.append({"level": "YELLOW", "rule": "entropy_high", "gen": g, "val": ent})
@@ -3679,7 +3816,8 @@ def _check_alerts(
                 }
             )
 
-    if g >= 50 and float(m.get("critic/q_act_rk4_ce", 0.0)) > 1.45:
+    critic_div_min_gen = 100 if from_scratch else 50
+    if g >= critic_div_min_gen and float(m.get("critic/q_act_rk4_ce", 0.0)) > 1.45:
         alerts.append(
             {"level": "RED", "rule": "critic_divergence", "gen": g, "val": m["critic/q_act_rk4_ce"]}
         )
@@ -4409,6 +4547,36 @@ def main() -> None:
             "locks Gen-0 scratch radii (prefer --hyperball-start-gen 256 or disable on scratch).",
             flush=True,
         )
+    if (
+        float(args.cispo_weight) > 0.0
+        and int(args.ppo_epochs) == 1
+        and int(args.num_minibatches) == 1
+    ):
+        print(
+            "[TPU WARN] --cispo-weight > 0 with --ppo-epochs 1 and --num-minibatches 1 is "
+            "strictly on-policy (ratio == 1.0) and degenerate with standard PPO.",
+            flush=True,
+        )
+    if int(args.nap_every) > 0 and (
+        (str(args.nap_target) in ("actor", "both") and float(args.actor_l2_init_wd) > 0.0)
+        or (str(args.nap_target) in ("critic", "both") and float(args.critic_l2_init_wd) > 0.0)
+    ):
+        print(
+            "[TPU WARN] --nap-every > 0 combined with positive L2-Init WD on the same target "
+            "applies conflicting norm constraints.",
+            flush=True,
+        )
+    if (
+        from_scratch
+        and float(args.critic_rollout_weight) <= 0.0
+        and int(args.critic_warmup_gens) == 0
+    ):
+        print(
+            "[TPU WARN] --from-scratch with --critic-rollout-weight <= 0 and --critic-warmup-gens 0 "
+            "risks early Pure-TV critic deadlock while tv_ring fills (prefer --critic-warmup-gens >= 24 "
+            "or --critic-rollout-weight > 0).",
+            flush=True,
+        )
     _rl_field_names = {f.name for f in dataclasses.fields(V72RlConfig)}
     _rl_loop_kw: dict[str, Any] = {}
     if "core_muon_lr_mult" in _rl_field_names:
@@ -4456,6 +4624,9 @@ def main() -> None:
         privq_ema_beta=args.privq_ema_beta,
         clip_lo=args.clip_lo,
         clip_hi=args.clip_hi,
+        cispo_weight=float(args.cispo_weight),
+        cispo_eps_lo=float(args.cispo_eps_lo),
+        cispo_eps_hi=float(args.cispo_eps_hi),
         decay_clip=args.decay_clip,
         clip_power=float(args.clip_power),
         clip_min=float(args.clip_min),
@@ -4537,6 +4708,7 @@ def main() -> None:
         alpha_q_end=args.alpha_q_end,
         alpha_q_warmup_gens=args.alpha_q_warmup_gens,
         gae_lambda=args.gae_lambda,
+        gae_lambda_critic=float(args.gae_lambda_critic),
         gae_lam_inter_start=float(args.gae_lam_inter_start),
         gae_lam_inter_end=float(args.gae_lam_inter_end),
         gae_lam_inter_anneal_gens=int(args.gae_lam_inter_anneal_gens),
@@ -4565,6 +4737,12 @@ def main() -> None:
         nap_w_out_cap=float(args.nap_w_out_cap),
         nap_gamma_decay=float(args.nap_gamma_decay),
         nap_gamma_drift_thr=float(args.nap_gamma_drift_thr),
+        nap_every=int(args.nap_every),
+        nap_target=str(args.nap_target),
+        nap_shrink_beta=float(args.nap_shrink_beta),
+        nap_start_gen=int(args.nap_start_gen),
+        singular_clip_every=int(args.singular_clip_every),
+        singular_clip_cmax=float(args.singular_clip_cmax),
         critic_replay_gens=args.critic_replay_gens,
         critic_replay_passes=args.critic_replay_passes,
         s3_privq_replay=bool(args.s3_privq_replay),
@@ -4688,6 +4866,22 @@ def main() -> None:
         extra_flags.append(
             f"nap=({rl_cfg.nap_w_out_cap},{rl_cfg.nap_gamma_decay},{rl_cfg.nap_gamma_drift_thr})"
         )
+    if rl_cfg.nap_every > 0:
+        extra_flags.append(
+            f"nap_proj=(every={rl_cfg.nap_every},tgt={rl_cfg.nap_target},"
+            f"beta={rl_cfg.nap_shrink_beta:g},start={rl_cfg.nap_start_gen})"
+        )
+    if rl_cfg.singular_clip_every > 0:
+        extra_flags.append(
+            f"sclip=(every={rl_cfg.singular_clip_every},cmax={rl_cfg.singular_clip_cmax:g},"
+            f"tgt={rl_cfg.nap_target},start={rl_cfg.nap_start_gen})"
+        )
+    if rl_cfg.cispo_weight > 0.0:
+        c_lo_tag = f"{rl_cfg.cispo_eps_lo:g}" if rl_cfg.cispo_eps_lo >= 0.0 else "clip_lo"
+        c_hi_tag = f"{rl_cfg.cispo_eps_hi:g}" if rl_cfg.cispo_eps_hi >= 0.0 else "clip_hi"
+        extra_flags.append(f"cispo={rl_cfg.cispo_weight:g}({c_lo_tag},{c_hi_tag})")
+    if abs(rl_cfg.gae_lambda_critic - 1.0) > 1.0e-9:
+        extra_flags.append(f"gae_lam_c={rl_cfg.gae_lambda_critic:g}")
     if rl_cfg.critic_l2_init_wd > 0.0 or rl_cfg.actor_l2_init_wd > 0.0:
         extra_flags.append(f"l2_init=({rl_cfg.actor_l2_init_wd:g},{rl_cfg.critic_l2_init_wd:g})")
     if rl_cfg.q_huber_delta > 0.0:

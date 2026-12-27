@@ -1108,6 +1108,14 @@ class V72RlConfig:
     nap_w_out_cap: float = 0.0  # >0 => SwiGLU-safe NaP 1-sided L2 ball cap on actor scorer.w_out
     nap_gamma_decay: float = 0.0  # >0 => soft RMSNorm gamma_* decay toward 1.0 past drift thr
     nap_gamma_drift_thr: float = 0.03  # RMS drift threshold before NaP gamma decay triggers
+    nap_every: int = 0  # >0 => periodic NaP 2D trunk Frobenius projection every K gens pre-EOG
+    nap_target: str = "actor"  # "actor" | "critic" | "both"
+    nap_shrink_beta: float = 0.0  # [0, 1) => optional Soft Shrink-and-Perturb during NaP
+    nap_start_gen: int = 0  # >=0 => delay NaP norm snapshot & projection until stage_gen > start
+    singular_clip_every: int = (
+        0  # >0 => periodic SVD SingularClip every K gens pre-EOG (arXiv:2608.18319)
+    )
+    singular_clip_cmax: float = 2.0  # >=1.0 => clamp singular values into [1/c_max, c_max]
     pion_s1_guard_beta: float = (
         0.0  # >0 => 2-step power-iter leading-singular-value guard on w_o/w_down
     )
@@ -1125,6 +1133,9 @@ class V72RlConfig:
     decay_clip: bool = False  # VRPO v2 decaying clip proportional to actor_lr / base_actor_lr
     clip_power: float = 0.0  # >0 => Ataraxos independent post-warmup power-law clip decay
     clip_min: float = 0.015  # Minimum clip floor for decay_clip / clip_power (legacy default 0.015)
+    cispo_weight: float = 0.0  # [0, 1] => 0.0 pure PPO/DAPO, 1.0 pure CISPO, (0, 1) blend
+    cispo_eps_lo: float = -1.0  # <0 => inherit clip_lo; >=0 => strict (0, 1) CISPO lower clip
+    cispo_eps_hi: float = -1.0  # <0 => inherit clip_hi; >=0 => CISPO upper clip
     dual_clip: float = 2.0
     adv_clip: float = 5.0
     adv_fixed_scale: float = 0.0  # >0.0 (e.g. 0.24) => divide adv_td & a_q by fixed physical scale
@@ -1191,6 +1202,7 @@ class V72RlConfig:
     # GAE / Q-Boosting / CRN Wall-Luck LOO / Stationary Kyoku-End V_GRP
     gamma: float = 1.0
     gae_lambda: float = 0.95
+    gae_lambda_critic: float = 1.0
     gae_lam_inter_start: float = 0.98
     gae_lam_inter_end: float = 0.98
     gae_lam_inter_anneal_gens: int = 320
@@ -1653,6 +1665,73 @@ class V72RlConfig:
                 object.__setattr__(self, "dr_control_variate", False)
         if si_eps > 0.0:
             _ = self.to_single_interv_config()
+
+        gae_lc = float(self.gae_lambda_critic)
+        if (not math.isfinite(gae_lc)) or gae_lc < 0.0 or gae_lc > 1.0:
+            raise ValueError(
+                f"gae_lambda_critic must be finite and in [0.0, 1.0], got {self.gae_lambda_critic!r}"
+            )
+        cispo_w = float(self.cispo_weight)
+        if (not math.isfinite(cispo_w)) or cispo_w < 0.0 or cispo_w > 1.0:
+            raise ValueError(
+                f"cispo_weight must be finite and in [0.0, 1.0], got {self.cispo_weight!r}"
+            )
+        cispo_elo = float(self.cispo_eps_lo)
+        if not math.isfinite(cispo_elo):
+            raise ValueError(f"cispo_eps_lo must be finite, got {self.cispo_eps_lo!r}")
+        if cispo_elo >= 0.0 and not (0.0 < cispo_elo < 1.0):
+            raise ValueError(
+                f"cispo_eps_lo must be < 0.0 (inherit clip_lo) or in (0.0, 1.0), "
+                f"got {self.cispo_eps_lo!r}"
+            )
+        cispo_ehi = float(self.cispo_eps_hi)
+        if not math.isfinite(cispo_ehi):
+            raise ValueError(f"cispo_eps_hi must be finite, got {self.cispo_eps_hi!r}")
+        if cispo_w > 0.0 and bool(self.use_hbspo):
+            raise ValueError("cispo_weight > 0.0 is mutually exclusive with use_hbspo=True")
+        if int(self.nap_every) < 0:
+            raise ValueError(f"nap_every must be >= 0, got {self.nap_every!r}")
+        nap_tgt = str(self.nap_target).strip().lower()
+        if nap_tgt not in ("actor", "critic", "both"):
+            raise ValueError(
+                f"Unsupported nap_target={self.nap_target!r}; expected actor|critic|both"
+            )
+        object.__setattr__(self, "nap_target", nap_tgt)
+        nap_beta = float(self.nap_shrink_beta)
+        if (not math.isfinite(nap_beta)) or nap_beta < 0.0 or nap_beta >= 1.0:
+            raise ValueError(
+                f"nap_shrink_beta must be finite and in [0.0, 1.0), got {self.nap_shrink_beta!r}"
+            )
+        if int(self.nap_start_gen) < 0:
+            raise ValueError(f"nap_start_gen must be >= 0, got {self.nap_start_gen!r}")
+        if int(self.singular_clip_every) < 0:
+            raise ValueError(f"singular_clip_every must be >= 0, got {self.singular_clip_every!r}")
+        sc_cmax = float(self.singular_clip_cmax)
+        if (not math.isfinite(sc_cmax)) or sc_cmax < 1.0:
+            raise ValueError(
+                f"singular_clip_cmax must be finite and >= 1.0, got {self.singular_clip_cmax!r}"
+            )
+        if int(self.nap_every) > 0:
+            if bool(self.enable_hyperball):
+                raise ValueError(
+                    "nap_every > 0 is mutually exclusive with enable_hyperball=True "
+                    "(conflicting sphere constraints)"
+                )
+            if float(self.actor_gpa_mu_x) > 0.0 and float(self.actor_gpa_mu_y) > 0.0:
+                raise ValueError(
+                    "nap_every > 0 is mutually exclusive with Smooth GPA "
+                    "(actor_gpa_mu_x > 0 and actor_gpa_mu_y > 0) in Stage-1"
+                )
+        if int(self.singular_clip_every) > 0:
+            if bool(self.enable_hyperball):
+                raise ValueError(
+                    "singular_clip_every > 0 is mutually exclusive with enable_hyperball=True"
+                )
+            if float(self.actor_gpa_mu_x) > 0.0 and float(self.actor_gpa_mu_y) > 0.0:
+                raise ValueError(
+                    "singular_clip_every > 0 is mutually exclusive with Smooth GPA "
+                    "(actor_gpa_mu_x > 0 and actor_gpa_mu_y > 0) in Stage-1"
+                )
 
     def to_single_interv_config(self) -> SingleIntervConfig | None:
         """Build validated `SingleIntervConfig` when `single_interv_eps > 0.0`, else `None`."""
