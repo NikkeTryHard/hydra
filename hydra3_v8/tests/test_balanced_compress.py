@@ -2113,6 +2113,44 @@ def test_wave74c_theorem111_score_offset_mode_deployment_guard() -> None:
         rt.resolve_infonce_score_offset_mode({"score_offset_mode": "log_w_base_exact"})
         == "log_w_base_exact"
     )
+    # DRIFT-W74-1: legacy pre-Wave-74 metadata (absent/empty `score_offset_mode`).
+    assert rt.resolve_infonce_score_offset_mode({"proposal_mode": "defensive_mis"}) == "ratio_only"
+    assert (
+        rt.resolve_infonce_score_offset_mode(
+            {"score_offset_mode": "  ", "proposal_mode": "DEFENSIVE_MIS"}
+        )
+        == "ratio_only"
+    )
+    assert (
+        rt.resolve_infonce_score_offset_mode(
+            {"proposal_mode": "joint_dfa_lpl", "joint_dfa_mode": "scarcity_seq"}
+        )
+        == "ratio_only"
+    )
+    assert (
+        rt.resolve_infonce_score_offset_mode(
+            {"proposal_mode": "joint_dfa_lpl", "joint_dfa_mode": "scarcity_imh"}
+        )
+        == ""
+    )
+    assert rt.resolve_infonce_score_offset_mode({"proposal_mode": "legacy"}) == ""
+    assert rt.resolve_infonce_score_offset_mode({"proposal_mode": "constructive"}) == ""
+    assert (
+        rt.resolve_infonce_score_offset_mode(
+            {"score_offset_mode": "log_w_mis_exact", "proposal_mode": "defensive_mis"}
+        )
+        == "log_w_mis_exact"
+    )
+    assert (
+        rt.resolve_infonce_score_offset_mode(
+            {
+                "score_offset_mode": "log_w_base_exact",
+                "proposal_mode": "joint_dfa_lpl",
+                "joint_dfa_mode": "scarcity_seq",
+            }
+        )
+        == "log_w_base_exact"
+    )
 
     rng = np.random.default_rng(7411)
     g_sz, k_prop = 2, 192
@@ -2194,7 +2232,10 @@ def test_wave74c_theorem111_score_offset_mode_deployment_guard() -> None:
     # Capture exact lw_final via stage2_ctx_out["p_norm"] under rank_cube!
     for meta, exp_lw in (
         ({"score_offset_mode": "ratio_only"}, exp_ratio_only_mis),
+        ({"proposal_mode": "defensive_mis"}, exp_ratio_only_mis),
         ({"score_offset_mode": "log_w_mis_exact"}, exp_full_mis),
+        ({"score_offset_mode": "log_w_mis_exact", "proposal_mode": "defensive_mis"}, exp_full_mis),
+        ({"proposal_mode": "legacy"}, exp_full_mis),
         ({}, exp_full_mis),
         (None, exp_full_mis),
     ):
@@ -2271,8 +2312,17 @@ def test_wave74c_theorem111_score_offset_mode_deployment_guard() -> None:
     # scarcity_seq: log_w_base_exact & default keep log_weight_f64; ratio_only avoids double-count.
     for meta, exp_lw in (
         ({"score_offset_mode": "log_w_base_exact"}, exp_full_seq),
+        (
+            {
+                "score_offset_mode": "log_w_base_exact",
+                "proposal_mode": "joint_dfa_lpl",
+                "joint_dfa_mode": "scarcity_seq",
+            },
+            exp_full_seq,
+        ),
         (None, exp_full_seq),
         ({"score_offset_mode": "ratio_only"}, exp_ratio_only_seq),
+        ({"proposal_mode": "joint_dfa_lpl", "joint_dfa_mode": "scarcity_seq"}, exp_ratio_only_seq),
     ):
         s2_sq: dict[str, object] = {}
         cfg_sq = sv8.V8SearchConfig(
@@ -2324,6 +2374,7 @@ def test_wave74c_theorem111_score_offset_mode_deployment_guard() -> None:
     try:
         for meta, exp_lw in (
             ({"score_offset_mode": "ratio_only"}, exp_ratio_only_mis),
+            ({"proposal_mode": "defensive_mis"}, exp_ratio_only_mis),
             ({"score_offset_mode": "log_w_mis_exact"}, exp_full_mis),
         ):
             seen_lw_bfe.clear()

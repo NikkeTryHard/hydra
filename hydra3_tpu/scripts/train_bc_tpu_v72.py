@@ -2040,6 +2040,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--val-dirs", dest="val_dirs", nargs="+", default=None)
     p.add_argument("--manifest-cache", default="")
     p.add_argument("--out-dir", default="v7/v7.2/runs/bc_tpu_v72")
+    p.add_argument(
+        "--no-write-exitcode",
+        action="store_true",
+        default=False,
+        help=(
+            "Skip writing <out-dir>/train.exitcode in finally: "
+            "(used when an outer multi-stage wrapper owns the exit marker)."
+        ),
+    )
     p.add_argument("--init-actor", default="")
     p.add_argument("--init-privq", default="")
     p.add_argument(
@@ -3424,8 +3433,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if pf is not None:
             with contextlib.suppress(RuntimeError, OSError):
                 pf.close()
-        with contextlib.suppress(OSError):
-            _atomic_write_text(exitcode_path, f"{exit_code}\n")
+        if not bool(args.no_write_exitcode):
+            with contextlib.suppress(OSError):
+                _atomic_write_text(exitcode_path, f"{exit_code}\n")
     return exit_code
 
 

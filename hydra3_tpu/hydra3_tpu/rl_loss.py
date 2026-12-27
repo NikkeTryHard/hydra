@@ -3755,7 +3755,9 @@ def actor_minibatch_loss(
             delta_hat_prod = compute_balanced_gate_delta_hat(
                 chosen_g01_u8, lax.stop_gradient(adv_unscaled), jnp.float32(0.0)
             )
-            kl_ema_beta_eff: jax.Array | float = ke_b if use_kl_ema else jnp.float32(0.0)
+            kl_ema_beta_eff: jax.Array | float = (
+                (ke_b * kl_ema_opd_scale) if use_kl_ema else jnp.float32(0.0)
+            )
             rb_out = compute_rb_gate_surrogate(
                 logits_bk,
                 old_lp_bk,

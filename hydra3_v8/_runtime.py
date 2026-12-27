@@ -285,10 +285,25 @@ def resolve_b2_danger_logit_bias(
 def resolve_infonce_score_offset_mode(
     infonce_meta: Mapping[str, str] | None = None,
 ) -> str:
-    """Resolve normalized InfoNCE training `score_offset_mode` metadata (Lean Theorem #111)."""
+    """Resolve normalized InfoNCE training `score_offset_mode` metadata (Lean Theorem #111).
+
+    Pre-Wave-74 checkpoints trained under `defensive_mis` or `joint_dfa_lpl/scarcity_seq`
+    did not stamp `score_offset_mode` and trained with ratio-only (`-log(r_mix/r_0)` / `0`)
+    offsets; infer `"ratio_only"` for those legacy checkpoints so deployment avoids
+    double-counting `log_w_base`, while keeping Wave-24 `legacy`/`constructive` untouched.
+    """
     if not infonce_meta:
         return ""
-    return str(infonce_meta.get("score_offset_mode", "")).strip().lower()
+    raw_mode = str(infonce_meta.get("score_offset_mode") or "").strip().lower()
+    if raw_mode:
+        return raw_mode
+    proposal_mode = str(infonce_meta.get("proposal_mode") or "").strip().lower()
+    joint_dfa_mode = str(infonce_meta.get("joint_dfa_mode") or "").strip().lower()
+    if proposal_mode == "defensive_mis" or (
+        proposal_mode == "joint_dfa_lpl" and joint_dfa_mode == "scarcity_seq"
+    ):
+        return "ratio_only"
+    return ""
 
 
 def weighted_pair_se_np(diff: np.ndarray, p_w: np.ndarray, n_eff: float) -> float:
