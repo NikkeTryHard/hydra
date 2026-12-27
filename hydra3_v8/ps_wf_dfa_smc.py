@@ -7,8 +7,13 @@ heuristic MIS, and Dau & Chopin Waste-Free SMC incremental pool scoring.
 
 from __future__ import annotations
 
+import importlib
 import math
+import os
+import sys
+import threading
 from collections.abc import Callable
+from pathlib import Path
 from typing import NamedTuple
 
 import numpy as np
@@ -20,9 +25,53 @@ _REAL_T = (int, float, np.integer, np.floating)
 _INF: float = math.inf
 _DBL_MAX: float = float(np.finfo(np.float64).max)
 _HALF_DBL_MAX: float = 0.5 * _DBL_MAX
+_INT32_MAX: int = 2_147_483_647
+_UINT64_MAX: int = (1 << 64) - 1
 _INT64_MAX_U64: np.uint64 = np.uint64(np.iinfo(np.int64).max)
 _EXP_FLOOR: float = -708.0
+_MAX_CPP_WF_SWAP_FACES: int = 34
 _LOG_FACT: np.ndarray = np.concatenate((np.zeros(1), np.cumsum(np.log(np.arange(1, 1025.0)))))
+_CPP_WFS_IMPORT_LOCK = threading.Lock()
+_CPP_WFS_TRIED_IMPORT: bool = False
+_MISSING: object = object()
+
+
+def _get_cpp_wf_swap_batch() -> Callable[..., tuple[np.ndarray, np.ndarray, np.ndarray]] | None:
+    """Return `_mahcu_tpu_ext.wf_swap_rejuv_batch` when enabled and available, else None."""
+    if os.environ.get("HYDRA3_DISABLE_CPP_WF_SWAP", "0") == "1":
+        return None
+    global _CPP_WFS_TRIED_IMPORT
+    mod = sys.modules.get("_mahcu_tpu_ext", _MISSING)
+    if mod is None:
+        return None
+    if mod is not _MISSING:
+        fn = getattr(mod, "wf_swap_rejuv_batch", None)
+        if callable(fn):
+            return fn
+    elif _CPP_WFS_TRIED_IMPORT:
+        return None
+    with _CPP_WFS_IMPORT_LOCK:
+        mod = sys.modules.get("_mahcu_tpu_ext", _MISSING)
+        if mod is _MISSING:
+            if _CPP_WFS_TRIED_IMPORT:
+                return None
+            repo_root = Path(__file__).resolve().parents[1]
+            for cand in (
+                repo_root / "hydra3_tpu",
+                repo_root / "build" / "hydra3-tpu",
+                repo_root / "hydra3_tpu" / "cpp" / "build",
+            ):
+                if cand.is_dir() and str(cand) not in sys.path:
+                    sys.path.append(str(cand))
+            try:
+                mod = importlib.import_module("_mahcu_tpu_ext")
+            except ImportError:
+                _CPP_WFS_TRIED_IMPORT = True
+                return None
+        if mod is None:
+            return None
+        fn = getattr(mod, "wf_swap_rejuv_batch", None)
+        return fn if callable(fn) else None
 
 
 def _chk_int(v: object, nm: str, lo: int, hi: int | None = None) -> int:
@@ -136,9 +185,20 @@ def _softmax_ess(log_w: np.ndarray) -> tuple[np.ndarray, float, float]:
 
 
 def _log_fact_sum(arr: np.ndarray) -> float:
-    if int(np.max(arr)) < _LOG_FACT.size:
+    if int(np.min(arr)) >= 0 and int(np.max(arr)) < _LOG_FACT.size:
         return float(np.sum(_LOG_FACT[arr]))
     return float(sum(math.lgamma(int(v) + 1) for v in arr.ravel().tolist()))
+
+
+def _col_supply_log_fact(h: np.ndarray) -> float:
+    if int(np.max(h)) <= 255:
+        return float(np.sum(_LOG_FACT[np.sum(h, axis=0)]))
+    return float(
+        sum(
+            math.lgamma(sum(int(h[z, f]) for z in range(NUM_ZONES)) + 1)
+            for f in range(int(h.shape[1]))
+        )
+    )
 
 
 def _apply_swap(h: np.ndarray, pi: int, f1: int, f2: int) -> np.ndarray:
@@ -282,7 +342,7 @@ def compute_allocation_log_target_np(
 ) -> tuple[float, float, float]:
     """Compute exact `(log_target, log_multiplicity, energy)` for conserved allocation `alloc`."""
     h, _, lp, bf = _val_ap(alloc, log_pot, beta)
-    lt, lm, en, _ = _state_energy(h, lp, bf, _log_fact_sum(np.sum(h, axis=0)), energy_fn)
+    lt, lm, en, _ = _state_energy(h, lp, bf, _col_supply_log_fact(h), energy_fn)
     return lt, lm, en
 
 
@@ -398,13 +458,18 @@ def locally_balanced_conserved_swap_chain_np(
     if not isinstance(include_initial, (bool, np.bool_)):
         raise TypeError("include_initial must be bool")
     inc, gen = bool(include_initial), _coerce_rng(rng)
-    sup = np.sum(h, axis=0)
-    max_v = min(int(np.max(sup)), int(np.max(np.sum(h, axis=1))))
-    lsf = _log_fact_sum(sup)
+    lsf = _col_supply_log_fact(h)
     lt, lm, en, nl = _state_energy(h, lp, bf, lsf, energy_fn)
     if nl == -_INF:
         raise ValueError("initial alloc is forbidden (energy_fn == -inf)")
-    keep = (dt == np.uint8 and max_v <= 255) or (dt == np.int32 and max_v <= 2_147_483_647)
+    if dt == np.uint8:
+        max_v = min(int(np.max(np.sum(h, axis=0))), int(np.max(np.sum(h, axis=1))))
+        keep = max_v <= 255
+    elif dt == np.int32:
+        max_v = min(int(np.max(np.sum(h, axis=0))), int(np.max(np.sum(h, axis=1, dtype=object))))
+        keep = max_v <= _INT32_MAX
+    else:
+        keep = False
     s_o = np.empty((p_len, NUM_ZONES, h.shape[1]), dtype=dt if keep else np.int64)
     lt_o, en_o, lm_o = (np.empty(p_len, dtype=np.float64) for _ in range(3))
     n_st = (p_len - 1) if inc else p_len
@@ -434,6 +499,148 @@ def locally_balanced_conserved_swap_chain_np(
         s_o[io], lt_o[io], en_o[io], lm_o[io] = h, lt, en, lm
     rate = float(np.mean(acc)) if n_st > 0 else 0.0
     return LocallyBalancedSwapChainResult(s_o, lt_o, en_o, lm_o, acc, rate, n_st, n_leg)
+
+
+class WfSwapBatchResult(NamedTuple):
+    states: np.ndarray
+    log_targets: np.ndarray
+    accept_counts: np.ndarray
+    used_cpp: bool
+
+
+def _make_forb_energy_fn(mask: np.ndarray) -> Callable[[np.ndarray], float]:
+    def _efn(h_st: np.ndarray) -> float:
+        return -_INF if bool(np.any(h_st[mask] > 0)) else 0.0
+
+    return _efn
+
+
+def run_wf_swap_rejuv_batch_fast_np(
+    init_alloc: np.ndarray,
+    log_pot: np.ndarray | None,
+    *,
+    forbidden_zone_face: np.ndarray | None = None,
+    chain_length: int = 4,
+    beta: float = 1.0,
+    include_initial: bool = False,
+    seed: int = 0,
+    rng: np.random.Generator | int | None = None,
+    num_threads: int = 0,
+    use_cpp: bool = True,
+) -> WfSwapBatchResult:
+    """Run batched `[G, M, 4, F]` conserved tile-swap rejuvenation with C++ fast path + fallback."""
+    raw = np.asarray(init_alloc)
+    if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.integer):
+        raise TypeError(f"init_alloc must be integer, got {raw.dtype}")
+    if raw.dtype == np.uint64 and bool(np.any(raw > _INT64_MAX_U64)):
+        raise ValueError("init_alloc exceeds int64 range")
+    if raw.ndim != 4 or raw.shape[2] != NUM_ZONES or raw.shape[3] < 1:
+        raise ValueError(f"init_alloc must have shape (G, M, 4, F) with F >= 1, got {raw.shape}")
+    g_sz, m_sz, _, f_sz = (int(x) for x in raw.shape)
+    if g_sz > 0 and m_sz < 1:
+        raise ValueError(f"init_alloc must have M >= 1 when G > 0, got {raw.shape}")
+    if raw.size > 0 and bool(np.any(raw < 0)):
+        raise ValueError("init_alloc must be non-negative")
+
+    p_len = _chk_int(chain_length, "chain_length", 1)
+    bf = _chk_f(beta, "beta", 0.0)
+    if not isinstance(include_initial, (bool, np.bool_)):
+        raise TypeError("include_initial must be bool")
+    if not isinstance(use_cpp, (bool, np.bool_)):
+        raise TypeError("use_cpp must be bool")
+    inc, want_cpp = bool(include_initial), bool(use_cpp)
+    n_thr = _chk_int(num_threads, "num_threads", 0, _INT32_MAX)
+    seed_u64 = _chk_int(seed, "seed", 0, _UINT64_MAX)
+
+    lp_f64: np.ndarray | None = None
+    if log_pot is None:
+        if g_sz > 0 and bf > 0.0:
+            raise ValueError("log_pot is required when beta > 0")
+    else:
+        raw_lp = np.asarray(log_pot)
+        if (
+            raw_lp.dtype == np.bool_
+            or not np.issubdtype(raw_lp.dtype, np.number)
+            or np.iscomplexobj(raw_lp)
+        ):
+            raise TypeError(f"log_pot must be real numeric, got {raw_lp.dtype}")
+        lp_f64 = np.ascontiguousarray(raw_lp, dtype=np.float64)
+        if lp_f64.shape != (g_sz, NUM_ZONES, f_sz):
+            raise ValueError(f"log_pot shape {lp_f64.shape} != {(g_sz, NUM_ZONES, f_sz)}")
+        if lp_f64.size > 0 and not bool(np.all(np.isfinite(lp_f64))):
+            raise ValueError("log_pot contains disallowed non-finite entries")
+
+    forb_u8: np.ndarray | None = None
+    if forbidden_zone_face is not None:
+        raw_fb = np.asarray(forbidden_zone_face)
+        if raw_fb.dtype != np.bool_ and not np.issubdtype(raw_fb.dtype, np.integer):
+            raise TypeError(f"forbidden_zone_face must be bool or integer, got {raw_fb.dtype}")
+        if raw_fb.shape != (g_sz, NUM_ZONES, f_sz):
+            raise ValueError(
+                f"forbidden_zone_face shape {raw_fb.shape} != {(g_sz, NUM_ZONES, f_sz)}"
+            )
+        forb_u8 = np.ascontiguousarray(raw_fb != 0, dtype=np.uint8)
+
+    if g_sz == 0:
+        return WfSwapBatchResult(
+            np.empty((0, m_sz, p_len, NUM_ZONES, f_sz), dtype=np.uint8),
+            np.empty((0, m_sz, p_len), dtype=np.float64),
+            np.empty((0, m_sz), dtype=np.int32),
+            False,
+        )
+
+    init_i64 = raw.astype(np.int64, copy=False)
+    max_init = int(np.max(init_i64))
+    if max_init <= 255:
+        max_sup = np.max(np.sum(init_i64, axis=2), axis=2)
+        max_cap = np.max(np.sum(init_i64, axis=3), axis=2)
+        max_cell = int(np.max(np.minimum(max_sup, max_cap)))
+    else:
+        max_cell = max_init
+
+    cpp_ok = (
+        want_cpp
+        and f_sz <= _MAX_CPP_WF_SWAP_FACES
+        and max_cell <= 255
+        and g_sz * m_sz <= _INT32_MAX
+        and p_len <= _INT32_MAX
+    )
+    cpp_fn = _get_cpp_wf_swap_batch() if cpp_ok else None
+    if cpp_fn is not None:
+        init_u8 = np.ascontiguousarray(init_i64, dtype=np.uint8)
+        cpp_seed = (
+            int(_coerce_rng(rng).integers(0, 1 << 63, dtype=np.uint64))
+            if rng is not None
+            else seed_u64
+        )
+        st_c, lt_c, acc_c = cpp_fn(init_u8, lp_f64, forb_u8, p_len, bf, cpp_seed, inc, n_thr)
+        return WfSwapBatchResult(st_c, lt_c, acc_c, True)
+
+    gen = _coerce_rng(rng) if rng is not None else np.random.default_rng(seed_u64)
+    out_dt = np.uint8 if max_cell <= 255 else np.int64
+    st_o = np.empty((g_sz, m_sz, p_len, NUM_ZONES, f_sz), dtype=out_dt)
+    lt_o = np.empty((g_sz, m_sz, p_len), dtype=np.float64)
+    acc_o = np.empty((g_sz, m_sz), dtype=np.int32)
+    lp_zero = np.zeros((NUM_ZONES, f_sz), dtype=np.float64)
+    for g in range(g_sz):
+        lp_g = lp_zero if lp_f64 is None else lp_f64[g]
+        efn_g: Callable[[np.ndarray], float] | None = None
+        if forb_u8 is not None and bool(np.any(forb_u8[g])):
+            efn_g = _make_forb_energy_fn(forb_u8[g] != 0)
+        for m in range(m_sz):
+            ch = locally_balanced_conserved_swap_chain_np(
+                init_i64[g, m],
+                lp_g,
+                chain_length=p_len,
+                energy_fn=efn_g,
+                beta=bf,
+                include_initial=inc,
+                rng=gen,
+            )
+            st_o[g, m] = ch.states
+            lt_o[g, m] = ch.log_targets
+            acc_o[g, m] = int(np.count_nonzero(ch.accepted))
+    return WfSwapBatchResult(st_o, lt_o, acc_o, False)
 
 
 class TwoStageBalanceMisResult(NamedTuple):

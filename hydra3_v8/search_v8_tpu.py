@@ -76,6 +76,7 @@ from hydra3_v8._runtime import (
     warmup_loaded_tpu_models,
     weighted_pair_se_np,
 )
+from hydra3_v8.grpd_sysrs_margin import certify_constant_sum_margin_gate_np
 from hydra3_v8.joint_dfa_proposal import (
     VALID_JOINT_DFA_MODES,
     VALID_PROPOSAL_MODES,
@@ -83,6 +84,7 @@ from hydra3_v8.joint_dfa_proposal import (
     resolve_proposal_mode,
     resolve_resampler,
 )
+from hydra3_v8.safe_adapt_mp_pikl import select_mp_leakage_pikl_action_np
 
 _VALID_OPP_TYPES: tuple[str, ...] = ("mortal0308", "epsilon760", "hydra711", "v72")
 _XPROF_START_TICK: int = 25
@@ -91,6 +93,147 @@ _MASK64: int = (1 << 64) - 1
 _TAIL_COALESCE_MAX_ACT: int = 64
 _TAIL_COALESCE_MAX_PUB: int = 96
 _TAIL_COALESCE_MAX_SUM: int = 256
+_TOK_HERO_SEAT_ROW: int = 34
+
+
+def _splitmix64(x: int) -> int:
+    z = (int(x) + 0x9E3779B97F4A7C15) & _MASK64
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _MASK64
+    return (z ^ (z >> 31)) & _MASK64
+
+
+def derive_anti_gridlock_root_seed(
+    base_seed: int,
+    root_copy_id: int,
+    hero_seat: int,
+    root_step: int = 0,
+) -> int:
+    """Derive deterministic cohort-merge-invariant uint64 root seed breaking 3v1 seat symmetry."""
+    h = _splitmix64(int(base_seed) & _MASK64)
+    h = _splitmix64(h ^ (int(root_copy_id) & _MASK64))
+    h = _splitmix64(h ^ ((int(hero_seat) & 0x3) * 0x9E3779B97F4A7C15))
+    h = _splitmix64(h ^ (int(root_step) & _MASK64))
+    return int(h)
+
+
+def _softmax_strict_pos_f64(log_probs: np.ndarray) -> np.ndarray:
+    """Compute strictly positive FP64 simplex softmax summing to 1.0 over survivors."""
+    lp = np.asarray(log_probs, dtype=np.float64)
+    if lp.ndim != 1 or lp.size < 1 or not bool(np.all(np.isfinite(lp))):
+        raise ValueError(f"log_probs must be finite 1D array, got shape={lp.shape}")
+    shifted = lp - float(np.max(lp))
+    # Clamp extreme underflow tail to -700 (exp(-700) ~ 9.86e-305 > 0) so every survivor
+    # keeps strictly positive support while exact FP64 probabilities stay unchanged for real gaps.
+    ex = np.exp(np.maximum(shifted, -700.0))
+    p = np.asarray(ex / float(np.sum(ex)), dtype=np.float64)
+    tot = float(np.sum(p))
+    if tot != 1.0:
+        p = np.asarray(p / tot, dtype=np.float64)
+    return p
+
+
+def _sample_categorical_f64(pi: np.ndarray, seed: int) -> int:
+    """Exact inverse-CDF categorical sample from valid FP64 simplex `pi` using `seed`."""
+    p = np.asarray(pi, dtype=np.float64)
+    pos = np.flatnonzero(p > 0.0)
+    if pos.size == 0:
+        raise ValueError("Cannot sample from empty/zero probability vector")
+    last = int(pos[-1])
+    cdf = np.cumsum(p)
+    cdf[last:] = 1.0
+    u_r = float(np.random.default_rng(int(seed)).random())
+    return min(int(np.searchsorted(cdf, u_r, side="right")), last)
+
+
+def _extract_hero_seats_from_tok_np(tok_hard: np.ndarray) -> np.ndarray:
+    """Decode fallback Hero seat index in `[0, 3]` from token row 34 (`init_wind` / `seat_wind`).
+
+    Row 34 cols `8..11` encode `init_wind`, a table-wide hanchan seat bijection across `[0, 3]`
+    (falling back to `seat_wind` cols `4..7`). Live C++ `SearchSlotBank` runs overwrite this with
+    exact `sv["root_seat"]` (`current_player & 3`) in `_run_wave_scheduler._finish`; this decoder
+    serves as the deterministic fallback when `sv["root_seat"]` is absent (e.g., mocked pools).
+    """
+    tok = np.asarray(tok_hard)
+    n_h = int(tok.shape[0])
+    out = np.zeros((n_h,), dtype=np.int32)
+    if n_h == 0 or tok.ndim != 3 or tok.shape[1] <= _TOK_HERO_SEAT_ROW or tok.shape[2] < 12:
+        return out
+    row = tok[:, _TOK_HERO_SEAT_ROW, 4:12]
+    if row.dtype == np.uint16:
+        row_f = (row.astype(np.uint32) << np.uint32(16)).view(np.float32)
+    else:
+        row_f = row.astype(np.float32, copy=False)
+    init_w = row_f[:, 4:8]
+    seat_w = row_f[:, 0:4]
+    has_init = np.max(init_w, axis=1) > 0.5
+    has_seat = np.max(seat_w, axis=1) > 0.5
+    out = np.where(
+        has_init,
+        np.argmax(init_w, axis=1),
+        np.where(has_seat, np.argmax(seat_w, axis=1), 0),
+    ).astype(np.int32)
+    return out
+
+
+def _select_halving_survivors_np(
+    s: np.ndarray,
+    scores: np.ndarray,
+    keep: int,
+    *,
+    pin_incumbent: bool,
+    q_opps_w: np.ndarray | None = None,
+    w_c: np.ndarray | None = None,
+    mp_pikl_leak_weight: float = 0.0,
+    margin_gate_tau_m: float = -1.0,
+) -> np.ndarray:
+    """Pick top-`keep` halving survivors with optional leakage-aware ranking and incumbent pin."""
+    eff_scores = np.asarray(scores, dtype=np.float64)
+    admissible_order: np.ndarray | None = None
+    if (
+        q_opps_w is not None
+        and w_c is not None
+        and (mp_pikl_leak_weight > 0.0 or margin_gate_tau_m >= 0.0)
+        and s.size > 0
+    ):
+        qow = np.asarray(q_opps_w, dtype=np.float64)
+        if qow.ndim != 3 or qow.shape[0] != 3 or qow.shape[1] != int(s.size):
+            raise RuntimeError(
+                f"Stage-1 q_opps_w shape {qow.shape} incompatible with survivors {s.shape}"
+            )
+        if not bool(np.all(np.isfinite(qow))):
+            raise RuntimeError(
+                "Stage-1 q_opps_w contains non-finite values (missing or unpopulated leaf_util4)."
+            )
+        inc_matches = np.flatnonzero(s == 0)
+        inc_pos = int(inc_matches[0]) if inc_matches.size > 0 else 0
+        ww = np.asarray(w_c, dtype=np.float64)
+        p_w = ww / float(np.sum(ww))
+        q_opps_s1 = np.asarray(qow @ p_w, dtype=np.float64)
+        dq_pos = np.maximum(0.0, q_opps_s1 - q_opps_s1[:, inc_pos : inc_pos + 1])
+        if margin_gate_tau_m >= 0.0:
+            # Exact Corollary 5 margin deficit matching `certify_constant_sum_margin_gate_np`.
+            m_hat_s1 = np.sum(dq_pos, axis=0)
+            m_hat_s1[inc_pos] = 0.0
+            adm = m_hat_s1 <= float(margin_gate_tau_m)
+            order_idx = sorted(
+                range(int(s.size)),
+                key=lambda i: (0 if bool(adm[i]) else 1, -float(eff_scores[i]), i),
+            )
+            admissible_order = np.asarray(order_idx[:keep], dtype=np.intp)
+        elif mp_pikl_leak_weight > 0.0:
+            # Exact max-opponent leakage penalty matching `select_mp_leakage_pikl_action_np`.
+            leak_s1 = np.max(dq_pos, axis=0)
+            leak_s1[inc_pos] = 0.0
+            eff_scores = eff_scores - float(mp_pikl_leak_weight) * leak_s1
+    if admissible_order is not None:
+        chosen = s[admissible_order]
+    else:
+        chosen = s[np.argsort(-eff_scores, kind="stable")[:keep]]
+    if pin_incumbent and chosen.size > 0 and (0 in s) and (0 not in chosen):
+        chosen = chosen.copy()
+        chosen[-1] = np.int32(0)
+    return np.sort(chosen).astype(np.int32)
 
 
 def _resolve_progress_log_every(cohort_batch: int, log_every: int = 50) -> int:
@@ -178,6 +321,10 @@ class V8SearchConfig:
     bernoulli_ep_tau: float = 0.0
     bernoulli_ep_eta: float = 0.70
     bernoulli_ep_include_tenpai: bool = False
+    mp_pikl_tau: float = 0.0
+    mp_pikl_leak_weight: float = 0.0
+    margin_gate_tau_m: float = -1.0
+    ggse_eps: float = 0.0
     oracle_belief: bool = False
     num_threads: int = 18
     json_out: str = ""
@@ -199,6 +346,12 @@ class V8SearchConfig:
 
     def validate(self) -> None:
         validate_v8_config(self, _VALID_OPP_TYPES)
+        _validate_anti_gridlock_params(
+            mp_pikl_tau=self.mp_pikl_tau,
+            mp_pikl_leak_weight=self.mp_pikl_leak_weight,
+            margin_gate_tau_m=self.margin_gate_tau_m,
+            ggse_eps=self.ggse_eps,
+        )
 
 
 @dataclass(frozen=True)
@@ -254,6 +407,15 @@ class V8SearchTelemetry:
     bernoulli_ep_kl_sum: float = 0.0
     bernoulli_ep_tr_hits: int = 0
     bernoulli_ep_ess_ratio_sum: float = 0.0
+    mp_pikl_roots: int = 0
+    mp_pikl_kl_sum: float = 0.0
+    mp_pikl_leak_sum: float = 0.0
+    mp_pikl_stoch_flips: int = 0
+    margin_gate_roots: int = 0
+    margin_gate_blocks: int = 0
+    margin_gate_stoch_flips: int = 0
+    ggse_roots: int = 0
+    ggse_stoch_flips: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         dec, hard = max(self.decision_turns, 1), max(self.hard_turns, 1)
@@ -265,6 +427,9 @@ class V8SearchTelemetry:
         mis_r = self.mis_roots
         cess_r = self.cube_ess_roots
         bep_r = self.bernoulli_ep_roots
+        mp_r = self.mp_pikl_roots
+        mg_r = self.margin_gate_roots
+        ggse_r = self.ggse_roots
         out = {
             k: v
             for k, v in asdict(self).items()
@@ -273,6 +438,9 @@ class V8SearchTelemetry:
             and (mis_r > 0 or not k.startswith("mis_"))
             and (cess_r > 0 or not k.startswith("cube_ess_"))
             and (bep_r > 0 or not k.startswith("bernoulli_ep_"))
+            and (mp_r > 0 or not k.startswith("mp_pikl_"))
+            and (mg_r > 0 or not k.startswith("margin_gate_"))
+            and (ggse_r > 0 or not k.startswith("ggse_"))
         }
         out.update(
             hard_turn_rate=self.hard_turns / float(dec),
@@ -307,6 +475,15 @@ class V8SearchTelemetry:
                 bernoulli_ep_kl_mean=self.bernoulli_ep_kl_sum / float(bep_r),
                 bernoulli_ep_tr_hit_rate=self.bernoulli_ep_tr_hits / float(bep_r),
                 bernoulli_ep_ess_ratio_mean=self.bernoulli_ep_ess_ratio_sum / float(bep_r),
+            )
+        if mp_r > 0:
+            out.update(
+                mp_pikl_kl_mean=self.mp_pikl_kl_sum / float(mp_r),
+                mp_pikl_leak_mean=self.mp_pikl_leak_sum / float(mp_r),
+            )
+        if mg_r > 0:
+            out.update(
+                margin_gate_block_rate=self.margin_gate_blocks / float(mg_r),
             )
         return out
 
@@ -403,6 +580,225 @@ def select_v8_search_action(
     se = 0.0 if best_m == 0 else weighted_pair_se_np(qw[best_m] - qw[0], p_w, n_eff)
     jensen = max(0.0, float(np.dot(p_w, np.max(qw, axis=0))) - float(np.max(q_bar)))
     return V8SearchDecision(best_m, q_bar, scores, se, jensen, min(1.0, n_eff / qw.shape[1]))
+
+
+def _validate_anti_gridlock_params(
+    *,
+    mp_pikl_tau: float,
+    mp_pikl_leak_weight: float,
+    margin_gate_tau_m: float,
+    ggse_eps: float,
+) -> tuple[float, float, float, float]:
+    """Validate 4-player 3v1 anti-gridlock hyperparameters and mutual exclusions."""
+    for name, val in (
+        ("--mp-pikl-tau", mp_pikl_tau),
+        ("--mp-pikl-leak-weight", mp_pikl_leak_weight),
+        ("--margin-gate-tau-m", margin_gate_tau_m),
+        ("--ggse-eps", ggse_eps),
+    ):
+        if isinstance(val, (bool, np.bool_)):
+            raise TypeError(f"{name} must be a real float, got bool")
+    mp_tau = float(mp_pikl_tau)
+    mp_leak = float(mp_pikl_leak_weight)
+    mg_tau = float(margin_gate_tau_m)
+    eps = float(ggse_eps)
+    if (not math.isfinite(mp_tau)) or mp_tau < 0.0:
+        raise ValueError(f"--mp-pikl-tau must be finite and >= 0.0, got {mp_pikl_tau!r}")
+    if (not math.isfinite(mp_leak)) or mp_leak < 0.0:
+        raise ValueError(
+            f"--mp-pikl-leak-weight must be finite and >= 0.0, got {mp_pikl_leak_weight!r}"
+        )
+    if not math.isfinite(mg_tau):
+        raise ValueError(f"--margin-gate-tau-m must be finite, got {margin_gate_tau_m!r}")
+    if (not math.isfinite(eps)) or not (0.0 <= eps <= 1.0):
+        raise ValueError(f"--ggse-eps must be finite and lie in [0.0, 1.0], got {ggse_eps!r}")
+    if mp_tau > 0.0 and mg_tau >= 0.0:
+        raise ValueError(
+            "--mp-pikl-tau (> 0) and --margin-gate-tau-m (>= 0) are mutually exclusive"
+        )
+    if mp_leak > 0.0 and mp_tau <= 0.0:
+        raise ValueError("--mp-pikl-leak-weight > 0 requires --mp-pikl-tau > 0")
+    return mp_tau, mp_leak, mg_tau, eps
+
+
+@dataclass(frozen=True)
+class V8AntiGridlockSelection:
+    """Output of final root action selection with optional MP-Leakage piKL / Margin Gate / GGSE."""
+
+    decision: V8SearchDecision
+    chosen_m: int
+    policy: np.ndarray | None = None
+    mode: str = "god_eq"
+    kl_div: float = 0.0
+    chosen_leakage: float = 0.0
+    margin_gate_blocked: bool = False
+    stoch_flipped: bool = False
+
+
+def select_v8_final_action_with_anti_gridlock(
+    log_pi_cands: np.ndarray,
+    q_worlds: np.ndarray,
+    w_worlds: np.ndarray,
+    tau: float,
+    *,
+    q_opps_worlds: np.ndarray | None = None,
+    incumbent_idx: int | None = None,
+    mp_pikl_tau: float = 0.0,
+    mp_pikl_leak_weight: float = 0.0,
+    margin_gate_tau_m: float = -1.0,
+    ggse_eps: float = 0.0,
+    root_seed: int | None = None,
+    prior_kl_floor: float = 0.0,
+    ctrl_bank_mean: np.ndarray | None = None,
+    ctrl_worlds: np.ndarray | None = None,
+) -> V8AntiGridlockSelection:
+    """Final survivor action selector with bit-exact default-off parity and 3v1 anti-gridlock.
+
+    - Default-off (`mp_pikl_tau == 0`, `margin_gate_tau_m < 0`, `ggse_eps == 0`): delegates
+      bit-identically to `select_v8_search_action` with zero extra allocations or RNG draws.
+    - `mp_pikl_tau > 0`: uses audited `select_mp_leakage_pikl_action_np` for validated `q_tilde`
+      and opponent `leakage`, then forms the continuous FP64 Boltzmann piKL distribution
+      `pi_tilt proportional to pi_prior * exp(q_tilde / mp_pikl_tau)` (never collapsing back to
+      un-tilted `pi_prior` when `max_adv <= 0`), optionally blended with `ggse_eps * pi_prior`.
+    - `margin_gate_tau_m >= 0`: runs audited `certify_constant_sum_margin_gate_np` on the
+      God-Equation KL-anchored scores `dec.scores` alongside `(q_opps, incumbent_idx, pi_prior,
+      tau_m, ggse_eps)` and picks `a_cert` (if `ggse_eps == 0`) or samples from `pi_ggse`.
+    - `ggse_eps > 0` alone: mixes `(1 - ggse_eps) * e_{a_det} + ggse_eps * pi_prior` cleanly.
+    """
+    mp_tau, mp_leak, mg_tau, eps = _validate_anti_gridlock_params(
+        mp_pikl_tau=mp_pikl_tau,
+        mp_pikl_leak_weight=mp_pikl_leak_weight,
+        margin_gate_tau_m=margin_gate_tau_m,
+        ggse_eps=ggse_eps,
+    )
+    dec = select_v8_search_action(
+        log_pi_cands,
+        q_worlds,
+        w_worlds,
+        tau,
+        prior_kl_floor=prior_kl_floor,
+        ctrl_bank_mean=ctrl_bank_mean,
+        ctrl_worlds=ctrl_worlds,
+    )
+    if mp_tau == 0.0 and mg_tau < 0.0 and eps == 0.0:
+        return V8AntiGridlockSelection(decision=dec, chosen_m=dec.best_m)
+
+    lp_eff = apply_prior_kl_floor_np(np.asarray(log_pi_cands, dtype=np.float64), prior_kl_floor)
+    pi_prior_s = _softmax_strict_pos_f64(lp_eff)
+    m_surv = int(pi_prior_s.size)
+    inc_pos = int(np.argmax(pi_prior_s)) if incumbent_idx is None else int(incumbent_idx)
+
+    need_q_opps = (mp_leak > 0.0) or (mg_tau >= 0.0)
+    q_opps_s: np.ndarray | None = None
+    if need_q_opps:
+        if q_opps_worlds is None:
+            raise ValueError(
+                "q_opps_worlds (from leaf_util4) is required when "
+                "mp_pikl_leak_weight > 0 or margin_gate_tau_m >= 0"
+            )
+        ww = np.asarray(w_worlds, dtype=np.float64)
+        k_w = int(ww.shape[0])
+        qow = np.asarray(q_opps_worlds, dtype=np.float64)
+        if qow.shape != (3, m_surv, k_w) or not bool(np.all(np.isfinite(qow))):
+            raise ValueError(
+                f"q_opps_worlds must be finite array of shape (3, {m_surv}, {k_w}), got {qow.shape}"
+            )
+        p_w = ww / float(np.sum(ww))
+        q_opps_s = np.asarray(qow @ p_w, dtype=np.float64)
+
+    if mp_tau > 0.0:
+        res_mp = select_mp_leakage_pikl_action_np(
+            pi_prior=pi_prior_s,
+            q_hero=dec.q_bar,
+            q_opps=q_opps_s,
+            incumbent_idx=inc_pos,
+            leakage_eta=mp_leak,
+            pikl_lam=mp_tau,
+            margin_gate=0.0,
+            kl_budget_step=None,
+            seed=None,
+        )
+        # Always compute the continuous FP64 Boltzmann piKL distribution from validated `q_tilde`
+        # so negative rollout Qs and leakage penalties actively suppress dominated/kingmaking
+        # actions even when `max_adv <= 0` (where `res_mp.pi_out` short-circuits to `pi_prior`).
+        q_tilt = np.asarray(res_mp.q_tilde, dtype=np.float64)
+        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+            u_tilt = np.maximum((q_tilt - float(np.max(q_tilt))) / mp_tau, -700.0)
+        log_p0 = np.log(pi_prior_s)
+        pi_tilt = _softmax_strict_pos_f64(log_p0 + u_tilt)
+        if eps > 0.0:
+            pi_final = (1.0 - eps) * pi_tilt + eps * pi_prior_s
+            tot_f = float(np.sum(pi_final))
+            if tot_f != 1.0:
+                pi_final = np.asarray(pi_final / tot_f, dtype=np.float64)
+        else:
+            pi_final = pi_tilt
+        kl_out = max(0.0, float(np.sum(pi_final * (np.log(pi_final) - log_p0))))
+        det_mode = int(np.argmax(pi_final))
+        chosen_m = (
+            _sample_categorical_f64(pi_final, root_seed) if root_seed is not None else det_mode
+        )
+        return V8AntiGridlockSelection(
+            decision=dec,
+            chosen_m=chosen_m,
+            policy=pi_final,
+            mode="mp_pikl",
+            kl_div=kl_out,
+            chosen_leakage=float(res_mp.leakage[chosen_m]),
+            margin_gate_blocked=False,
+            stoch_flipped=(chosen_m != det_mode),
+        )
+
+    if mg_tau >= 0.0:
+        assert q_opps_s is not None
+        res_mg = certify_constant_sum_margin_gate_np(
+            q_hero=dec.scores,
+            q_opps=q_opps_s,
+            incumbent_idx=inc_pos,
+            pi_prior=pi_prior_s,
+            tau_m=mg_tau,
+            ggse_eps=eps,
+        )
+        det_cert = int(res_mg.a_cert)
+        if eps > 0.0:
+            chosen_m = (
+                _sample_categorical_f64(res_mg.pi_ggse, root_seed)
+                if root_seed is not None
+                else int(np.argmax(res_mg.pi_ggse))
+            )
+        else:
+            chosen_m = det_cert
+        return V8AntiGridlockSelection(
+            decision=dec,
+            chosen_m=chosen_m,
+            policy=res_mg.pi_ggse,
+            mode="margin_gate",
+            kl_div=0.0,
+            chosen_leakage=float(res_mg.m_hat[chosen_m]),
+            margin_gate_blocked=bool(res_mg.raw_argmax_rejected),
+            stoch_flipped=(chosen_m != det_cert),
+        )
+
+    pi_mix = eps * pi_prior_s
+    pi_mix[dec.best_m] += 1.0 - eps
+    tot_m = float(np.sum(pi_mix))
+    if tot_m != 1.0:
+        pi_mix = np.asarray(pi_mix / tot_m, dtype=np.float64)
+    chosen_m = (
+        _sample_categorical_f64(pi_mix, root_seed)
+        if root_seed is not None
+        else int(np.argmax(pi_mix))
+    )
+    return V8AntiGridlockSelection(
+        decision=dec,
+        chosen_m=chosen_m,
+        policy=pi_mix,
+        mode="ggse",
+        kl_div=0.0,
+        chosen_leakage=0.0,
+        margin_gate_blocked=False,
+        stoch_flipped=(chosen_m != dec.best_m),
+    )
 
 
 def plan_seq_halving_stages(
@@ -526,6 +922,18 @@ class V8SearchEngine:
     _tail_coalesced_launches: int = field(default=0, init=False)
     _tail_coalesced_slots_saved: int = field(default=0, init=False)
 
+    def _want_q_opps(self) -> bool:
+        return (float(getattr(self.cfg, "mp_pikl_leak_weight", 0.0)) > 0.0) or (
+            float(getattr(self.cfg, "margin_gate_tau_m", -1.0)) >= 0.0
+        )
+
+    def _anti_gridlock_active(self) -> bool:
+        return (
+            (float(getattr(self.cfg, "mp_pikl_tau", 0.0)) > 0.0)
+            or (float(getattr(self.cfg, "margin_gate_tau_m", -1.0)) >= 0.0)
+            or (float(getattr(self.cfg, "ggse_eps", 0.0)) > 0.0)
+        )
+
     def __post_init__(self) -> None:
         self.u4_payoff = np.asarray(self.u4_payoff, dtype=np.float32)
         if self.merge_s4w_within_wave_cap is None:
@@ -533,6 +941,13 @@ class V8SearchEngine:
         if self.batch_merged_cohort_prep is None:
             self.batch_merged_cohort_prep = not bool(self.is_cpu)
         self.num_slots = detect_pool_num_slots(self.sp, self.num_slots)
+        if self._want_q_opps() and hasattr(self.sp, "get_slot_views"):
+            sv0 = self.sp.get_slot_views(0)
+            if isinstance(sv0, Mapping) and ("leaf_util" in sv0) and ("leaf_util4" not in sv0):
+                raise RuntimeError(
+                    "SearchPool slot view is missing 'leaf_util4', which is required when "
+                    "--mp-pikl-leak-weight > 0 or --margin-gate-tau-m >= 0."
+                )
         buf_cap = max(1, int(self.wave_cap))
         self._acts_bufs = [np.zeros((buf_cap,), dtype=np.int32) for _ in range(self.num_slots)]
         self._has_fused_step_pack = hasattr(self.sp, "step_wave_and_pack_pub")
@@ -696,6 +1111,9 @@ class V8SearchEngine:
         q_acc: list[np.ndarray],
         on_wave_done: Callable[[PlannedWave], Sequence[PlannedWave]] | None = None,
         root_copy_ids: np.ndarray | None = None,
+        *,
+        q_opps_acc: list[np.ndarray] | None = None,
+        root_seats_out: np.ndarray | None = None,
     ) -> None:
         if not initial_waves:
             return
@@ -726,12 +1144,33 @@ class V8SearchEngine:
                 self.telemetry.open_leaf_vgrp_evals += n_op
                 sv = self.sp.get_slot_views(sid)
             lu = np.asarray(sv["leaf_util"][:n_l], dtype=np.float64).reshape(-1, k_w)
+            lu4: np.ndarray | None = None
+            if q_opps_acc is not None:
+                lu4_raw = sv.get("leaf_util4")
+                if lu4_raw is None:
+                    raise RuntimeError(
+                        "SearchPool slot view is missing 'leaf_util4', which is required when "
+                        "--mp-pikl-leak-weight > 0 or --margin-gate-tau-m >= 0."
+                    )
+                lu4_arr = np.asarray(lu4_raw, dtype=np.float64)
+                if lu4_arr.ndim != 2 or lu4_arr.shape[0] < n_l or lu4_arr.shape[1] != 4:
+                    raise RuntimeError(
+                        f"SearchPool 'leaf_util4' must have shape [>={n_l}, 4], got {lu4_arr.shape}"
+                    )
+                lu4 = lu4_arr[:n_l, 1:4].reshape(-1, k_w, 3)
+            rs_arr: np.ndarray | None = None
+            if root_seats_out is not None and "root_seat" in sv:
+                rs_arr = np.asarray(sv["root_seat"][:n_l], dtype=np.int32)
             w: PlannedWave = st["wave"]
             w_cols = w.world_cols
             for p_i, (rg, cp) in enumerate(
                 zip(w.pair_root_global.tolist(), w.pair_cand_pos.tolist())
             ):
                 q_acc[rg][cp, w_cols] = lu[p_i]
+                if q_opps_acc is not None and lu4 is not None:
+                    q_opps_acc[rg][:, cp, w_cols] = lu4[p_i].T
+                if root_seats_out is not None and rs_arr is not None:
+                    root_seats_out[rg] = int(rs_arr[p_i * k_w]) & 3
             if on_wave_done is not None:
                 more = on_wave_done(w)
                 if more:
@@ -1052,6 +1491,8 @@ class V8SearchEngine:
         *,
         is_s4w_hard: np.ndarray | None = None,
         root_copy_ids: np.ndarray | None = None,
+        q_opps_acc: list[np.ndarray] | None = None,
+        root_seats_out: np.ndarray | None = None,
     ) -> None:
         has_mixed_s4w = (
             is_s4w_hard is not None and bool(np.any(~is_s4w_hard)) and bool(np.any(is_s4w_hard))
@@ -1076,6 +1517,8 @@ class V8SearchEngine:
             wave_seed,
             q_acc,
             root_copy_ids=root_copy_ids,
+            q_opps_acc=q_opps_acc,
+            root_seats_out=root_seats_out,
         )
 
     def _next_cohort_seed(self, cohort_idx: int) -> tuple[int, int]:
@@ -1101,6 +1544,7 @@ class V8SearchEngine:
         enc_all: Any | None,
         *,
         enc_row_offset: int = 0,
+        event_lens_h: np.ndarray | None = None,
     ) -> tuple[np.ndarray, dict[str, Any] | None]:
         eff_logits, chosen, has_ct, eff_cnt = apply_root_agari_and_twin_gate_np(
             logits,
@@ -1181,6 +1625,17 @@ class V8SearchEngine:
         snaps_bytes, snap_mask = fetch_hero_riichi_snaps(
             self.eval_pool, cohort_idx, h_slots, self.cfg
         )
+        anti_gl = self._anti_gridlock_active()
+        hero_seats = _extract_hero_seats_from_tok_np(tok_hard) if anti_gl else None
+        root_steps = (
+            (
+                np.asarray(event_lens_h[h_slots], dtype=np.int32)
+                if event_lens_h is not None
+                else np.zeros((n_hard,), dtype=np.int32)
+            )
+            if anti_gl
+            else None
+        )
         return chosen, {
             "cohort_idx": int(cohort_idx),
             "h_slots_l": h_slots_l,
@@ -1203,6 +1658,8 @@ class V8SearchEngine:
             "sl_has_non_discard": sl_has_non_discard,
             "snaps_bytes": snaps_bytes,
             "snap_mask": snap_mask,
+            "hero_seats": hero_seats,
+            "root_steps": root_steps,
         }
 
     def _finalize_cohort_hard_roots(
@@ -1287,6 +1744,8 @@ class V8SearchEngine:
             "rank_cube_stage2_ctx": s2_ctx if (s2_ctx is not None and len(s2_ctx) > 0) else None,
             "cv_bank_mean": None if cv_aligned is None else cv_aligned[0],
             "cv_sel": None if cv_aligned is None else cv_aligned[1],
+            "hero_seats": gated.get("hero_seats"),
+            "root_steps": gated.get("root_steps"),
         }
 
     def _prepare_cohort_hard_roots(
@@ -1303,6 +1762,7 @@ class V8SearchEngine:
         enc_all: Any | None,
         *,
         enc_row_offset: int = 0,
+        event_lens_h: np.ndarray | None = None,
     ) -> tuple[np.ndarray, dict[str, Any] | None]:
         chosen, gated = self._gate_cohort_hard_roots(
             cohort_idx,
@@ -1316,6 +1776,7 @@ class V8SearchEngine:
             b2_danger_all,
             enc_all,
             enc_row_offset=enc_row_offset,
+            event_lens_h=event_lens_h,
         )
         if gated is None:
             return chosen, None
@@ -1337,13 +1798,44 @@ class V8SearchEngine:
         rank_cube_stage2_slices: Sequence[tuple[int, int, dict[str, Any]]] | None = None,
         cv_bank_mean: list[np.ndarray] | None = None,
         cv_sel: list[np.ndarray] | None = None,
+        hero_seats: np.ndarray | None = None,
+        root_steps: np.ndarray | None = None,
     ) -> list[int | None]:
         n_hard = len(h_cands)
         k_tot = int(self.cfg.k_worlds)
+        want_q_opps = self._want_q_opps()
+        anti_gridlock = self._anti_gridlock_active()
+        mp_pikl_tau = float(getattr(self.cfg, "mp_pikl_tau", 0.0))
+        mp_pikl_leak_w = float(getattr(self.cfg, "mp_pikl_leak_weight", 0.0))
+        mg_tau_m = float(getattr(self.cfg, "margin_gate_tau_m", -1.0))
+        ggse_eps = float(getattr(self.cfg, "ggse_eps", 0.0))
         surv = [np.arange(int(c.size), dtype=np.int32) for c in h_cands]
         eval_surv = [s.copy() for s in surv]
         k_used = [0] * n_hard
         q_acc = [np.full((int(c.size), k_tot), np.nan, dtype=np.float64) for c in h_cands]
+        q_opps_acc = (
+            [np.full((3, int(c.size), k_tot), np.nan, dtype=np.float64) for c in h_cands]
+            if want_q_opps
+            else None
+        )
+        resolved_seats = (
+            (
+                np.array(hero_seats, dtype=np.int32, copy=True)
+                if hero_seats is not None
+                else np.zeros((n_hard,), dtype=np.int32)
+            )
+            if anti_gridlock
+            else None
+        )
+        resolved_steps = (
+            (
+                np.asarray(root_steps, dtype=np.int32)
+                if root_steps is not None
+                else np.zeros((n_hard,), dtype=np.int32)
+            )
+            if anti_gridlock
+            else None
+        )
         w_seed = (int(self.cfg.seed) ^ 0x517CC1B727220A95) & _MASK64
         if self.cfg.adaptive_k:
             stages = plan_adaptive_k_stages(self.cfg.adaptive_k_min, k_tot)
@@ -1491,13 +1983,28 @@ class V8SearchEngine:
                         ds = select_v8_search_action(
                             h_lps[g][s], q_acc[g][s, :w_e], wc, self.cfg.tau
                         )
-                    surv[g] = np.sort(s[np.argsort(-ds.scores, kind="stable")[:keep]]).astype(
-                        np.int32
+                    surv[g] = _select_halving_survivors_np(
+                        s,
+                        ds.scores,
+                        keep,
+                        pin_incumbent=want_q_opps,
+                        q_opps_w=None if q_opps_acc is None else q_opps_acc[g][:, s, :w_e],
+                        w_c=wc if want_q_opps else None,
+                        mp_pikl_leak_weight=mp_pikl_leak_w,
+                        margin_gate_tau_m=mg_tau_m,
                     )
                 _maybe_recompress_stage2(grp_roots[grp], w_e, r_i)
                 return _plan_group_stage(grp, r_i + 1)
 
             init_waves = _plan_group_stage(1, 0) + _plan_group_stage(0, 0)
+            sched_kw: dict[str, Any] = {
+                "on_wave_done": _on_wave_done,
+                "root_copy_ids": root_copy_ids,
+            }
+            if q_opps_acc is not None:
+                sched_kw["q_opps_acc"] = q_opps_acc
+            if resolved_seats is not None:
+                sched_kw["root_seats_out"] = resolved_seats
             self._run_wave_scheduler(
                 sb_list,
                 worlds,
@@ -1506,8 +2013,7 @@ class V8SearchEngine:
                 init_waves,
                 w_seed,
                 q_acc,
-                on_wave_done=_on_wave_done,
-                root_copy_ids=root_copy_ids,
+                **sched_kw,
             )
         else:
             stage_s4w = is_s4w_hard if (has_s4w and (not has_custom_stage_runner)) else None
@@ -1538,21 +2044,14 @@ class V8SearchEngine:
                         w_seed,
                         q_acc,
                     )
-                elif stage_s4w is not None:
-                    self._run_stage_rollouts(
-                        sb_list,
-                        worlds[:, w_s:w_e],
-                        wv[:, w_s:w_e],
-                        s_cpos,
-                        s_cact,
-                        w_s,
-                        w_e,
-                        w_seed,
-                        q_acc,
-                        is_s4w_hard=stage_s4w,
-                        root_copy_ids=root_copy_ids,
-                    )
                 else:
+                    stage_kw: dict[str, Any] = {"root_copy_ids": root_copy_ids}
+                    if stage_s4w is not None:
+                        stage_kw["is_s4w_hard"] = stage_s4w
+                    if q_opps_acc is not None:
+                        stage_kw["q_opps_acc"] = q_opps_acc
+                    if resolved_seats is not None:
+                        stage_kw["root_seats_out"] = resolved_seats
                     self._run_stage_rollouts(
                         sb_list,
                         worlds[:, w_s:w_e],
@@ -1563,7 +2062,7 @@ class V8SearchEngine:
                         w_e,
                         w_seed,
                         q_acc,
-                        root_copy_ids=root_copy_ids,
+                        **stage_kw,
                     )
                 if w_e == k_tot:
                     break
@@ -1591,7 +2090,15 @@ class V8SearchEngine:
                                     self.cfg.adaptive_alpha,
                                     m_init=int(h_cands[g].size),
                                 )
-                            surv[g] = surv[g][kl]
+                            next_s = surv[g][kl]
+                            if (
+                                want_q_opps
+                                and next_s.size >= 2
+                                and (0 in surv[g])
+                                and (0 not in next_s)
+                            ):
+                                next_s = np.sort(np.append(next_s, np.int32(0))).astype(np.int32)
+                            surv[g] = next_s
                 else:
                     r0_of_3 = len(stages) == 3 and r_i == 0
                     for g in range(n_hard):
@@ -1619,8 +2126,15 @@ class V8SearchEngine:
                             ds = select_v8_search_action(
                                 h_lps[g][s], q_acc[g][s, :w_e], wc, self.cfg.tau
                             )
-                        surv[g] = np.sort(s[np.argsort(-ds.scores, kind="stable")[:keep]]).astype(
-                            np.int32
+                        surv[g] = _select_halving_survivors_np(
+                            s,
+                            ds.scores,
+                            keep,
+                            pin_incumbent=want_q_opps,
+                            q_opps_w=None if q_opps_acc is None else q_opps_acc[g][:, s, :w_e],
+                            w_c=wc if want_q_opps else None,
+                            mp_pikl_leak_weight=mp_pikl_leak_w,
+                            margin_gate_tau_m=mg_tau_m,
                         )
                     _maybe_recompress_stage2(range(n_hard), w_e, r_i)
 
@@ -1632,27 +2146,81 @@ class V8SearchEngine:
                 self.telemetry.world_fallback_roots += 1
                 continue
             s_fin = eval_surv[g] if self.cfg.adaptive_k else surv[g]
-            if cv_bank_mean is not None and cv_sel is not None:
-                dec = select_v8_search_action(
+            if not anti_gridlock:
+                if cv_bank_mean is not None and cv_sel is not None:
+                    dec = select_v8_search_action(
+                        h_lps[g][s_fin],
+                        q_acc[g][s_fin, :ku],
+                        wg,
+                        self.cfg.tau,
+                        ctrl_bank_mean=cv_bank_mean[g][s_fin],
+                        ctrl_worlds=cv_sel[g][s_fin, :ku],
+                    )
+                    best_g = int(s_fin[dec.best_m])
+                    se_g = paired_crn_se_vs_prior_np(
+                        q_acc[g][:, :ku],
+                        best_g,
+                        wg,
+                        ctrl_worlds_g=cv_sel[g][:, :ku],
+                    )
+                else:
+                    dec = select_v8_search_action(
+                        h_lps[g][s_fin], q_acc[g][s_fin, :ku], wg, self.cfg.tau
+                    )
+                    best_g = int(s_fin[dec.best_m])
+                    se_g = paired_crn_se_vs_prior_np(q_acc[g][:, :ku], best_g, wg)
+            else:
+                inc_matches = np.flatnonzero(s_fin == 0)
+                inc_local = int(inc_matches[0]) if inc_matches.size > 0 else None
+                seat_g = int(resolved_seats[g]) if resolved_seats is not None else 0
+                step_g = int(resolved_steps[g]) if resolved_steps is not None else 0
+                root_seed_g = derive_anti_gridlock_root_seed(
+                    int(self.cfg.seed), int(root_copy_ids[g]), seat_g, step_g
+                )
+                q_opps_w_g = None if q_opps_acc is None else q_opps_acc[g][:, s_fin, :ku]
+                sel_ag = select_v8_final_action_with_anti_gridlock(
                     h_lps[g][s_fin],
                     q_acc[g][s_fin, :ku],
                     wg,
                     self.cfg.tau,
-                    ctrl_bank_mean=cv_bank_mean[g][s_fin],
-                    ctrl_worlds=cv_sel[g][s_fin, :ku],
+                    q_opps_worlds=q_opps_w_g,
+                    incumbent_idx=inc_local,
+                    mp_pikl_tau=mp_pikl_tau,
+                    mp_pikl_leak_weight=mp_pikl_leak_w,
+                    margin_gate_tau_m=mg_tau_m,
+                    ggse_eps=ggse_eps,
+                    root_seed=root_seed_g,
+                    ctrl_bank_mean=None if cv_bank_mean is None else cv_bank_mean[g][s_fin],
+                    ctrl_worlds=None if cv_sel is None else cv_sel[g][s_fin, :ku],
                 )
-                se_g = paired_crn_se_vs_prior_np(
-                    q_acc[g][:, :ku],
-                    int(s_fin[dec.best_m]),
-                    wg,
-                    ctrl_worlds_g=cv_sel[g][:, :ku],
+                dec = sel_ag.decision
+                best_g = int(s_fin[sel_ag.chosen_m])
+                se_g = (
+                    paired_crn_se_vs_prior_np(
+                        q_acc[g][:, :ku],
+                        best_g,
+                        wg,
+                        ctrl_worlds_g=cv_sel[g][:, :ku],
+                    )
+                    if cv_sel is not None
+                    else paired_crn_se_vs_prior_np(q_acc[g][:, :ku], best_g, wg)
                 )
-            else:
-                dec = select_v8_search_action(
-                    h_lps[g][s_fin], q_acc[g][s_fin, :ku], wg, self.cfg.tau
-                )
-                se_g = paired_crn_se_vs_prior_np(q_acc[g][:, :ku], int(s_fin[dec.best_m]), wg)
-            best_g = int(s_fin[dec.best_m])
+                if sel_ag.mode == "mp_pikl":
+                    self.telemetry.mp_pikl_roots += 1
+                    self.telemetry.mp_pikl_kl_sum += sel_ag.kl_div
+                    self.telemetry.mp_pikl_leak_sum += sel_ag.chosen_leakage
+                    if sel_ag.stoch_flipped:
+                        self.telemetry.mp_pikl_stoch_flips += 1
+                elif sel_ag.mode == "margin_gate":
+                    self.telemetry.margin_gate_roots += 1
+                    if sel_ag.margin_gate_blocked:
+                        self.telemetry.margin_gate_blocks += 1
+                    if sel_ag.stoch_flipped:
+                        self.telemetry.margin_gate_stoch_flips += 1
+                elif sel_ag.mode == "ggse":
+                    self.telemetry.ggse_roots += 1
+                    if sel_ag.stoch_flipped:
+                        self.telemetry.ggse_stoch_flips += 1
             selected[g] = int(h_cands[g][best_g])
             self.telemetry.ess_ratio_sum += dec.ess_ratio
             self.telemetry.jensen_gap_sum += dec.jensen_gap
@@ -1716,6 +2284,7 @@ class V8SearchEngine:
         )
         enc_full = fwd.get("encoded")
 
+        ev_lens_h = np.asarray(prep["hero_event_lens"], dtype=np.int32)
         chosen, bundle = self._prepare_cohort_hard_roots(
             cohort_idx,
             n_hero,
@@ -1728,6 +2297,7 @@ class V8SearchEngine:
             b2_d_all,
             enc_full,
             enc_row_offset=0,
+            event_lens_h=ev_lens_h[:n_hero],
         )
         if bundle is None:
             return chosen
@@ -1748,6 +2318,8 @@ class V8SearchEngine:
             rank_cube_stage2_slices=s2_slices,
             cv_bank_mean=bundle.get("cv_bank_mean"),
             cv_sel=bundle.get("cv_sel"),
+            hero_seats=bundle.get("hero_seats"),
+            root_steps=bundle.get("root_steps"),
         )
         h_slots = bundle["h_slots"]
         for g, best_slot in enumerate(selected):
@@ -1872,6 +2444,8 @@ class V8SearchEngine:
         s4w_parts: list[np.ndarray] = []
         copy_parts: list[np.ndarray] = []
         desc_parts: list[np.ndarray] = []
+        hero_seats_parts: list[np.ndarray] = []
+        root_steps_parts: list[np.ndarray] = []
         s2_slices_m: list[tuple[int, int, dict[str, Any]]] = []
         cv_mean_all: list[np.ndarray] = []
         cv_sel_all: list[np.ndarray] = []
@@ -1894,6 +2468,7 @@ class V8SearchEngine:
                 b2_d_m[off:end] if b2_d_m is not None else None,
                 enc_full,
                 enc_row_offset=off,
+                event_lens_h=el_m[off:end],
             )
             results[out_idx] = chosen_c
             if gated is not None:
@@ -2026,6 +2601,12 @@ class V8SearchEngine:
             s4w_parts.append(bundle["is_s4w_hard"])
             copy_parts.append(bundle["copy_ids"])
             desc_parts.append(bundle["desc_hard"])
+            hs_b = bundle.get("hero_seats")
+            if hs_b is not None:
+                hero_seats_parts.append(hs_b)
+            rs_b = bundle.get("root_steps")
+            if rs_b is not None:
+                root_steps_parts.append(rs_b)
             s2_c = bundle.get("rank_cube_stage2_ctx")
             if s2_c is not None:
                 s2_slices_m.append((s_off, len(sb_all), s2_c))
@@ -2071,6 +2652,8 @@ class V8SearchEngine:
             rank_cube_stage2_slices=s2_slices_m or None,
             cv_bank_mean=cv_mean_all if has_cv_all else None,
             cv_sel=cv_sel_all if has_cv_all else None,
+            hero_seats=np.concatenate(hero_seats_parts, axis=0) if hero_seats_parts else None,
+            root_steps=np.concatenate(root_steps_parts, axis=0) if root_steps_parts else None,
         )
         for g, best_slot in enumerate(selected):
             if best_slot is None:
@@ -2155,7 +2738,9 @@ def evaluate_search_v8_tpu(
         f"red5_dom={cfg.collapse_red5_dominated} kl_fl={cfg.prior_kl_floor} "
         f"o4_klg={cfg.oorasu_4th_kl_guard} b2_bias={b2_bias:.4f} "
         f"bep=(tau={cfg.bernoulli_ep_tau},eta={cfg.bernoulli_ep_eta},"
-        f"ten={cfg.bernoulli_ep_include_tenpai}) dep_g={dep_g_s}",
+        f"ten={cfg.bernoulli_ep_include_tenpai}) dep_g={dep_g_s} "
+        f"mp_pikl=(tau={cfg.mp_pikl_tau},leak={cfg.mp_pikl_leak_weight}) "
+        f"mg_tau_m={cfg.margin_gate_tau_m} ggse={cfg.ggse_eps}",
         flush=True,
     )
 
@@ -2253,6 +2838,10 @@ def evaluate_search_v8_tpu(
         infonce_use_physics=models.infonce_use_physics,
         b2_bias=b2_bias,
     )
+    summary["search_mp_pikl_tau"] = float(cfg.mp_pikl_tau)
+    summary["search_mp_pikl_leak_weight"] = float(cfg.mp_pikl_leak_weight)
+    summary["search_margin_gate_tau_m"] = float(cfg.margin_gate_tau_m)
+    summary["search_ggse_eps"] = float(cfg.ggse_eps)
     if cfg.json_out:
         atomic_write_json(cfg.json_out, summary)
     return summary
@@ -2366,6 +2955,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=False,
     )
+    ap.add_argument("--mp-pikl-tau", type=float, default=0.0)
+    ap.add_argument("--mp-pikl-leak-weight", type=float, default=0.0)
+    ap.add_argument("--margin-gate-tau-m", type=float, default=-1.0)
+    ap.add_argument("--ggse-eps", type=float, default=0.0)
     ap.add_argument("--oracle-belief", action="store_true")
     ap.add_argument("--num-threads", type=int, default=18)
     ap.add_argument("--json-out", default="")

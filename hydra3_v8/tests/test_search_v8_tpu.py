@@ -110,10 +110,12 @@ from hydra3_v8.search_v8_tpu import (  # noqa: E402
     assign_world_portfolio_models,
     build_arg_parser,
     build_shortlist,
+    derive_anti_gridlock_root_seed,
     parse_rollout_portfolio,
     plan_seq_halving_stages,
     resolve_b2_logit_bias,
     resolve_vgrp_ckpt_path,
+    select_v8_final_action_with_anti_gridlock,
     select_v8_search_action,
     select_v8_seq_halving,
 )
@@ -255,8 +257,8 @@ def test_cli_cleanliness_zero_legacy_flags_and_portfolio_crn_invariance() -> Non
     non_help_actions = [a for a in parser._actions if a.dest != "help"]
     all_opt_strings = {opt for a in non_help_actions for opt in a.option_strings}
 
-    # Strict zero-bloat CLI: only the 53 explicit Hydra v8 flags, zero legacy bloat flags.
-    assert len(non_help_actions) == 53
+    # Strict zero-bloat CLI: only the 57 explicit Hydra v8 flags, zero legacy bloat flags.
+    assert len(non_help_actions) == 57
     assert "--use-residual-cv" in all_opt_strings
     assert "--hard-gate-threat-only" in all_opt_strings
     assert "--hard-gate-b2-danger-thr" in all_opt_strings
@@ -264,6 +266,10 @@ def test_cli_cleanliness_zero_legacy_flags_and_portfolio_crn_invariance() -> Non
     assert "--bernoulli-ep-tau" in all_opt_strings
     assert "--bernoulli-ep-eta" in all_opt_strings
     assert "--bernoulli-ep-include-tenpai" in all_opt_strings
+    assert "--mp-pikl-tau" in all_opt_strings
+    assert "--mp-pikl-leak-weight" in all_opt_strings
+    assert "--margin-gate-tau-m" in all_opt_strings
+    assert "--ggse-eps" in all_opt_strings
     assert "--dep-phys-gamma" in all_opt_strings
     legacy_forbidden = (
         "--privq-ckpt",
@@ -318,6 +324,10 @@ def test_cli_cleanliness_zero_legacy_flags_and_portfolio_crn_invariance() -> Non
     assert cfg.collapse_red5_dominated is False
     assert math.isclose(cfg.prior_kl_floor, 0.0)
     assert cfg.oorasu_4th_kl_guard is False
+    assert math.isclose(cfg.mp_pikl_tau, 0.0)
+    assert math.isclose(cfg.mp_pikl_leak_weight, 0.0)
+    assert math.isclose(cfg.margin_gate_tau_m, -1.0)
+    assert math.isclose(cfg.ggse_eps, 0.0)
     assert cfg.dep_phys_gamma == ()
     assert cfg.portfolio_paths() == ("a.st",)
 
@@ -10933,6 +10943,772 @@ def test_wave120a_win3c_single_buffer_u32_rollout_jit_0ulp_parity() -> None:
             )
 
 
+def test_wave136d_3v1_anti_gridlock_mp_pikl_margin_gate_ggse() -> None:
+    """Verify Wave-136D 3v1 anti-gridlock wiring: default-off parity, MP-piKL, Margin Gate, GGSE."""
+    # 1) Bit-exact default-off parity with select_v8_search_action (with and without CV).
+    log_pi = np.log(np.array([0.55, 0.30, 0.15], dtype=np.float64))
+    q_w = np.array(
+        [
+            [0.10, 0.12, 0.08, 0.10],
+            [0.18, 0.22, 0.14, 0.18],
+            [0.05, 0.06, 0.04, 0.05],
+        ],
+        dtype=np.float64,
+    )
+    w_w = np.array([1.0, 2.0, 1.0, 4.0], dtype=np.float64)
+    cv_m = np.array([0.09, 0.17, 0.05], dtype=np.float64)
+    cv_w = q_w - 0.01
+
+    ref_plain = select_v8_search_action(log_pi, q_w, w_w, tau=0.025)
+    got_plain = select_v8_final_action_with_anti_gridlock(log_pi, q_w, w_w, tau=0.025)
+    assert got_plain.mode == "god_eq" and got_plain.policy is None
+    assert got_plain.chosen_m == ref_plain.best_m == 1
+    assert got_plain.decision.best_m == ref_plain.best_m
+    np.testing.assert_array_equal(got_plain.decision.q_bar, ref_plain.q_bar)
+    np.testing.assert_array_equal(got_plain.decision.scores, ref_plain.scores)
+    assert got_plain.decision.crn_se == ref_plain.crn_se
+    assert got_plain.decision.jensen_gap == ref_plain.jensen_gap
+    assert got_plain.decision.ess_ratio == ref_plain.ess_ratio
+
+    ref_cv = select_v8_search_action(
+        log_pi, q_w, w_w, tau=0.025, ctrl_bank_mean=cv_m, ctrl_worlds=cv_w
+    )
+    got_cv = select_v8_final_action_with_anti_gridlock(
+        log_pi, q_w, w_w, tau=0.025, ctrl_bank_mean=cv_m, ctrl_worlds=cv_w
+    )
+    assert got_cv.chosen_m == ref_cv.best_m
+    np.testing.assert_array_equal(got_cv.decision.q_bar, ref_cv.q_bar)
+    np.testing.assert_array_equal(got_cv.decision.scores, ref_cv.scores)
+
+    td_empty = V8SearchTelemetry().to_dict()
+    for hidden_k in (
+        "mp_pikl_roots",
+        "mp_pikl_kl_mean",
+        "mp_pikl_leak_mean",
+        "mp_pikl_stoch_flips",
+        "margin_gate_roots",
+        "margin_gate_blocks",
+        "margin_gate_block_rate",
+        "ggse_roots",
+        "ggse_stoch_flips",
+    ):
+        assert hidden_k not in td_empty
+
+    # 2) MP-Leakage piKL rejects kingmaking (+2.0 hero, +3.0 opp1) in favor of clean (+1.8, 0.0).
+    lp_km = np.log(np.array([0.34, 0.33, 0.33], dtype=np.float64))
+    q_km = np.array(
+        [[0.0, 0.0, 0.0, 0.0], [2.0, 2.0, 2.0, 2.0], [1.8, 1.8, 1.8, 1.8]], dtype=np.float64
+    )
+    # 3 opponents x 3 actions x 4 worlds (constant-sum per action).
+    qo_km = np.zeros((3, 3, 4), dtype=np.float64)
+    qo_km[:, 1, :] = np.array([[3.0], [-2.5], [-2.5]], dtype=np.float64)
+    qo_km[:, 2, :] = np.array([[0.0], [-0.9], [-0.9]], dtype=np.float64)
+    w_unif4 = np.ones((4,), dtype=np.float64)
+
+    res_noleak = select_v8_final_action_with_anti_gridlock(
+        lp_km,
+        q_km,
+        w_unif4,
+        tau=0.025,
+        incumbent_idx=0,
+        mp_pikl_tau=0.05,
+        mp_pikl_leak_weight=0.0,
+        root_seed=None,
+    )
+    assert res_noleak.mode == "mp_pikl" and res_noleak.chosen_m == 1
+    assert res_noleak.policy is not None and float(res_noleak.policy[1]) > 0.95
+
+    res_leak = select_v8_final_action_with_anti_gridlock(
+        lp_km,
+        q_km,
+        w_unif4,
+        tau=0.025,
+        q_opps_worlds=qo_km,
+        incumbent_idx=0,
+        mp_pikl_tau=0.05,
+        mp_pikl_leak_weight=0.25,
+        root_seed=derive_anti_gridlock_root_seed(91000, 7, hero_seat=0, root_step=12),
+    )
+    assert res_leak.mode == "mp_pikl" and res_leak.chosen_m == 2
+    assert res_leak.policy is not None and float(res_leak.policy[2]) > 0.999
+    assert math.isclose(res_leak.chosen_leakage, 0.0, abs_tol=1.0e-12)
+    assert res_leak.kl_div > 0.0
+    # Defect #4 regression: deterministic kingmaker rejection (mode == 2 == chosen) is NOT a flip!
+    assert res_leak.decision.best_m == 1 and res_leak.stoch_flipped is False
+
+    # Defect #1 regression (CRITICAL): continuous Boltzmann piKL suppresses negative Qs & penalized
+    # kingmakers even when max_adv <= 0 (never collapsing back to un-tilted pi_prior!).
+    lp_di = np.log(np.array([0.55, 0.45], dtype=np.float64))
+    q_di = np.array([[0.0, 0.0, 0.0, 0.0], [-0.8, -0.8, -0.8, -0.8]], dtype=np.float64)
+    res_di = select_v8_final_action_with_anti_gridlock(
+        lp_di,
+        q_di,
+        w_unif4,
+        tau=0.025,
+        incumbent_idx=0,
+        mp_pikl_tau=0.05,
+        mp_pikl_leak_weight=0.0,
+        root_seed=derive_anti_gridlock_root_seed(91000, 1, hero_seat=0, root_step=1),
+    )
+    exp_di_p1 = (0.45 * math.exp(-16.0)) / (0.55 + 0.45 * math.exp(-16.0))
+    assert res_di.policy is not None
+    assert math.isclose(float(res_di.policy[1]), exp_di_p1, rel_tol=1.0e-12, abs_tol=1.0e-15)
+    assert float(res_di.policy[1]) < 1.0e-6 and res_di.kl_div > 0.5
+    assert all(
+        select_v8_final_action_with_anti_gridlock(
+            lp_di,
+            q_di,
+            w_unif4,
+            tau=0.025,
+            incumbent_idx=0,
+            mp_pikl_tau=0.05,
+            mp_pikl_leak_weight=0.0,
+            root_seed=derive_anti_gridlock_root_seed(91000, 1, hero_seat=k & 3, root_step=k),
+        ).chosen_m
+        == 0
+        for k in range(256)
+    )
+
+    # Penalized kingmaker (q_hero=[0.0, +0.10], opp0 leak=+3.0, eta=0.25 -> q_tilde=[0.0, -0.65]).
+    lp_pk = np.log(np.array([0.51, 0.49], dtype=np.float64))
+    q_pk = np.array([[0.0, 0.0, 0.0, 0.0], [0.10, 0.10, 0.10, 0.10]], dtype=np.float64)
+    qo_pk = np.zeros((3, 2, 4), dtype=np.float64)
+    qo_pk[:, 1, :] = np.array([[3.0], [-1.55], [-1.55]], dtype=np.float64)
+    res_pk = select_v8_final_action_with_anti_gridlock(
+        lp_pk,
+        q_pk,
+        w_unif4,
+        tau=0.025,
+        q_opps_worlds=qo_pk,
+        incumbent_idx=0,
+        mp_pikl_tau=0.05,
+        mp_pikl_leak_weight=0.25,
+        root_seed=None,
+    )
+    exp_pk_p1 = (0.49 * math.exp(-13.0)) / (0.51 + 0.49 * math.exp(-13.0))
+    assert res_pk.policy is not None and res_pk.chosen_m == 0
+    assert math.isclose(float(res_pk.policy[1]), exp_pk_p1, rel_tol=1.0e-12, abs_tol=1.0e-15)
+    assert float(res_pk.policy[1]) < 1.0e-5 and res_pk.kl_div > 0.6
+
+    # Zero discontinuity across q1 = -1e-12, 0.0, +1e-12; exact tie recovers pi_prior.
+    pi_neg = select_v8_final_action_with_anti_gridlock(
+        lp_di,
+        np.array([[0.0] * 4, [-1.0e-12] * 4], dtype=np.float64),
+        w_unif4,
+        tau=0.025,
+        incumbent_idx=0,
+        mp_pikl_tau=0.05,
+    ).policy
+    res_zero = select_v8_final_action_with_anti_gridlock(
+        lp_di,
+        np.array([[0.0] * 4, [0.0] * 4], dtype=np.float64),
+        w_unif4,
+        tau=0.025,
+        incumbent_idx=0,
+        mp_pikl_tau=0.05,
+    )
+    pi_pos = select_v8_final_action_with_anti_gridlock(
+        lp_di,
+        np.array([[0.0] * 4, [+1.0e-12] * 4], dtype=np.float64),
+        w_unif4,
+        tau=0.025,
+        incumbent_idx=0,
+        mp_pikl_tau=0.05,
+    ).policy
+    assert pi_neg is not None and res_zero.policy is not None and pi_pos is not None
+    np.testing.assert_allclose(res_zero.policy, np.array([0.55, 0.45]), atol=1.0e-15)
+    assert math.isclose(res_zero.kl_div, 0.0, abs_tol=1.0e-15)
+    assert float(np.max(np.abs(pi_pos - res_zero.policy))) < 1.0e-10
+    assert float(np.max(np.abs(pi_neg - res_zero.policy))) < 1.0e-10
+
+    # Deterministic per-seat symmetry breaking across 3 Hydra copies (seats 0, 1, 2) on exact ties.
+    lp_tie = np.log(np.array([0.5, 0.5], dtype=np.float64))
+    q_tie = np.ones((2, 4), dtype=np.float64)
+    seat_traces: list[tuple[int, ...]] = []
+    for seat in (0, 1, 2):
+        draws_a = tuple(
+            select_v8_final_action_with_anti_gridlock(
+                lp_tie,
+                q_tie,
+                w_unif4,
+                tau=0.025,
+                incumbent_idx=0,
+                mp_pikl_tau=0.05,
+                mp_pikl_leak_weight=0.0,
+                root_seed=derive_anti_gridlock_root_seed(91000, 42, hero_seat=seat, root_step=step),
+            ).chosen_m
+            for step in range(32)
+        )
+        draws_b = tuple(
+            select_v8_final_action_with_anti_gridlock(
+                lp_tie,
+                q_tie,
+                w_unif4,
+                tau=0.025,
+                incumbent_idx=0,
+                mp_pikl_tau=0.05,
+                mp_pikl_leak_weight=0.0,
+                root_seed=derive_anti_gridlock_root_seed(91000, 42, hero_seat=seat, root_step=step),
+            ).chosen_m
+            for step in range(32)
+        )
+        assert draws_a == draws_b  # 100% deterministic per seat!
+        assert 0 in draws_a and 1 in draws_a
+        seat_traces.append(draws_a)
+    assert len(set(seat_traces)) == 3  # All 3 copies diverge independently!
+    assert any(
+        len({seat_traces[0][t], seat_traces[1][t], seat_traces[2][t]}) > 1 for t in range(32)
+    )
+
+    # 3) Margin Gate + GGSE blocks leaky challengers (M_hat > tau_m) and falls back to incumbent.
+    lp_mg = np.log(np.array([0.60, 0.40], dtype=np.float64))
+    q_mg = np.array([[0.0, 0.0, 0.0, 0.0], [1.5, 1.5, 1.5, 1.5]], dtype=np.float64)
+    qo_mg = np.zeros((3, 2, 4), dtype=np.float64)
+    qo_mg[:, 1, :] = np.array([[0.80], [-1.15], [-1.15]], dtype=np.float64)
+
+    res_mg_blk = select_v8_final_action_with_anti_gridlock(
+        lp_mg,
+        q_mg,
+        w_unif4,
+        tau=0.025,
+        q_opps_worlds=qo_mg,
+        incumbent_idx=0,
+        margin_gate_tau_m=0.10,
+        ggse_eps=0.0,
+        root_seed=derive_anti_gridlock_root_seed(91000, 1, 0, 5),
+    )
+    assert res_mg_blk.mode == "margin_gate"
+    assert res_mg_blk.chosen_m == 0
+    assert res_mg_blk.margin_gate_blocked is True
+    assert math.isclose(res_mg_blk.chosen_leakage, 0.0, abs_tol=1.0e-12)
+    # Defect #4 regression: deterministic Margin Gate block (ggse_eps=0) is NOT a stochastic flip!
+    assert res_mg_blk.decision.best_m == 1 and res_mg_blk.stoch_flipped is False
+
+    # Defect #2 regression (MAJOR): Margin Gate preserves God-Equation KL anchor (tau * log pi_0).
+    lp_kl_anc = np.log(np.array([0.95, 0.05], dtype=np.float64))
+    q_kl_anc = np.array([[0.0] * 4, [0.005] * 4], dtype=np.float64)
+    qo_kl_anc = np.zeros((3, 2, 4), dtype=np.float64)
+    res_mg_kl = select_v8_final_action_with_anti_gridlock(
+        lp_kl_anc,
+        q_kl_anc,
+        w_unif4,
+        tau=0.025,
+        q_opps_worlds=qo_kl_anc,
+        incumbent_idx=0,
+        margin_gate_tau_m=100.0,
+        ggse_eps=0.0,
+    )
+    assert res_mg_kl.decision.best_m == 0
+    assert res_mg_kl.chosen_m == 0
+    assert res_mg_kl.margin_gate_blocked is False
+    assert res_mg_kl.stoch_flipped is False
+
+    # With a clean 3rd challenger alongside leaky action 1, Margin Gate picks clean action 2.
+    res_mg_clean = select_v8_final_action_with_anti_gridlock(
+        lp_km,
+        q_km,
+        w_unif4,
+        tau=0.025,
+        q_opps_worlds=qo_km,
+        incumbent_idx=0,
+        margin_gate_tau_m=0.10,
+        ggse_eps=0.0,
+    )
+    assert res_mg_clean.chosen_m == 2 and res_mg_clean.margin_gate_blocked is True
+    assert res_mg_clean.stoch_flipped is False
+
+    # Margin Gate + GGSE stochastic mix samples from pi_ggse = (1 - eps) * e_{a_cert} + eps * pi0.
+    mg_ggse_draws = [
+        select_v8_final_action_with_anti_gridlock(
+            lp_mg,
+            q_mg,
+            w_unif4,
+            tau=0.025,
+            q_opps_worlds=qo_mg,
+            incumbent_idx=0,
+            margin_gate_tau_m=0.10,
+            ggse_eps=0.40,
+            root_seed=derive_anti_gridlock_root_seed(91000, 9, hero_seat=k & 3, root_step=k),
+        )
+        for k in range(200)
+    ]
+    exp_pi_ggse = 0.40 * np.array([0.60, 0.40], dtype=np.float64)
+    exp_pi_ggse[0] += 0.60
+    assert mg_ggse_draws[0].policy is not None
+    np.testing.assert_allclose(mg_ggse_draws[0].policy, exp_pi_ggse, atol=1.0e-15)
+    assert 0 < sum(1 for r in mg_ggse_draws if r.chosen_m == 1) < 200
+    assert all(r.stoch_flipped == (r.chosen_m != 0) for r in mg_ggse_draws)
+
+    # 4) Pure GGSE fallback (ggse_eps > 0 alone) mixes (1 - eps) * e_{a_det} + eps * pi_prior.
+    pure_ggse = select_v8_final_action_with_anti_gridlock(
+        lp_mg,
+        q_mg,
+        w_unif4,
+        tau=0.025,
+        ggse_eps=0.25,
+        root_seed=derive_anti_gridlock_root_seed(91000, 3, 1, 4),
+    )
+    assert pure_ggse.mode == "ggse" and pure_ggse.decision.best_m == 1
+    exp_mix = 0.25 * np.array([0.60, 0.40], dtype=np.float64)
+    exp_mix[1] += 0.75
+    assert pure_ggse.policy is not None
+    np.testing.assert_allclose(pure_ggse.policy, exp_mix, atol=1.0e-15)
+
+    # 4b) MP-Leakage piKL + GGSE blend mixes (1 - eps) * pi_pikl + eps * pi_prior.
+    res_mp_ggse = select_v8_final_action_with_anti_gridlock(
+        lp_km,
+        q_km,
+        w_unif4,
+        tau=0.025,
+        q_opps_worlds=qo_km,
+        incumbent_idx=0,
+        mp_pikl_tau=0.05,
+        mp_pikl_leak_weight=0.25,
+        ggse_eps=0.20,
+        root_seed=derive_anti_gridlock_root_seed(91000, 7, hero_seat=1, root_step=12),
+    )
+    assert res_mp_ggse.mode == "mp_pikl" and res_mp_ggse.policy is not None
+    assert res_leak.policy is not None
+    exp_mp_blend = 0.80 * res_leak.policy + 0.20 * np.array([0.34, 0.33, 0.33], dtype=np.float64)
+    np.testing.assert_allclose(res_mp_ggse.policy, exp_mp_blend, atol=1.0e-15)
+
+    # 5) Missing q_opps_worlds fails closed in pure helper; missing leaf_util4 fails closed in engine.
+    _assert_raises(
+        ValueError,
+        "leaf_util4",
+        select_v8_final_action_with_anti_gridlock,
+        lp_km,
+        q_km,
+        w_unif4,
+        0.025,
+        mp_pikl_tau=0.05,
+        mp_pikl_leak_weight=0.25,
+    )
+    _assert_raises(
+        ValueError,
+        "leaf_util4",
+        select_v8_final_action_with_anti_gridlock,
+        lp_mg,
+        q_mg,
+        w_unif4,
+        0.025,
+        margin_gate_tau_m=0.10,
+    )
+
+    class _MockExt4:
+        def get_hero_state_bytes_and_actions(
+            self, cohort: int, slots: np.ndarray
+        ) -> tuple[list[bytes], np.ndarray]:
+            del cohort
+            n = int(slots.size)
+            aids = np.tile(np.arange(32, dtype=np.int32)[None, :], (n, 1))
+            return [f"R{i:03d}".encode() for i in range(n)], aids
+
+    class _MockMext4:
+        def sample_conserved_worlds_b1_b2_batch(
+            self, sp: Any, sb_list: list[bytes], *args: Any, K: int, **kw: Any
+        ) -> dict[str, Any]:
+            del sp, args, kw
+            g = len(sb_list)
+            return {
+                "worlds_4x37": np.zeros((g, K, 4, 37), dtype=np.uint8),
+                "world_valid": np.ones((g, K), dtype=np.uint8),
+                "log_lik_delta": np.zeros((g, K), dtype=np.float32),
+                "raw_riichi_invalid": 0,
+            }
+
+    class _MockPool4:
+        def __init__(
+            self,
+            *,
+            expose_u4: bool,
+            eager_slot0: bool = False,
+            all_challengers_leaky: bool = False,
+            equal_tie: bool = False,
+            emit_root_seat: bool = False,
+        ) -> None:
+            self.expose_u4 = expose_u4
+            self.all_challengers_leaky = all_challengers_leaky
+            self.equal_tie = equal_tie
+            self.emit_root_seat = emit_root_seat
+            base0: dict[str, Any] = {}
+            if eager_slot0:
+                base0 = {"leaf_util": np.zeros((16,), dtype=np.float32)}
+                if expose_u4:
+                    base0["leaf_util4"] = np.zeros((16, 4), dtype=np.float32)
+            self.slots: list[dict[str, Any]] = [base0, {}]
+            self.stage_cands_seen: list[list[int]] = []
+
+        def load_stage2_wave_ragged(
+            self,
+            sid: int,
+            sb_w: list[bytes],
+            w_arr: np.ndarray,
+            pair_root_local: np.ndarray,
+            pair_cand_act_id: np.ndarray,
+            **kw: Any,
+        ) -> int:
+            del kw
+            k_st = int(w_arr.shape[1])
+            n_lanes = int(pair_cand_act_id.size) * k_st
+            self.stage_cands_seen.append([int(x) for x in pair_cand_act_id.tolist()])
+            act_ids = np.repeat(pair_cand_act_id, k_st)
+            u4 = np.zeros((n_lanes, 4), dtype=np.float32)
+            if not self.equal_tie:
+                # Candidate 0 (incumbent): hero=0.0, opps=[0,0,0]
+                # Candidate 1 (kingmaking): hero=+2.0, opps=[+3.0, -2.5, -2.5]
+                # Candidate 2 (clean winner unless all_challengers_leaky): hero=+1.8
+                # Candidate 3 (moderate leaky): hero=+1.9, opps=[+2.0, -1.95, -1.95]
+                u4[act_ids == 1] = np.array([2.0, 3.0, -2.5, -2.5], dtype=np.float32)
+                if self.all_challengers_leaky:
+                    u4[act_ids == 2] = np.array([1.8, 1.5, -1.65, -1.65], dtype=np.float32)
+                else:
+                    u4[act_ids == 2] = np.array([1.8, 0.0, -0.9, -0.9], dtype=np.float32)
+                u4[act_ids == 3] = np.array([1.9, 2.0, -1.95, -1.95], dtype=np.float32)
+            slot_d: dict[str, Any] = {
+                "active": np.zeros((n_lanes,), dtype=np.uint8),
+                "latched": np.ones((n_lanes,), dtype=np.uint8),
+                "leaf_util": u4[:, 0].copy(),
+            }
+            if self.emit_root_seat:
+                r_seats = np.array(
+                    [int(sb_w[int(rl)].decode().split("R")[1]) & 3 for rl in pair_root_local],
+                    dtype=np.int32,
+                )
+                slot_d["root_seat"] = np.repeat(r_seats, k_st)
+            if self.expose_u4:
+                slot_d["leaf_util4"] = u4
+            self.slots[sid] = slot_d
+            return 0  # Immediately latched -> exercises _finish directly.
+
+        def get_slot_views(self, sid: int) -> dict[str, Any]:
+            return self.slots[sid]
+
+    def _make_engine(
+        cfg_in: V8SearchConfig, sp_in: Any, *, equal_logits: bool = False
+    ) -> V8SearchEngine:
+        row_lg = (
+            np.array([[1.0, 1.0, 1.0, 1.0] + [-9.0] * 28], dtype=np.float32)
+            if equal_logits
+            else np.array([[1.10, 1.05, 1.02, 1.00] + [-9.0] * 28], dtype=np.float32)
+        )
+        return V8SearchEngine(
+            cfg=cfg_in,
+            mext=_MockMext4(),
+            eval_pool=_MockExt4(),
+            sp=sp_in,
+            root_actor_fn=lambda t, *_a: {
+                "action_logits": np.tile(row_lg, (int(t.shape[0]), 1)),
+                "b1_probs": np.full((int(t.shape[0]), 4, 37), 0.25, dtype=np.float32),
+                "b2_wait_probs": np.full((int(t.shape[0]), 3, 34), 0.1, dtype=np.float32),
+            },
+            portfolio_infer_params=("p0",),
+            portfolio_rollout_jits=({256: lambda *_a: np.zeros((256,), dtype=np.int32)},),
+            pub_splits={256: (256, 512)},
+            rollout_buckets=(256,),
+            wave_cap=256,
+            u4_payoff=np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32),
+            sharding=None,
+            b2_logit_bias=0.0,
+            is_cpu=True,
+        )
+
+    def _make_prep(step_v: int, seat_v: int) -> dict[str, Any]:
+        tok = np.zeros((1, 39, 128), dtype=np.uint16)
+        # Set init_wind one-hot at row 34, col 8 + seat_v to bf16 1.0 (0x3F80).
+        tok[0, TOK_HERO_SEAT_ROW, 8 + (seat_v & 3)] = np.uint16(0x3F80)
+        desc = np.zeros((1, 32, 16), dtype=np.int8)
+        for ci in range(4):
+            desc[0, ci, DESC_COL_KIND] = KIND_DISCARD
+            desc[0, ci, DESC_COL_PRIMARY_FACE] = ci
+        return {
+            "n_hero": 1,
+            "hero_tok_pad128_u16": tok,
+            "hero_events_u32": np.zeros((1, 72), dtype=np.uint32),
+            "hero_event_lens": np.array([step_v], dtype=np.int32),
+            "hero_desc_bk": desc,
+            "hero_legal_counts": np.array([4], dtype=np.int32),
+        }
+
+    # 5a) Pre-populated pool missing leaf_util4 fails fast in V8SearchEngine.__post_init__.
+    cfg_leak_need = V8SearchConfig(
+        cand_ckpt="a.st",
+        opp_ckpt="b.st",
+        k_worlds=32,
+        shortlist_m=4,
+        seq_halving=True,
+        mp_pikl_tau=0.05,
+        mp_pikl_leak_weight=0.50,
+    )
+    cfg_leak_need.validate()
+    _assert_raises(
+        RuntimeError,
+        "leaf_util4",
+        _make_engine,
+        cfg_leak_need,
+        _MockPool4(expose_u4=False, eager_slot0=True),
+    )
+
+    # 5b) Lazy pool missing leaf_util4 fails closed at runtime in _finish.
+    eng_lazy_miss = _make_engine(cfg_leak_need, _MockPool4(expose_u4=False, eager_slot0=False))
+    _assert_raises(
+        RuntimeError, "leaf_util4", eng_lazy_miss.select_cohort_actions, 0, _make_prep(7, 1)
+    )
+
+    # 5c) Pure stochastic piKL (mp_pikl_leak_weight=0) runs cleanly WITHOUT leaf_util4!
+    cfg_pure_pikl = V8SearchConfig(
+        cand_ckpt="a.st",
+        opp_ckpt="b.st",
+        k_worlds=32,
+        shortlist_m=4,
+        mp_pikl_tau=0.05,
+        mp_pikl_leak_weight=0.0,
+    )
+    cfg_pure_pikl.validate()
+    eng_pure = _make_engine(cfg_pure_pikl, _MockPool4(expose_u4=False, eager_slot0=True))
+    act_pure = eng_pure.select_cohort_actions(0, _make_prep(7, 1))
+    assert act_pure.tolist() == [1]  # Without leakage penalty, +2.0 hero wins.
+    assert eng_pure.telemetry.to_dict()["mp_pikl_roots"] == 1
+
+    # 5d) Defect #3 regression (MAJOR): seq_halving Stage-1 pruning uses q_opps_acc so clean
+    #     winner `2` (+1.8, leak 0.0) survives ahead of leaky `1` (+2.0, leak 3.0) & `3` (+1.9,
+    #     leak 2.0) under BOTH mp_pikl_leak_weight=0.25 AND margin_gate_tau_m=0.10!
+    sp_sh_mp = _MockPool4(expose_u4=True, eager_slot0=True)
+    cfg_sh_mp = V8SearchConfig(
+        cand_ckpt="a.st",
+        opp_ckpt="b.st",
+        k_worlds=32,
+        shortlist_m=4,
+        seq_halving=True,
+        mp_pikl_tau=0.05,
+        mp_pikl_leak_weight=0.25,
+    )
+    cfg_sh_mp.validate()
+    eng_sh_mp = _make_engine(cfg_sh_mp, sp_sh_mp)
+    act_sh_mp = eng_sh_mp.select_cohort_actions(0, _make_prep(9, 2))
+    assert sp_sh_mp.stage_cands_seen == [[0, 1, 2, 3], [0, 2]]
+    assert act_sh_mp.tolist() == [2]
+    assert eng_sh_mp.telemetry.to_dict()["mp_pikl_stoch_flips"] == 0
+
+    sp_sh_mg = _MockPool4(expose_u4=True, eager_slot0=True)
+    cfg_mg_pin = V8SearchConfig(
+        cand_ckpt="a.st",
+        opp_ckpt="b.st",
+        k_worlds=32,
+        shortlist_m=4,
+        seq_halving=True,
+        margin_gate_tau_m=0.10,
+        ggse_eps=0.0,
+    )
+    cfg_mg_pin.validate()
+    eng_sh_mg = _make_engine(cfg_mg_pin, sp_sh_mg)
+    act_sh_mg = eng_sh_mg.select_cohort_actions(0, _make_prep(9, 2))
+    assert sp_sh_mg.stage_cands_seen == [[0, 1, 2, 3], [0, 2]]
+    assert act_sh_mg.tolist() == [2]
+    td_sh_mg = eng_sh_mg.telemetry.to_dict()
+    assert td_sh_mg["margin_gate_roots"] == 1 and td_sh_mg["margin_gate_blocks"] == 0
+    assert td_sh_mg["margin_gate_stoch_flips"] == 0
+
+    # When ALL challengers are leaky, Stage-1 pinning retains [0, 1] and Margin Gate blocks 1 -> 0
+    # with margin_gate_blocks == 1 and margin_gate_stoch_flips == 0 (Defect #4).
+    sp_pin_blk = _MockPool4(expose_u4=True, eager_slot0=True, all_challengers_leaky=True)
+    eng_pin_blk = _make_engine(cfg_mg_pin, sp_pin_blk)
+    act_pin_blk = eng_pin_blk.select_cohort_actions(0, _make_prep(9, 2))
+    assert sp_pin_blk.stage_cands_seen == [[0, 1, 2, 3], [0, 1]]
+    assert act_pin_blk.tolist() == [0]
+    td_pin = eng_pin_blk.telemetry.to_dict()
+    assert td_pin["margin_gate_roots"] == 1 and td_pin["margin_gate_blocks"] == 1
+    assert td_pin["margin_gate_stoch_flips"] == 0
+    assert math.isclose(td_pin["margin_gate_block_rate"], 1.0, abs_tol=1.0e-12)
+
+    # Cross-stage S4W + E1 seq_halving (_on_wave_done path) also preserves clean winner `2`!
+    tok_mix = np.zeros((2, 39, 128), dtype=np.uint16)
+    tok_mix[0, TOK_HERO_SEAT_ROW, 8 + 0] = np.uint16(0x3F80)
+    tok_mix[1, TOK_HERO_SEAT_ROW, 8 + 1] = np.uint16(0x3F80)
+    tok_mix[1, TOK_MATCH_ROW, TOK_MATCH_COL_IS_SOUTH4_PLUS] = np.uint16(0x3F80)
+    desc_mix = np.zeros((2, 32, 16), dtype=np.int8)
+    for ci in range(4):
+        desc_mix[:, ci, DESC_COL_KIND] = KIND_DISCARD
+        desc_mix[:, ci, DESC_COL_PRIMARY_FACE] = ci
+    prep_mix = {
+        "n_hero": 2,
+        "hero_tok_pad128_u16": tok_mix,
+        "hero_events_u32": np.zeros((2, 72), dtype=np.uint32),
+        "hero_event_lens": np.array([9, 10], dtype=np.int32),
+        "hero_desc_bk": desc_mix,
+        "hero_legal_counts": np.array([4, 4], dtype=np.int32),
+    }
+    sp_mix_sh = _MockPool4(expose_u4=True, eager_slot0=True, emit_root_seat=True)
+    eng_mix_sh = _make_engine(cfg_sh_mp, sp_mix_sh)
+    act_mix_sh = eng_mix_sh.select_cohort_actions(0, prep_mix)
+    assert act_mix_sh.tolist() == [2, 2]
+    assert sp_mix_sh.stage_cands_seen == [[0, 1, 2, 3], [0, 1, 2, 3], [0, 2], [0, 2]]
+
+    # 5e) Cohort-merge bit-exact parity + distinct per-seat tie-breaking end-to-end (Defect #5)!
+    cfg_flat_leak = V8SearchConfig(
+        cand_ckpt="a.st",
+        opp_ckpt="b.st",
+        k_worlds=8,
+        shortlist_m=4,
+        mp_pikl_tau=0.05,
+        mp_pikl_leak_weight=0.50,
+    )
+    p_c0, p_c1 = _make_prep(11, 0), _make_prep(15, 2)
+    eng_sep = _make_engine(cfg_flat_leak, _MockPool4(expose_u4=True, eager_slot0=True))
+    a_sep0 = eng_sep.select_cohort_actions(0, p_c0)
+    a_sep1 = eng_sep.select_cohort_actions(1, p_c1)
+    eng_mrg = _make_engine(cfg_flat_leak, _MockPool4(expose_u4=True, eager_slot0=True))
+    a_mrg0, a_mrg1 = eng_mrg.select_merged_cohort_actions([(0, p_c0), (1, p_c1)])
+    assert a_sep0.tolist() == [2] and a_sep1.tolist() == [2]
+    np.testing.assert_array_equal(a_mrg0, a_sep0)
+    np.testing.assert_array_equal(a_mrg1, a_sep1)
+    assert eng_mrg.telemetry.to_dict()["mp_pikl_roots"] == 2
+
+    # End-to-end tie-breaking across seats 0, 1, 2 via token init_wind fallback + merge parity.
+    cfg_tie_e2e = V8SearchConfig(
+        cand_ckpt="a.st",
+        opp_ckpt="b.st",
+        k_worlds=8,
+        shortlist_m=4,
+        mp_pikl_tau=0.05,
+        mp_pikl_leak_weight=0.0,
+    )
+    e2e_seat_traces: list[tuple[int, ...]] = []
+    for seat_i in (0, 1, 2):
+        eng_t = _make_engine(
+            cfg_tie_e2e, _MockPool4(expose_u4=False, equal_tie=True), equal_logits=True
+        )
+        e2e_seat_traces.append(
+            tuple(
+                int(eng_t.select_cohort_actions(0, _make_prep(step_i, seat_i))[0])
+                for step_i in range(16)
+            )
+        )
+    assert len(set(e2e_seat_traces)) == 3
+    # Verify merged cohort matches single cohort bit-identically on stochastic tie draws too!
+    eng_ts = _make_engine(
+        cfg_tie_e2e, _MockPool4(expose_u4=False, equal_tie=True), equal_logits=True
+    )
+    t_s0 = eng_ts.select_cohort_actions(0, _make_prep(5, 0))
+    t_s1 = eng_ts.select_cohort_actions(1, _make_prep(5, 2))
+    eng_tm = _make_engine(
+        cfg_tie_e2e, _MockPool4(expose_u4=False, equal_tie=True), equal_logits=True
+    )
+    t_m0, t_m1 = eng_tm.select_merged_cohort_actions([(0, _make_prep(5, 0)), (1, _make_prep(5, 2))])
+    np.testing.assert_array_equal(t_m0, t_s0)
+    np.testing.assert_array_equal(t_m1, t_s1)
+
+    # 5f) adaptive_k with want_q_opps=True also pins incumbent 0 when pruning leaves >=2 challengers.
+    sp_ak = _MockPool4(expose_u4=True, eager_slot0=True)
+    cfg_ak_mg = V8SearchConfig(
+        cand_ckpt="a.st",
+        opp_ckpt="b.st",
+        k_worlds=8,
+        shortlist_m=4,
+        adaptive_k=True,
+        adaptive_k_min=4,
+        margin_gate_tau_m=0.10,
+        ggse_eps=0.0,
+    )
+    cfg_ak_mg.validate()
+    eng_ak_mg = _make_engine(cfg_ak_mg, sp_ak)
+    with patch(
+        "hydra3_v8.search_v8_tpu.asympcs_prune_survivors",
+        return_value=np.array([1, 3], dtype=np.int32),
+    ):
+        act_ak_mg = eng_ak_mg.select_cohort_actions(0, _make_prep(13, 1))
+    assert sp_ak.stage_cands_seen == [[0, 1, 2, 3], [0, 1, 3]]
+    assert act_ak_mg.tolist() == [0]
+
+    # 6) Mutual exclusion, invalid ranges, and CLI flag parsing round-trip.
+    ap = build_arg_parser()
+    ns_mp = ap.parse_args(
+        [
+            "--cand-ckpt",
+            "a.st",
+            "--opp-ckpt",
+            "b.st",
+            "--mp-pikl-tau",
+            "0.05",
+            "--mp-pikl-leak-weight",
+            "0.25",
+            "--ggse-eps",
+            "0.02",
+        ]
+    )
+    cfg_mp = V8SearchConfig(**vars(ns_mp))
+    cfg_mp.validate()
+    assert math.isclose(cfg_mp.mp_pikl_tau, 0.05)
+    assert math.isclose(cfg_mp.mp_pikl_leak_weight, 0.25)
+    assert math.isclose(cfg_mp.margin_gate_tau_m, -1.0)
+    assert math.isclose(cfg_mp.ggse_eps, 0.02)
+
+    ns_mg = ap.parse_args(
+        [
+            "--cand-ckpt",
+            "a.st",
+            "--opp-ckpt",
+            "b.st",
+            "--margin-gate-tau-m",
+            "0.05",
+            "--ggse-eps",
+            "0.01",
+        ]
+    )
+    cfg_mg_cli = V8SearchConfig(**vars(ns_mg))
+    cfg_mg_cli.validate()
+    assert math.isclose(cfg_mg_cli.margin_gate_tau_m, 0.05)
+    assert math.isclose(cfg_mg_cli.ggse_eps, 0.01)
+
+    ns_neg = ap.parse_args(
+        ["--cand-ckpt", "a.st", "--opp-ckpt", "b.st", "--margin-gate-tau-m", "-1.0"]
+    )
+    cfg_neg = V8SearchConfig(**vars(ns_neg))
+    cfg_neg.validate()
+    assert math.isclose(cfg_neg.margin_gate_tau_m, -1.0)
+
+    _assert_raises(
+        ValueError,
+        "mutually exclusive",
+        V8SearchConfig(
+            cand_ckpt="a.st", opp_ckpt="b.st", mp_pikl_tau=0.05, margin_gate_tau_m=0.0
+        ).validate,
+    )
+    _assert_raises(
+        ValueError,
+        "--mp-pikl-tau > 0",
+        V8SearchConfig(
+            cand_ckpt="a.st", opp_ckpt="b.st", mp_pikl_tau=0.0, mp_pikl_leak_weight=0.25
+        ).validate,
+    )
+    for bad_tau in (-0.01, float("nan"), float("inf")):
+        _assert_raises(
+            ValueError,
+            "--mp-pikl-tau",
+            V8SearchConfig(cand_ckpt="a.st", opp_ckpt="b.st", mp_pikl_tau=bad_tau).validate,
+        )
+    for bad_lw in (-0.01, float("nan"), float("inf")):
+        _assert_raises(
+            ValueError,
+            "--mp-pikl-leak-weight",
+            V8SearchConfig(
+                cand_ckpt="a.st", opp_ckpt="b.st", mp_pikl_tau=0.05, mp_pikl_leak_weight=bad_lw
+            ).validate,
+        )
+    for bad_mg in (float("nan"), float("inf"), -float("inf")):
+        _assert_raises(
+            ValueError,
+            "--margin-gate-tau-m",
+            V8SearchConfig(cand_ckpt="a.st", opp_ckpt="b.st", margin_gate_tau_m=bad_mg).validate,
+        )
+    for bad_eps in (-0.01, 1.01, float("nan"), float("inf")):
+        _assert_raises(
+            ValueError,
+            "--ggse-eps",
+            V8SearchConfig(cand_ckpt="a.st", opp_ckpt="b.st", ggse_eps=bad_eps).validate,
+        )
+
+
 def main() -> int:
     tests = (
         test_god_equation_arithmetic_kl_anchor_crn_and_strategy_fusion,
@@ -10990,6 +11766,7 @@ def main() -> int:
         test_wave120a_win1b_multislot_tail_coalescing_bit_exact_parity,
         test_wave120a_hard_gate_threat_only_and_b2_thr,
         test_wave120a_win3c_single_buffer_u32_rollout_jit_0ulp_parity,
+        test_wave136d_3v1_anti_gridlock_mp_pikl_margin_gate_ggse,
     )
     for fn in tests:
         fn()
