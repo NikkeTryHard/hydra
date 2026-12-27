@@ -7,8 +7,10 @@ InfoNCE systematic resampling, TPU warmup, and summary formatting so
 
 from __future__ import annotations
 
+import importlib
 import math
 import sys
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as cf_wait
@@ -580,6 +582,31 @@ def extract_shortlist_tile_faces_np(
     return faces
 
 
+def extract_shortlist_has_non_discard_np(
+    desc_bk_h: np.ndarray, h_cands: Sequence[np.ndarray]
+) -> np.ndarray:
+    """Return `[G]` bool mask True iff root `g` mixes >=1 valid discard and >=1 non-discard."""
+    g_sz = len(h_cands)
+    out = np.zeros((g_sz,), dtype=bool)
+    if g_sz == 0:
+        return out
+    db = np.asarray(desc_bk_h, dtype=np.int32)
+    for g, cs in enumerate(h_cands):
+        has_disc = False
+        has_non_disc = False
+        for slot in np.asarray(cs, dtype=np.int32).tolist():
+            kind = int(db[g, slot, DESC_COL_KIND])
+            face = int(db[g, slot, DESC_COL_PRIMARY_FACE])
+            if kind in (KIND_DISCARD, KIND_TSUMOGIRI, KIND_RIICHI_DISCARD) and 0 <= face < 34:
+                has_disc = True
+            else:
+                has_non_disc = True
+            if has_disc and has_non_disc:
+                out[g] = True
+                break
+    return out
+
+
 def _tile_mask_to_shortlist_faces_np(cand_tile_mask: np.ndarray, *, max_m: int = 4) -> np.ndarray:
     """Convert `[G, 34]` candidate tile mask into `[G, M]` int32 tile faces (`-1` padded)."""
     cm = np.asarray(cand_tile_mask)
@@ -736,6 +763,7 @@ def cube_compress_two_stage_packed_np(
     temp: float = 1.0,
     shortlist_tile_faces: np.ndarray | None = None,
     cand_tile_mask: np.ndarray | None = None,
+    shortlist_has_non_discard: np.ndarray | None = None,
     rank_cap_mode: bool = False,
     use_action_diff_features: bool = False,
     payoff: Sequence[float] | np.ndarray | None = None,
@@ -764,6 +792,7 @@ def cube_compress_two_stage_packed_np(
             tok_h,
             sl_faces,
             payoff=payoff,
+            has_non_discard=shortlist_has_non_discard,
         )
     else:
         phi = build_mahjong_compression_features_np(
@@ -1081,12 +1110,18 @@ def recompress_rank_cube_stage2_survivors_np(
                     if 0 <= col < m_sl:
                         phi_pair[i, :, 0] += sign * ctrl_all[li, :, col]
 
+    if len(l_idx) == g_ctx and l_idx == list(range(g_ctx)):
+        eff_seed = seed_s2
+    else:
+        eff_seed = (
+            seed_s2 ^ (int(l_idx[0]) * 0x9E3779B97F4A7C15) ^ (len(l_idx) * 0xBF58476D1CE4E5B9)
+        ) & ((1 << 64) - 1)
     l_arr = np.asarray(l_idx, dtype=np.intp)
     idx1, w1 = randomized_moment_compress_batch(
         p_norm[l_arr],
         phi_pair,
         k1,
-        seed=seed_s2,
+        seed=eff_seed,
         valid_mask=valid_mask[l_arr],
         box_split=True,
         rank_cap_mode=True,
@@ -1381,6 +1416,86 @@ def apply_dep_phys_residual_np(
     return out
 
 
+def compute_b2_tenpai_probs_np(
+    b2_h: np.ndarray,
+    *,
+    b2_logit_bias: float = 0.0,
+    b2_is_nwm: bool = False,
+) -> np.ndarray:
+    """Decode calibrated per-opponent structural tenpai probs `[G, 3]` f64 from `b2_h`.
+
+    Accepts either pre-decoded `[G, 3]` tenpai probabilities or raw `[G, 3, 34]`
+    `b2_wait_probs`, matching C++ `compute_b2_cal_row` (`sum` for NWM simplex,
+    `1 - prod(1 - sigmoid(logit(p) + b2_logit_bias))` for legacy sigmoid BCE).
+    """
+    arr = np.asarray(b2_h, dtype=np.float64)
+    if arr.ndim == 2:
+        if int(arr.shape[1]) != 3:
+            raise ValueError(f"Expected b2_tenpai_h shape (G, 3), got {arr.shape}")
+        return np.ascontiguousarray(
+            np.where(np.isfinite(arr), np.clip(arr, 0.0, 1.0), 0.0), dtype=np.float64
+        )
+    if arr.ndim != 3 or arr.shape[1:] != (3, 34):
+        raise ValueError(f"Expected b2_tenpai_h shape (G, 3) or (G, 3, 34), got {arr.shape}")
+    finite = np.isfinite(arr)
+    raw = np.where(finite, np.clip(arr, 0.0, 1.0), 0.0)
+    if bool(b2_is_nwm):
+        return np.ascontiguousarray(np.clip(np.sum(raw, axis=-1), 0.0, 1.0), dtype=np.float64)
+    bias_f = float(b2_logit_bias)
+    if not math.isfinite(bias_f):
+        raise ValueError(f"b2_logit_bias must be finite, got {b2_logit_bias!r}")
+    if bias_f == 0.0:
+        cal = raw
+    else:
+        pc = np.clip(raw, 1.0e-6, 1.0 - 1.0e-6)
+        logit = np.log(pc / (1.0 - pc)) + bias_f
+        cal = np.where(finite, 1.0 / (1.0 + np.exp(-np.clip(logit, -60.0, 60.0))), 0.0)
+    return np.ascontiguousarray(
+        np.clip(1.0 - np.prod(1.0 - cal, axis=-1), 0.0, 1.0), dtype=np.float64
+    )
+
+
+_CPP_BEP_IMPORT_LOCK = threading.Lock()
+_CPP_BEP_TRIED_IMPORT: bool = False
+_CPP_BEP_MISSING: object = object()
+
+
+def _get_cpp_bernoulli_ep_batch() -> Callable[..., dict[str, np.ndarray]] | None:
+    """Return `_mahcu_tpu_ext.bernoulli_ep_batch` when available, else None."""
+    global _CPP_BEP_TRIED_IMPORT
+    mod = sys.modules.get("_mahcu_tpu_ext", _CPP_BEP_MISSING)
+    if mod is None:
+        return None
+    if mod is not _CPP_BEP_MISSING:
+        fn = getattr(mod, "bernoulli_ep_batch", None)
+        if callable(fn):
+            return fn
+    elif _CPP_BEP_TRIED_IMPORT:
+        return None
+    with _CPP_BEP_IMPORT_LOCK:
+        mod = sys.modules.get("_mahcu_tpu_ext", _CPP_BEP_MISSING)
+        if mod is _CPP_BEP_MISSING:
+            if _CPP_BEP_TRIED_IMPORT:
+                return None
+            ensure_tpu_import_path()
+            repo_root = Path(__file__).resolve().parents[1]
+            for cand in (
+                repo_root / "build" / "hydra3-tpu",
+                repo_root / "hydra3_tpu" / "cpp" / "build",
+            ):
+                if cand.is_dir() and str(cand) not in sys.path:
+                    sys.path.append(str(cand))
+            try:
+                mod = importlib.import_module("_mahcu_tpu_ext")
+            except ImportError:
+                _CPP_BEP_TRIED_IMPORT = True
+                return None
+        if mod is None:
+            return None
+        fn = getattr(mod, "bernoulli_ep_batch", None)
+        return fn if callable(fn) else None
+
+
 @overload
 def apply_bernoulli_ep_np(
     lw_in: np.ndarray,
@@ -1394,6 +1509,11 @@ def apply_bernoulli_ep_np(
     temp: float = 1.0,
     telemetry: Any | None = None,
     phys_true_u32: None = None,
+    include_tenpai: bool = False,
+    b2_tenpai_h: np.ndarray | None = None,
+    b2_logit_bias: float = 0.0,
+    b2_is_nwm: bool = False,
+    force_python: bool = False,
 ) -> np.ndarray: ...
 
 
@@ -1410,6 +1530,11 @@ def apply_bernoulli_ep_np(
     temp: float = 1.0,
     telemetry: Any | None = None,
     phys_true_u32: np.ndarray,
+    include_tenpai: bool = False,
+    b2_tenpai_h: np.ndarray | None = None,
+    b2_logit_bias: float = 0.0,
+    b2_is_nwm: bool = False,
+    force_python: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]: ...
 
 
@@ -1425,11 +1550,21 @@ def apply_bernoulli_ep_np(
     temp: float = 1.0,
     telemetry: Any | None = None,
     phys_true_u32: np.ndarray | None = None,
+    include_tenpai: bool = False,
+    b2_tenpai_h: np.ndarray | None = None,
+    b2_logit_bias: float = 0.0,
+    b2_is_nwm: bool = False,
+    force_python: bool = False,
 ) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
-    """Apply opt-in per-root 4-D Bernoulli-Deviance Trust-Region EP log-weight tilting.
+    """Apply opt-in per-root 4-D / 7-D Bernoulli-Deviance Trust-Region EP log-weight tilting.
 
     Returns `lw_in` unmodified (zero-copy no-op) whenever `tau <= 0.0` (or
-    `(lw_in, zeros(G))` when `phys_true_u32` is provided).
+    `(lw_in, zeros(G))` when `phys_true_u32` is provided). When `include_tenpai=False`
+    (default), matches 4-D Ron-only Bernoulli-EP bit-for-bit; when `include_tenpai=True`,
+    appends up to 3 non-Riichi opponent structural-tenpai Bernoulli constraints calibrated
+    from `b2_tenpai_h` (`[G, 3]` or `[G, 3, 34]` `b2_wait_probs`). Uses C++23 AVX-512
+    `_mahcu_tpu_ext.bernoulli_ep_batch` automatically when available (and `m_max <= 8` and
+    `not force_python`), falling back seamlessly to `bernoulli_deviance_trust_region_ep`.
     """
     tau_f = float(tau)
     if (not math.isfinite(tau_f)) or tau_f < 0.0:
@@ -1471,16 +1606,33 @@ def apply_bernoulli_ep_np(
     else:
         raise ValueError(f"Expected b2_danger_h ndim 2 or 3, got shape={b2_arr.shape}")
 
+    inc_ten = bool(include_tenpai)
+    b2_ten: np.ndarray | None = None
+    if inc_ten:
+        if b2_tenpai_h is None:
+            raise ValueError(
+                "bernoulli_ep_include_tenpai=True requires calibrated b2_tenpai_h (b2_h)."
+            )
+        b2_ten = compute_b2_tenpai_probs_np(
+            b2_tenpai_h, b2_logit_bias=b2_logit_bias, b2_is_nwm=b2_is_nwm
+        )
+        if int(b2_ten.shape[0]) != g_sz:
+            raise ValueError(f"Expected b2_tenpai_h leading dim {g_sz}, got {b2_ten.shape}")
+
     lr_true_any: np.ndarray | None = None
+    ten_true_bool: np.ndarray | None = None
     if phys_true_u32 is not None:
         pt_raw = np.asarray(phys_true_u32, dtype=np.uint32)
         pt = pt_raw[:, 0] if (pt_raw.ndim == 4 and pt_raw.shape[1] == 1) else pt_raw
         if pt.shape != (g_sz, 3, 4):
             raise ValueError(f"Expected phys_true_u32 shape {(g_sz, 3, 4)}, got {pt_raw.shape}")
         pt_w1 = pt[..., 1].astype(np.uint64)
-        pt_hi = ((pt[..., 2] >> np.uint32(2)) & np.uint32(3)).astype(np.uint64)
+        pt_w2 = pt[..., 2]
+        pt_hi = ((pt_w2 >> np.uint32(2)) & np.uint32(3)).astype(np.uint64)
         pt_lr3 = pt_w1 | (pt_hi << np.uint64(32))
         lr_true_any = pt_lr3[..., 0] | pt_lr3[..., 1] | pt_lr3[..., 2]
+        if inc_ten:
+            ten_true_bool = ((pt_w2 >> np.uint32(4)) & np.uint32(1)) != 0
 
     sl_faces = (
         np.full((g_sz, 0), -1, dtype=np.int32)
@@ -1490,41 +1642,204 @@ def apply_bernoulli_ep_np(
     if sl_faces.ndim != 2 or int(sl_faces.shape[0]) != g_sz:
         raise ValueError(f"Expected shortlist_tile_faces shape ({g_sz}, M), got {sl_faces.shape}")
 
+    true_tilt = np.zeros((g_sz,), dtype=np.float64)
+    if g_sz == 0 or k_sz == 0:
+        lw_empty = np.empty((g_sz, k_sz), dtype=np.float64)
+        return (lw_empty, true_tilt) if phys_true_u32 is not None else lw_empty
+
     p_prior, has_mass, valid = _softmax_valid_p_norm_np(wv_u8, lw_f64, temp)
     inv_temp = 1.0 / max(float(temp), 1.0e-6)
     with np.errstate(invalid="ignore", over="ignore"):
         lw_out = np.where(valid, lw_f64 * inv_temp, -np.inf)
-    true_tilt = np.zeros((g_sz,), dtype=np.float64)
 
-    if g_sz == 0 or k_sz == 0 or int(sl_faces.shape[1]) == 0:
+    if (not inc_ten) and int(sl_faces.shape[1]) == 0:
+        return (lw_out, true_tilt) if phys_true_u32 is not None else lw_out
+
+    w1 = phys_arr[..., 1].astype(np.uint64)
+    w2 = phys_arr[..., 2]
+    lr_hi = ((w2 >> np.uint32(2)) & np.uint32(3)).astype(np.uint64)
+    lr_3 = w1 | (lr_hi << np.uint64(32))
+    lr_any_u64 = lr_3[..., 0] | lr_3[..., 1] | lr_3[..., 2]
+    ten_bool: np.ndarray | None = ((w2 >> np.uint32(4)) & np.uint32(1)) != 0 if inc_ten else None
+    rii_bool: np.ndarray | None = ((w2 >> np.uint32(7)) & np.uint32(1)) != 0 if inc_ten else None
+
+    opp_rii_list: list[list[bool]] | None = None
+    b2_ten_list: list[list[float]] | None = None
+    if inc_ten:
+        assert rii_bool is not None and b2_ten is not None
+        opp_rii_list = np.any(rii_bool & valid[:, :, None], axis=1).tolist()
+        b2_ten_list = b2_ten.tolist()
+
+    sl_list = sl_faces.tolist()
+    has_mass_list = has_mass.tolist()
+    act_roots: list[int] = []
+    act_faces: list[list[int]] = []
+    act_ten_opps: list[list[int]] = []
+    m_max = 0
+    for g in range(g_sz):
+        if not has_mass_list[g]:
+            continue
+        uniq_faces = list(dict.fromkeys(x for x in sl_list[g] if 0 <= x < 34))
+        ten_opps: list[int] = []
+        if inc_ten:
+            assert b2_ten_list is not None and opp_rii_list is not None
+            rii_g = opp_rii_list[g]
+            bt_g = b2_ten_list[g]
+            ten_opps = [
+                o for o in range(3) if (not rii_g[o]) and (1.0e-4 < bt_g[o] < (1.0 - 1.0e-4))
+            ]
+        m_g = len(uniq_faces) + len(ten_opps)
+        if m_g == 0:
+            continue
+        act_roots.append(g)
+        act_faces.append(uniq_faces)
+        act_ten_opps.append(ten_opps)
+        m_max = max(m_max, m_g)
+
+    if not act_roots:
+        return (lw_out, true_tilt) if phys_true_u32 is not None else lw_out
+
+    has_tel = telemetry is not None and hasattr(telemetry, "bernoulli_ep_roots")
+    cpp_bep_fn = None if (force_python or m_max > 8) else _get_cpp_bernoulli_ep_batch()
+    if cpp_bep_fn is not None:
+        g_act = len(act_roots)
+        act_idx = np.asarray(act_roots, dtype=np.intp)
+        p_prior_act = np.ascontiguousarray(p_prior[act_idx], dtype=np.float64)
+        q_target = np.zeros((g_act, m_max), dtype=np.float64)
+        m_per_root = np.empty((g_act,), dtype=np.int32)
+        ron_bits = np.zeros((g_act, m_max), dtype=np.uint64)
+
+        ron_i: list[int] = []
+        ron_g: list[int] = []
+        ron_c: list[int] = []
+        ron_f: list[int] = []
+        ten_i: list[int] = []
+        ten_g: list[int] = []
+        ten_c: list[int] = []
+        ten_o: list[int] = []
+        for idx, (g, f_list, t_list) in enumerate(zip(act_roots, act_faces, act_ten_opps)):
+            nf = len(f_list)
+            m_per_root[idx] = nf + len(t_list)
+            for c, f in enumerate(f_list):
+                ron_bits[idx, c] = np.uint64(1) << np.uint64(f)
+                ron_i.append(idx)
+                ron_g.append(g)
+                ron_c.append(c)
+                ron_f.append(f)
+            for j, o in enumerate(t_list):
+                ten_i.append(idx)
+                ten_g.append(g)
+                ten_c.append(nf + j)
+                ten_o.append(o)
+
+        phi_true_act: np.ndarray | None = None
+        if ron_i:
+            phi_u8 = ((lr_any_u64[act_idx, None, :] & ron_bits[:, :, None]) != np.uint64(0)).astype(
+                np.uint8
+            )
+            q_target[np.asarray(ron_i, dtype=np.intp), np.asarray(ron_c, dtype=np.intp)] = b2_any[
+                np.asarray(ron_g, dtype=np.intp), np.asarray(ron_f, dtype=np.intp)
+            ]
+            if lr_true_any is not None:
+                phi_true_act = ((lr_true_any[act_idx, None] & ron_bits) != np.uint64(0)).astype(
+                    np.float64
+                )
+        else:
+            phi_u8 = np.zeros((g_act, m_max, k_sz), dtype=np.uint8)
+            if lr_true_any is not None:
+                phi_true_act = np.zeros((g_act, m_max), dtype=np.float64)
+
+        if ten_i:
+            assert ten_bool is not None and b2_ten is not None
+            ti_arr = np.asarray(ten_i, dtype=np.intp)
+            tg_arr = np.asarray(ten_g, dtype=np.intp)
+            tc_arr = np.asarray(ten_c, dtype=np.intp)
+            to_arr = np.asarray(ten_o, dtype=np.intp)
+            phi_u8[ti_arr, tc_arr, :] = ten_bool[tg_arr, :, to_arr]
+            q_target[ti_arr, tc_arr] = b2_ten[tg_arr, to_arr]
+            if phi_true_act is not None:
+                assert ten_true_bool is not None
+                phi_true_act[ti_arr, tc_arr] = ten_true_bool[tg_arr, to_arr]
+
+        if not bool(np.all(np.isfinite(q_target))):
+            raise ValueError("m_dir contains non-finite values")
+
+        res_cpp = cpp_bep_fn(
+            p_prior_act,
+            np.ascontiguousarray(phi_u8, dtype=np.uint8),
+            q_target,
+            m_per_root,
+            tau_f,
+            eta_f,
+            40,
+            1.0e-12,
+            0,
+        )
+        delta_lw_b = res_cpp["delta_lw_f64"]
+        v_act = valid[act_idx]
+        with np.errstate(invalid="ignore"):
+            lw_out[act_idx] = np.where(v_act, lw_out[act_idx] + delta_lw_b, -np.inf)
+        if phi_true_act is not None:
+            lam_eff_b = res_cpp["lam_eff_f64"]
+            true_tilt[act_idx] = np.einsum("gm,gm->g", phi_true_act, lam_eff_b, dtype=np.float64)
+        if has_tel:
+            assert telemetry is not None
+            telemetry.bernoulli_ep_roots += g_act
+            telemetry.bernoulli_ep_kl_sum += float(np.sum(res_cpp["kl_div_f64"]))
+            telemetry.bernoulli_ep_tr_hits += int(np.sum(res_cpp["tr_active_u8"] != 0))
+            telemetry.bernoulli_ep_ess_ratio_sum += float(np.sum(res_cpp["ess_ratio_f64"]))
         return (lw_out, true_tilt) if phys_true_u32 is not None else lw_out
 
     from hydra3_v8.diag_s7_replica_and_dr import bernoulli_deviance_trust_region_ep
 
-    w1 = phys_arr[..., 1].astype(np.uint64)
-    lr_hi = ((phys_arr[..., 2] >> np.uint32(2)) & np.uint32(3)).astype(np.uint64)
-    lr_3 = w1 | (lr_hi << np.uint64(32))
-    lr_any_u64 = lr_3[..., 0] | lr_3[..., 1] | lr_3[..., 2]
-
-    has_tel = telemetry is not None and hasattr(telemetry, "bernoulli_ep_roots")
-    for g in range(g_sz):
-        if not bool(has_mass[g]):
-            continue
-        uniq_faces = list(dict.fromkeys(int(x) for x in sl_faces[g].tolist() if 0 <= int(x) < 34))
-        if not uniq_faces:
-            continue
-        bits_u = np.left_shift(np.uint64(1), np.asarray(uniq_faces, dtype=np.uint64))
-        phi_g = ((lr_any_u64[g, :, None] & bits_u[None, :]) != np.uint64(0)).astype(np.float64)
-        m_dir_g = b2_any[g, uniq_faces]
-        ep = bernoulli_deviance_trust_region_ep(
-            p_prior[g], phi_g, m_dir_g, tau=tau_f, eta_ess=eta_f
-        )
+    for g, uniq_faces, ten_opps in zip(act_roots, act_faces, act_ten_opps):
         vg = valid[g]
+        bits_u: np.ndarray | None = None
+        phi_ron: np.ndarray | None = None
+        m_ron: np.ndarray | None = None
+        if uniq_faces:
+            bits_u = np.left_shift(np.uint64(1), np.asarray(uniq_faces, dtype=np.uint64))
+            phi_ron = ((lr_any_u64[g, :, None] & bits_u[None, :]) != np.uint64(0)).astype(
+                np.float64
+            )
+            m_ron = b2_any[g, uniq_faces]
+
+        if ten_opps:
+            assert ten_bool is not None and b2_ten is not None
+            phi_ten = ten_bool[g][:, ten_opps].astype(np.float64)
+            m_ten = b2_ten[g, ten_opps]
+            if phi_ron is not None:
+                assert m_ron is not None
+                phi_g = np.concatenate((phi_ron, phi_ten), axis=1)
+                m_dir_g = np.concatenate((m_ron, m_ten), axis=0)
+            else:
+                phi_g = phi_ten
+                m_dir_g = m_ten
+        else:
+            assert phi_ron is not None and m_ron is not None
+            phi_g = phi_ron
+            m_dir_g = m_ron
+
+        ep = bernoulli_deviance_trust_region_ep(
+            p_prior[g], phi_g, m_dir_g, tau=tau_f, eta_ess=eta_f, max_iter=40, tol=1.0e-12
+        )
         lw_out[g, vg] = lw_out[g, vg] + (phi_g[vg] @ ep.lam_eff)
         if lr_true_any is not None:
-            true_tilt[g] = float(
-                ((lr_true_any[g] & bits_u) != np.uint64(0)).astype(np.float64) @ ep.lam_eff
-            )
+            if bits_u is not None and ten_opps:
+                assert ten_true_bool is not None
+                phi_t = np.concatenate(
+                    (
+                        ((lr_true_any[g] & bits_u) != np.uint64(0)).astype(np.float64),
+                        ten_true_bool[g, ten_opps].astype(np.float64),
+                    ),
+                    axis=0,
+                )
+            elif bits_u is not None:
+                phi_t = ((lr_true_any[g] & bits_u) != np.uint64(0)).astype(np.float64)
+            else:
+                assert ten_true_bool is not None
+                phi_t = ten_true_bool[g, ten_opps].astype(np.float64)
+            true_tilt[g] = float(phi_t @ ep.lam_eff)
         if has_tel:
             assert telemetry is not None
             telemetry.bernoulli_ep_roots += 1
@@ -2005,21 +2320,50 @@ def select_hard_turn_shortlists_np(
     stratify_defensive: bool = False,
     zero_risk_3x34: np.ndarray | None = None,
     b2_danger_3x34: np.ndarray | None = None,
+    hard_gate_threat_only: bool = False,
+    hard_gate_b2_danger_thr: float = 0.0,
+    hard_gate_exclude_calm_hero_rc: bool = False,
 ) -> tuple[list[int], list[np.ndarray], list[np.ndarray], int]:
     """Gate hard turns and build shortlists with optional threat gate, dedup, and safe injection."""
     top2 = np.partition(eff_logits, 30, axis=-1)[:, 30:32]
     margins = top2[:, 1] - top2[:, 0]
     m_thr = float(margin_thr)
     t_thr = float(threat_margin_thr)
-    need_threat = (t_thr >= 0.0) or bool(inject_safe_shortlist) or bool(stratify_defensive)
+    hg_threat = bool(hard_gate_threat_only)
+    hg_b2_thr = float(hard_gate_b2_danger_thr)
+    need_threat = (
+        (t_thr >= 0.0) or bool(inject_safe_shortlist) or bool(stratify_defensive) or hg_threat
+    )
     if need_threat:
         is_threat, opp_rii, opp_m2, opp_dlr, opp_mc = detect_threat_turns_np(tok_h, desc_h, lc)
+        if hg_threat:
+            if bool(hard_gate_exclude_calm_hero_rc):
+                gate_m: np.ndarray | None = (
+                    np.any(opp_rii, axis=-1) | np.any(opp_m2, axis=-1) | detect_s4w_roots_np(tok_h)
+                )
+            else:
+                gate_m = np.asarray(is_threat, dtype=bool)
+            if hg_b2_thr > 0.0 and b2_danger_3x34 is not None:
+                b2d_raw = np.asarray(b2_danger_3x34)
+                b2d_dt = np.float64 if b2d_raw.dtype == np.float64 else np.float32
+                b2d_arr = np.nan_to_num(
+                    b2d_raw.astype(b2d_dt, copy=False), nan=0.0, posinf=1.0, neginf=0.0
+                )
+                if b2d_arr.ndim == 3 and b2d_arr.shape[0] == gate_m.shape[0] and b2d_arr.size > 0:
+                    max_b2d = np.max(b2d_arr, axis=(1, 2))
+                    gate_m = gate_m | (max_b2d >= np.asarray(hg_b2_thr, dtype=b2d_dt))
+            thr_src = gate_m
+        else:
+            gate_m = None
+            thr_src = is_threat
         if t_thr >= 0.0:
             threat_eff = 0.0 if (m_thr <= 0.0 or t_thr <= 0.0) else max(m_thr, t_thr)
-            eff_thr = np.where(is_threat, threat_eff, m_thr)
+            eff_thr = np.where(thr_src, threat_eff, m_thr)
             cand_m = (eff_cnt >= 2) & (~has_ct) & ((eff_thr <= 0.0) | (margins < eff_thr))
         else:
             cand_m = (eff_cnt >= 2) & (~has_ct) & ((m_thr <= 0.0) | (margins < m_thr))
+        if gate_m is not None:
+            cand_m = cand_m & gate_m
     else:
         opp_rii = opp_m2 = opp_dlr = opp_mc = None
         cand_m = (eff_cnt >= 2) & (~has_ct) & ((m_thr <= 0.0) | (margins < m_thr))
@@ -2262,7 +2606,13 @@ def plan_crn_waves(
     max_p = max(1, int(wave_cap) // k_i)
     nonempty = sum(1 for cp in root_cpos if cp.size > 0)
     n_waves = max(1, math.ceil(tot_p / max_p))
-    if int(num_models) == 1 and nonempty >= 2 and n_waves == 1 and tot_p * k_i >= 512:
+    if (
+        int(num_models) == 1
+        and (not bool(is_s4w))
+        and nonempty >= 2
+        and n_waves == 1
+        and tot_p * k_i >= 2048
+    ):
         n_waves = 2
 
     waves: list[PlannedWave] = []
@@ -2386,7 +2736,7 @@ def plan_model_grouped_crn_waves(
         raise ValueError(
             f"is_s4w_hard shape {s4w_m.shape} does not match len(root_cpos)={len(root_cpos)}"
         )
-    if merge_within_wave_cap:
+    if merge_within_wave_cap and bool(np.any(~s4w_m)) and bool(np.any(s4w_m)):
         p_cnt = max(1, int(num_models))
         max_k_p = (max(0, int(w_e) - int(w_s)) + p_cnt - 1) // p_cnt
         tot_p = sum(int(cp.size) for cp in root_cpos)
@@ -2452,6 +2802,141 @@ def pack_rollout_weights(params: Any, cfg: Any, ops: dict[str, Any], sh: Any) ->
     return jax.device_put(jax.jit(lambda p: mega.pack_weights(p, cfg))(params), sh)
 
 
+_FLAT_W_TOK_U32: int = 39 * 64
+_FLAT_W_EXT_U32: int = 39 * 8
+_FLAT_W_CF_U32: int = 32 * 8
+_FLAT_W_DB_U32: int = 32 * 4
+
+
+@dataclass(frozen=True)
+class FlatPubLayout:
+    """SoA `uint32` word offsets for a `flat_part_slices(bucket, 0, wire_version)` buffer."""
+
+    bucket: int
+    s_tok: int
+    s_ext: int
+    s_cf: int
+    s_ev: int
+    s_db: int
+    s_meta: int
+    w_ev: int
+    tot_w: int
+
+
+def resolve_flat_pub_layout(mext: Any, bucket: int, wire_v: int) -> FlatPubLayout | None:
+    """Resolve SoA `uint32` offsets for `flat_part_slices(bucket, 0, wire_version)`."""
+    fn = getattr(mext, "flat_part_slices", None)
+    if fn is None:
+        return None
+    b = int(bucket)
+    wv = int(wire_v)
+    if b <= 0:
+        return None
+    try:
+        sl = fn(b, 0, wire_version=wv)
+    except TypeError:
+        if wv != 6:
+            return None
+        sl = fn(b, 0)
+    if not isinstance(sl, Mapping):
+        return None
+
+    def _start(k: str) -> int:
+        v = sl[k]
+        return int(v[0]) if isinstance(v, (tuple, list)) else int(v)
+
+    def _span(k: str) -> int:
+        if k not in sl:
+            return 0
+        v = sl[k]
+        return (int(v[1]) - int(v[0])) if isinstance(v, (tuple, list)) and len(v) >= 2 else 0
+
+    tw = sl.get("total_words")
+    if tw is None:
+        return None
+    tot_w = int(tw[1]) if isinstance(tw, (tuple, list)) and len(tw) >= 2 else int(tw)
+    w_ev = 96 if wv == 7 else 72
+    try:
+        s_tok = _start("maj_tok_u16")
+        s_ev = _start("maj_ev_u32")
+        s_db = _start("maj_desc_bk_i8")
+        s_meta = _start("meta_i32")
+    except KeyError:
+        return None
+    has_ext = (wv in (7, 8)) and (_span("maj_tok_ext_u16") >= b * _FLAT_W_EXT_U32)
+    has_cf = (wv == 7) and (_span("maj_cand_feat_u16") >= b * _FLAT_W_CF_U32)
+    s_ext = _start("maj_tok_ext_u16") if has_ext else -1
+    s_cf = _start("maj_cand_feat_u16") if has_cf else -1
+    if (
+        s_tok + b * _FLAT_W_TOK_U32 > tot_w
+        or s_ev + b * w_ev > tot_w
+        or s_db + b * _FLAT_W_DB_U32 > tot_w
+        or s_meta + 2 * b > tot_w
+    ):
+        return None
+    return FlatPubLayout(
+        bucket=b,
+        s_tok=s_tok,
+        s_ext=s_ext,
+        s_cf=s_cf,
+        s_ev=s_ev,
+        s_db=s_db,
+        s_meta=s_meta,
+        w_ev=w_ev,
+        tot_w=tot_w,
+    )
+
+
+def pack_coalesced_flat_pub_u32(
+    items: Sequence[tuple[np.ndarray, FlatPubLayout, int]],
+    dst: FlatPubLayout,
+) -> np.ndarray:
+    """Pack active rows from multiple SoA `flat_u32` slot buffers into one bucketed buffer."""
+    out = np.zeros((dst.tot_w,), dtype=np.uint32)
+    b_d = dst.bucket
+    w_ev = dst.w_ev
+    off = 0
+    for flat_s, ls, n_r in items:
+        if n_r <= 0:
+            continue
+        if n_r > ls.bucket:
+            raise ValueError(f"Source rows ({n_r}) exceed source bucket ({ls.bucket})")
+        if (
+            ls.w_ev != w_ev
+            or (ls.s_ext >= 0) != (dst.s_ext >= 0)
+            or (ls.s_cf >= 0) != (dst.s_cf >= 0)
+        ):
+            raise ValueError(f"Incompatible FlatPubLayout between src={ls} and dst={dst}")
+        if off + n_r > b_d:
+            raise ValueError(f"Coalesced rows ({off + n_r}) exceed destination bucket ({b_d})")
+        b_s = ls.bucket
+        out[dst.s_tok + off * _FLAT_W_TOK_U32 : dst.s_tok + (off + n_r) * _FLAT_W_TOK_U32] = flat_s[
+            ls.s_tok : ls.s_tok + n_r * _FLAT_W_TOK_U32
+        ]
+        if dst.s_ext >= 0 and ls.s_ext >= 0:
+            out[dst.s_ext + off * _FLAT_W_EXT_U32 : dst.s_ext + (off + n_r) * _FLAT_W_EXT_U32] = (
+                flat_s[ls.s_ext : ls.s_ext + n_r * _FLAT_W_EXT_U32]
+            )
+        if dst.s_cf >= 0 and ls.s_cf >= 0:
+            out[dst.s_cf + off * _FLAT_W_CF_U32 : dst.s_cf + (off + n_r) * _FLAT_W_CF_U32] = flat_s[
+                ls.s_cf : ls.s_cf + n_r * _FLAT_W_CF_U32
+            ]
+        out[dst.s_ev + off * w_ev : dst.s_ev + (off + n_r) * w_ev] = flat_s[
+            ls.s_ev : ls.s_ev + n_r * w_ev
+        ]
+        out[dst.s_db + off * _FLAT_W_DB_U32 : dst.s_db + (off + n_r) * _FLAT_W_DB_U32] = flat_s[
+            ls.s_db : ls.s_db + n_r * _FLAT_W_DB_U32
+        ]
+        out[dst.s_meta + off : dst.s_meta + off + n_r] = flat_s[ls.s_meta : ls.s_meta + n_r]
+        out[dst.s_meta + b_d + off : dst.s_meta + b_d + off + n_r] = flat_s[
+            ls.s_meta + b_s : ls.s_meta + b_s + n_r
+        ]
+        off += n_r
+    if off < b_d:
+        out[dst.s_meta + b_d + off : dst.s_meta + 2 * b_d] = np.uint32(1)
+    return out
+
+
 def build_rollout_bucket_jits(
     mext: Any,
     model_cfg: Any,
@@ -2459,7 +2944,7 @@ def build_rollout_bucket_jits(
     buckets: tuple[int, ...],
     wire_v: int,
 ) -> tuple[dict[int, Callable[..., Any]], dict[int, tuple[int, int]]]:
-    """Build zero-bitcast split-view greedy rollout JITs and `(s_tail, total_words)` per bucket."""
+    """Build single-buffer contiguous `uint32` greedy rollout JITs and `(s_tail, total_words)`."""
     import jax
     import jax.numpy as jnp
     from hydra3_tpu.eval_tpu import (
@@ -2502,11 +2987,11 @@ def build_rollout_bucket_jits(
         sl = _call_slices_fn(mext.flat_part_slices, b, 0, wire_version=wv_i)
         n_ext = (b * 39 * tok_ext_cols) // 2
         n_cf = (b * 32 * cand_feat_cols) // 2
-        s_mt = _flat_slice_start(sl, "maj_tok_u16") * 2
+        s_mt = _flat_slice_start(sl, "maj_tok_u16")
         has_ext = pool_has_ext and _flat_slice_span(sl, "maj_tok_ext_u16") >= n_ext
         has_cf = pool_has_cf and _flat_slice_span(sl, "maj_cand_feat_u16") >= n_cf
-        s_ext = _flat_slice_start(sl, "maj_tok_ext_u16") * 2 if has_ext else -1
-        s_cf = _flat_slice_start(sl, "maj_cand_feat_u16") * 2 if has_cf else -1
+        s_ext = _flat_slice_start(sl, "maj_tok_ext_u16") if has_ext else -1
+        s_cf = _flat_slice_start(sl, "maj_cand_feat_u16") if has_cf else -1
         s_me = _flat_slice_start(sl, "maj_ev_u32")
         s_md = _flat_slice_start(sl, "maj_desc_bk_i8")
         s_meta = _flat_slice_start(sl, "meta_i32")
@@ -2516,33 +3001,42 @@ def build_rollout_bucket_jits(
             b,
             s_mt,
             s_ext,
-            n_ext * 2,
+            n_ext,
             s_cf,
-            n_cf * 2,
-            s_me - s_tail,
-            s_md - s_tail,
-            s_meta - s_tail,
+            n_cf,
+            s_me,
+            s_md,
+            s_meta,
         )
 
         def _make_step(off: tuple[int, ...] = offsets) -> Callable[..., Any]:
             b0, mt, ext, ne, cf, ncf, me, md, meta = off
+            n_mt = (b0 * 39 * 128) // 2
 
             @jax.jit
-            def _step(inf_p: Any, bf16_1d: jax.Array, tail_u32: jax.Array) -> jax.Array:
-                tok = bf16_1d[mt : mt + b0 * 39 * 128].reshape(b0, 39, 128)
+            def _step(inf_p: Any, flat_u32: jax.Array) -> jax.Array:
+                tok = lax.bitcast_convert_type(
+                    flat_u32[mt : mt + n_mt].reshape(b0, 39, 64), jnp.bfloat16
+                ).reshape(b0, 39, 128)
                 t_ext = (
-                    bf16_1d[ext : ext + ne].reshape(b0, 39, tok_ext_cols)
+                    lax.bitcast_convert_type(
+                        flat_u32[ext : ext + ne].reshape(b0, 39, tok_ext_cols // 2),
+                        jnp.bfloat16,
+                    ).reshape(b0, 39, tok_ext_cols)
                     if (ext >= 0 and cfg_has_ext)
                     else None
                 )
                 c_f = (
-                    bf16_1d[cf : cf + ncf].reshape(b0, 32, cand_feat_cols)
+                    lax.bitcast_convert_type(
+                        flat_u32[cf : cf + ncf].reshape(b0, 32, cand_feat_cols // 2),
+                        jnp.bfloat16,
+                    ).reshape(b0, 32, cand_feat_cols)
                     if (cf >= 0 and cfg_has_cf)
                     else None
                 )
-                ev_u = tail_u32[me : me + b0 * max_ev].reshape(b0, max_ev)
-                db_u = tail_u32[md : md + b0 * 128].reshape(b0, 32, 4)
-                meta_i = lax.bitcast_convert_type(tail_u32[meta : meta + 2 * b0], jnp.int32)
+                ev_u = flat_u32[me : me + b0 * max_ev].reshape(b0, max_ev)
+                db_u = flat_u32[md : md + b0 * 128].reshape(b0, 32, 4)
+                meta_i = lax.bitcast_convert_type(flat_u32[meta : meta + 2 * b0], jnp.int32)
                 lc = jnp.maximum(meta_i[b0 : 2 * b0], jnp.int32(1))
                 out = forward_model(
                     eval_infer_params_to_dict(inf_p),
@@ -2805,17 +3299,17 @@ def warmup_v8_tpu_buckets(
         ref_inf = infs_pc[0]
         can_precompile = all(_same_infer_pytree_sig(ref_inf, inf) for inf in infs_pc[1:])
         for b_sz in rollout_buckets:
-            st_w, tot_w = pub_splits[b_sz]
+            _, tot_w = pub_splits[b_sz]
             zf = np.zeros((tot_w,), dtype=np.uint32)
-            d_pair = jax.device_put((zf[:st_w].view(bf16_dt), zf[st_w:tot_w]), sh)
+            d_flat = jax.device_put(zf, sh)
             fn = j_map[b_sz]
             lower_fn = getattr(fn, "lower", None)
             if can_precompile and lower_fn is not None:
-                compiled_fn = lower_fn(ref_inf, d_pair[0], d_pair[1]).compile()
-                jax.block_until_ready(compiled_fn(ref_inf, d_pair[0], d_pair[1]))
+                compiled_fn = lower_fn(ref_inf, d_flat).compile()
+                jax.block_until_ready(compiled_fn(ref_inf, d_flat))
                 j_map[b_sz] = compiled_fn
             else:
-                jax.block_until_ready(fn(ref_inf, *d_pair))
+                jax.block_until_ready(fn(ref_inf, d_flat))
     if infonce_indexed_jit is not None and infonce_params is not None and hero_buckets:
         ed_by_b = {
             int(bi): jax.device_put(np.zeros((int(bi), 39, hero_width), dtype=bf16_dt), sh)
@@ -3187,6 +3681,9 @@ def validate_v8_config(
         raise ValueError(f"--min-prior must lie in [0.0, 1.0), got {cfg.min_prior}")
     if not math.isfinite(float(cfg.threat_margin_thr)):
         raise ValueError(f"--threat-margin-thr must be finite, got {cfg.threat_margin_thr}")
+    hg_b2_thr = float(getattr(cfg, "hard_gate_b2_danger_thr", 0.0))
+    if (not math.isfinite(hg_b2_thr)) or hg_b2_thr < 0.0:
+        raise ValueError(f"--hard-gate-b2-danger-thr must be finite and >= 0.0, got {hg_b2_thr}")
     if (not math.isfinite(float(cfg.prior_kl_floor))) or float(cfg.prior_kl_floor) > 0.0:
         raise ValueError(f"--prior-kl-floor must be finite and <= 0.0, got {cfg.prior_kl_floor}")
     if (not math.isfinite(cfg.infonce_temp)) or cfg.infonce_temp <= 0.0:
@@ -3738,6 +4235,7 @@ def sample_hard_worlds(
     precomputed_phys: np.ndarray | None = None,
     precomputed_sc_ic: np.ndarray | None = None,
     b2_danger_h: np.ndarray | None = None,
+    shortlist_has_non_discard: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Sample `[G, K, 4, 37]` opponent worlds via oracle, SWAR b1+b2, SQMC, Cube, SafeBayes, or InfoNCE."""
     g_cnt, k_w = len(sb_list), int(cfg.k_worlds)
@@ -3806,6 +4304,10 @@ def sample_hard_worlds(
     has_dep_gamma = len(dep_gamma) == 6 and any(x != 0.0 for x in dep_gamma)
     bep_tau = float(getattr(cfg, "bernoulli_ep_tau", 0.0))
     bep_eta = float(getattr(cfg, "bernoulli_ep_eta", 0.70))
+    bep_ten = bool(getattr(cfg, "bernoulli_ep_include_tenpai", False))
+    eff_b2_is_nwm = (
+        bool(getattr(root_actor_fn, "b2_is_nwm", False)) if b2_is_nwm is None else bool(b2_is_nwm)
+    )
     use_bep = bep_tau > 0.0
     eff_sb_actor = root_actor_fn if sb_actor_fn is None else sb_actor_fn
     sb_res: tuple[np.ndarray, np.ndarray, np.ndarray, int] | None = None
@@ -3866,6 +4368,10 @@ def sample_hard_worlds(
             eta_ess=bep_eta,
             temp=t_val,
             telemetry=telemetry,
+            include_tenpai=bep_ten,
+            b2_tenpai_h=b2_h if bep_ten else None,
+            b2_logit_bias=0.0 if eff_b2_is_nwm else float(b2_logit_bias),
+            b2_is_nwm=eff_b2_is_nwm,
         )
 
     phys: np.ndarray | None = precomputed_phys
@@ -3979,6 +4485,7 @@ def sample_hard_worlds(
                 temp=resamp_temp,
                 shortlist_tile_faces=shortlist_tile_faces,
                 cand_tile_mask=cand_tile_mask,
+                shortlist_has_non_discard=shortlist_has_non_discard,
                 rank_cap_mode=use_rank_cube,
                 use_action_diff_features=use_rank_cube,
                 payoff=payoff,
@@ -4084,6 +4591,7 @@ def sample_hard_worlds(
             temp=1.0,
             shortlist_tile_faces=shortlist_tile_faces,
             cand_tile_mask=cand_tile_mask,
+            shortlist_has_non_discard=shortlist_has_non_discard,
             rank_cap_mode=use_rank_cube,
             use_action_diff_features=use_rank_cube,
             payoff=payoff,
@@ -4209,6 +4717,11 @@ def build_v8_summary_dict(
         "search_lpl_calib_json": str(getattr(cfg, "lpl_calib_json", "")),
         "search_joint_dfa_mode": str(getattr(cfg, "joint_dfa_mode", "scarcity_imh")),
         "search_oorasu_4th_kl_guard": bool(getattr(cfg, "oorasu_4th_kl_guard", False)),
+        "search_hard_gate_threat_only": bool(getattr(cfg, "hard_gate_threat_only", False)),
+        "search_hard_gate_b2_danger_thr": float(getattr(cfg, "hard_gate_b2_danger_thr", 0.0)),
+        "search_hard_gate_exclude_calm_hero_rc": bool(
+            getattr(cfg, "hard_gate_exclude_calm_hero_rc", False)
+        ),
         "search_mode": "v8_god_eq",
         "search_vgrp_ckpt": str(vgrp_path),
         "search_rollout_portfolio": list(portfolio_paths),
@@ -4217,6 +4730,9 @@ def build_v8_summary_dict(
         "search_dep_phys_gamma": list(parse_dep_phys_gamma(getattr(cfg, "dep_phys_gamma", ()))),
         "search_bernoulli_ep_tau": float(getattr(cfg, "bernoulli_ep_tau", 0.0)),
         "search_bernoulli_ep_eta": float(getattr(cfg, "bernoulli_ep_eta", 0.70)),
+        "search_bernoulli_ep_include_tenpai": bool(
+            getattr(cfg, "bernoulli_ep_include_tenpai", False)
+        ),
         "search_telemetry": tel_eff,
     }
 
@@ -4237,7 +4753,7 @@ def build_ext_eval_config(cfg: Any, hero_preset: str, opp_v72: Any, is_cpu: bool
         games=cfg.games,
         cohort_batch=cfg.cohort_batch,
         seed=cfg.seed,
-        num_threads=min(4, max(1, int(cfg.num_threads))),
+        num_threads=min(8, max(1, int(cfg.num_threads))),
         cand_wire_version=wire_v,
         opp_wire_version=int(opp_v72.wire_version) if opp_v72 is not None else wire_v,
         kernel_backend="xla" if is_cpu else "tier2",
@@ -4452,11 +4968,19 @@ def print_tick_progress(tick: int, elapsed_s: float, td: Mapping[str, Any]) -> N
         if cess_n > 0
         else ""
     )
+    bep_n = int(td.get("bernoulli_ep_roots", 0))
+    bep_s = (
+        f" bep={bep_n}(kl={float(td.get('bernoulli_ep_kl_mean', 0.0)):.3f},"
+        f"tr={100.0 * float(td.get('bernoulli_ep_tr_hit_rate', 0.0)):.1f}%,"
+        f"ess={float(td.get('bernoulli_ep_ess_ratio_mean', 1.0)):.3f})"
+        if bep_n > 0
+        else ""
+    )
     print(
         f"[search-v8] tick={tick} t={elapsed_s:.1f}s dec={td['decision_turns']} "
         f"hard={100.0 * td['hard_turn_rate']:.1f}% ov={100.0 * td['search_override_rate']:.1f}% "
         f"latch={100.0 * td['latch_frac']:.2f}% ess={td['ess_ratio']:.3f} "
-        f"jensen={td['jensen_gap']:.4f}{sb_s}{jdfa_s}{mis_s}{cess_s} "
+        f"jensen={td['jensen_gap']:.4f}{sb_s}{jdfa_s}{mis_s}{cess_s}{bep_s} "
         f"ms/tick={1000.0 * elapsed_s / tick:.1f}",
         flush=True,
     )
@@ -4502,12 +5026,20 @@ def print_v8_summary(rec: Mapping[str, Any]) -> None:
         if cess_n > 0
         else ""
     )
+    bep_n = int(rec.get("bernoulli_ep_roots", 0))
+    bep_s = (
+        f" bep={bep_n}(kl={float(rec.get('bernoulli_ep_kl_mean', 0.0)):.3f},"
+        f"tr={100.0 * float(rec.get('bernoulli_ep_tr_hit_rate', 0.0)):.1f}%,"
+        f"ess={float(rec.get('bernoulli_ep_ess_ratio_mean', 1.0)):.3f})"
+        if bep_n > 0
+        else ""
+    )
     print(
         f"[search-v8] DONE PL120={pl120:+.2f} +/- {se:.2f} (1v3={p1:+.2f}, 3v1={p3:+.2f}) "
         f"hard={100.0 * float(rec.get('hard_turn_rate', 0.0)):.1f}% "
         f"ov={100.0 * float(rec.get('search_override_rate', 0.0)):.2f}% "
         f"latch={100.0 * float(rec.get('latch_frac', 0.0)):.2f}% "
         f"ess={float(rec.get('ess_ratio', 1.0)):.3f} jensen={float(rec.get('jensen_gap', 0.0)):.5f}"
-        f"{sb_s}{jdfa_s}{mis_s}{cess_s}",
+        f"{sb_s}{jdfa_s}{mis_s}{cess_s}{bep_s}",
         flush=True,
     )

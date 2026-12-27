@@ -22,8 +22,13 @@ Mathematical invariants guaranteed on every draw:
 
 from __future__ import annotations
 
+import importlib
 import math
-from collections.abc import Sequence
+import os
+import sys
+import threading
+from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import NamedTuple
 
 import numpy as np
@@ -47,6 +52,108 @@ _TABLEAU_MAX_BOUND: float = 1.0e5
 _SUM_DRIFT_TOL: float = 1.0e-6
 _ZERO_SNAP_EPS: float = 1.0e-15
 _DEFAULT_ARENA_PAYOFF: tuple[float, float, float, float] = (1.0, 0.6, 0.0, -1.2)
+_CPP_RC_IMPORT_LOCK = threading.Lock()
+_CPP_RC_TRIED_IMPORT: bool = False
+_MISSING: object = object()
+
+
+def _get_cpp_rank_cube_batch() -> Callable[..., dict[str, np.ndarray]] | None:
+    """Return `_mahcu_tpu_ext.rank_cube_compress_batch` when enabled and available, else None."""
+    if os.environ.get("HYDRA3_DISABLE_CPP_RANK_CUBE", "0") == "1":
+        return None
+    global _CPP_RC_TRIED_IMPORT
+    mod = sys.modules.get("_mahcu_tpu_ext", _MISSING)
+    if mod is None:
+        return None
+    if mod is not _MISSING:
+        fn = getattr(mod, "rank_cube_compress_batch", None)
+        if callable(fn):
+            return fn
+    elif _CPP_RC_TRIED_IMPORT:
+        return None
+    with _CPP_RC_IMPORT_LOCK:
+        mod = sys.modules.get("_mahcu_tpu_ext", _MISSING)
+        if mod is _MISSING:
+            if _CPP_RC_TRIED_IMPORT:
+                return None
+            repo_root = Path(__file__).resolve().parents[1]
+            for cand in (
+                repo_root / "hydra3_tpu",
+                repo_root / "build" / "hydra3-tpu",
+                repo_root / "hydra3_tpu" / "cpp" / "build",
+            ):
+                if cand.is_dir() and str(cand) not in sys.path:
+                    sys.path.append(str(cand))
+            try:
+                mod = importlib.import_module("_mahcu_tpu_ext")
+            except ImportError:
+                _CPP_RC_TRIED_IMPORT = True
+                return None
+        if mod is None:
+            return None
+        fn = getattr(mod, "rank_cube_compress_batch", None)
+        return fn if callable(fn) else None
+
+
+def _validate_batch_phi_finite(phi_arr: np.ndarray, vm: np.ndarray | None) -> None:
+    """Validate finiteness of active `phi_arr` entries matching `_prepare_batch_phi` semantics."""
+    if int(phi_arr.shape[2]) == 0:
+        return
+    if vm is not None and not bool(np.all(vm)):
+        if not bool(np.all(np.isfinite(phi_arr[vm]))):
+            raise ValueError("phi must contain only finite values")
+    elif not bool(np.all(np.isfinite(phi_arr))):
+        raise ValueError("phi must contain only finite values")
+
+
+def _try_cpp_rank_cube_batch(
+    p_arr: np.ndarray,
+    phi_arr: np.ndarray,
+    k_tgt: int,
+    gen: np.random.Generator,
+    ret_m: int,
+    tol: float,
+    vm: np.ndarray | None,
+    box_split: bool,
+    rank_cap_mode: bool,
+    rm: np.ndarray | None,
+    p_k: int,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Dispatch eligible box-split batch compression to C++23 `rank_cube_compress_batch`."""
+    d_in = int(phi_arr.shape[2])
+    if not (
+        box_split
+        and ret_m == 0
+        and 1 <= k_tgt <= 128
+        and 0 < int(phi_arr.shape[0])
+        and 0 < int(phi_arr.shape[1]) <= 256
+        and d_in <= min(31, k_tgt - 1)
+        and math.isfinite(tol)
+        and tol > 0.0
+    ):
+        return None
+    cpp_fn = _get_cpp_rank_cube_batch()
+    if cpp_fn is None:
+        return None
+    _validate_batch_phi_finite(phi_arr, vm)
+    cpp_seed = int(gen.integers(0, 1 << 63, dtype=np.uint64))
+    p_c = np.ascontiguousarray(p_arr, dtype=np.float64)
+    phi_c = np.ascontiguousarray(phi_arr, dtype=np.float64)
+    vm_c = np.ascontiguousarray(vm, dtype=np.bool_) if vm is not None else None
+    rm_c = np.ascontiguousarray(rm, dtype=np.bool_) if rm is not None else None
+    out = cpp_fn(
+        p_c,
+        phi_c,
+        vm_c,
+        rm_c,
+        k_tgt,
+        bool(rank_cap_mode),
+        p_k,
+        float(tol),
+        cpp_seed,
+        0,
+    )
+    return out["indices"], out["weights"]
 
 
 def compute_compression_ess_stats(
@@ -1242,6 +1349,157 @@ def _compress_box_split_1d(
     )
 
 
+def _stratify_row_from_desc(
+    desc: np.ndarray,
+    pos_row: np.ndarray,
+    rare_row: np.ndarray,
+    prefix_k: int,
+) -> np.ndarray:
+    """Build a 1D stratified-prefix slot permutation from stable descending-weight indices."""
+    k_len = int(desc.size)
+    pos_sorted = pos_row[desc]
+    rare_sorted = pos_sorted & rare_row[desc]
+    ord_sorted = pos_sorted & (~rare_row[desc])
+
+    rare_desc = desc[rare_sorted]
+    ord_desc = desc[ord_sorted]
+    r_cnt = int(rare_desc.size)
+    o_cnt = int(ord_desc.size)
+    if r_cnt == 0 or o_cnt == 0:
+        return desc
+
+    n_pos = r_cnt + o_cnt
+    p_eff = min(prefix_k, n_pos)
+    r_pref = min(r_cnt, p_eff, max(1, p_eff - o_cnt, round((p_eff * r_cnt) / float(n_pos))))
+    o_pref = p_eff - r_pref
+
+    is_rare_slot = np.zeros(n_pos, dtype=bool)
+    rare_pos_pref = (np.arange(r_pref, dtype=np.intp) * p_eff) // r_pref
+    is_rare_slot[rare_pos_pref] = True
+
+    r_tail = r_cnt - r_pref
+    n_tail = n_pos - p_eff
+    if r_tail > 0 and n_tail > 0:
+        o_tail = o_cnt - o_pref
+        if o_tail == 0:
+            rare_pos_tail = np.arange(p_eff, n_pos, dtype=np.intp)
+        elif o_pref == 0:
+            rare_pos_tail = p_eff + (
+                (np.arange(1, r_tail + 1, dtype=np.intp) * n_tail) // (r_tail + 1)
+            )
+        else:
+            rare_pos_tail = p_eff + ((np.arange(r_tail, dtype=np.intp) * n_tail) // r_tail)
+        is_rare_slot[rare_pos_tail] = True
+
+    perm = np.empty(k_len, dtype=np.intp)
+    pos_view = perm[:n_pos]
+    pos_view[is_rare_slot] = rare_desc
+    pos_view[~is_rare_slot] = ord_desc
+    if n_pos < k_len:
+        perm[n_pos:] = desc[~pos_sorted]
+    return perm
+
+
+def order_slots_stratified_prefix_np(
+    weights: np.ndarray,
+    rare_mask: np.ndarray | None,
+    *,
+    prefix_k: int = 16,
+) -> np.ndarray:
+    """Return a lossless slot permutation preventing descending-sort prefix starvation (Lean #169).
+
+    Supports both 1D `[K]` and 2D `[G, K]` weight arrays. When `rare_mask` is `None`, or a row has
+    zero positive-weight rare slots or zero positive-weight ordinary slots, returns the exact
+    stable descending weight order `np.argsort(-weights, axis=-1, kind="mergesort")`.
+
+    When a row has `R >= 1` positive-weight rare slots and `O >= 1` positive-weight ordinary slots
+    (`N = R + O` positive slots, `p_eff = min(prefix_k, N)`):
+      - Places the heaviest positive-weight rare slot at index `0` so EVERY nonempty prefix
+        `1 <= k <= K` satisfies Lean Theorem #169 (`>= 1` rare world and rare mass `>= w_rare_max`).
+      - Allocates proportional stratified quota
+        `r_pref = min(R, p_eff, max(1, p_eff - O, round(p_eff * R / N)))`
+        within `0..p_eff-1` via exact low-discrepancy Bresenham placement `(j * p_eff) // r_pref`,
+        and smoothly interleaves the remaining `R - r_pref` rare slots across `p_eff..N-1`.
+      - Preserves exact stable descending weight order within the rare subset and within the
+        ordinary subset, with any zero/non-positive padded slots kept in stable order at `N..K-1`.
+    """
+    w = np.asarray(weights, dtype=np.float64)
+    if w.ndim not in (1, 2):
+        raise ValueError(f"weights must be 1D [K] or 2D [G, K], got shape {w.shape}")
+    p_k = int(prefix_k)
+    if p_k < 1:
+        raise ValueError(f"prefix_k must be >= 1, got {prefix_k}")
+
+    rm: np.ndarray | None = None
+    if rare_mask is not None:
+        rm = np.asarray(rare_mask, dtype=bool)
+        if rm.shape != w.shape:
+            raise ValueError(f"rare_mask must have shape {w.shape}, got {rm.shape}")
+
+    if w.size == 0:
+        return np.empty(w.shape, dtype=np.intp)
+
+    desc = np.argsort(-w, axis=-1, kind="mergesort")
+    if rm is None:
+        return desc
+
+    w_fin = np.where(np.isfinite(w) & (w > 0.0), w, 0.0)
+    row_sum = np.sum(w_fin, axis=-1, keepdims=True)
+    pos = w_fin > (_CONST_FEATURE_EPS * row_sum)
+    if w.ndim == 1:
+        return _stratify_row_from_desc(desc, pos, rm, p_k)
+
+    rare_pos = pos & rm
+    ord_pos = pos & (~rm)
+    need_strat = np.any(rare_pos, axis=1) & np.any(ord_pos, axis=1)
+    if not bool(np.any(need_strat)):
+        return desc
+
+    for g in np.flatnonzero(need_strat).tolist():
+        desc[g] = _stratify_row_from_desc(desc[g], pos[g], rm[g], p_k)
+    return desc
+
+
+def _apply_stratified_slot_order_1d(
+    idx: np.ndarray,
+    w: np.ndarray,
+    rare_mask: np.ndarray | None,
+    prefix_k: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    if rare_mask is None or int(w.size) == 0 or int(rare_mask.size) == 0:
+        return idx, w
+    safe_idx = np.maximum(idx, 0)
+    slot_rare = (idx >= 0) & rare_mask[safe_idx]
+    perm = order_slots_stratified_prefix_np(w, slot_rare, prefix_k=prefix_k)
+    return (
+        np.ascontiguousarray(idx[perm], dtype=np.int32),
+        np.ascontiguousarray(w[perm], dtype=np.float64),
+    )
+
+
+def _apply_stratified_slot_order_batch(
+    idx: np.ndarray,
+    w: np.ndarray,
+    rare_mask: np.ndarray | None,
+    prefix_k: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    if (
+        rare_mask is None
+        or int(w.shape[0]) == 0
+        or int(w.shape[1]) == 0
+        or int(rare_mask.shape[1]) == 0
+    ):
+        return idx, w
+    g_ar = np.arange(int(idx.shape[0]), dtype=np.intp)[:, None]
+    safe_idx = np.maximum(idx, 0)
+    slot_rare = (idx >= 0) & rare_mask[g_ar, safe_idx]
+    perm = order_slots_stratified_prefix_np(w, slot_rare, prefix_k=prefix_k)
+    return (
+        np.ascontiguousarray(idx[g_ar, perm], dtype=np.int32),
+        np.ascontiguousarray(w[g_ar, perm], dtype=np.float64),
+    )
+
+
 def _pad_and_sort_output(
     surv_idx: np.ndarray,
     surv_w: np.ndarray,
@@ -1305,6 +1563,8 @@ def randomized_moment_compress_1d(
     tol: float = 1.0e-12,
     box_split: bool = True,
     rank_cap_mode: bool = False,
+    rare_mask: np.ndarray | None = None,
+    prefix_k: int = 16,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compress a 1D discrete distribution `(p, phi)` to `<= max(k_target, rank)` support.
 
@@ -1333,6 +1593,10 @@ def randomized_moment_compress_1d(
             box flight phase; if `False`, use legacy unbounded simplex-cone pivots.
         rank_cap_mode: If `True` (with `box_split=True`), enforce sharp Theorem #113
             `K_0 = k_target - r_eff + 1` box scaling and heavy-world splitting.
+        rare_mask: Optional `[K]` boolean mask of rare danger worlds (e.g. `any_legal_ron | hv_ron`).
+            When provided, applies Lean #169 lossless stratified-prefix slot ordering via
+            `order_slots_stratified_prefix_np` so prefix evaluations never starve rare worlds.
+        prefix_k: Prefix budget for stratified rare-world placement (default `16`).
 
     Returns:
         `(selected_indices, weights)` with dtypes `(int32, float64)` and equal length
@@ -1353,10 +1617,18 @@ def randomized_moment_compress_1d(
     tol_f = float(tol)
     if tol_f <= 0.0:
         raise ValueError(f"tol must be > 0, got {tol}")
+    p_k = int(prefix_k)
+    if p_k < 1:
+        raise ValueError(f"prefix_k must be >= 1, got {prefix_k}")
 
     k_tot = int(p_arr.shape[0])
     if k_tot == 0:
         raise ValueError("p must be non-empty")
+    rm: np.ndarray | None = None
+    if rare_mask is not None:
+        rm = np.asarray(rare_mask, dtype=bool)
+        if rm.shape != (k_tot,):
+            raise ValueError(f"rare_mask must have shape ({k_tot},), got {rm.shape}")
     if not bool(np.all(np.isfinite(p_arr))) or bool(np.any(p_arr < -tol_f)):
         raise ValueError("p must be finite and non-negative")
     if not bool(np.all(np.isfinite(phi_arr))):
@@ -1374,7 +1646,8 @@ def randomized_moment_compress_1d(
     if n_act <= k_tgt and (
         (not use_rank_cap) or float(np.max(p_norm[active])) <= 1.0 / float(k_tgt) + tol_f
     ):
-        return _pad_and_sort_output(active, p_norm[active], k_tot, k_tgt)
+        oi, ow = _pad_and_sort_output(active, p_norm[active], k_tot, k_tgt)
+        return _apply_stratified_slot_order_1d(oi, ow, rm, p_k)
 
     gen = _coerce_rng(rng)
     p_act = p_norm[active]
@@ -1394,7 +1667,8 @@ def randomized_moment_compress_1d(
         or r_eff > k_tgt
         or float(np.max(p_act)) <= 1.0 / float(k_tgt - r_eff + 1) + tol_f
     ):
-        return _pad_and_sort_output(active, p_act, k_tot, k_tgt)
+        oi, ow = _pad_and_sort_output(active, p_act, k_tot, k_tgt)
+        return _apply_stratified_slot_order_1d(oi, ow, rm, p_k)
 
     if ret_m > 0:
         # Sort descending so the top `m_f` heaviest active worlds occupy `[0:m_f]`.
@@ -1449,7 +1723,8 @@ def randomized_moment_compress_1d(
             or r_eff > k_tgt
             or float(np.max(comb_p)) <= 1.0 / float(k_tgt - r_eff + 1) + tol_f
         ):
-            return _pad_and_sort_output(active[comb_loc], comb_p, k_tot, k_tgt)
+            oi, ow = _pad_and_sort_output(active[comb_loc], comb_p, k_tot, k_tgt)
+            return _apply_stratified_slot_order_1d(oi, ow, rm, p_k)
 
         # Phase 2: unfreeze so support strictly reaches `<= max(k_target, rank)`.
         if box_split:
@@ -1458,7 +1733,8 @@ def randomized_moment_compress_1d(
             )
         else:
             s_loc, s_p = _compress_core_1d(M_act, comb_loc, comb_p, k_tgt, gen, tol_f)
-        return _pad_and_sort_output(active[s_loc], s_p, k_tot, k_tgt)
+        oi, ow = _pad_and_sort_output(active[s_loc], s_p, k_tot, k_tgt)
+        return _apply_stratified_slot_order_1d(oi, ow, rm, p_k)
 
     if box_split:
         s_loc, s_p = _compress_box_split_1d(
@@ -1470,7 +1746,8 @@ def randomized_moment_compress_1d(
             tol_f,
             rank_cap_mode=use_rank_cap,
         )
-        return _pad_and_sort_output(active[s_loc], s_p, k_tot, k_tgt)
+        oi, ow = _pad_and_sort_output(active[s_loc], s_p, k_tot, k_tgt)
+        return _apply_stratified_slot_order_1d(oi, ow, rm, p_k)
 
     s_loc, s_p = _compress_core_1d(
         M_act,
@@ -1480,7 +1757,8 @@ def randomized_moment_compress_1d(
         gen,
         tol_f,
     )
-    return _pad_and_sort_output(active[s_loc], s_p, k_tot, k_tgt)
+    oi, ow = _pad_and_sort_output(active[s_loc], s_p, k_tot, k_tgt)
+    return _apply_stratified_slot_order_1d(oi, ow, rm, p_k)
 
 
 def _batch_reduce_groups_np(
@@ -3208,6 +3486,8 @@ def _randomized_moment_compress_batch_prepared(
     *,
     rank_cap_mode: bool = False,
     het_cache: dict[int, np.ndarray] | None = None,
+    rare_mask: np.ndarray | None = None,
+    prefix_k: int = 16,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Execute batched moment compression on pre-validated `(p_norm, phi_eff)`."""
     g_sz, k_in, d_eff = int(phi_eff.shape[0]), int(phi_eff.shape[1]), int(phi_eff.shape[2])
@@ -3467,7 +3747,7 @@ def _randomized_moment_compress_batch_prepared(
     # Exact per-root 1D compression for remaining roots (masked, rank-overflow, retain_top_m).
     rem_g = np.flatnonzero(~done)
     if int(rem_g.size) == 0:
-        return out_idx, out_w
+        return _apply_stratified_slot_order_batch(out_idx, out_w, rare_mask, prefix_k)
 
     overflow_results: list[tuple[int, np.ndarray, np.ndarray]] = []
     max_len = k_tgt
@@ -3498,7 +3778,7 @@ def _randomized_moment_compress_batch_prepared(
         for g, oi, ow in overflow_results:
             out_idx[g] = oi
             out_w[g] = ow
-        return out_idx, out_w
+        return _apply_stratified_slot_order_batch(out_idx, out_w, rare_mask, prefix_k)
 
     wide_idx = np.zeros((g_sz, max_len), dtype=np.int32)
     wide_w = np.zeros((g_sz, max_len), dtype=np.float64)
@@ -3514,7 +3794,7 @@ def _randomized_moment_compress_batch_prepared(
         if n_s < max_len:
             wide_idx[g, n_s:] = int(oi[0]) if n_s > 0 else 0
             wide_w[g, n_s:] = 0.0
-    return wide_idx, wide_w
+    return _apply_stratified_slot_order_batch(wide_idx, wide_w, rare_mask, prefix_k)
 
 
 def randomized_moment_compress_batch(
@@ -3529,6 +3809,8 @@ def randomized_moment_compress_batch(
     valid_mask: np.ndarray | None = None,
     box_split: bool = True,
     rank_cap_mode: bool = False,
+    rare_mask: np.ndarray | None = None,
+    prefix_k: int = 16,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Batched randomized moment-preserving compression over `[G, K]` distributions.
 
@@ -3537,7 +3819,9 @@ def randomized_moment_compress_batch(
     (plus exact `O(log K)`-round pivotal sampling for `r_eff == 1` quiet roots and
     identity-padded banding for heterogeneous Mahjong batches). Pass `rank_cap_mode=True`
     for Deep Report #6 §14.2 sharp `K_0 = k_target - r_eff + 1` cap guarantees. Pass
-    `box_split=False` for legacy unbounded simplex-cone compression.
+    `box_split=False` for legacy unbounded simplex-cone compression. Pass optional
+    `rare_mask` (`[G, K]` bool) to apply Lean #169 lossless stratified-prefix slot
+    ordering (`prefix_k` default `16`) so early prefix slices never starve rare danger worlds.
 
     Returns:
         `(indices, weights)` with shapes `([G, k_out], [G, k_out])` and dtypes
@@ -3556,6 +3840,14 @@ def randomized_moment_compress_batch(
     ret_m = int(retain_top_m)
     if ret_m < 0:
         raise ValueError(f"retain_top_m must be >= 0, got {retain_top_m}")
+    p_k = int(prefix_k)
+    if p_k < 1:
+        raise ValueError(f"prefix_k must be >= 1, got {prefix_k}")
+    rm: np.ndarray | None = None
+    if rare_mask is not None:
+        rm = np.asarray(rare_mask, dtype=bool)
+        if rm.shape != (g_sz, k_in):
+            raise ValueError(f"rare_mask must have shape ({g_sz}, {k_in}), got {rm.shape}")
 
     if g_sz == 0:
         return np.zeros((0, k_tgt), dtype=np.int32), np.zeros((0, k_tgt), dtype=np.float64)
@@ -3563,14 +3855,21 @@ def randomized_moment_compress_batch(
         return np.zeros((g_sz, k_tgt), dtype=np.int32), np.zeros((g_sz, k_tgt), dtype=np.float64)
 
     gen = _coerce_rng(seed if rng is None else rng)
-    p_pos = np.where(np.isfinite(p_arr) & (p_arr > 0.0), p_arr, 0.0)
+    vm: np.ndarray | None = None
     if valid_mask is not None:
         vm = np.asarray(valid_mask, dtype=bool)
         if vm.shape != (g_sz, k_in):
             raise ValueError(f"valid_mask must have shape ({g_sz}, {k_in}), got {vm.shape}")
+
+    cpp_res = _try_cpp_rank_cube_batch(
+        p_arr, phi_arr, k_tgt, gen, ret_m, tol, vm, box_split, rank_cap_mode, rm, p_k
+    )
+    if cpp_res is not None:
+        return cpp_res
+
+    p_pos = np.where(np.isfinite(p_arr) & (p_arr > 0.0), p_arr, 0.0)
+    if vm is not None:
         p_pos = np.where(vm, p_pos, 0.0)
-    else:
-        vm = None
 
     row_sums = np.sum(p_pos, axis=1)
     has_mass = row_sums > 0.0
@@ -3589,6 +3888,8 @@ def randomized_moment_compress_batch(
         vm,
         box_split,
         rank_cap_mode=rank_cap_mode,
+        rare_mask=rm,
+        prefix_k=p_k,
     )
 
 
@@ -3974,16 +4275,21 @@ def build_action_diff_compression_features_np(
     payoff: Sequence[float] | np.ndarray | None = _DEFAULT_ARENA_PAYOFF,
     per_world_ron_du: np.ndarray | None = None,
     incumbent_col: int = 0,
+    has_non_discard: np.ndarray | Sequence[bool] | bool | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Build cheap settlement placement control differences `C_{ab}(H)` (Deep Report #6 §13 & §14.5).
 
     Defaults to Arena `(1.0, 0.6, 0.0, -1.2)` (exact affine equivalent of PL120
     `(90, 50, -10, -130)`, matching `payoff_vector("arena")`, Lean Theorem #115).
 
-    Returns `(phi_diff [G, K, max(M-1, 0)] f64, ctrl_all [G, K, M] f64)`:
+    Returns `(phi_diff [G, K, D_diff] f64, ctrl_all [G, K, M] f64)`:
       - Delegates `ctrl_all` directly to `compute_per_action_settlement_control_np`.
       - Forms paired control differences `phi_diff[..., j] = ctrl_all[..., c] - ctrl_all[..., inc]`
         for every `c != incumbent_col` (`M=4 -> 3` cols, rank `<= 4`; `M=2 -> 1` col, rank `<= 2`).
+      - When `has_non_discard` marks a root mixing discard and non-discard actions whose
+        `shortlist_tile_faces` row has no `-1` pad column, appends the `0 - C_inc` control
+        column for those roots (zero-padded on non-mixed roots; omitted with bit-exact parity
+        when all shortlist actions are discards).
     """
     ctrl_all = compute_per_action_settlement_control_np(
         phys_u32,
@@ -3999,12 +4305,40 @@ def build_action_diff_compression_features_np(
     if not (0 <= inc < m_sz):
         raise ValueError(f"incumbent_col {incumbent_col} out of range for M={m_sz}")
     other_cols = [c for c in range(m_sz) if c != inc]
+
+    need_zero: np.ndarray | None = None
+    if has_non_discard is not None and g_sz > 0:
+        if isinstance(has_non_discard, (bool, np.bool_)):
+            mix_mask = np.full((g_sz,), bool(has_non_discard), dtype=bool)
+        else:
+            mix_mask = np.asarray(has_non_discard, dtype=bool)
+            if mix_mask.shape != (g_sz,):
+                raise ValueError(
+                    f"has_non_discard must be a bool or shape ({g_sz},), got {mix_mask.shape}"
+                )
+        if bool(np.any(mix_mask)):
+            faces = _coerce_shortlist_faces(shortlist_tile_faces, g_sz, max_m=None)
+            inc_valid = (faces[:, inc] >= 0) & (faces[:, inc] < 34)
+            has_pad_other = (
+                np.any((faces[:, other_cols] < 0) | (faces[:, other_cols] >= 34), axis=1)
+                if other_cols
+                else np.zeros((g_sz,), dtype=bool)
+            )
+            nz = mix_mask & inc_valid & (~has_pad_other)
+            if bool(np.any(nz)):
+                need_zero = nz
+
     if not other_cols:
-        return np.zeros((g_sz, k_sz, 0), dtype=np.float64), ctrl_all
-    phi_diff = np.ascontiguousarray(
-        ctrl_all[:, :, other_cols] - ctrl_all[:, :, inc : inc + 1], dtype=np.float64
-    )
-    return phi_diff, ctrl_all
+        if need_zero is None:
+            return np.zeros((g_sz, k_sz, 0), dtype=np.float64), ctrl_all
+        zero_diff = np.where(need_zero[:, None], -ctrl_all[:, :, inc], 0.0)[:, :, None]
+        return np.ascontiguousarray(zero_diff, dtype=np.float64), ctrl_all
+
+    phi_diff = ctrl_all[:, :, other_cols] - ctrl_all[:, :, inc : inc + 1]
+    if need_zero is not None:
+        zero_diff = np.where(need_zero[:, None], -ctrl_all[:, :, inc], 0.0)[:, :, None]
+        phi_diff = np.concatenate((phi_diff, zero_diff), axis=-1)
+    return np.ascontiguousarray(phi_diff, dtype=np.float64), ctrl_all
 
 
 def compress_worlds_two_stage_np(
@@ -4024,6 +4358,8 @@ def compress_worlds_two_stage_np(
     rank_cap_mode: bool = False,
     phi_stage1: np.ndarray | None = None,
     stage0_only: bool = False,
+    rare_mask: np.ndarray | None = None,
+    prefix_k: int = 16,
 ) -> TwoStageCompressionResult:
     """Produce two independent randomized moment-preserving compressions (`Stage 0` + `Stage 1`).
 
@@ -4037,6 +4373,11 @@ def compress_worlds_two_stage_np(
     as placeholders (copied from Stage 0 when `k_stage1 == k_stage0`, zeros otherwise); used
     by `rank_cube` + `seq_halving` where Stage 1 is immediately overwritten by survivor-pair
     recompression.
+
+    When `rare_mask` (`[G, K_prop]` bool) is provided, applies Lean #169 lossless
+    stratified-prefix slot ordering (`prefix_k` default `16`) to both stages before gathering
+    `worlds`, `wv`, and `extra_arrays`, ensuring prefix/early-stop slices never starve rare
+    danger worlds.
 
     Preserves arbitrary trailing payload shapes and dtypes on `worlds` and every array
     in `extra_arrays` (matching `infonce_systematic_resample_np`).
@@ -4055,6 +4396,15 @@ def compress_worlds_two_stage_np(
         raise ValueError(f"log_w must have shape ({g_sz}, {k_prop}), got {lw_in.shape}")
     if phi_in.ndim != 3 or phi_in.shape[:2] != (g_sz, k_prop):
         raise ValueError(f"phi must have shape ({g_sz}, {k_prop}, D), got {phi_in.shape}")
+
+    p_k = int(prefix_k)
+    if p_k < 1:
+        raise ValueError(f"prefix_k must be >= 1, got {prefix_k}")
+    rm: np.ndarray | None = None
+    if rare_mask is not None:
+        rm = np.asarray(rare_mask, dtype=bool)
+        if rm.shape != (g_sz, k_prop):
+            raise ValueError(f"rare_mask must have shape ({g_sz}, {k_prop}), got {rm.shape}")
 
     phi1_in: np.ndarray | None = None
     if phi_stage1 is not None:
@@ -4130,34 +4480,33 @@ def compress_worlds_two_stage_np(
     has_mass = row_sums > 0.0
     p_norm = np.where(has_mass[:, None], p_eff / np.maximum(row_sums[:, None], 1.0e-300), 0.0)
     n_act = np.sum(p_norm > _ZERO_SNAP_EPS, axis=1)
-    phi_eff0 = _prepare_batch_phi(phi_in, valid, tol)
-    if stage0_only:
-        het_cache0: dict[int, np.ndarray] | None = None
-        phi_eff1: np.ndarray | None = None
-        het_cache1: dict[int, np.ndarray] | None = None
-    elif phi1_in is not None:
-        phi_eff1 = _prepare_batch_phi(phi1_in, valid, tol)
-        het_cache0 = None
-        het_cache1 = None
-    else:
-        phi_eff1 = phi_eff0
-        het_cache0 = {}
-        het_cache1 = het_cache0
 
-    idx0, w0 = _randomized_moment_compress_batch_prepared(
-        p_norm,
-        has_mass,
-        n_act,
-        phi_eff0,
-        k0,
-        rng0,
-        ret_m,
-        tol,
-        valid,
-        box_split,
-        rank_cap_mode=rank_cap_mode,
-        het_cache=het_cache0,
+    cpp0 = _try_cpp_rank_cube_batch(
+        p_norm, phi_in, k0, rng0, ret_m, tol, valid, box_split, rank_cap_mode, rm, p_k
     )
+    phi_eff0: np.ndarray | None = None
+    het_cache0: dict[int, np.ndarray] | None = None
+    if cpp0 is not None:
+        idx0, w0 = cpp0
+    else:
+        phi_eff0 = _prepare_batch_phi(phi_in, valid, tol)
+        het_cache0 = None if (stage0_only or phi1_in is not None) else {}
+        idx0, w0 = _randomized_moment_compress_batch_prepared(
+            p_norm,
+            has_mass,
+            n_act,
+            phi_eff0,
+            k0,
+            rng0,
+            ret_m,
+            tol,
+            valid,
+            box_split,
+            rank_cap_mode=rank_cap_mode,
+            het_cache=het_cache0,
+            rare_mask=rm,
+            prefix_k=p_k,
+        )
     g_ar = np.arange(g_sz, dtype=np.intp)[:, None]
     w_s0 = w_in[g_ar, idx0]
     wv_s0 = np.where(has_valid[:, None], wv_in[g_ar, idx0], np.uint8(0)).astype(np.uint8)
@@ -4182,21 +4531,37 @@ def compress_worlds_two_stage_np(
             wv_s1 = np.zeros((g_sz, k1), dtype=np.uint8)
             extra_s1 = tuple(np.zeros((g_sz, k1, *a.shape[2:]), dtype=a.dtype) for a in extras)
     else:
-        assert phi_eff1 is not None
-        idx1, w1 = _randomized_moment_compress_batch_prepared(
-            p_norm,
-            has_mass,
-            n_act,
-            phi_eff1,
-            k1,
-            rng1,
-            ret_m,
-            tol,
-            valid,
-            box_split,
-            rank_cap_mode=rank_cap_mode,
-            het_cache=het_cache1,
+        phi1_src = phi1_in if phi1_in is not None else phi_in
+        cpp1 = _try_cpp_rank_cube_batch(
+            p_norm, phi1_src, k1, rng1, ret_m, tol, valid, box_split, rank_cap_mode, rm, p_k
         )
+        if cpp1 is not None:
+            idx1, w1 = cpp1
+        else:
+            if phi1_in is not None:
+                phi_eff1 = _prepare_batch_phi(phi1_in, valid, tol)
+                het_cache1: dict[int, np.ndarray] | None = None
+            else:
+                if phi_eff0 is None:
+                    phi_eff0 = _prepare_batch_phi(phi_in, valid, tol)
+                phi_eff1 = phi_eff0
+                het_cache1 = het_cache0
+            idx1, w1 = _randomized_moment_compress_batch_prepared(
+                p_norm,
+                has_mass,
+                n_act,
+                phi_eff1,
+                k1,
+                rng1,
+                ret_m,
+                tol,
+                valid,
+                box_split,
+                rank_cap_mode=rank_cap_mode,
+                het_cache=het_cache1,
+                rare_mask=rm,
+                prefix_k=p_k,
+            )
         w_s1 = w_in[g_ar, idx1]
         wv_s1 = np.where(has_valid[:, None], wv_in[g_ar, idx1], np.uint8(0)).astype(np.uint8)
         extra_s1 = tuple(a[g_ar, idx1] for a in extras)

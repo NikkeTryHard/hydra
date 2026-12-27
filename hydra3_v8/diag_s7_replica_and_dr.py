@@ -995,9 +995,11 @@ def bernoulli_deviance_trust_region_ep(
             kl_div = 0.0
         else:
             lo, hi = 0.0, 1.0
+            eps_f64 = float(np.finfo(np.float64).eps)
+            err_tol = 1.0e-13 * max(1.0e-12, eta_ess)
             s_cur = math.sqrt(eta_ess / max(kl_uncon, 1.0e-30))
             s_cur = min(max(s_cur, 1.0e-6), 1.0 - 1.0e-6)
-            for _ in range(28):
+            for bi in range(72):
                 k_val, dk_val, p_cur = _kl_along_ray(log_p_v, scores_v, s_cur)
                 err = k_val - eta_ess
                 if err > 0.0:
@@ -1006,13 +1008,19 @@ def bernoulli_deviance_trust_region_ep(
                     lo = s_cur
                 p_tilde_v = p_cur
                 kl_div = k_val
-                if abs(err) <= 1.0e-13 * max(1.0, eta_ess) or (hi - lo) <= 1.0e-14:
+                if (err <= 0.0 and -err <= err_tol) or (hi - lo) <= 4.0 * eps_f64 * max(
+                    1.0e-12, hi
+                ):
                     break
-                if dk_val > 1.0e-18:
+                if 0.0 < err <= err_tol and dk_val > 1.0e-18:
+                    nudge = max(2.0 * (err / dk_val), 8.0 * eps_f64 * max(1.0e-12, s_cur))
+                    s_newt = s_cur - nudge
+                    s_cur = s_newt if lo < s_newt < hi else lo + 0.5 * (hi - lo)
+                elif bi < 16 and dk_val > 1.0e-18:
                     s_newt = s_cur - err / dk_val
-                    s_cur = s_newt if lo < s_newt < hi else 0.5 * (lo + hi)
+                    s_cur = s_newt if lo < s_newt < hi else lo + 0.5 * (hi - lo)
                 else:
-                    s_cur = 0.5 * (lo + hi)
+                    s_cur = lo + 0.5 * (hi - lo)
             # Final safeguard to guarantee kl_div <= eta_ess even under last-ULP rounding.
             if kl_div > eta_ess:
                 s_cur = lo

@@ -3307,6 +3307,7 @@ def _sample_worlds_semi_oracle_chunk(
     payoff: Sequence[float] | np.ndarray | None = None,
     residual_cv_ctx: dict[str, Any] | None = None,
     b2d_c: np.ndarray | None = None,
+    shortlist_has_non_discard: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, float]]:
     """Sample proposal pool, score base log-weights, condition on truth mask, then resample."""
     k_w = int(cfg.k_worlds)
@@ -3470,6 +3471,7 @@ def _sample_worlds_semi_oracle_chunk(
         )
     bep_tau = float(getattr(cfg, "bernoulli_ep_tau", 0.0))
     if bep_tau > 0.0:
+        bep_ten = bool(getattr(cfg, "bernoulli_ep_include_tenpai", False))
         sl_faces_bep = rt._resolve_shortlist_faces_np(len(sb_c), shortlist_tile_faces, ctm)
         base_lw = rt.apply_bernoulli_ep_np(
             base_lw,
@@ -3480,6 +3482,10 @@ def _sample_worlds_semi_oracle_chunk(
             tau=bep_tau,
             eta_ess=float(getattr(cfg, "bernoulli_ep_eta", 0.70)),
             temp=1.0,
+            include_tenpai=bep_ten,
+            b2_tenpai_h=b2_c if bep_ten else None,
+            b2_logit_bias=0.0 if eff_b2_nwm else float(b2_bias),
+            b2_is_nwm=eff_b2_nwm,
         )
 
     w_cond, wv_cond, lw_cond, c_stats = _condition_worlds_on_truth_mask(
@@ -3505,6 +3511,7 @@ def _sample_worlds_semi_oracle_chunk(
             temp=1.0,
             shortlist_tile_faces=shortlist_tile_faces,
             cand_tile_mask=ctm,
+            shortlist_has_non_discard=shortlist_has_non_discard,
             rank_cap_mode=use_rank_cube,
             use_action_diff_features=use_rank_cube,
             payoff=payoff,
@@ -3606,9 +3613,12 @@ def _eval_config_on_bank(
         if (cfg.inject_safe_shortlist or cfg.stratify_defensive)
         else None
     )
+    want_b2d_gate = bool(getattr(cfg, "hard_gate_threat_only", False)) and (
+        float(getattr(cfg, "hard_gate_b2_danger_thr", 0.0)) > 0.0
+    )
     b2d_all = (
         actor_out.get("b2_danger_probs")
-        if (cfg.inject_safe_shortlist and not cfg.oracle_belief)
+        if ((cfg.inject_safe_shortlist or want_b2d_gate) and not cfg.oracle_belief)
         else None
     )
     h_sl, h_cands, h_lps, _ = rt.select_hard_turn_shortlists_np(
@@ -3626,6 +3636,9 @@ def _eval_config_on_bank(
         stratify_defensive=cfg.stratify_defensive,
         zero_risk_3x34=zr_all,
         b2_danger_3x34=b2d_all,
+        hard_gate_threat_only=bool(getattr(cfg, "hard_gate_threat_only", False)),
+        hard_gate_b2_danger_thr=float(getattr(cfg, "hard_gate_b2_danger_thr", 0.0)),
+        hard_gate_exclude_calm_hero_rc=bool(getattr(cfg, "hard_gate_exclude_calm_hero_rc", False)),
     )
     if float(cfg.prior_kl_floor) < 0.0:
         if cfg.oorasu_4th_kl_guard and h_sl:
@@ -3663,6 +3676,7 @@ def _eval_config_on_bank(
             sl_faces = rt.extract_shortlist_tile_faces_np(
                 db[sl], cands_c, max_m=max(4, int(cfg.shortlist_m))
             )
+            sl_has_non_discard = rt.extract_shortlist_has_non_discard_np(db[sl], cands_c)
             resamp_mode_cfg = resolve_resampler(cfg.resampler, cfg.cube_compress)
             want_s2_ctx = (
                 resamp_mode_cfg == "rank_cube"
@@ -3682,6 +3696,8 @@ def _eval_config_on_bank(
                     "payoff": u4,
                     "b2d_c": b2d_c,
                 }
+                if bool(np.any(sl_has_non_discard)):
+                    so_kw["shortlist_has_non_discard"] = sl_has_non_discard
                 if want_cv:
                     so_kw["residual_cv_ctx"] = cv_ctx
                 worlds, wv, weights, c_st = _sample_worlds_semi_oracle_chunk(
@@ -3709,6 +3725,8 @@ def _eval_config_on_bank(
                 so_stats_l.append(c_st)
             else:
                 shw_kw: dict[str, Any] = {"shortlist_tile_faces": sl_faces, "b2_danger_h": b2d_c}
+                if bool(np.any(sl_has_non_discard)):
+                    shw_kw["shortlist_has_non_discard"] = sl_has_non_discard
                 if want_s2_ctx:
                     shw_kw["rank_cube_stage2_ctx"] = s2_ctx
                 if want_cv:
@@ -4143,6 +4161,7 @@ def run_compare(args: argparse.Namespace) -> dict[str, Any]:
         joint_dfa_mode=str(getattr(args, "joint_dfa_mode", "scarcity_imh")),
         bernoulli_ep_tau=float(getattr(args, "bernoulli_ep_tau", 0.0)),
         bernoulli_ep_eta=float(getattr(args, "bernoulli_ep_eta", 0.70)),
+        bernoulli_ep_include_tenpai=bool(getattr(args, "bernoulli_ep_include_tenpai", False)),
         num_threads=int(args.num_threads),
     )
 
@@ -5284,6 +5303,7 @@ def _sample_diagnose_bank_chunk(
     wtv_c: np.ndarray,
     u4: np.ndarray,
     b2d_c: np.ndarray | None = None,
+    shortlist_has_non_discard: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Generate `K_prop` bank `B`, score `B` & `X*` symmetrically, and produce Stage-0 post worlds."""
     g_cnt, k_w = len(sb_c), int(cfg.k_worlds)
@@ -5623,6 +5643,7 @@ def _sample_diagnose_bank_chunk(
 
     bep_tau = float(getattr(cfg, "bernoulli_ep_tau", 0.0))
     if bep_tau > 0.0:
+        bep_ten = bool(getattr(cfg, "bernoulli_ep_include_tenpai", False))
         lw_bank, true_tilt = rt.apply_bernoulli_ep_np(
             lw_bank,
             wv_raw,
@@ -5633,6 +5654,10 @@ def _sample_diagnose_bank_chunk(
             eta_ess=float(getattr(cfg, "bernoulli_ep_eta", 0.70)),
             temp=1.0,
             phys_true_u32=phys_true_c,
+            include_tenpai=bep_ten,
+            b2_tenpai_h=b2_c if bep_ten else None,
+            b2_logit_bias=0.0 if eff_b2_nwm else float(b2_bias),
+            b2_is_nwm=eff_b2_nwm,
         )
         lw_true = lw_true + true_tilt
 
@@ -5649,6 +5674,7 @@ def _sample_diagnose_bank_chunk(
             temp=1.0,
             shortlist_tile_faces=sl_faces,
             cand_tile_mask=ctm,
+            shortlist_has_non_discard=shortlist_has_non_discard,
             rank_cap_mode=use_rank_cube,
             use_action_diff_features=use_rank_cube,
             payoff=u4,
@@ -5721,6 +5747,7 @@ def run_diagnose_gap(args: argparse.Namespace) -> dict[str, Any]:
         joint_dfa_mode=str(getattr(args, "joint_dfa_mode", "scarcity_imh")),
         bernoulli_ep_tau=float(getattr(args, "bernoulli_ep_tau", 0.0)),
         bernoulli_ep_eta=float(getattr(args, "bernoulli_ep_eta", 0.70)),
+        bernoulli_ep_include_tenpai=bool(getattr(args, "bernoulli_ep_include_tenpai", False)),
         num_threads=int(args.num_threads),
     )
     cfg = replace(
@@ -5885,6 +5912,7 @@ def run_diagnose_gap(args: argparse.Namespace) -> dict[str, Any]:
         sl_faces = rt.extract_shortlist_tile_faces_np(
             db[sl], cands_c, max_m=max(4, int(cfg.shortlist_m))
         )
+        sl_has_non_discard = rt.extract_shortlist_has_non_discard_np(db[sl], cands_c)
         ch_res = _sample_diagnose_bank_chunk(
             cfg=cfg,
             mext=mext,
@@ -5907,6 +5935,9 @@ def run_diagnose_gap(args: argparse.Namespace) -> dict[str, Any]:
             wtv_c=wtv_all[sl],
             u4=u4,
             b2d_c=b2d_c,
+            shortlist_has_non_discard=sl_has_non_discard
+            if bool(np.any(sl_has_non_discard))
+            else None,
         )
         worlds = ch_res["worlds_post"]
         wv = ch_res["wv_post"]
@@ -6277,6 +6308,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     for p in (p_cmp, p_gap):
         p.add_argument("--bernoulli-ep-tau", type=float, default=0.0)
         p.add_argument("--bernoulli-ep-eta", type=float, default=0.70)
+        p.add_argument(
+            "--bernoulli-ep-include-tenpai",
+            action=argparse.BooleanOptionalAction,
+            default=False,
+        )
 
     p_cal.add_argument("--bank", required=True)
     p_cal.add_argument("--infonce-ckpt", required=True)
