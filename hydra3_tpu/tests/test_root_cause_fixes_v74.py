@@ -215,12 +215,31 @@ def test_terminal_only_critic_and_pure_vhead_smoke_cpu() -> None:
     state = make_initial_train_state(
         actor_p, privq_p, actor_cfg, privq_cfg, opt_mode=rl_cfg.opt_mode
     )
-    for g in range(1, 5):
+    # Gen 1 with empty TV ring: Pure-TV refill guard skips critic_mb_fn (zero rollout-GAE drift).
+    privq_before = {k: np.array(v, copy=True) for k, v in state.privq.items()}
+    state, m1 = trainer.run_generation(state, pool, 1)
+    assert m1["nonfinite"] == 0.0
+    assert m1["tv_active"] == 0.0
+    assert np.isfinite(m1["actor/loss_pg"])
+    assert trainer.critic_opt_steps == 0
+    assert trainer.actor_opt_steps == 2 * 2
+    for k, arr_before in privq_before.items():
+        assert np.array_equal(np.asarray(state.privq[k]), arr_before)
+
+    # Pre-seed verified terminal ring past tv_min_fill=16 so Pure-TV trains cleanly on gens 2..4.
+    assert trainer._tv_ring is not None
+    trainer._tv_ring.v_fill = 32
+    trainer._tv_ring.v_ptr = 32
+    trainer._tv_ring.v_committed_total = 32
+    trainer._tv_ring._v_dirty_count = 32
+    trainer._tv_ring.v_rk4[:32, :, 0] = 1.0
+    for g in range(2, 5):
         state, m = trainer.run_generation(state, pool, g)
         assert m["nonfinite"] == 0.0
+        assert m["tv_active"] == 1.0
         assert np.isfinite(m["actor/loss_pg"])
         assert np.isfinite(m["critic/q_act_rk4_ce"])
-    assert trainer.critic_opt_steps == 4 * 2 * 2
+    assert trainer.critic_opt_steps == 3 * 2 * 2
     assert trainer.actor_opt_steps == 4 * 2 * 2
 
 

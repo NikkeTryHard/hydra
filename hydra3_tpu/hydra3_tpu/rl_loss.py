@@ -2455,6 +2455,190 @@ def _conditional_riichi_dama_fkl_ragged(
     return jnp.where(rd_active, loss_b, jnp.float32(0.0)), rd_active
 
 
+def kl_cov_selection_weights(
+    old_logp: jax.Array,
+    adv: jax.Array,
+    valid_mask: jax.Array,
+    *,
+    kl_cov_frac: float,
+) -> tuple[jax.Array, jax.Array]:
+    """Compute continuous top-``kl_cov_frac`` positive-covariance selection weights (static XLA).
+
+    Implements the empirical covariance signal from KL-Cov / Clip-Cov (Cui et al., May 2025,
+    arXiv:2505.22617):
+    ``Cov_i = (old_logp_i - mean_valid(old_logp)) * (adv_i - mean_valid(adv))``, strictly masked
+    over ``valid_mask`` so padded/invalid entries never leak into batch means or selection.
+
+    Only tokens with strictly positive covariance (``Cov_i > 0``) receive non-zero weight,
+    because negative covariance increases policy entropy. Uses static-shape ``lax.top_k`` bounded
+    by ``ceil(kl_cov_frac * N)`` plus a scalar threshold gather ``top_vals[k_valid - 1]`` so
+    XLA/TPU shapes remain strictly static regardless of dynamic ``sum(valid_mask)``.
+
+    When ``kl_cov_frac * n_valid < 1.0`` (e.g. small microbatches or 1v3 league batches), the
+    selected top-1 positive-covariance token receives fractional weight ``kl_cov_frac * n_valid``
+    in ``(0.0, 1.0)`` so ``sum(top_weight) / n_valid == kl_cov_frac`` without small-batch overshoot.
+    Ties at the threshold are weighted symmetrically so selection stays permutation-invariant.
+
+    Returns detached ``(top_weight, cov_raw)`` (both float32 matching ``old_logp.shape``).
+    """
+    frac = float(kl_cov_frac)
+    if (not math.isfinite(frac)) or frac < 0.0 or frac > 1.0:
+        raise ValueError(f"kl_cov_frac must be finite and in [0.0, 1.0], got {kl_cov_frac!r}")
+    if old_logp.shape != adv.shape or old_logp.shape != valid_mask.shape:
+        raise ValueError(
+            "kl_cov_selection_weights requires matching shapes for old_logp, adv, and valid_mask; "
+            f"got old_logp={old_logp.shape}, adv={adv.shape}, valid_mask={valid_mask.shape}"
+        )
+    orig_shape = old_logp.shape
+    flat_size = int(old_logp.size)
+    if frac <= 0.0 or flat_size == 0:
+        return (
+            jnp.zeros(orig_shape, dtype=jnp.float32),
+            jnp.zeros(orig_shape, dtype=jnp.float32),
+        )
+
+    valid_b = lax.stop_gradient(valid_mask.astype(jnp.bool_).reshape(-1))
+    old_lp_f = lax.stop_gradient(old_logp.astype(jnp.float32).reshape(-1))
+    adv_f = lax.stop_gradient(adv.astype(jnp.float32).reshape(-1))
+
+    # Sanitize invalid slots before reduction so NaN/Inf/-1e30 padding never leaks.
+    old_lp_safe = jnp.where(valid_b, old_lp_f, jnp.float32(0.0))
+    adv_safe = jnp.where(valid_b, adv_f, jnp.float32(0.0))
+    n_valid_i = jnp.sum(valid_b.astype(jnp.int32))
+    n_valid_f = n_valid_i.astype(jnp.float32)
+    inv_n_valid = jnp.where(
+        n_valid_i > jnp.int32(0),
+        jnp.float32(1.0) / jnp.maximum(n_valid_f, jnp.float32(1.0)),
+        jnp.float32(0.0),
+    )
+
+    mean_old_lp = jnp.sum(old_lp_safe) * inv_n_valid
+    mean_adv = jnp.sum(adv_safe) * inv_n_valid
+    cov_raw = jnp.where(
+        valid_b,
+        (old_lp_safe - mean_old_lp) * (adv_safe - mean_adv),
+        jnp.float32(0.0),
+    )
+    cov_masked = jnp.where(valid_b, cov_raw, jnp.float32(-jnp.inf))
+
+    k_cap = min(flat_size, max(1, math.ceil(frac * flat_size)))
+    top_vals, _ = lax.top_k(cov_masked, k_cap)
+    target_mass = jnp.float32(frac) * n_valid_f
+    k_raw = jnp.rint(target_mass).astype(jnp.int32)
+    k_max = jnp.minimum(jnp.maximum(n_valid_i, jnp.int32(1)), jnp.int32(k_cap))
+    k_valid = jnp.clip(k_raw, jnp.int32(1), k_max)
+    thresh = top_vals[k_valid - jnp.int32(1)]
+
+    top_mask = valid_b & (cov_raw >= thresh) & (cov_raw > jnp.float32(0.0))
+    elem_weight = jnp.minimum(jnp.float32(1.0), target_mass)
+    top_weight = jnp.where(top_mask, elem_weight, jnp.float32(0.0))
+    return (
+        lax.stop_gradient(top_weight.reshape(orig_shape)),
+        lax.stop_gradient(cov_raw.reshape(orig_shape)),
+    )
+
+
+def kl_cov_selection_mask(
+    old_logp: jax.Array,
+    adv: jax.Array,
+    valid_mask: jax.Array,
+    *,
+    kl_cov_frac: float,
+) -> tuple[jax.Array, jax.Array]:
+    """Boolean support mask for ``kl_cov_selection_weights`` (``top_weight > 0.0``)."""
+    top_weight, cov_raw = kl_cov_selection_weights(
+        old_logp=old_logp,
+        adv=adv,
+        valid_mask=valid_mask,
+        kl_cov_frac=kl_cov_frac,
+    )
+    return top_weight > jnp.float32(0.0), cov_raw
+
+
+def compute_kl_cov_penalty(
+    old_logp: jax.Array,
+    adv: jax.Array,
+    kl_per_token: jax.Array,
+    valid_mask: jax.Array,
+    *,
+    kl_cov_frac: float,
+    kl_cov_coef: float,
+    denom: jax.Array | None = None,
+) -> tuple[jax.Array, dict[str, jax.Array]]:
+    """Compute the KL-Cov surgical entropy-collapse KL penalty and scalar telemetry.
+
+    Follows Cui et al. (May 2025, arXiv:2505.22617, Eq. 13-14) with per-valid-token normalization
+    matching PPO token-mean aggregation:
+      ``kl_cov_loss = kl_cov_coef * sum(top_weight * kl_per_token) / max(1, denom)``
+    where ``top_weight`` is in ``[0.0, 1.0]`` (fractional ``frac * n_valid`` when
+    ``frac * n_valid < 1.0`` to avoid small-microbatch overshoot) and ``denom`` defaults to
+    ``sum(valid_mask)`` (and equals ``pg_denom`` inside ``actor_minibatch_loss``, matching
+    ``l_pg`` and ``l_reg``).
+
+    Returns ``(kl_cov_loss, metrics)`` with scalar telemetry keys:
+      - ``kl_cov_loss``: detached scalar KL-Cov penalty added to the objective.
+      - ``kl_cov_active_frac``: effective selected weight ``sum(top_weight) / max(1, n_valid)``.
+      - ``kl_cov_pos_cov_mean``: weighted mean positive ``Cov_i`` over selected tokens.
+    """
+    frac = float(kl_cov_frac)
+    coef = float(kl_cov_coef)
+    if (not math.isfinite(frac)) or frac < 0.0 or frac > 1.0:
+        raise ValueError(f"kl_cov_frac must be finite and in [0.0, 1.0], got {kl_cov_frac!r}")
+    if (not math.isfinite(coef)) or coef < 0.0:
+        raise ValueError(f"kl_cov_coef must be finite and >= 0.0, got {kl_cov_coef!r}")
+    if (
+        old_logp.shape != adv.shape
+        or old_logp.shape != valid_mask.shape
+        or old_logp.shape != kl_per_token.shape
+    ):
+        raise ValueError(
+            "compute_kl_cov_penalty requires matching shapes for old_logp, adv, kl_per_token, "
+            f"and valid_mask; got old_logp={old_logp.shape}, adv={adv.shape}, "
+            f"kl_per_token={kl_per_token.shape}, valid_mask={valid_mask.shape}"
+        )
+    zero = jnp.float32(0.0)
+    if frac <= 0.0 or coef <= 0.0 or int(old_logp.size) == 0:
+        return zero, {
+            "kl_cov_loss": zero,
+            "kl_cov_active_frac": zero,
+            "kl_cov_pos_cov_mean": zero,
+        }
+
+    top_weight, cov_raw = kl_cov_selection_weights(
+        old_logp=old_logp,
+        adv=adv,
+        valid_mask=valid_mask,
+        kl_cov_frac=frac,
+    )
+    valid_b = lax.stop_gradient(valid_mask.astype(jnp.bool_))
+    n_valid_f = jnp.sum(valid_b.astype(jnp.float32))
+    denom_f = (
+        jnp.maximum(lax.stop_gradient(denom.astype(jnp.float32)), jnp.float32(1.0))
+        if denom is not None
+        else jnp.maximum(n_valid_f, jnp.float32(1.0))
+    )
+    kl_f = kl_per_token.astype(jnp.float32)
+    sel_b = top_weight > zero
+    l_kl_cov = jnp.float32(coef) * (jnp.sum(jnp.where(sel_b, top_weight * kl_f, zero)) / denom_f)
+
+    w_sum = jnp.sum(top_weight)
+    active_frac = jnp.where(
+        n_valid_f > zero,
+        w_sum / jnp.maximum(n_valid_f, jnp.float32(1.0)),
+        zero,
+    )
+    pos_cov_mean = jnp.where(
+        w_sum > zero,
+        jnp.sum(top_weight * cov_raw) / jnp.maximum(w_sum, jnp.float32(1.0e-30)),
+        zero,
+    )
+    return l_kl_cov, {
+        "kl_cov_loss": lax.stop_gradient(l_kl_cov),
+        "kl_cov_active_frac": lax.stop_gradient(active_frac),
+        "kl_cov_pos_cov_mean": lax.stop_gradient(pos_cov_mean),
+    }
+
+
 class _TapBackboneVertProxy:
     """Zero-copy trace-time proxy capturing `tap_sb` from `backbone_vert_train.prestacked_sb`."""
 
@@ -2628,7 +2812,7 @@ def actor_minibatch_loss(
     chosen_flat: jax.Array | None = None,  # [B] i32 (legacy)
     chosen_local: jax.Array | None = None,  # [B] i32 in 0..31 (Wave-8 dense path)
     old_logp: jax.Array,  # [B, 32] or [max_TC] f32
-    ema_logp: jax.Array,  # [B, 32] or [max_TC] f32
+    ema_logp: jax.Array | None = None,  # [B, 32] or [max_TC] f32
     q_priv: jax.Array,  # [B, 32] or [max_TC] f32 (stop_grad)
     adv_td: jax.Array,  # [B] f32
     hero_mask: jax.Array,  # [B] bool
@@ -2806,6 +2990,16 @@ def actor_minibatch_loss(
     )
     rd_beta = float(getattr(rl_cfg, "kl_riichi_dama_beta", 0.0))
     use_rd_fkl = rd_beta > 0.0
+    kl_cov_frac_cfg = float(getattr(rl_cfg, "kl_cov_frac", 0.0))
+    kl_cov_coef_cfg = float(getattr(rl_cfg, "kl_cov_coef", 0.0))
+    kl_cov_mode_cfg = str(getattr(rl_cfg, "kl_cov_mode", "clip_cov")).strip().lower()
+    use_kl_cov = bool((kl_cov_frac_cfg > 0.0) and (kl_cov_coef_cfg > 0.0))
+    if use_kl_cov and kl_cov_mode_cfg not in ("clip_cov", "ema", "old"):
+        raise ValueError(f"Unsupported kl_cov_mode={kl_cov_mode_cfg!r}; expected clip_cov|ema|old")
+    if use_kl_cov and kl_cov_mode_cfg == "ema" and ema_logp is None:
+        raise ValueError("kl_cov_mode='ema' requires ema_logp to be provided (got ema_logp=None)")
+    if use_kl_ema and ema_logp is None:
+        raise ValueError("kl_ema requires ema_logp to be provided (got ema_logp=None)")
     p_dama_tgt = float(getattr(rl_cfg, "p_dama_target", 0.25))
     rd_one_sided = bool(getattr(rl_cfg, "kl_riichi_dama_one_sided", False))
     dama_yaku_live_34: jax.Array | None = None
@@ -2856,6 +3050,8 @@ def actor_minibatch_loss(
     pi_rag: jax.Array | None = None
     kl_rd_b: jax.Array = jnp.zeros((B,), dtype=jnp.float32)
     rd_active_b: jax.Array = jnp.zeros((B,), dtype=jnp.bool_)
+    ch_old_lp_cov: jax.Array | None = None
+    kl_cov_target_b: jax.Array | None = None
 
     if use_dense_bk:
         # Zero-segment_sum dense [B, 32] actor loss (eliminates 11 VPU scatter reductions!)
@@ -2867,7 +3063,7 @@ def actor_minibatch_loss(
         if (
             desc_bk is None
             or old_logp.ndim != 2
-            or ema_logp.ndim != 2
+            or (ema_logp is not None and ema_logp.ndim != 2)
             or q_priv.ndim != 2
             or (q_beh_bk is not None and q_beh_bk.ndim != 2)
         ):
@@ -2887,9 +3083,13 @@ def actor_minibatch_loss(
             else lax.stop_gradient(old_logp.astype(jnp.float32))[flat_src]
         )
         ema_lp_bk = (
-            lax.stop_gradient(ema_logp.astype(jnp.float32))
-            if ema_logp.ndim == 2
-            else lax.stop_gradient(ema_logp.astype(jnp.float32))[flat_src]
+            None
+            if ema_logp is None
+            else (
+                lax.stop_gradient(ema_logp.astype(jnp.float32))
+                if ema_logp.ndim == 2
+                else lax.stop_gradient(ema_logp.astype(jnp.float32))[flat_src]
+            )
         )
         q_sg_bk = (
             lax.stop_gradient(q_priv.astype(jnp.float32))
@@ -3034,6 +3234,7 @@ def actor_minibatch_loss(
         else:
             kl_unif_fwd_b = jnp.zeros((B,), dtype=jnp.float32)
         if use_kl_ema:
+            assert ema_lp_bk is not None
             if rl_cfg.kl_ema_forward:
                 # Forward-KL EMAgnet (arXiv:2606.23995): grad_z = pi - p_ema (bounded in [-1, 1], mass-covering!)
                 p_ema_raw_bk = jnp.where(valid_bk, jnp.exp(ema_lp_bk), 0.0)
@@ -3051,6 +3252,57 @@ def actor_minibatch_loss(
         else:
             kl_ema_b = jnp.zeros((B,), dtype=jnp.float32)
         kl_old_b = jnp.sum(jnp.where(valid_bk, pi_bk * (logp_bk - old_lp_bk), 0.0), axis=-1)
+        if use_kl_cov:
+            log_z_old_bk = jnp.where(
+                z_old[:, None] > jnp.float32(1.0e-7),
+                jnp.log(jnp.maximum(z_old[:, None], jnp.float32(1.0e-30))),
+                jnp.float32(0.0),
+            )
+            ch_old_lp_cov = jnp.sum(
+                jnp.where(valid_bk & ch_mask, old_lp_bk - log_z_old_bk, jnp.float32(0.0)),
+                axis=-1,
+            )
+            if kl_cov_mode_cfg == "old":
+                # Exact legal-action Forward KL D_KL(pi_old || pi_new) per arXiv:2505.22617 Eq. 14:
+                # double-where guarded (zero NaN when old_lp == -inf) and zero extra softmax.
+                pos_old_bk = valid_bk & (p_old_bk > jnp.float32(0.0))
+                old_lp_kl_bk = jnp.where(pos_old_bk, old_lp_bk - log_z_old_bk, jnp.float32(0.0))
+                logp_kl_bk = jnp.where(pos_old_bk, logp_bk, jnp.float32(0.0))
+                kl_cov_target_b = jnp.sum(
+                    jnp.where(
+                        pos_old_bk,
+                        p_old_bk * (old_lp_kl_bk - logp_kl_bk),
+                        jnp.float32(0.0),
+                    ),
+                    axis=-1,
+                )
+            elif kl_cov_mode_cfg == "ema":
+                # Double-where-guarded D_KL(pi_ema || pi_new): nonzero grad (pi_new - pi_ema)
+                # even under strict 1-step on-policy ppo_epochs=1, num_minibatches=1.
+                assert ema_lp_bk is not None
+                p_ema_raw_cov = jnp.where(valid_bk, jnp.exp(ema_lp_bk), jnp.float32(0.0))
+                z_ema_cov = jnp.sum(p_ema_raw_cov, axis=-1, keepdims=True)
+                p_ema_cov = jnp.where(
+                    valid_bk & (z_ema_cov > jnp.float32(1.0e-7)),
+                    p_ema_raw_cov / jnp.maximum(z_ema_cov, jnp.float32(1.0e-30)),
+                    jnp.float32(0.0),
+                )
+                log_z_ema_bk = jnp.where(
+                    z_ema_cov > jnp.float32(1.0e-7),
+                    jnp.log(jnp.maximum(z_ema_cov, jnp.float32(1.0e-30))),
+                    jnp.float32(0.0),
+                )
+                pos_ema_bk = valid_bk & (p_ema_cov > jnp.float32(0.0))
+                ema_lp_kl_bk = jnp.where(pos_ema_bk, ema_lp_bk - log_z_ema_bk, jnp.float32(0.0))
+                logp_ema_kl_bk = jnp.where(pos_ema_bk, logp_bk, jnp.float32(0.0))
+                kl_cov_target_b = jnp.sum(
+                    jnp.where(
+                        pos_ema_bk,
+                        p_ema_cov * (ema_lp_kl_bk - logp_ema_kl_bk),
+                        jnp.float32(0.0),
+                    ),
+                    axis=-1,
+                )
         a_q_onpol_bk = jnp.clip(
             (q_sg_bk - v_exp_old[:, None]) * inv_adv_scale, -rl_cfg.adv_clip, rl_cfg.adv_clip
         )
@@ -3066,7 +3318,7 @@ def actor_minibatch_loss(
 
         logp, pi = segment_log_softmax(out.action_logits, g, B)
         old_lp = lax.stop_gradient(old_logp.astype(jnp.float32))
-        ema_lp_sg = lax.stop_gradient(ema_logp.astype(jnp.float32))
+        ema_lp_sg = None if ema_logp is None else lax.stop_gradient(ema_logp.astype(jnp.float32))
         p_old_raw = jnp.where(valid_c, jnp.exp(old_lp), 0.0)
         z_old = jax.ops.segment_sum(p_old_raw, g, num_segments=B + 1)[:B]
         z_old_g = z_old[g_safe]
@@ -3187,6 +3439,7 @@ def actor_minibatch_loss(
         else:
             kl_unif_fwd_b = jnp.zeros((B,), dtype=jnp.float32)
         if use_kl_ema:
+            assert ema_lp_sg is not None
             if rl_cfg.kl_ema_forward:
                 p_ema_raw = jnp.where(valid_c, jnp.exp(ema_lp_sg), 0.0)
                 z_ema_c = jax.ops.segment_sum(p_ema_raw, g, num_segments=B + 1)[:B][g_safe]
@@ -3211,6 +3464,59 @@ def actor_minibatch_loss(
         kl_old_b = jax.ops.segment_sum(
             jnp.where(active_c, pi * (logp - old_lp), 0.0), g, num_segments=B + 1
         )[:B]
+        if use_kl_cov:
+            log_z_old_b = jnp.where(
+                z_old > jnp.float32(1.0e-7),
+                jnp.log(jnp.maximum(z_old, jnp.float32(1.0e-30))),
+                jnp.float32(0.0),
+            )
+            ch_flat_safe = jnp.clip(chosen_flat.astype(jnp.int32), 0, max(old_lp.shape[0] - 1, 0))
+            ch_old_lp_cov = jnp.where(
+                active_b, old_lp[ch_flat_safe] - log_z_old_b, jnp.float32(0.0)
+            )
+            if kl_cov_mode_cfg == "old":
+                pos_old_c = active_c & (p_old > jnp.float32(0.0))
+                log_z_old_g = log_z_old_b[g_safe]
+                old_lp_kl_c = jnp.where(pos_old_c, old_lp - log_z_old_g, jnp.float32(0.0))
+                logp_kl_c = jnp.where(pos_old_c, logp, jnp.float32(0.0))
+                kl_cov_target_b = jax.ops.segment_sum(
+                    jnp.where(
+                        pos_old_c,
+                        p_old * (old_lp_kl_c - logp_kl_c),
+                        jnp.float32(0.0),
+                    ),
+                    g,
+                    num_segments=B + 1,
+                )[:B]
+            elif kl_cov_mode_cfg == "ema":
+                assert ema_lp_sg is not None
+                p_ema_raw_cov_c = jnp.where(valid_c, jnp.exp(ema_lp_sg), jnp.float32(0.0))
+                z_ema_cov_b = jax.ops.segment_sum(p_ema_raw_cov_c, g, num_segments=B + 1)[:B]
+                z_ema_cov_g = z_ema_cov_b[g_safe]
+                p_ema_cov_c = jnp.where(
+                    valid_c & (z_ema_cov_g > jnp.float32(1.0e-7)),
+                    p_ema_raw_cov_c / jnp.maximum(z_ema_cov_g, jnp.float32(1.0e-30)),
+                    jnp.float32(0.0),
+                )
+                log_z_ema_b = jnp.where(
+                    z_ema_cov_b > jnp.float32(1.0e-7),
+                    jnp.log(jnp.maximum(z_ema_cov_b, jnp.float32(1.0e-30))),
+                    jnp.float32(0.0),
+                )
+                pos_ema_c = active_c & (p_ema_cov_c > jnp.float32(0.0))
+                ema_lp_kl_c = jnp.where(
+                    pos_ema_c, ema_lp_sg - log_z_ema_b[g_safe], jnp.float32(0.0)
+                )
+                logp_ema_kl_c = jnp.where(pos_ema_c, logp, jnp.float32(0.0))
+                kl_cov_target_b = jax.ops.segment_sum(
+                    jnp.where(
+                        pos_ema_c,
+                        p_ema_cov_c * (ema_lp_kl_c - logp_ema_kl_c),
+                        jnp.float32(0.0),
+                    ),
+                    g,
+                    num_segments=B + 1,
+                )[:B]
         a_q_onpol = jnp.clip(
             (q_sg - v_exp_old[g_safe]) * inv_adv_scale, -rl_cfg.adv_clip, rl_cfg.adv_clip
         )
@@ -3258,6 +3564,41 @@ def actor_minibatch_loss(
         pg_per_b = -rho_off_ch * h_dapo + rho_off_ch * ch_w_hq - sum_pold_w_hq
     else:
         pg_per_b = -(1.0 - alpha_q) * rho_off_ch * h_dapo - alpha_q * sum_pold_hq
+
+    # Clip-Cov (arXiv:2505.22617 Eq. 11-12): direct PG damping on top-k positive-cov decisions,
+    # active even under strict 1-step on-policy ppo_epochs=1, num_minibatches=1 (theta == theta_old).
+    kl_cov_pg_scale: jax.Array | None = None
+    l_kl_cov = jnp.float32(0.0)
+    kl_cov_loss_tel = jnp.float32(0.0)
+    kl_cov_active_frac = jnp.float32(0.0)
+    kl_cov_pos_cov_mean = jnp.float32(0.0)
+    if use_kl_cov and kl_cov_mode_cfg == "clip_cov":
+        assert ch_old_lp_cov is not None
+        top_w_clip, cov_raw_clip = kl_cov_selection_weights(
+            old_logp=ch_old_lp_cov,
+            adv=adv_eff,
+            valid_mask=active_b,
+            kl_cov_frac=kl_cov_frac_cfg,
+        )
+        damp_coef_f = jnp.float32(min(max(kl_cov_coef_cfg, 0.0), 1.0))
+        kl_cov_pg_scale = lax.stop_gradient(jnp.float32(1.0) - damp_coef_f * top_w_clip)
+        pg_per_b = pg_per_b * kl_cov_pg_scale
+        n_valid_clip = jnp.sum(active_b.astype(jnp.float32))
+        w_sum_clip = jnp.sum(top_w_clip)
+        kl_cov_active_frac = lax.stop_gradient(
+            jnp.where(
+                n_valid_clip > jnp.float32(0.0),
+                w_sum_clip / jnp.maximum(n_valid_clip, jnp.float32(1.0)),
+                jnp.float32(0.0),
+            )
+        )
+        kl_cov_pos_cov_mean = lax.stop_gradient(
+            jnp.where(
+                w_sum_clip > jnp.float32(0.0),
+                jnp.sum(top_w_clip * cov_raw_clip) / jnp.maximum(w_sum_clip, jnp.float32(1.0e-30)),
+                jnp.float32(0.0),
+            )
+        )
 
     n_act = jnp.maximum(jnp.sum(active_b.astype(jnp.float32)), 1.0)
     n_hero = jnp.maximum(jnp.sum(hero_f), jnp.float32(1.0))
@@ -3335,6 +3676,8 @@ def actor_minibatch_loss(
         else:
             sum_pold_hq_z = jnp.sum(jnp.where(valid_bk, p_old_sg_l * hq_z, 0.0), axis=-1)
             pg_b_z = -(1.0 - alpha_q_sg_l) * rho_off_sg_l * h_dapo_z - alpha_q_sg_l * sum_pold_hq_z
+        if kl_cov_pg_scale is not None:
+            pg_b_z = pg_b_z * kl_cov_pg_scale
         return jnp.sum(pg_scale_sg_l * pg_b_z) / pg_denom_sg_l
 
     cached_g_pg_sq: jax.Array | None = None
@@ -3714,9 +4057,25 @@ def actor_minibatch_loss(
         + fwd_u_term
         + rd_term
         + (ke_b * kl_ema_opd_scale * kl_ema_b if use_kl_ema else 0.0)
-        + rl_cfg.kl_old_beta * kl_old_b
+        + (rl_cfg.kl_old_beta * kl_old_b if float(rl_cfg.kl_old_beta) > 0.0 else 0.0)
     )
     l_reg = jnp.sum(jnp.where(active_b, reg_per_b, 0.0)) / pg_denom
+
+    # Opt-in KL-Cov ("ema" / "old") surgical entropy-collapse KL penalty (arXiv:2505.22617).
+    if use_kl_cov and kl_cov_mode_cfg in ("ema", "old"):
+        assert ch_old_lp_cov is not None and kl_cov_target_b is not None
+        l_kl_cov, kl_cov_aux = compute_kl_cov_penalty(
+            old_logp=ch_old_lp_cov,
+            adv=adv_eff,
+            kl_per_token=kl_cov_target_b,
+            valid_mask=active_b,
+            kl_cov_frac=kl_cov_frac_cfg,
+            kl_cov_coef=kl_cov_coef_cfg,
+            denom=pg_denom,
+        )
+        kl_cov_loss_tel = kl_cov_aux["kl_cov_loss"]
+        kl_cov_active_frac = kl_cov_aux["kl_cov_active_frac"]
+        kl_cov_pos_cov_mean = kl_cov_aux["kl_cov_pos_cov_mean"]
 
     # Report #5 §5.4 natural-gradient RB gate surrogate & single-intervention diagnostics
     si_cfg = rl_cfg.to_single_interv_config() if si_batch is not None else None
@@ -4085,6 +4444,8 @@ def actor_minibatch_loss(
         + (jnp.float32(cand_tgt_w) * l_cand_tgt if use_cand_tgt else 0.0)
         + (jnp.float32(eff_loop_kd_w) * l_rltt if use_rltt else 0.0)
     )
+    if use_kl_cov and kl_cov_mode_cfg in ("ema", "old"):
+        total_loss = total_loss + l_kl_cov
 
     approx_kl = jnp.sum(jnp.where(active_b, kl_old_b, 0.0)) / n_act
     ent_b = -neg_ent_b
@@ -4161,6 +4522,15 @@ def actor_minibatch_loss(
             else {}
         ),
         "approx_kl": approx_kl,
+        **(
+            {
+                "kl_cov_loss": kl_cov_loss_tel,
+                "kl_cov_active_frac": kl_cov_active_frac,
+                "kl_cov_pos_cov_mean": kl_cov_pos_cov_mean,
+            }
+            if use_kl_cov
+            else {}
+        ),
         "clip_frac": clip_frac,
         "dual_clip_frac": dual_clip_frac,
         "ratio_dev_mean": ratio_dev_mean,

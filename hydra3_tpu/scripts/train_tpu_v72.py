@@ -1998,6 +1998,34 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--kl-old-beta", type=float, default=0.0)
     p.add_argument(
+        "--kl-cov-frac",
+        type=float,
+        default=0.0,
+        help=(
+            "Fraction of valid tokens with highest positive Cov(log pi, A) to guard "
+            "(arXiv:2505.22617; 0.0 => disabled with 0%% overhead)"
+        ),
+    )
+    p.add_argument(
+        "--kl-cov-coef",
+        type=float,
+        default=0.0,
+        help=(
+            "KL-Cov / Clip-Cov strength: clip_cov damping in [0, 1] or KL weight >= 0 "
+            "for ema/old (0.0 => disabled with 0%% overhead)"
+        ),
+    )
+    p.add_argument(
+        "--kl-cov-mode",
+        type=str,
+        default="clip_cov",
+        choices=("clip_cov", "ema", "old"),
+        help=(
+            "KL-Cov guard mode: clip_cov (1-step PG damping), "
+            "ema (D_KL(pi_ema || pi)), or old (multi-mb/epoch D_KL(pi_old || pi))"
+        ),
+    )
+    p.add_argument(
         "--kl-unif-beta", "--kl-unif-start", dest="kl_unif_beta", type=float, default=0.0
     )
     p.add_argument("--kl-unif-end", type=float, default=0.0)
@@ -3331,6 +3359,38 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             f"--entropic-risk-beta={args.entropic_risk_beta} is mutually exclusive with "
             f"non-empty --multi-utility-mix={args.multi_utility_mix!r}"
         )
+    kl_cov_f = float(args.kl_cov_frac)
+    if (not np.isfinite(kl_cov_f)) or kl_cov_f < 0.0 or kl_cov_f > 1.0:
+        raise ValueError(
+            f"--kl-cov-frac must be finite and in [0.0, 1.0], got {args.kl_cov_frac!r}"
+        )
+    kl_cov_c = float(args.kl_cov_coef)
+    if (not np.isfinite(kl_cov_c)) or kl_cov_c < 0.0:
+        raise ValueError(f"--kl-cov-coef must be finite and >= 0.0, got {args.kl_cov_coef!r}")
+    kl_cov_m = str(args.kl_cov_mode).strip().lower()
+    if kl_cov_m not in ("clip_cov", "ema", "old"):
+        raise ValueError(
+            f"Unsupported --kl-cov-mode={args.kl_cov_mode!r}; expected clip_cov|ema|old"
+        )
+    args.kl_cov_mode = kl_cov_m
+    if kl_cov_m == "clip_cov" and kl_cov_c > 1.0:
+        raise ValueError(
+            f"--kl-cov-coef must be in [0.0, 1.0] when --kl-cov-mode='clip_cov', "
+            f"got {args.kl_cov_coef!r}"
+        )
+    if (
+        kl_cov_m == "old"
+        and kl_cov_f > 0.0
+        and kl_cov_c > 0.0
+        and int(args.ppo_epochs) == 1
+        and int(args.num_minibatches) == 1
+    ):
+        raise ValueError(
+            "--kl-cov-mode='old' with --kl-cov-frac > 0 and --kl-cov-coef > 0 is a no-op when "
+            "--ppo-epochs == 1 and --num-minibatches == 1 (grad D_KL(pi_old || pi_new) == 0 at "
+            "theta == theta_old); use --kl-cov-mode='clip_cov' or 'ema', or set "
+            "--ppo-epochs > 1 / --num-minibatches > 1"
+        )
     if args.wave9_vr_pack:
         args.aivat_in_rl = True
         if args.imag_deal_m <= 0:
@@ -4247,7 +4307,7 @@ def main() -> None:
         init_privq_opt_path = ""
         init_actor_ema_path = ""
         init_privq_ema_path = ""
-        init_eval_ema_path = ""
+        init_eval_ema_path = str(args.init_eval_ema or "").strip()
         prev_kl_ref = init_kl_ref_path
         init_kl_ref_path, kl_ref_reason = _resolve_new_stage_kl_ref_path(
             init_kl_ref_path=init_kl_ref_path,
@@ -4406,6 +4466,9 @@ def main() -> None:
         kl_ema_forward=args.kl_ema_forward,
         kl_ref_frozen_bc=bool(args.kl_ref_frozen_bc),
         kl_old_beta=args.kl_old_beta,
+        kl_cov_frac=float(args.kl_cov_frac),
+        kl_cov_coef=float(args.kl_cov_coef),
+        kl_cov_mode=str(args.kl_cov_mode),
         kl_unif_beta=args.kl_unif_beta,
         kl_unif_end=args.kl_unif_end,
         ent_scale_start=args.ent_scale_start,
@@ -4669,6 +4732,10 @@ def main() -> None:
             extra_flags.append(f"kl_ema_pow={rl_cfg.kl_ema_power:g}")
     if rl_cfg.kl_ref_frozen_bc:
         extra_flags.append("kl_ref_frozen_bc=1")
+    if rl_cfg.kl_cov_frac > 0.0 and rl_cfg.kl_cov_coef > 0.0:
+        extra_flags.append(
+            f"kl_cov=({rl_cfg.kl_cov_mode},f={rl_cfg.kl_cov_frac:g},c={rl_cfg.kl_cov_coef:g})"
+        )
     if rl_cfg.ref_reset_early_every > 0 and rl_cfg.ref_reset_early_until_gen > 0:
         extra_flags.append(
             f"ref_reset_early={rl_cfg.ref_reset_early_every}@{rl_cfg.ref_reset_early_until_gen}"
@@ -5340,6 +5407,7 @@ def main() -> None:
         init_actor_kl_ref=(
             ap_kl_ref if (rl_cfg.kl_ref_frozen_bc or rl_cfg.ref_reset_every > 0) else None
         ),
+        league_opp_weights=static_league_opp_weights,
     )
     atexit.register(trainer.close)
     if rl_cfg.kl_ref_frozen_bc:
@@ -5942,7 +6010,7 @@ def main() -> None:
                     ],
                     dtype=np.float64,
                 )
-                if league_pool
+                if (league_pool and static_league_opp_weights is None)
                 else None
             )
             league_live_active = bool(
@@ -6066,6 +6134,13 @@ def main() -> None:
                 if ks_beta_val > 0.0
                 else ""
             )
+            kl_cov_log = (
+                f" klcov(l={float(m.get('kl_cov_loss', m.get('actor/kl_cov_loss', 0.0))):.4f} "
+                f"af={100.0 * float(m.get('kl_cov_active_frac', m.get('actor/kl_cov_active_frac', 0.0))):.2f}% "
+                f"cov={float(m.get('kl_cov_pos_cov_mean', m.get('actor/kl_cov_pos_cov_mean', 0.0))):.3f})"
+                if ("kl_cov_loss" in m or "actor/kl_cov_loss" in m)
+                else ""
+            )
             print(
                 f"[gen {gen:4d}/{args.gens}] {m['decisions_per_sec']:7,.0f} dec/s | "
                 f"gen={m['gen_s']:.2f}s (r={m['rollout_s']:.2f} sw={m['sweep_gae_s']:.2f} "
@@ -6076,7 +6151,7 @@ def main() -> None:
                 f"hdl={m.get('hero_dealin_per_kyoku', 0.0):.3f} "
                 f"tron={m.get('table_ron_per_kyoku', m.get('dealin_per_kyoku', 0.0)):.3f} "
                 f"gn={m['actor_grad_norm']:.2f}/{m['critic_grad_norm']:.2f} "
-                f"nf={int(m['nonfinite'])} al={len(alerts)}{vr2_log}{opd_buf_log}{rltt_log}{ks_log}",
+                f"nf={int(m['nonfinite'])} al={len(alerts)}{vr2_log}{opd_buf_log}{rltt_log}{ks_log}{kl_cov_log}",
                 flush=True,
             )
 

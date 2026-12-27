@@ -37,6 +37,7 @@ import contextlib
 import gc
 import inspect
 import itertools
+import logging
 import math
 import os
 import re
@@ -70,6 +71,10 @@ from .config import (
     parse_multi_utility_mix,
     payoff_vector,
     supports_vertical_vmem_backbone,
+)
+from .credit_exposure_diag import (
+    compute_learner_exposure_ledger,
+    theoretical_equal_rate_exposure,
 )
 from .eval_tpu import (
     _EVENT_GRU_KEYS,
@@ -165,6 +170,8 @@ from .tpu_buffers import (
     tpu_tok_bf16_format,
 )
 
+_LOG = logging.getLogger(__name__)
+_EXPOSURE_SOLO_WARN_THRESHOLD: float = 0.15
 _FN_KWARG_CACHE: dict[tuple[int, str], bool] = {}
 
 ACTOR_QPUB_KEYS: tuple[str, ...] = ("scorer.w_q_pub_rank4", "scorer.b_q_pub_rank4")
@@ -3407,6 +3414,299 @@ def _split_rng_key_raw_compat(
     return next_k, tuple(keys[i] for i in range(1, num))
 
 
+def _waterfill_palette_probs(weights: Sequence[float] | np.ndarray) -> tuple[float, float, float]:
+    """Compute exact 3-bucket conditional probabilities via water-filling for bucket sizing.
+
+    Matches the active in-flight opponent distribution seen by 4-bucket `FlatPart4Buffer`:
+    - `k_pos <= 1`: single opponent is round-robined across 3 buckets -> `(1/3, 1/3, 1/3)`.
+    - `k_pos == 2`: C++ splits the dominant slot 50/50 into buckets 1 & 3 and puts the
+      secondary slot in bucket 2 -> `(0.5 * w0, w1, 0.5 * w0)`.
+    - `k_pos == 3`: exact sorted weights `(w0, w1, w2)`.
+    - `k_pos >= 4`: exact water-filling solving `sum_i min(1.0, c * w_i) = 3` -> deterministic
+      conditional palette probabilities `(q0, q1, q2)` sorted descending (sum == 1.0).
+    """
+    w_arr = np.maximum(np.asarray(weights, dtype=np.float64).reshape(-1), 0.0)
+    active = w_arr[w_arr > 1.0e-12]
+    k_pos = int(active.size)
+    if k_pos <= 1:
+        return (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+    w_act = np.sort(active / float(np.sum(active)))[::-1]
+    if k_pos == 2:
+        w0, w1 = float(w_act[0]), float(w_act[1])
+        return (0.5 * w0, w1, 0.5 * w0)
+    if k_pos == 3:
+        return (float(w_act[0]), float(w_act[1]), float(w_act[2]))
+    rem = [float(x) for x in w_act.tolist()]
+    pinned: list[float] = []
+    m_rem = 3
+    while m_rem > 1 and len(rem) > m_rem:
+        w_sum = float(sum(rem))
+        if w_sum <= 0.0:
+            break
+        if float(m_rem) * rem[0] >= w_sum * (1.0 - 1.0e-14):
+            pinned.append(rem.pop(0))
+            m_rem -= 1
+        else:
+            break
+    q_rem = float(sum(rem)) / float(m_rem)
+    q_list = sorted(pinned + [q_rem] * m_rem, reverse=True)
+    qs = float(sum(q_list))
+    return (q_list[0] / qs, q_list[1] / qs, q_list[2] / qs)
+
+
+def compute_3opp_bucket_caps(
+    Bc: int,
+    eff_opp_p: float,
+    league_opp_weights: Sequence[float] | np.ndarray | None = None,
+) -> tuple[int, tuple[int, int, int]]:
+    """Compute 24-aligned `(B_h3, (B_o0, B_o1, B_o2))` 4-bucket capacities.
+
+    When `league_opp_weights` is `None` (uniform / dynamic PFSP), returns symmetric
+    `(B_o, B_o, B_o)` bit-identical to the uniform `eff_opp_p / 3.0` formula.
+    When static `league_opp_weights` is supplied, sizes each 24-aligned bucket `B_oj` to
+    cover `E[n_j] + 4.25 * std(n_j)` (min 24) under the exact water-filling palette share.
+    """
+    bc_i = int(Bc)
+    if bc_i < 64:
+        return bc_i, (bc_i, bc_i, bc_i)
+    p_opp = min(max(float(eff_opp_p), 0.0), 1.0)
+    std_3 = math.sqrt(float(bc_i) * p_opp * (1.0 - p_opp))
+    k_h3 = 4.85 if bc_i >= 256 else (3.0 if bc_i >= 128 else 3.4)
+    raw_h3 = math.ceil(float(bc_i) * (1.0 - p_opp) + k_h3 * std_3)
+    b_hero_3 = min(bc_i, ((raw_h3 + 23) // 24) * 24)
+    q3 = (
+        _waterfill_palette_probs(league_opp_weights)
+        if league_opp_weights is not None
+        else (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+    )
+    caps: list[int] = []
+    for q_j in q3:
+        p_j = min(max(p_opp * float(q_j), 0.0), 1.0)
+        std_j = math.sqrt(float(bc_i) * p_j * (1.0 - p_j))
+        raw_j = math.ceil(float(bc_i) * p_j + 4.25 * std_j)
+        caps.append(max(24, min(bc_i, ((raw_j + 23) // 24) * 24)))
+    return b_hero_3, (caps[0], caps[1], caps[2])
+
+
+def _assign_3opp_buckets_u8(
+    is_frz: np.ndarray,
+    seat_slot_tick: np.ndarray,
+    ordered: list[tuple[int, int]],
+    default_palette: tuple[int, int, int],
+    b_o0: int,
+    b_o1: int,
+    b_o2: int,
+) -> tuple[np.ndarray, list[tuple[int, np.ndarray]], tuple[int, int, int]]:
+    """Assign 4-bucket IDs `{0=hero, 1=o0, 2=o1, 3=o2, 255=strag}` bit-identical to C++ FlatPart4.
+
+    For `n_distinct in {1, 2}`, spills overflow from a full bucket into sibling buckets holding the
+    same opponent slot before falling back to `255` stragglers, preventing spurious straggler storms
+    under asymmetric `(b_o0, b_o1, b_o2)`.
+    """
+    bc = int(is_frz.shape[0])
+    bucket_id_u8 = np.zeros((bc,), dtype=np.uint8)
+    strag_items: list[tuple[int, np.ndarray]] = []
+    if len(ordered) == 0:
+        b_slots = (int(default_palette[0]), int(default_palette[1]), int(default_palette[2]))
+    elif len(ordered) == 1:
+        s0 = ordered[0][1]
+        b_slots = (s0, s0, s0)
+        idx0 = np.flatnonzero(is_frz)
+        if idx0.size <= 3 * min(b_o0, b_o1, b_o2):
+            bucket_id_u8[idx0[0::3]] = 1
+            bucket_id_u8[idx0[1::3]] = 2
+            bucket_id_u8[idx0[2::3]] = 3
+        else:
+            n_b = [0, 0, 0, 0]
+            b_caps = (0, b_o0, b_o1, b_o2)
+            m_ex_opt: np.ndarray | None = None
+            for m0_i, g_i in enumerate(idx0.tolist()):
+                bk = 1 + (m0_i % 3)
+                if n_b[bk] >= b_caps[bk]:
+                    alt1 = (bk % 3) + 1
+                    alt2 = ((bk + 1) % 3) + 1
+                    if n_b[alt1] < b_caps[alt1]:
+                        bk = alt1
+                    elif n_b[alt2] < b_caps[alt2]:
+                        bk = alt2
+                if n_b[bk] < b_caps[bk]:
+                    n_b[bk] += 1
+                    bucket_id_u8[g_i] = bk
+                else:
+                    bucket_id_u8[g_i] = 255
+                    if m_ex_opt is None:
+                        m_ex_opt = np.zeros((bc,), dtype=np.bool_)
+                    m_ex_opt[g_i] = True
+            if m_ex_opt is not None:
+                strag_items.append((s0, m_ex_opt))
+    elif len(ordered) == 2:
+        s0, s1 = ordered[0][1], ordered[1][1]
+        b_slots = (s0, s1, s0)
+        idx0 = np.flatnonzero(is_frz & (seat_slot_tick == s0))
+        if idx0.size <= 2 * min(b_o0, b_o2):
+            bucket_id_u8[idx0[0::2]] = 1
+            bucket_id_u8[idx0[1::2]] = 3
+        else:
+            n1_c, n3_c = 0, 0
+            m_ex0_opt: np.ndarray | None = None
+            for m0_i, g_i in enumerate(idx0.tolist()):
+                bk = 1 if ((m0_i & 1) == 0) else 3
+                if bk == 1 and n1_c >= b_o0:
+                    bk = 3
+                elif bk == 3 and n3_c >= b_o2:
+                    bk = 1
+                if bk == 1 and n1_c < b_o0:
+                    n1_c += 1
+                    bucket_id_u8[g_i] = 1
+                elif bk == 3 and n3_c < b_o2:
+                    n3_c += 1
+                    bucket_id_u8[g_i] = 3
+                else:
+                    bucket_id_u8[g_i] = 255
+                    if m_ex0_opt is None:
+                        m_ex0_opt = np.zeros((bc,), dtype=np.bool_)
+                    m_ex0_opt[g_i] = True
+            if m_ex0_opt is not None:
+                strag_items.append((s0, m_ex0_opt))
+        idx1 = np.flatnonzero(is_frz & (seat_slot_tick == s1))
+        if idx1.size <= b_o1:
+            bucket_id_u8[idx1] = 2
+        else:
+            bucket_id_u8[idx1[:b_o1]] = 2
+            bucket_id_u8[idx1[b_o1:]] = 255
+            m_ex1 = np.zeros((bc,), dtype=np.bool_)
+            m_ex1[idx1[b_o1:]] = True
+            strag_items.append((s1, m_ex1))
+    else:
+        s0, s1, s2 = ordered[0][1], ordered[1][1], ordered[2][1]
+        b_slots = (s0, s1, s2)
+        for bi, sk, b_cap in ((1, s0, b_o0), (2, s1, b_o1), (3, s2, b_o2)):
+            idx_k = np.flatnonzero(is_frz & (seat_slot_tick == sk))
+            if idx_k.size <= b_cap:
+                bucket_id_u8[idx_k] = bi
+            else:
+                bucket_id_u8[idx_k[:b_cap]] = bi
+                bucket_id_u8[idx_k[b_cap:]] = 255
+                m_ex = np.zeros((bc,), dtype=np.bool_)
+                m_ex[idx_k[b_cap:]] = True
+                strag_items.append((sk, m_ex))
+        for _cnt_ex, sk in ordered[3:]:
+            m_ex = is_frz & (seat_slot_tick == sk)
+            bucket_id_u8[m_ex] = 255
+            strag_items.append((sk, m_ex))
+    return bucket_id_u8, strag_items, b_slots
+
+
+def _effective_league_table_probs(probs4: np.ndarray, opp_mass: float = 1.0) -> np.ndarray:
+    """Return normalized `(4v0, 3v1, 2v2, 1v3)` table probabilities scaled by `opp_mass`."""
+    m_eff = min(1.0, max(0.0, float(opp_mass)))
+    if m_eff < 1.0:
+        probs_eff = np.empty(4, dtype=np.float64)
+        probs_eff[1:4] = probs4[1:4] * m_eff
+        probs_eff[0] = max(0.0, 1.0 - float(np.sum(probs_eff[1:4])))
+        return probs_eff / max(float(np.sum(probs_eff)), 1.0e-12)
+    return probs4
+
+
+def compute_generation_exposure_metrics(
+    table_types: np.ndarray,
+    active_mask: np.ndarray,
+    *,
+    table_probs: Sequence[float] | np.ndarray | None = None,
+    pg_weights: np.ndarray | None = None,
+    reg_weights: np.ndarray | None = None,
+    all_seat_rows: bool = True,
+) -> dict[str, float]:
+    """Compute flat Report #8 §1.4 active-learner exposure telemetry on host NumPy buffers."""
+    tt_raw = np.asarray(table_types)
+    mask_raw = np.asarray(active_mask, dtype=np.bool_)
+    if tt_raw.shape != mask_raw.shape:
+        raise ValueError(f"table_types shape {tt_raw.shape} != active_mask shape {mask_raw.shape}")
+    tt_1d = tt_raw.reshape(-1)
+    mask_1d = mask_raw.reshape(-1)
+    if pg_weights is not None:
+        pg_raw = np.asarray(pg_weights, dtype=np.float64)
+        if pg_raw.shape != tt_raw.shape:
+            raise ValueError(f"pg_weights shape {pg_raw.shape} != table_types shape {tt_raw.shape}")
+        pg_w_1d: np.ndarray | None = pg_raw.reshape(-1)
+    else:
+        pg_w_1d = None
+    if reg_weights is not None:
+        reg_raw = np.asarray(reg_weights, dtype=np.float64)
+        if reg_raw.shape != tt_raw.shape:
+            raise ValueError(
+                f"reg_weights shape {reg_raw.shape} != table_types shape {tt_raw.shape}"
+            )
+        reg_w_1d: np.ndarray | None = reg_raw.reshape(-1)
+    else:
+        reg_w_1d = None
+
+    if not bool(np.any(mask_1d)):
+        if table_probs is not None:
+            theo_solo = float(theoretical_equal_rate_exposure(table_probs)[3])
+        elif bool(all_seat_rows) and tt_1d.size > 0:
+            if tt_1d.dtype == np.bool_ or not np.issubdtype(tt_1d.dtype, np.integer):
+                raise ValueError(f"table_types must be an integer array (not {tt_1d.dtype})")
+            emp_p = np.bincount(tt_1d.astype(np.int64, copy=False), minlength=4).astype(
+                np.float64
+            ) / float(tt_1d.size)
+            theo_solo = float(theoretical_equal_rate_exposure(emp_p)[3])
+        else:
+            theo_solo = 0.0
+        return {
+            "exp_solo_row_share": 0.0,
+            "exp_solo_pg_share": 0.0,
+            "exp_solo_reg_share": 0.0,
+            "exp_solo_theoretical_share": theo_solo,
+            "exp_solo_pg_delta": -theo_solo,
+            "exp_max_pg_reg_share_gap": 0.0,
+            "exp_4v0_row_share": 0.0,
+            "exp_3v1_row_share": 0.0,
+            "exp_2v2_row_share": 0.0,
+            "exp_1v3_row_share": 0.0,
+            "exp_4v0_pg_share": 0.0,
+            "exp_3v1_pg_share": 0.0,
+            "exp_2v2_pg_share": 0.0,
+            "exp_1v3_pg_share": 0.0,
+            "exp_4v0_reg_share": 0.0,
+            "exp_3v1_reg_share": 0.0,
+            "exp_2v2_reg_share": 0.0,
+            "exp_1v3_reg_share": 0.0,
+            "exp_active_rows_total": 0.0,
+        }
+
+    ledger = compute_learner_exposure_ledger(
+        tt_1d,
+        mask_1d,
+        pg_weights=pg_w_1d,
+        reg_weights=reg_w_1d,
+        num_types=4,
+        table_probs=table_probs,
+        all_seat_rows=all_seat_rows,
+    )
+    return {
+        "exp_solo_row_share": float(ledger.row_share[3]),
+        "exp_solo_pg_share": float(ledger.solo_pg_share),
+        "exp_solo_reg_share": float(ledger.reg_share[3]),
+        "exp_solo_theoretical_share": float(ledger.theoretical_solo_share),
+        "exp_solo_pg_delta": float(ledger.solo_pg_vs_theoretical_delta),
+        "exp_max_pg_reg_share_gap": float(ledger.max_pg_reg_share_gap),
+        "exp_4v0_row_share": float(ledger.row_share[0]),
+        "exp_3v1_row_share": float(ledger.row_share[1]),
+        "exp_2v2_row_share": float(ledger.row_share[2]),
+        "exp_1v3_row_share": float(ledger.row_share[3]),
+        "exp_4v0_pg_share": float(ledger.pg_share[0]),
+        "exp_3v1_pg_share": float(ledger.pg_share[1]),
+        "exp_2v2_pg_share": float(ledger.pg_share[2]),
+        "exp_1v3_pg_share": float(ledger.pg_share[3]),
+        "exp_4v0_reg_share": float(ledger.reg_share[0]),
+        "exp_3v1_reg_share": float(ledger.reg_share[1]),
+        "exp_2v2_reg_share": float(ledger.reg_share[2]),
+        "exp_1v3_reg_share": float(ledger.reg_share[3]),
+        "exp_active_rows_total": float(np.sum(ledger.active_counts)),
+    }
+
+
 def _sample_league_tables_batch_vec(
     rng: np.random.Generator,
     n_games: int,
@@ -3414,6 +3714,7 @@ def _sample_league_tables_batch_vec(
     probs_eff: np.ndarray,  # [4] f64
     mixed_frac: float,
     crn_quad_aligned: bool,
+    pal_probs: np.ndarray | None = None,  # [3] f64, defaults to uniform [1/3, 1/3, 1/3]
 ) -> tuple[np.ndarray, np.ndarray]:
     """Fully vectorized league table assignment generator (exact joint distribution, zero loops)."""
     if n_games <= 0:
@@ -3426,11 +3727,34 @@ def _sample_league_tables_batch_vec(
     n_opps = np.searchsorted(cdf, u_type, side="right").astype(np.int32)
     np.minimum(n_opps, 3, out=n_opps)
 
+    if pal_probs is None:
+        p_norm = np.array([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], dtype=np.float64)
+    else:
+        p_raw = np.maximum(np.asarray(pal_probs, dtype=np.float64).reshape(-1), 0.0)
+        if p_raw.size < 3:
+            p_pad = np.zeros(3, dtype=np.float64)
+            p_pad[: p_raw.size] = p_raw
+            p_raw = p_pad
+        else:
+            p_raw = p_raw[:3]
+        p_sum = float(np.sum(p_raw))
+        p_norm = (
+            (p_raw / p_sum)
+            if p_sum > 0.0
+            else np.array([1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0], dtype=np.float64)
+        )
+    p_cdf = np.cumsum(p_norm)
+    p_cdf[-1] = 1.0
+
     perm4 = _PERM4_24[rng.integers(0, 24, size=n_base)]  # [n_base, 4]
     is_mixed = rng.random(n_base) < mixed_frac
-    perm3 = _PERM3_6[rng.integers(0, 6, size=n_base)]  # [n_base, 3]
-    hom_idx = rng.integers(0, 3, size=n_base)  # [n_base]
-    styles_mix = pal[perm3]  # [n_base, 3]
+    # Heterogeneous tables: i.i.d. Categorical(p_pal) across opponent seats (exact product p_pal^3).
+    mix_idx = np.searchsorted(p_cdf, rng.random((n_base, 3)), side="right").astype(np.int32)
+    np.minimum(mix_idx, 2, out=mix_idx)
+    # Homogeneous 3-clone tables: single style ~ Categorical(p_pal) shared across opponent seats.
+    hom_idx = np.searchsorted(p_cdf, rng.random(n_base), side="right").astype(np.int32)
+    np.minimum(hom_idx, 2, out=hom_idx)
+    styles_mix = pal[mix_idx]  # [n_base, 3]
     styles_hom = pal[hom_idx][:, None]  # [n_base, 1]
     styles3 = np.where(is_mixed[:, None], styles_mix, styles_hom)  # [n_base, 3]
 
@@ -3903,6 +4227,34 @@ def _kl_ema_for_gen(
     )
 
 
+def _kl_cov_needs_ema(rl_cfg: V72RlConfig) -> bool:
+    """Return True iff opt-in KL-Cov guard is active in ``ema`` reference mode."""
+    return bool(
+        float(getattr(rl_cfg, "kl_cov_frac", 0.0)) > 0.0
+        and float(getattr(rl_cfg, "kl_cov_coef", 0.0)) > 0.0
+        and str(getattr(rl_cfg, "kl_cov_mode", "clip_cov")).strip().lower() == "ema"
+    )
+
+
+def _needs_actor_ema_sweep(
+    rl_cfg: V72RlConfig,
+    *,
+    has_opd: bool = False,
+    sched_kl_ema_beta: float | None = None,
+    critic_only: bool = False,
+) -> bool:
+    """Return True iff the rollout sweep must compute ``ema_all`` log-probs."""
+    if critic_only:
+        return False
+    return bool(
+        (sched_kl_ema_beta is not None and float(sched_kl_ema_beta) > 0.0)
+        or float(rl_cfg.kl_ema_beta) > 0.0
+        or (float(rl_cfg.kl_ema_end) > 0.0 and float(getattr(rl_cfg, "kl_ema_power", 0.0)) <= 0.0)
+        or (bool(has_opd) and float(rl_cfg.opd_beta_eq) > 0.0)
+        or _kl_cov_needs_ema(rl_cfg)
+    )
+
+
 def _actor_minibatch_group_indices(
     n_grp_total: int,
     num_minibatches: int,
@@ -4080,10 +4432,19 @@ class Hydra3TpuTrainer:
         core_muon_lr_mult: float | None = None,
         loop_kd_weight: float | None = None,
         init_actor_kl_ref: ParamsDict | None = None,
+        league_opp_weights: Sequence[float] | np.ndarray | None = None,
     ) -> None:
         self.actor_cfg = actor_cfg
         self.privq_cfg = privq_cfg
         self.rl_cfg = rl_cfg
+        if league_opp_weights is not None:
+            w_init = np.maximum(np.asarray(league_opp_weights, dtype=np.float64).reshape(-1), 0.0)
+            ws_init = float(np.sum(w_init))
+            self._static_league_opp_weights: np.ndarray | None = (
+                (w_init / ws_init) if (w_init.size > 0 and ws_init > 0.0) else None
+            )
+        else:
+            self._static_league_opp_weights = None
         eff_core_muon_lr_mult = (
             float(core_muon_lr_mult)
             if core_muon_lr_mult is not None
@@ -4284,6 +4645,17 @@ class Hydra3TpuTrainer:
             for sl in range(n_replay_slots)
         ]
         self._league_probs4, self._league_eff_opp_frac = self._compute_league_table_mix()
+        self._league_theo_exposure4: np.ndarray = theoretical_equal_rate_exposure(
+            self._league_probs4
+        )
+        self._league_theo_solo_share: float = float(self._league_theo_exposure4[3])
+        self._solo_exposure_warned: bool = False
+        if self._league_eff_opp_frac > 0.0:
+            self._maybe_warn_solo_exposure_dilution(
+                probs4=self._league_probs4,
+                theo_solo_share=self._league_theo_solo_share,
+                gen=0,
+            )
         self._ema_compact_groups: int = _compute_ema_compact_groups(
             n_grp_total, self._league_eff_opp_frac
         )
@@ -4363,6 +4735,10 @@ class Hydra3TpuTrainer:
         self._cohort_palette: list[tuple[int, int, int]] = [
             (0, 0, 0) for _ in range(rl_cfg.num_cohorts)
         ]
+        self._cohort_palette_probs: list[tuple[float, float, float]] = [
+            (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0) for _ in range(rl_cfg.num_cohorts)
+        ]
+        self._cohort_palette_probs_restored: bool = True
         self._cohort_cur_opp_slot: list[int] = [0] * rl_cfg.num_cohorts
         self._cohort_slot_restored: bool = False
         self._league_was_active: bool = False
@@ -5119,62 +5495,150 @@ class Hydra3TpuTrainer:
         eff = float(0.25 * probs[1] + 0.50 * probs[2] + 0.75 * probs[3])
         return probs, eff
 
+    def _maybe_warn_solo_exposure_dilution(
+        self,
+        *,
+        probs4: np.ndarray,
+        theo_solo_share: float,
+        gen: int,
+    ) -> bool:
+        """Emit a one-time Report #8 §1.4/§5.2 solo-exposure dilution warning (never raises)."""
+        if self._solo_exposure_warned:
+            return False
+        p_solo = float(probs4[3])
+        theo_solo = float(theo_solo_share)
+        if p_solo > 0.0 and theo_solo < _EXPOSURE_SOLO_WARN_THRESHOLD:
+            self._solo_exposure_warned = True
+            _LOG.warning(
+                "[EXPOSURE][Report#8 §1.4/§5.2] Solo 1v3 active-learner exposure diluted at "
+                "gen=%d: p_table=(%.4f, %.4f, %.4f, %.4f) -> theoretical_solo_share=%.2f%% "
+                "< %.1f%% (4v0 tables contribute 4x learner seats/tick vs 1x on 1v3).",
+                int(gen),
+                float(probs4[0]),
+                float(probs4[1]),
+                float(probs4[2]),
+                p_solo,
+                100.0 * theo_solo,
+                100.0 * _EXPOSURE_SOLO_WARN_THRESHOLD,
+            )
+            return True
+        return False
+
     def _draw_cohort_palette(
         self,
         n_opp_slots: int,
         *,
         opp_weights: np.ndarray | None = None,
         deficit: np.ndarray | None = None,
-    ) -> tuple[int, int, int]:
-        """Draw a 3-style cohort palette `(s0, s1, s2)` via 50/50 deficit / PFSP without replacement."""
+    ) -> tuple[tuple[int, int, int], tuple[float, float, float]]:
+        """Draw `(pal, p_pal)` via exact water-filling PPS + Madow sampling.
+
+        Guarantees `E[1_{i in pal} * q_i] == w_i` identically to machine precision for all
+        `K >= 1` and any simplex vector `w` (including `max(w) > 1/3`), with `sum(p_pal) == 1.0`
+        and `len(set(pal)) == min(K_pos, 3)` on every draw:
+        - `K_pos == 1`: `pal = (s0, s0, s0)`, `p_pal = (1.0, 0.0, 0.0)`.
+        - `K_pos == 2`: `pal = (s0, s1, s0)`, `p_pal = (w0, w1, 0.0)` (zero rotation variance).
+        - `K_pos == 3`: `pal = (s0, s1, s2)`, `p_pal = (w0, w1, w2)` (zero rotation variance).
+        - `K_pos >= 4`: solve `sum_i min(1.0, c * w_i) = 3` in `<= 2` exact water-filling steps,
+          pin heavy slots (`pi_i == 1.0`, `q_i = w_i`), draw `m_rem = 3 - n_pinned` strictly
+          distinct slots via randomized systematic PPS (Madow) with exact inclusion probs
+          `pi_i = c * w_i`, and assign `q_j = 1 / c = sum(w_unpinned) / m_rem`.
+        """
+        _ = deficit  # Exact water-filling PPS eliminates uniform-1/3 deficit distortion.
         n_s = int(n_opp_slots)
         if n_s <= 1:
-            return (0, 0, 0)
-        rng = self._league_rng
+            return (0, 0, 0), (1.0, 0.0, 0.0)
         if opp_weights is not None and len(opp_weights) == n_s:
             w_p = np.maximum(np.asarray(opp_weights, dtype=np.float64), 0.0)
             ws = float(np.sum(w_p))
             w_p = (w_p / ws) if ws > 0.0 else np.full((n_s,), 1.0 / float(n_s), dtype=np.float64)
         else:
             w_p = np.full((n_s,), 1.0 / float(n_s), dtype=np.float64)
-        def_arr = (
-            np.asarray(deficit, dtype=np.float64).copy()
-            if (deficit is not None and len(deficit) == n_s)
-            else None
-        )
-        p_def = float(
-            min(max(float(getattr(self.rl_cfg, "league_deficit_draw_prob", 0.50)), 0.0), 1.0)
-        )
-        pos_mask = w_p > 1.0e-12
-        w_pos = np.where(pos_mask, w_p, 0.0)
-        ws_pos = float(np.sum(w_pos))
-        w_pos_prob = (
-            (w_pos / ws_pos)
-            if ws_pos > 0.0
-            else np.full((n_s,), 1.0 / float(n_s), dtype=np.float64)
-        )
-        avail = np.ones((n_s,), dtype=np.bool_)
-        picked: list[int] = []
-        for _ in range(3):
-            elig = avail & pos_mask
-            if bool(np.any(elig)):
-                use_def = (def_arr is not None) and (p_def > 0.0) and (float(rng.random()) < p_def)
-                if use_def:
-                    assert def_arr is not None
-                    d_masked = np.where(elig, def_arr, -np.inf)
-                    s_pick = int(np.argmax(d_masked))
-                else:
-                    w_m = np.where(elig, w_p, 0.0)
-                    ws_m = float(np.sum(w_m))
-                    if ws_m > 0.0:
-                        s_pick = int(rng.choice(n_s, p=(w_m / ws_m)))
-                    else:
-                        s_pick = int(rng.choice(np.flatnonzero(elig)))
-                avail[s_pick] = False
+
+        active = np.flatnonzero(w_p > 1.0e-12)
+        if active.size == 0:
+            w_p = np.full((n_s,), 1.0 / float(n_s), dtype=np.float64)
+            active = np.arange(n_s, dtype=np.int64)
+        w_act = w_p[active]
+        w_act = w_act / float(np.sum(w_act))
+        k_pos = int(active.size)
+
+        if k_pos == 1:
+            s0 = int(active[0])
+            return (s0, s0, s0), (1.0, 0.0, 0.0)
+        order = sorted(range(k_pos), key=lambda i: (-float(w_act[i]), int(active[i])))
+        if k_pos == 2:
+            s0, s1 = int(active[order[0]]), int(active[order[1]])
+            q0, q1 = float(w_act[order[0]]), float(w_act[order[1]])
+            qs = q0 + q1
+            return (s0, s1, s0), (q0 / qs, q1 / qs, 0.0)
+        if k_pos == 3:
+            s0, s1, s2 = (
+                int(active[order[0]]),
+                int(active[order[1]]),
+                int(active[order[2]]),
+            )
+            q0, q1, q2 = (
+                float(w_act[order[0]]),
+                float(w_act[order[1]]),
+                float(w_act[order[2]]),
+            )
+            qs = q0 + q1 + q2
+            return (s0, s1, s2), (q0 / qs, q1 / qs, q2 / qs)
+
+        rem_slots = [int(active[i]) for i in order]
+        rem_w = [float(w_act[i]) for i in order]
+        pinned_slots: list[int] = []
+        pinned_w: list[float] = []
+        m_rem = 3
+        while m_rem > 1 and len(rem_slots) > m_rem:
+            w_rem_sum = float(sum(rem_w))
+            if w_rem_sum <= 0.0:
+                break
+            if float(m_rem) * rem_w[0] >= w_rem_sum * (1.0 - 1.0e-14):
+                pinned_slots.append(rem_slots.pop(0))
+                pinned_w.append(rem_w.pop(0))
+                m_rem -= 1
             else:
-                s_pick = int(rng.choice(n_s, p=w_pos_prob))
-            picked.append(s_pick)
-        return (picked[0], picked[1], picked[2])
+                break
+
+        w_rem_sum = float(sum(rem_w))
+        c_scale = float(m_rem) / w_rem_sum
+        pi_rem = np.asarray(rem_w, dtype=np.float64) * c_scale
+
+        rng = self._league_rng
+        n_rem = len(rem_slots)
+        perm = rng.permutation(n_rem)
+        pi_perm = pi_rem[perm]
+        cum = np.cumsum(pi_perm, dtype=np.float64)
+        cum[-1] = float(m_rem)
+        u0 = float(rng.random())
+        sampled_slots: list[int] = []
+        seen: set[int] = set(pinned_slots)
+        for k_draw in range(m_rem):
+            t_k = u0 + float(k_draw)
+            pos = int(np.searchsorted(cum, t_k, side="right"))
+            if pos >= n_rem:
+                pos = n_rem - 1
+            cand = rem_slots[int(perm[pos])]
+            if cand in seen:
+                for alt_pos in range(n_rem):
+                    alt_cand = rem_slots[int(perm[alt_pos])]
+                    if alt_cand not in seen:
+                        cand = alt_cand
+                        break
+            seen.add(cand)
+            sampled_slots.append(cand)
+
+        q_sampled = w_rem_sum / float(m_rem)
+        pairs = [(s, w_s) for s, w_s in zip(pinned_slots, pinned_w)] + [
+            (s, q_sampled) for s in sampled_slots
+        ]
+        pairs.sort(key=lambda item: (-item[1], item[0]))
+        pal = (int(pairs[0][0]), int(pairs[1][0]), int(pairs[2][0]))
+        q0, q1, q2 = float(pairs[0][1]), float(pairs[1][1]), float(pairs[2][1])
+        qs = q0 + q1 + q2
+        return pal, (q0 / qs, q1 / qs, q2 / qs)
 
     def _sample_league_tables(
         self,
@@ -5182,6 +5646,7 @@ class Hydra3TpuTrainer:
         n_opp_slots: int,
         *,
         palette: tuple[int, int, int] | None = None,
+        palette_probs: tuple[float, float, float] | np.ndarray | None = None,
         opp_slot_fixed: int | None = None,
         opp_weights: np.ndarray | None = None,
         opp_mass: float = 1.0,
@@ -5189,40 +5654,48 @@ class Hydra3TpuTrainer:
     ) -> tuple[np.ndarray, np.ndarray]:
         """Sample hanchan-level `(seat_hero_mask [N, 4] bool, seat_opp_slot [N, 4] i32)` cleanly.
 
-        Balanced 50/50 mixed/homogeneous palette assignment prevents slot-0 overflow:
-        - Mixed (`p = league_mixed_table_frac`): distinct palette styles across opponent seats
-          (random permutation of `(s0, s1, s2)` on `1v3`, random 2 distinct on `2v2`, random 1 on `3v1`).
-        - Homogeneous (`1 - p`): picks `s_hom` uniformly (`1/3` each) from `(s0, s1, s2)`.
+        Weighted palette sampling preserves exact unconditional marginal share `w` on BOTH halves:
+        - Mixed (`p = league_mixed_table_frac`): draws each opponent seat i.i.d. ~ Categorical(p_pal).
+        - Homogeneous (`1 - p`): draws one clone style `s_hom ~ Categorical(p_pal)` for all opp seats.
         - When `opp_mass < 1.0` (PFSP dominance gate zeroed some slots), scales non-selfplay table
           probabilities `probs[1:4]` by `opp_mass` and routes the freed mass to `probs[0]` (4-Hero SP).
         """
         rng = self._league_rng
-        probs = self._league_probs4
         m_eff = min(1.0, max(0.0, float(opp_mass)))
-        if m_eff < 1.0:
-            probs_eff = np.empty(4, dtype=np.float64)
-            probs_eff[1:4] = probs[1:4] * m_eff
-            probs_eff[0] = max(0.0, 1.0 - float(np.sum(probs_eff[1:4])))
-            probs_eff = probs_eff / max(float(np.sum(probs_eff)), 1.0e-12)
-        else:
-            probs_eff = probs
+        probs_eff = _effective_league_table_probs(self._league_probs4, m_eff)
         hero_mask = np.ones((n_games, 4), dtype=np.bool_)
         seat_opp_slots = np.full((n_games, 4), -1, dtype=np.int32)
         if n_games <= 0:
             return hero_mask, seat_opp_slots
 
         n_s = max(1, int(n_opp_slots))
+        p_pal_arr: np.ndarray | None = None
         if palette is not None:
             pal = np.array([int(s) % n_s for s in palette[:3]], dtype=np.int32)
             if pal.size < 3:
                 pal = np.resize(pal, 3)
+            if palette_probs is not None:
+                p_raw = np.maximum(np.asarray(palette_probs, dtype=np.float64).reshape(-1), 0.0)
+                if p_raw.size < 3:
+                    p_pad = np.zeros(3, dtype=np.float64)
+                    p_pad[: p_raw.size] = p_raw
+                    p_raw = p_pad
+                else:
+                    p_raw = p_raw[:3]
+                p_sum = float(np.sum(p_raw))
+                if p_sum > 0.0:
+                    p_pal_arr = p_raw / p_sum
         elif opp_slot_fixed is not None:
             sf = int(opp_slot_fixed) % n_s
             pal = np.array([sf, sf, sf], dtype=np.int32)
+            p_pal_arr = np.array([1.0, 0.0, 0.0], dtype=np.float64)
         elif n_s <= 1:
             pal = np.array([0, 0, 0], dtype=np.int32)
+            p_pal_arr = np.array([1.0, 0.0, 0.0], dtype=np.float64)
         else:
-            pal = np.array(self._draw_cohort_palette(n_s, opp_weights=opp_weights), dtype=np.int32)
+            pal_t, p_pal_t = self._draw_cohort_palette(n_s, opp_weights=opp_weights)
+            pal = np.array(pal_t, dtype=np.int32)
+            p_pal_arr = np.array(p_pal_t, dtype=np.float64)
         mixed_frac = float(
             min(max(float(getattr(self.rl_cfg, "league_mixed_table_frac", 0.50)), 0.0), 1.0)
         )
@@ -5235,10 +5708,20 @@ class Hydra3TpuTrainer:
             if self._league_table_ring_rng is not rng:
                 self._league_table_ring.clear()
                 self._league_table_ring_rng = rng
+            p_key = (
+                (
+                    round(float(p_pal_arr[0]), 9),
+                    round(float(p_pal_arr[1]), 9),
+                    round(float(p_pal_arr[2]), 9),
+                )
+                if p_pal_arr is not None
+                else None
+            )
             r_key = (
                 int(pal[0]),
                 int(pal[1]),
                 int(pal[2]),
+                p_key,
                 round(m_eff, 9),
                 round(mixed_frac, 9),
                 use_quad,
@@ -5247,7 +5730,7 @@ class Hydra3TpuTrainer:
             if entry is None or (entry[2] + n_games > entry[0].shape[0]):
                 batch_n = _LEAGUE_PREBATCH_ROWS
                 b_hm, b_sos = _sample_league_tables_batch_vec(
-                    rng, batch_n, pal, probs_eff, mixed_frac, use_quad
+                    rng, batch_n, pal, probs_eff, mixed_frac, use_quad, pal_probs=p_pal_arr
                 )
                 self._league_table_ring[r_key] = (b_hm, b_sos, n_games)
                 return b_hm[:n_games].copy(), b_sos[:n_games].copy()
@@ -5256,7 +5739,9 @@ class Hydra3TpuTrainer:
             self._league_table_ring[r_key] = (b_hm, b_sos, nxt)
             return b_hm[pos:nxt].copy(), b_sos[pos:nxt].copy()
 
-        return _sample_league_tables_batch_vec(rng, n_games, pal, probs_eff, mixed_frac, use_quad)
+        return _sample_league_tables_batch_vec(
+            rng, n_games, pal, probs_eff, mixed_frac, use_quad, pal_probs=p_pal_arr
+        )
 
     def _ensure_persistent_league_state(
         self,
@@ -5290,13 +5775,18 @@ class Hydra3TpuTrainer:
             self._cohort_palette = [
                 (int(p[0]) % n_s, int(p[1]) % n_s, int(p[2]) % n_s) for p in self._cohort_palette
             ]
+            if (not self._cohort_palette_probs_restored) or len(self._cohort_palette_probs) != C:
+                self._cohort_palette_probs = [(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0) for _ in range(C)]
         elif n_s <= 1:
             self._cohort_palette = [(0, 0, 0) for _ in range(C)]
+            self._cohort_palette_probs = [(1.0, 0.0, 0.0) for _ in range(C)]
         else:
-            self._cohort_palette = [
+            pals_drawn = [
                 self._draw_cohort_palette(n_s, opp_weights=opp_weights, deficit=deficit)
                 for _ in range(C)
             ]
+            self._cohort_palette = [p for p, _ in pals_drawn]
+            self._cohort_palette_probs = [q for _, q in pals_drawn]
         self._cohort_cur_opp_slot = [int(p[0]) for p in self._cohort_palette]
         crn_al = self.rl_cfg.crn_group == 4 and (Bc % 4 == 0)
         for c in range(C):
@@ -5304,6 +5794,7 @@ class Hydra3TpuTrainer:
                 Bc,
                 n_s,
                 palette=self._cohort_palette[c],
+                palette_probs=self._cohort_palette_probs[c],
                 opp_weights=opp_weights,
                 opp_mass=opp_mass,
                 crn_quad_aligned=crn_al,
@@ -5688,10 +6179,12 @@ class Hydra3TpuTrainer:
                     self._seat_hero_mask[c] = self._seat_opp_slot[c] == -1
 
         new_palettes: list[tuple[int, int, int]] = []
-        for pal in self._cohort_palette:
+        new_pal_probs: list[tuple[float, float, float]] = []
+        for idx_p, pal in enumerate(self._cohort_palette):
             remapped_p = [
                 (s - 1 if s > ei else (-1 if s == ei else min(s, n_rem - 1))) for s in pal
             ]
+            had_evicted = any(s < 0 for s in remapped_p)
             used_live = {s for s in remapped_p if s >= 0}
             fixed_p: list[int] = []
             for s in remapped_p:
@@ -5702,7 +6195,14 @@ class Hydra3TpuTrainer:
                     used_live.add(cand)
                     fixed_p.append(cand)
             new_palettes.append((fixed_p[0], fixed_p[1], fixed_p[2]))
+            if n_rem <= 1:
+                new_pal_probs.append((1.0, 0.0, 0.0))
+            elif had_evicted or idx_p >= len(self._cohort_palette_probs):
+                new_pal_probs.append((1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0))
+            else:
+                new_pal_probs.append(self._cohort_palette_probs[idx_p])
         self._cohort_palette = new_palettes
+        self._cohort_palette_probs = new_pal_probs
         self._cohort_cur_opp_slot = [int(p[0]) for p in self._cohort_palette]
 
         if self._crn_quad_pending_masks:
@@ -6166,6 +6666,9 @@ class Hydra3TpuTrainer:
             "ema_crn_inited": bool(self._ema_crn_inited),
             "cohort_cur_opp_slot": [int(p[0]) for p in self._cohort_palette],
             "cohort_palette": [[int(a), int(b), int(c)] for (a, b, c) in self._cohort_palette],
+            "cohort_palette_probs": [
+                [float(a), float(b), float(c)] for (a, b, c) in self._cohort_palette_probs
+            ],
             "cohort_last_rot_gen": [int(x) for x in self._cohort_last_rot_gen],
             "league_was_active": bool(self._league_was_active),
             "league_mid_hanchan_scrambles": int(self._league_mid_hanchan_scrambles),
@@ -6267,12 +6770,35 @@ class Hydra3TpuTrainer:
             self._cohort_palette = restored_pal
             self._cohort_cur_opp_slot = [int(p[0]) for p in self._cohort_palette]
             self._cohort_slot_restored = True
+            if (
+                "cohort_palette_probs" in data
+                and len(data["cohort_palette_probs"]) == self.rl_cfg.num_cohorts
+            ):
+                restored_pp: list[tuple[float, float, float]] = []
+                for q_raw in data["cohort_palette_probs"]:
+                    q_list = [max(0.0, float(x)) for x in q_raw[:3]]
+                    while len(q_list) < 3:
+                        q_list.append(0.0)
+                    qs = float(sum(q_list))
+                    if qs > 0.0:
+                        restored_pp.append((q_list[0] / qs, q_list[1] / qs, q_list[2] / qs))
+                    else:
+                        restored_pp.append((1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0))
+                self._cohort_palette_probs = restored_pp
+                self._cohort_palette_probs_restored = True
+            else:
+                self._cohort_palette_probs = [
+                    (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0) for _ in range(self.rl_cfg.num_cohorts)
+                ]
+                self._cohort_palette_probs_restored = False
         elif (
             "cohort_cur_opp_slot" in data
             and len(data["cohort_cur_opp_slot"]) == self.rl_cfg.num_cohorts
         ):
             self._cohort_cur_opp_slot = [int(x) for x in data["cohort_cur_opp_slot"]]
             self._cohort_palette = [(s, s, s) for s in self._cohort_cur_opp_slot]
+            self._cohort_palette_probs = [(1.0, 0.0, 0.0) for _ in range(self.rl_cfg.num_cohorts)]
+            self._cohort_palette_probs_restored = False
             self._cohort_slot_restored = True
         Bc_r = self.rl_cfg.batch_per_cohort
         if "seat_opp_slot" in data and len(data["seat_opp_slot"]) == self.rl_cfg.num_cohorts:
@@ -6792,20 +7318,17 @@ class Hydra3TpuTrainer:
         self._b_opp = B_opp
         self._b_strag = max(96, (((B_opp // 2) + 23) // 24) * 24) if use_compact_league else 0
         if use_compact_league:
-            std_3 = math.sqrt(Bc * eff_opp_p * (1.0 - eff_opp_p))
-            k_h3 = 4.85 if Bc >= 256 else (3.0 if Bc >= 128 else 3.4)
-            raw_h3 = math.ceil(Bc * (1.0 - eff_opp_p) + k_h3 * std_3)
-            self._b_hero_3 = min(Bc, ((raw_h3 + 23) // 24) * 24)
-            p_s = eff_opp_p / 3.0
-            std_s = math.sqrt(Bc * p_s * (1.0 - p_s))
-            raw_o3 = math.ceil(Bc * p_s + 4.25 * std_s)
-            self._b_opp_3 = max(24, min(Bc, ((raw_o3 + 23) // 24) * 24))
+            self._b_hero_3, self._b_opp_3_caps = compute_3opp_bucket_caps(
+                Bc, eff_opp_p, self._static_league_opp_weights
+            )
+            self._b_opp_3 = max(self._b_opp_3_caps)
             self._flat_league_total_rows = max(
                 B_hero + B_opp,
-                self._b_hero_3 + 3 * self._b_opp_3 + self._b_strag,
+                self._b_hero_3 + sum(self._b_opp_3_caps) + self._b_strag,
             )
         else:
             self._b_hero_3 = Bc
+            self._b_opp_3_caps = (Bc, Bc, Bc)
             self._b_opp_3 = Bc
             self._flat_league_total_rows = 2 * Bc
 
@@ -10429,14 +10952,12 @@ class Hydra3TpuTrainer:
                     )
                     tv_batch = lax.cond(n_tv_eff > 0, _fetch_tv_batch_once, _zero_tv_batch, None)
                     total_iters = jnp.int32(n_crit_mb) + n_tv_eff
-                    crit_ro_w_eff = jnp.where(
-                        n_tv_eff > 0, jnp.float32(crit_ro_w_cfg), jnp.float32(1.0)
+                    crit_ro_w_eff = (
+                        jnp.float32(0.0)
+                        if crit_ro_w_cfg <= 0.0
+                        else jnp.where(n_tv_eff > 0, jnp.float32(crit_ro_w_cfg), jnp.float32(1.0))
                     )
-                    start_i = jnp.where(
-                        (n_tv_eff > 0) & jnp.bool_(crit_ro_w_cfg <= 0.0),
-                        jnp.int32(n_crit_mb),
-                        jnp.int32(0),
-                    )
+                    start_i = jnp.int32(n_crit_mb) if crit_ro_w_cfg <= 0.0 else jnp.int32(0)
 
                     if crit_slab is None:
                         batch_t_tv = _maybe_s3_permute_batch(tv_batch, jnp.int32(n_crit_mb))
@@ -10564,8 +11085,10 @@ class Hydra3TpuTrainer:
                     )
                     tv_aux = jax.tree.map(lambda s: s * inv_tv, tv_sum)
                 else:
-                    crit_ro_w_sep = jnp.where(
-                        tv_active, jnp.float32(crit_ro_w_cfg), jnp.float32(1.0)
+                    crit_ro_w_sep = (
+                        jnp.float32(0.0)
+                        if crit_ro_w_cfg <= 0.0
+                        else jnp.where(tv_active, jnp.float32(crit_ro_w_cfg), jnp.float32(1.0))
                     )
                     eff_inv_ncrit = inv_ncrit * crit_ro_w_sep
 
@@ -10629,7 +11152,7 @@ class Hydra3TpuTrainer:
                         g_acc_flat = jax.tree.map(jnp.zeros_like, privq_params)
                         mb_aux = rep_aux_init
                     elif crit_ro_w_cfg <= 0.0:
-                        skip_ro_sep = tv_active & has_extra_grads
+                        skip_ro_sep = jnp.bool_(True)
                         g_acc_flat, mb_aux = lax.cond(
                             skip_ro_sep,
                             lambda _: (
@@ -11961,11 +12484,15 @@ class Hydra3TpuTrainer:
         """Fused 4-bucket (hero + 3 opp styles) flat 1D u32 rollout JIT (1 H2D, 1 launch!)."""
         wire_v = self._wire_version
         use_si = bool(with_si and self._use_single_interv)
+        B_h = self._b_hero_3
+        B_o0, B_o1, B_o2 = self._b_opp_3_caps
         s_key = (
             "flat_3opp_si" if use_si else "flat_3opp",
             wire_v,
-            self._b_hero_3,
-            self._b_opp_3,
+            B_h,
+            B_o0,
+            B_o1,
+            B_o2,
             self._flat_league_total_rows,
             _flat_slices_cache_key(slices),
         )
@@ -11975,9 +12502,7 @@ class Hydra3TpuTrainer:
 
         actor_cfg = self.actor_cfg
         rkops = self.rollout_kernel_ops
-        B_h = self._b_hero_3
-        B_o = self._b_opp_3
-        pad_rows = max(0, self._flat_league_total_rows - (B_h + 3 * B_o))
+        pad_rows = max(0, self._flat_league_total_rows - (B_h + B_o0 + B_o1 + B_o2))
         slices_frozen = dict(slices)
         has_tok_ext = self._has_tok_ext
         si_cfg = self._si_cfg
@@ -12027,11 +12552,11 @@ class Hydra3TpuTrainer:
             ) -> tuple[jax.Array, jax.Array, jax.Array, TableExplorationState, SingleIntervStepRec]:
                 next_key, (key_h, key_o0, key_o1, key_o2) = _split_rng_key_raw_compat(rng_key, 5)
                 b_h_t, b_o0_t, b_o1_t, b_o2_t = _unpack_flat_part4_u32(
-                    flat_u32, B_h, B_o, B_o, B_o, slices_frozen, wire_version=wire_v
+                    flat_u32, B_h, B_o0, B_o1, B_o2, slices_frozen, wire_version=wire_v
                 )
                 if has_tok_ext:
                     v_h, v_o0, v_o1, v_o2 = _unpack_flat_part4_v73_u32(
-                        flat_u32, B_h, B_o, B_o, B_o, slices_frozen
+                        flat_u32, B_h, B_o0, B_o1, B_o2, slices_frozen
                     )
                 else:
                     v_h = v_o0 = v_o1 = v_o2 = (None, None)
@@ -12083,11 +12608,11 @@ class Hydra3TpuTrainer:
             """Fused 1-H2D / 1-launch 4-policy rollout step padded to `total_cap` for stragglers."""
             next_key, (key_h, key_o0, key_o1, key_o2) = _split_rng_key_raw_compat(rng_key, 5)
             b_h_t, b_o0_t, b_o1_t, b_o2_t = _unpack_flat_part4_u32(
-                flat_u32, B_h, B_o, B_o, B_o, slices_frozen, wire_version=wire_v
+                flat_u32, B_h, B_o0, B_o1, B_o2, slices_frozen, wire_version=wire_v
             )
             if has_tok_ext:
                 v_h, v_o0, v_o1, v_o2 = _unpack_flat_part4_v73_u32(
-                    flat_u32, B_h, B_o, B_o, B_o, slices_frozen
+                    flat_u32, B_h, B_o0, B_o1, B_o2, slices_frozen
                 )
             else:
                 v_h = v_o0 = v_o1 = v_o2 = (None, None)
@@ -12300,11 +12825,15 @@ class Hydra3TpuTrainer:
         """Wave-53A zero-bitcast split `(bf16, tail_u32)` 4-bucket (3-opp) flat rollout JIT."""
         wire_v = self._wire_version
         use_si = bool(with_si and self._use_single_interv)
+        B_h = self._b_hero_3
+        B_o0, B_o1, B_o2 = self._b_opp_3_caps
         s_key = (
             "flat_3opp_split_bf16_si" if use_si else "flat_3opp_split_bf16",
             wire_v,
-            self._b_hero_3,
-            self._b_opp_3,
+            B_h,
+            B_o0,
+            B_o1,
+            B_o2,
             self._flat_league_total_rows,
             _flat_slices_cache_key(slices),
         )
@@ -12314,9 +12843,7 @@ class Hydra3TpuTrainer:
 
         actor_cfg = self.actor_cfg
         rkops = self.rollout_kernel_ops
-        B_h = self._b_hero_3
-        B_o = self._b_opp_3
-        pad_rows = max(0, self._flat_league_total_rows - (B_h + 3 * B_o))
+        pad_rows = max(0, self._flat_league_total_rows - (B_h + B_o0 + B_o1 + B_o2))
         slices_frozen = dict(slices)
         has_tok_ext = self._has_tok_ext
         si_cfg = self._si_cfg
@@ -12367,11 +12894,11 @@ class Hydra3TpuTrainer:
             ) -> tuple[jax.Array, jax.Array, jax.Array, TableExplorationState, SingleIntervStepRec]:
                 next_key, (key_h, key_o0, key_o1, key_o2) = _split_rng_key_raw_compat(rng_key, 5)
                 b_h_t, b_o0_t, b_o1_t, b_o2_t = _unpack_flat_part4_split_bf16(
-                    flat_bf16, flat_tail, B_h, B_o, B_o, B_o, slices_frozen, wire_version=wire_v
+                    flat_bf16, flat_tail, B_h, B_o0, B_o1, B_o2, slices_frozen, wire_version=wire_v
                 )
                 if has_tok_ext:
                     v_h, v_o0, v_o1, v_o2 = _unpack_flat_part4_v73_split_bf16(
-                        flat_bf16, B_h, B_o, B_o, B_o, slices_frozen
+                        flat_bf16, B_h, B_o0, B_o1, B_o2, slices_frozen
                     )
                 else:
                     v_h = v_o0 = v_o1 = v_o2 = (None, None)
@@ -12424,11 +12951,11 @@ class Hydra3TpuTrainer:
             """Zero-bitcast 4-policy rollout step padded to `total_cap` for stragglers."""
             next_key, (key_h, key_o0, key_o1, key_o2) = _split_rng_key_raw_compat(rng_key, 5)
             b_h_t, b_o0_t, b_o1_t, b_o2_t = _unpack_flat_part4_split_bf16(
-                flat_bf16, flat_tail, B_h, B_o, B_o, B_o, slices_frozen, wire_version=wire_v
+                flat_bf16, flat_tail, B_h, B_o0, B_o1, B_o2, slices_frozen, wire_version=wire_v
             )
             if has_tok_ext:
                 v_h, v_o0, v_o1, v_o2 = _unpack_flat_part4_v73_split_bf16(
-                    flat_bf16, B_h, B_o, B_o, B_o, slices_frozen
+                    flat_bf16, B_h, B_o0, B_o1, B_o2, slices_frozen
                 )
             else:
                 v_h = v_o0 = v_o1 = v_o2 = (None, None)
@@ -14409,20 +14936,21 @@ class Hydra3TpuTrainer:
                             )
                         )
                 if fp4_fn is not None:
+                    b_o0_wu, b_o1_wu, b_o2_wu = self._b_opp_3_caps
                     part4_slices = _call_slices_fn(
                         fp4_fn,
                         self._b_hero_3,
-                        self._b_opp_3,
-                        self._b_opp_3,
-                        self._b_opp_3,
+                        b_o0_wu,
+                        b_o1_wu,
+                        b_o2_wu,
                         wire_version=wire_v,
                     )
                     can_sp_4_wu, s_tail_4_wu = _flat_part4_split_bounds(
                         part4_slices,
                         self._b_hero_3,
-                        self._b_opp_3,
-                        self._b_opp_3,
-                        self._b_opp_3,
+                        b_o0_wu,
+                        b_o1_wu,
+                        b_o2_wu,
                     )
                     ro_3_si_tail = (
                         (si_st_sds, _sds((self._b_hero_3,), jnp.int32), bc_bool_sds, bc_bool_sds)
@@ -14879,14 +15407,7 @@ class Hydra3TpuTrainer:
                 )
             )
 
-        needs_ema_ever = (
-            (rl_cfg.kl_ema_beta > 0.0)
-            or (
-                float(rl_cfg.kl_ema_end) > 0.0
-                and float(getattr(rl_cfg, "kl_ema_power", 0.0)) <= 0.0
-            )
-            or (self._has_opd and rl_cfg.opd_beta_eq > 0.0)
-        )
+        needs_ema_ever = _needs_actor_ema_sweep(rl_cfg, has_opd=self._has_opd)
         if needs_ema_ever:
             lowered_jobs.append(
                 (
@@ -15422,12 +15943,13 @@ class Hydra3TpuTrainer:
             q_p_sds if self._has_extra_grad_input else None,
             s_bool,
         ) + critic_opt_tail_sds
-        lowered_jobs.append(
-            (
-                "critic_mb_step",
-                warm_critic_mb_fn.lower(*crit_mb_args),
+        if not self._can_skip_crit_slab_pure_tv:
+            lowered_jobs.append(
+                (
+                    "critic_mb_step",
+                    warm_critic_mb_fn.lower(*crit_mb_args),
+                )
             )
-        )
         if self._can_skip_crit_slab_pure_tv:
             crit_mb_args_noslab = crit_mb_args[:2] + (None,) + crit_mb_args[3:]
             lowered_jobs.append(
@@ -19009,13 +19531,14 @@ class Hydra3TpuTrainer:
             if part_slices is not None
             else (False, 0)
         )
+        b_o0_3, b_o1_3, b_o2_3 = self._b_opp_3_caps
         part4_slices = (
             _call_slices_fn(
                 fp4_fn,
                 self._b_hero_3,
-                self._b_opp_3,
-                self._b_opp_3,
-                self._b_opp_3,
+                b_o0_3,
+                b_o1_3,
+                b_o2_3,
                 wire_version=wire_v,
             )
             if (use_flat_rollout_league and has_flat_3opp_pack and fp4_fn is not None)
@@ -19025,9 +19548,9 @@ class Hydra3TpuTrainer:
             _flat_part4_split_bounds(
                 part4_slices,
                 self._b_hero_3,
-                self._b_opp_3,
-                self._b_opp_3,
-                self._b_opp_3,
+                b_o0_3,
+                b_o1_3,
+                b_o2_3,
             )
             if part4_slices is not None
             else (False, 0)
@@ -19241,6 +19764,13 @@ class Hydra3TpuTrainer:
                 self._cohort_last_rot_gen = [gen - (c * rot_g) // C for c in range(C)]
             self._league_was_active = True
             n_opp_len = len(opp_list)
+            if len(self._cohort_palette_probs) != C:
+                self._cohort_palette_probs = [(1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0) for _ in range(C)]
+            act_set_small: set[int] | None = None
+            if opp_w_norm is not None:
+                act_idx_live = np.flatnonzero(opp_w_norm > 1.0e-12)
+                if 1 <= act_idx_live.size <= 3:
+                    act_set_small = {int(x) for x in act_idx_live.tolist()}
             for c in range(C):
                 pal_c = self._cohort_palette[c]
                 self._cohort_palette[c] = (
@@ -19258,18 +19788,45 @@ class Hydra3TpuTrainer:
                         if int(s_neg) not in self._evicted_straggler_pool:
                             sos_c[sos_c == int(s_neg)] = self._cohort_palette[c][0]
                 self._seat_hero_mask[c] = sos_c == -1
-                if (
-                    n_opp_len > 1
-                    and rl_cfg.league_rotate_gens > 0
+                if n_opp_len <= 1:
+                    self._cohort_palette[c] = (0, 0, 0)
+                    self._cohort_palette_probs[c] = (1.0, 0.0, 0.0)
+                elif (
+                    rl_cfg.league_rotate_gens > 0
                     and (gen - self._cohort_last_rot_gen[c]) >= rl_cfg.league_rotate_gens
                 ):
-                    self._cohort_palette[c] = self._draw_cohort_palette(
-                        n_opp_len, opp_weights=opp_w_norm, deficit=deficit_arr
+                    self._cohort_palette[c], self._cohort_palette_probs[c] = (
+                        self._draw_cohort_palette(
+                            n_opp_len, opp_weights=opp_w_norm, deficit=deficit_arr
+                        )
                     )
                     self._cohort_last_rot_gen[c] = int(gen)
+                elif (
+                    act_set_small is not None and set(self._cohort_palette[c]) == act_set_small
+                ) or ((not self._cohort_palette_probs_restored) and (opp_w_norm is not None)):
+                    self._cohort_palette[c], self._cohort_palette_probs[c] = (
+                        self._draw_cohort_palette(
+                            n_opp_len, opp_weights=opp_w_norm, deficit=deficit_arr
+                        )
+                    )
                 self._cohort_cur_opp_slot[c] = int(self._cohort_palette[c][0])
+            if opp_w_norm is not None:
+                self._cohort_palette_probs_restored = True
+            probs_eff_gen = _effective_league_table_probs(self._league_probs4, opp_mass)
+            if not self._solo_exposure_warned:
+                theo_eff_solo = (
+                    self._league_theo_solo_share
+                    if probs_eff_gen is self._league_probs4
+                    else float(theoretical_equal_rate_exposure(probs_eff_gen)[3])
+                )
+                self._maybe_warn_solo_exposure_dilution(
+                    probs4=probs_eff_gen,
+                    theo_solo_share=theo_eff_solo,
+                    gen=gen,
+                )
         else:
             self._league_was_active = False
+            probs_eff_gen = self._league_probs4
         use_crn_key = rl_cfg.crn_group == 4
         use_vgrp = bool(rl_cfg.use_vgrp and self._vgrp_oracle is not None)
 
@@ -19366,6 +19923,16 @@ class Hydra3TpuTrainer:
         # Pre-allocated cohort-major host buffers (eliminates per-tick allocations & end-of-rollout np.stack!)
         lc_all_host = np.empty((C, T, Bc), dtype=np.int32)
         hero_all_host = np.empty((C, T, Bc), dtype=np.bool_)
+        table_type_all_host: np.ndarray | None = (
+            np.empty((C, T, Bc), dtype=np.uint8)
+            if (use_league and self._seat_hero_mask is not None)
+            else None
+        )
+        table_type_cur_c: list[np.ndarray] | None = (
+            [np.sum(~self._seat_hero_mask[c], axis=-1, dtype=np.uint8) for c in range(C)]
+            if (use_league and self._seat_hero_mask is not None)
+            else None
+        )
         prof_seat_all_host: np.ndarray | None = (
             np.empty((C, T, Bc, 4), dtype=np.int32) if self._use_multi_utility else None
         )
@@ -19470,6 +20037,7 @@ class Hydra3TpuTrainer:
             for c_r in range(C):
                 sig_cr = (
                     self._cohort_palette[c_r],
+                    tuple(round(float(x), 9) for x in self._cohort_palette_probs[c_r]),
                     round(float(opp_mass), 9),
                     len(opp_list),
                     crn_quad_repl,
@@ -19496,6 +20064,7 @@ class Hydra3TpuTrainer:
                                 4,
                                 len(opp_list),
                                 palette=self._cohort_palette[c_r],
+                                palette_probs=self._cohort_palette_probs[c_r],
                                 opp_weights=opp_w_norm,
                                 opp_mass=opp_mass,
                                 crn_quad_aligned=True,
@@ -19512,6 +20081,7 @@ class Hydra3TpuTrainer:
                         Bc,
                         len(opp_list),
                         palette=self._cohort_palette[c_r],
+                        palette_probs=self._cohort_palette_probs[c_r],
                         opp_weights=opp_w_norm,
                         opp_mass=opp_mass,
                         crn_quad_aligned=False,
@@ -19851,7 +20421,7 @@ class Hydra3TpuTrainer:
             if n_hero_est > self._b_hero_3:
                 return None
             B_h3 = self._b_hero_3
-            B_o3 = self._b_opp_3
+            B_o0, B_o1, B_o2 = self._b_opp_3_caps
             ordered = sorted(
                 [
                     (int(np.sum(is_frz & (seat_slot_tick == int(s_k)))), int(s_k))
@@ -19860,71 +20430,17 @@ class Hydra3TpuTrainer:
                 reverse=True,
             )
             ordered = [(cnt, sk) for cnt, sk in ordered if cnt > 0]
-            bucket_id_u8 = np.zeros((Bc,), dtype=np.uint8)
-            strag_items: list[tuple[int, np.ndarray]] = []
-            if len(ordered) == 0:
-                p_c = self._cohort_palette[cohort_idx]
-                b_slots = (int(p_c[0]), int(p_c[1]), int(p_c[2]))
-            elif len(ordered) == 1:
-                s0 = ordered[0][1]
-                b_slots = (s0, s0, s0)
-                idx0 = np.flatnonzero(is_frz)
-                cap0 = 3 * B_o3
-                if idx0.size <= cap0:
-                    bucket_id_u8[idx0[0::3]] = 1
-                    bucket_id_u8[idx0[1::3]] = 2
-                    bucket_id_u8[idx0[2::3]] = 3
-                else:
-                    bucket_id_u8[idx0[:cap0:3]] = 1
-                    bucket_id_u8[idx0[1:cap0:3]] = 2
-                    bucket_id_u8[idx0[2:cap0:3]] = 3
-                    bucket_id_u8[idx0[cap0:]] = 255
-                    m_ex = np.zeros((Bc,), dtype=np.bool_)
-                    m_ex[idx0[cap0:]] = True
-                    strag_items.append((s0, m_ex))
-            elif len(ordered) == 2:
-                s0, s1 = ordered[0][1], ordered[1][1]
-                b_slots = (s0, s1, s0)
-                idx0 = np.flatnonzero(is_frz & (seat_slot_tick == s0))
-                cap0 = 2 * B_o3
-                if idx0.size <= cap0:
-                    bucket_id_u8[idx0[0::2]] = 1
-                    bucket_id_u8[idx0[1::2]] = 3
-                else:
-                    bucket_id_u8[idx0[:cap0:2]] = 1
-                    bucket_id_u8[idx0[1:cap0:2]] = 3
-                    bucket_id_u8[idx0[cap0:]] = 255
-                    m_ex0 = np.zeros((Bc,), dtype=np.bool_)
-                    m_ex0[idx0[cap0:]] = True
-                    strag_items.append((s0, m_ex0))
-                idx1 = np.flatnonzero(is_frz & (seat_slot_tick == s1))
-                if idx1.size <= B_o3:
-                    bucket_id_u8[idx1] = 2
-                else:
-                    bucket_id_u8[idx1[:B_o3]] = 2
-                    bucket_id_u8[idx1[B_o3:]] = 255
-                    m_ex1 = np.zeros((Bc,), dtype=np.bool_)
-                    m_ex1[idx1[B_o3:]] = True
-                    strag_items.append((s1, m_ex1))
-            else:
-                s0, s1, s2 = ordered[0][1], ordered[1][1], ordered[2][1]
-                b_slots = (s0, s1, s2)
-                for bi, sk in ((1, s0), (2, s1), (3, s2)):
-                    idx_k = np.flatnonzero(is_frz & (seat_slot_tick == sk))
-                    if idx_k.size <= B_o3:
-                        bucket_id_u8[idx_k] = bi
-                    else:
-                        bucket_id_u8[idx_k[:B_o3]] = bi
-                        bucket_id_u8[idx_k[B_o3:]] = 255
-                        m_ex = np.zeros((Bc,), dtype=np.bool_)
-                        m_ex[idx_k[B_o3:]] = True
-                        strag_items.append((sk, m_ex))
-                for _cnt_ex, sk in ordered[3:]:
-                    m_ex = is_frz & (seat_slot_tick == sk)
-                    bucket_id_u8[m_ex] = 255
-                    strag_items.append((sk, m_ex))
+            bucket_id_u8, strag_items, b_slots = _assign_3opp_buckets_u8(
+                is_frz,
+                seat_slot_tick,
+                ordered,
+                self._cohort_palette[cohort_idx],
+                B_o0,
+                B_o1,
+                B_o2,
+            )
 
-            base_end = B_h3 + 3 * B_o3
+            base_end = B_h3 + B_o0 + B_o1 + B_o2
             if strag_items:
                 if not (
                     (strag_scatter_fn is not None) and has_flat_eval_pack and (self._b_strag > 0)
@@ -19946,9 +20462,9 @@ class Hydra3TpuTrainer:
                         cohort_idx,
                         bucket_id_u8,
                         B_h3,
-                        B_o3,
-                        B_o3,
-                        B_o3,
+                        B_o0,
+                        B_o1,
+                        B_o2,
                         stage_buf_slot=stage_buf_slot,
                         stage_k_slot=stage_k_slot,
                         stage_k_steps=K_stage if stage_buf_slot >= 0 else 0,
@@ -19967,9 +20483,9 @@ class Hydra3TpuTrainer:
                     cohort_idx,
                     bucket_id_u8,
                     B_h3,
-                    B_o3,
-                    B_o3,
-                    B_o3,
+                    B_o0,
+                    B_o1,
+                    B_o2,
                     stage_buf_slot=stage_buf_slot,
                     stage_k_slot=stage_k_slot,
                     stage_k_steps=K_stage if stage_buf_slot >= 0 else 0,
@@ -19985,7 +20501,7 @@ class Hydra3TpuTrainer:
             else:
                 flat_u32, counts4, overflow, gids0, gids1, gids2, gids3 = (
                     pool.pack_rollout_step_flat_3opp_u32(
-                        cohort_idx, bucket_id_u8, B_h3, B_o3, B_o3, B_o3
+                        cohort_idx, bucket_id_u8, B_h3, B_o0, B_o1, B_o2
                     )
                 )
                 if overflow:
@@ -19999,8 +20515,8 @@ class Hydra3TpuTrainer:
                 c0_h = c0
                 comb_dst.fill(0)
                 off1 = B_h3
-                off2 = off1 + B_o3
-                off3 = off2 + B_o3
+                off2 = off1 + B_o0
+                off3 = off2 + B_o1
                 if c0 > 0:
                     comb_dst[gids0[:c0]] = ar_both[0:c0]
                 if c1 > 0:
@@ -21424,6 +21940,10 @@ class Hydra3TpuTrainer:
         ) -> None:
             """Prep cohort host buffers, enqueue async H2D+TPU first, then background raw-K stage."""
             nonlocal cnt_ev_trunc, t_roll_host_pack_cpp_s, t_roll_host_h2d_submit_s
+            if table_type_all_host is not None and table_type_cur_c is not None:
+                table_type_all_host[cohort_idx, prep_tick_c[cohort_idx]] = table_type_cur_c[
+                    cohort_idx
+                ]
             if v_c is None:
                 v_c = _get_views(cohort_idx)
             si_pend_td: np.ndarray | None = None
@@ -21540,7 +22060,7 @@ class Hydra3TpuTrainer:
                             and has_flat_eval_pack
                             and (self._b_strag > 0)
                         ):
-                            base_end = self._b_hero_3 + 3 * self._b_opp_3
+                            base_end = self._b_hero_3 + sum(self._b_opp_3_caps)
                             tail_cap = self._flat_league_total_rows - base_end
                             strag_mask = pre_bid_u8 == 255
                             primary_slots: list[int] = []
@@ -21716,14 +22236,11 @@ class Hydra3TpuTrainer:
 
         # Resolve frozen sweep parameters BEFORE rollout so per-group privq_ema + actor_kl_ref
         # sweeps can overlap asynchronously with TPU rollout idle bubbles (0% math delta!).
-        need_actor_ema = (not sched["critic_only"]) and (
-            float(sched["kl_ema_beta"]) > 0.0
-            or float(rl_cfg.kl_ema_beta) > 0.0
-            or (
-                float(rl_cfg.kl_ema_end) > 0.0
-                and float(getattr(rl_cfg, "kl_ema_power", 0.0)) <= 0.0
-            )
-            or (self._has_opd and rl_cfg.opd_beta_eq > 0.0)
+        need_actor_ema = _needs_actor_ema_sweep(
+            rl_cfg,
+            has_opd=self._has_opd,
+            sched_kl_ema_beta=float(sched["kl_ema_beta"]),
+            critic_only=bool(sched["critic_only"]),
         )
         kl_ref_params = self._resolve_kl_ref_params(
             state, critic_only=bool(sched["critic_only"]), gen=gen
@@ -22786,9 +23303,9 @@ class Hydra3TpuTrainer:
                     cohort_idx,
                     ch_in,
                     self._b_hero_3,
-                    self._b_opp_3,
-                    self._b_opp_3,
-                    self._b_opp_3,
+                    self._b_opp_3_caps[0],
+                    self._b_opp_3_caps[1],
+                    self._b_opp_3_caps[2],
                     seat_opp_slot=self._seat_opp_slot[cohort_idx],
                     default_palette=self._cohort_palette[cohort_idx],
                     encode_priv=True,
@@ -23135,6 +23652,7 @@ class Hydra3TpuTrainer:
                                     4,
                                     len(opp_list),
                                     palette=self._cohort_palette[cohort_idx],
+                                    palette_probs=self._cohort_palette_probs[cohort_idx],
                                     opp_weights=opp_w_norm,
                                     opp_mass=opp_mass,
                                     crn_quad_aligned=True,
@@ -23150,6 +23668,7 @@ class Hydra3TpuTrainer:
                             int(done_idx.size),
                             len(opp_list),
                             palette=self._cohort_palette[cohort_idx],
+                            palette_probs=self._cohort_palette_probs[cohort_idx],
                             opp_weights=opp_w_norm,
                             opp_mass=opp_mass,
                             crn_quad_aligned=False,
@@ -23170,6 +23689,7 @@ class Hydra3TpuTrainer:
                                 4,
                                 len(opp_list),
                                 palette=self._cohort_palette[cohort_idx],
+                                palette_probs=self._cohort_palette_probs[cohort_idx],
                                 opp_weights=opp_w_norm,
                                 opp_mass=opp_mass,
                                 crn_quad_aligned=True,
@@ -23188,6 +23708,7 @@ class Hydra3TpuTrainer:
                         int(done_idx.size),
                         len(opp_list),
                         palette=self._cohort_palette[cohort_idx],
+                        palette_probs=self._cohort_palette_probs[cohort_idx],
                         opp_weights=opp_w_norm,
                         opp_mass=opp_mass,
                         crn_quad_aligned=False,
@@ -23197,6 +23718,10 @@ class Hydra3TpuTrainer:
                 if is_1v3_by_c is not None:
                     is_1v3_by_c[cohort_idx] = np.sum(self._seat_hero_mask[cohort_idx], axis=-1) == 1
                     is_1v3_any_by_c[cohort_idx] = bool(np.any(is_1v3_by_c[cohort_idx]))
+                if table_type_cur_c is not None and done_idx.size > 0:
+                    table_type_cur_c[cohort_idx][done_idx] = np.sum(
+                        ~self._seat_hero_mask[cohort_idx][done_idx], axis=-1, dtype=np.uint8
+                    )
                 if self._evicted_straggler_pool:
                     self._gc_evicted_stragglers()
 
@@ -25062,6 +25587,8 @@ class Hydra3TpuTrainer:
             and (fork_batch is not None)
         )
 
+        pure_tv_critic = float(getattr(rl_cfg, "critic_rollout_weight", 1.0)) <= 0.0
+        crit_slab_in = None if self._can_skip_crit_slab_pure_tv else crit_source_slab
         for ep in range(eff_critic_epochs):
             for mb in range(n_mb):
                 has_fork_here = (
@@ -25074,12 +25601,7 @@ class Hydra3TpuTrainer:
                     bool(getattr(rl_cfg, "tv_every_mb", False))
                     or ((ep == eff_critic_epochs - 1) and (mb == n_mb - 1))
                 )
-                if (
-                    float(getattr(rl_cfg, "critic_rollout_weight", 1.0)) <= 0.0
-                    and tv_active
-                    and (not has_tv_here)
-                    and (not has_fork_here)
-                ):
+                if pure_tv_critic and (not has_tv_here) and (not has_fork_here):
                     continue
                 if has_tv_here or rl_cfg.s3_privq_replay:
                     rng_key, tv_key = jax.random.split(rng_key)
@@ -25133,7 +25655,7 @@ class Hydra3TpuTrainer:
                 ) = critic_mb_fn(
                     privq_p,
                     privq_opt,
-                    crit_source_slab,
+                    crit_slab_in,
                     onpol_mb_indices[mb],
                     c_lr,
                     tv_ring_dev if self._use_unified_tv else None,
@@ -25178,6 +25700,8 @@ class Hydra3TpuTrainer:
                     n_crit_grp_mb, seed=self.seed + gen * 9973 + rp_i * 131, device=self.device
                 )
                 has_fork_rp = route_fork_to_replay and (rp_i == 0)
+                if pure_tv_critic and (not has_fork_rp):
+                    continue
                 if has_fork_rp:
                     assert fork_batch is not None
                     fk_g_rp, fork_aux = self._fork_grad_fn(privq_p, fork_batch, fork_w_d)
@@ -25209,7 +25733,7 @@ class Hydra3TpuTrainer:
                 ) = critic_mb_fn(
                     privq_p,
                     privq_opt,
-                    crit_source_slab,
+                    crit_slab_in,
                     r_idx,
                     c_lr,
                     tv_ring_dev if self._use_unified_tv else None,
@@ -25898,6 +26422,16 @@ class Hydra3TpuTrainer:
             metrics["league_1v3_frac"] = float(np.mean(opp_cnt_all == 3))
             metrics["league_opp_frac"] = float(np.mean(opp_cnt_all) / 4.0)
             metrics["league_mid_hanchan_scrambles"] = float(self._league_mid_hanchan_scrambles)
+            if table_type_all_host is not None:
+                active_exp_mask = hero_all_host & (lc_all_host >= 2)
+                metrics.update(
+                    compute_generation_exposure_metrics(
+                        table_type_all_host,
+                        active_exp_mask,
+                        table_probs=probs_eff_gen,
+                        all_seat_rows=True,
+                    )
+                )
         else:
             metrics["league_1v3_frac"] = 0.0
             metrics["league_opp_frac"] = 0.0
@@ -25931,6 +26465,10 @@ class Hydra3TpuTrainer:
         if "actor/rltt_kl_k1_k2" in metrics:
             metrics["rltt_kl_k1_k2"] = metrics["actor/rltt_kl_k1_k2"]
             metrics["rltt_early_exit_1e3"] = metrics.get("actor/rltt_early_exit_1e3", 0.0)
+        if "actor/kl_cov_loss" in metrics:
+            metrics["kl_cov_loss"] = metrics["actor/kl_cov_loss"]
+            metrics["kl_cov_active_frac"] = metrics.get("actor/kl_cov_active_frac", 0.0)
+            metrics["kl_cov_pos_cov_mean"] = metrics.get("actor/kl_cov_pos_cov_mean", 0.0)
         if self._has_opd_buffer:
             metrics["opd_buf_ms"] = t_opd_buf_s * 1000.0
             metrics["opd_buf_active_shards"] = float(opd_buf_tel.get("active_shards", 0))

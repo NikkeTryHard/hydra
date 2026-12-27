@@ -1291,7 +1291,7 @@ def summarize_eval_quads_with_diag(
     return adj, adj_rates, diag
 
 
-def combine_bidirectional_quads_with_diag(
+def _combine_bidirectional_quads_with_dir_rates(
     p_1v3: np.ndarray,
     score_1v3: np.ndarray,
     cv_1v3: np.ndarray,
@@ -1311,20 +1311,24 @@ def combine_bidirectional_quads_with_diag(
     EvalAivatFitDiag,
     EvalAivatFitDiag,
     EvalAivatFitDiag,
+    np.ndarray,
+    np.ndarray,
 ]:
-    """Exact 1:1 port of `combine_bidirectional_quads_with_diag` (`v72_eval_stats.cpp:511`)."""
+    """Bidirectional combiner returning per-direction adjusted quad rates alongside net metrics."""
     r1_raw = np.asarray(p_1v3, dtype=np.float64).reshape(-1, 4)
     r3_raw = np.asarray(p_3v1_opp, dtype=np.float64).reshape(-1, 4)
     sc1 = np.asarray(score_1v3, dtype=np.float64).reshape(-1)
     sc3 = np.asarray(score_3v1_opp, dtype=np.float64).reshape(-1)
 
-    s1, adj_1v3, d1_diag = summarize_eval_quads_with_diag(
+    s1, adj_1v3_dir, d1_diag = summarize_eval_quads_with_diag(
         r1_raw, sc1, cv_1v3, uma_lambda=uma_lambda, use_aivat=use_aivat
     )
-    s3, adj_3v1, d3_diag = summarize_eval_quads_with_diag(
+    s3, adj_3v1_dir, d3_diag = summarize_eval_quads_with_diag(
         r3_raw, sc3, cv_3v1_opp, uma_lambda=uma_lambda, use_aivat=use_aivat
     )
 
+    adj_1v3 = adj_1v3_dir
+    adj_3v1 = adj_3v1_dir
     min_hotelling_p = min(s1.aivat_hotelling_p, s3.aivat_hotelling_p)
     bias_tripped = use_aivat and (min_hotelling_p < K_HOTELLING_BIAS_FAIL_P)
     if bias_tripped:
@@ -1431,6 +1435,55 @@ def combine_bidirectional_quads_with_diag(
         else:
             sst, sse = _compute_pl_oof_ss(raw_sym, adj_sym)
             net_diag.oof_r2 = (1.0 - sse / sst) if sst > 1.0e-18 else 0.0
+    return (
+        net,
+        s1,
+        s3,
+        adj_sym,
+        raw_sym,
+        net_diag,
+        d1_diag,
+        d3_diag,
+        adj_1v3_dir,
+        adj_3v1_dir,
+    )
+
+
+def combine_bidirectional_quads_with_diag(
+    p_1v3: np.ndarray,
+    score_1v3: np.ndarray,
+    cv_1v3: np.ndarray,
+    p_3v1_opp: np.ndarray,
+    score_3v1_opp: np.ndarray,
+    cv_3v1_opp: np.ndarray,
+    *,
+    uma_lambda: float = 8.5,
+    use_aivat: bool = True,
+    indep_directions: bool = True,
+) -> tuple[
+    EvalMetricsBlock,
+    EvalMetricsBlock,
+    EvalMetricsBlock,
+    np.ndarray,
+    np.ndarray,
+    EvalAivatFitDiag,
+    EvalAivatFitDiag,
+    EvalAivatFitDiag,
+]:
+    """Exact 1:1 port of `combine_bidirectional_quads_with_diag` (`v72_eval_stats.cpp:511`)."""
+    net, s1, s3, adj_sym, raw_sym, net_diag, d1_diag, d3_diag, _, _ = (
+        _combine_bidirectional_quads_with_dir_rates(
+            p_1v3,
+            score_1v3,
+            cv_1v3,
+            p_3v1_opp,
+            score_3v1_opp,
+            cv_3v1_opp,
+            uma_lambda=uma_lambda,
+            use_aivat=use_aivat,
+            indep_directions=indep_directions,
+        )
+    )
     return net, s1, s3, adj_sym, raw_sym, net_diag, d1_diag, d3_diag
 
 
@@ -1459,10 +1512,11 @@ def build_eval_json_summary(
     call_dict = combat_counts_to_dict(combat_all)
 
     pl120_w = 120.0 * K_PL_RAW_W
+    r1_arr = np.asarray(quads_1v3_p, dtype=np.float64).reshape(-1, 4)
 
     if cfg.bidirectional:
-        net, s1, s3, adj_net, raw_net, net_diag, d1_diag, d3_diag = (
-            combine_bidirectional_quads_with_diag(
+        net, s1, s3, adj_net, raw_net, net_diag, d1_diag, d3_diag, adj_1v3, adj_3v1 = (
+            _combine_bidirectional_quads_with_dir_rates(
                 quads_1v3_p,
                 quads_1v3_score,
                 quads_1v3_cv,
@@ -1474,8 +1528,13 @@ def build_eval_json_summary(
                 indep_directions=cfg.indep_dir_seeds,
             )
         )
+        r3_arr = np.asarray(quads_3v1_p, dtype=np.float64).reshape(-1, 4)
         quad_pl120_net = [float(x) for x in (adj_net @ pl120_w)]
         quad_raw_pl120_net = [float(x) for x in (raw_net @ pl120_w)]
+        quad_pl120_1v3 = [float(x) for x in (adj_1v3 @ pl120_w)]
+        quad_raw_pl120_1v3 = [float(x) for x in (r1_arr @ pl120_w)]
+        quad_pl120_3v1_opp = [float(x) for x in (adj_3v1 @ pl120_w)]
+        quad_raw_pl120_3v1_opp = [float(x) for x in (r3_arr @ pl120_w)]
     else:
         net, adj_1v3, net_diag = summarize_eval_quads_with_diag(
             quads_1v3_p,
@@ -1489,8 +1548,11 @@ def build_eval_json_summary(
         d1_diag = net_diag
         d3_diag = EvalAivatFitDiag()
         quad_pl120_net = [float(x) for x in (adj_1v3 @ pl120_w)]
-        r1_arr = np.asarray(quads_1v3_p, dtype=np.float64).reshape(-1, 4)
         quad_raw_pl120_net = [float(x) for x in (r1_arr @ pl120_w)]
+        quad_pl120_1v3 = list(quad_pl120_net)
+        quad_raw_pl120_1v3 = list(quad_raw_pl120_net)
+        quad_pl120_3v1_opp = []
+        quad_raw_pl120_3v1_opp = []
 
     wall_s = max(float(eval_wall_s), 1.0e-9)
     gps = float(net.games_completed) / wall_s
@@ -1649,6 +1711,14 @@ def build_eval_json_summary(
         rec["quad_pl120_net"] = quad_pl120_net
     if quad_raw_pl120_net:
         rec["quad_raw_pl120_net"] = quad_raw_pl120_net
+    if quad_pl120_1v3:
+        rec["quad_pl120_1v3"] = quad_pl120_1v3
+    if quad_raw_pl120_1v3:
+        rec["quad_raw_pl120_1v3"] = quad_raw_pl120_1v3
+    if quad_pl120_3v1_opp:
+        rec["quad_pl120_3v1_opp"] = quad_pl120_3v1_opp
+    if quad_raw_pl120_3v1_opp:
+        rec["quad_raw_pl120_3v1_opp"] = quad_raw_pl120_3v1_opp
     if cfg.profile_xprof_dir:
         rec["profile_xprof_dir"] = str(cfg.profile_xprof_dir)
     return rec
@@ -2401,17 +2471,41 @@ def _concat_pad_axis0(
     return out
 
 
-def _can_merge_opp_preps(
+def _resolve_tail_merge_alive_cap(
+    buckets: Sequence[int],
+    cfg_cohort_batch: int,
+    cohort_b: int,
+    *,
+    has_merged_hero_selector: bool,
+) -> int:
+    """Resolve `n_alive_0 + n_alive_1` threshold for dual-cohort lockstep tail merging.
+
+    0-ply evaluation (and selectors without `select_merged_cohort_actions`) keeps the
+    conservative `256` cap so 0-ply ping-pong overlap stays untouched. Search mode with
+    a merged dual-cohort selector merges up to `buckets[-1]` (e.g. `1024`), cutting
+    tail search ticks in half with zero new XLA compiles.
+    """
+    base_cap = int(buckets[-1]) if has_merged_hero_selector else 256
+    return min(base_cap, int(cfg_cohort_batch), int(cohort_b))
+
+
+def _can_merge_hero_counts(
+    prep0: dict[str, Any],
+    prep1: dict[str, Any],
+    max_bucket: int,
+) -> bool:
+    """Return True iff combined dual-cohort hero decisions fit within `max_bucket`."""
+    return int(prep0.get("n_hero", 0)) + int(prep1.get("n_hero", 0)) <= int(max_bucket)
+
+
+def _opp_preps_structurally_mergeable(
     prep0: dict[str, Any],
     prep1: dict[str, Any],
     opp_type: str,
-    max_bucket: int,
 ) -> bool:
-    """Check whether two cohort preps expose compatible opponent arrays for tail merging."""
+    """Check structural opponent key compatibility for tail merging (bucket-independent)."""
     n0 = int(prep0.get("n_opp", 0))
     n1 = int(prep1.get("n_opp", 0))
-    if n0 + n1 > int(max_bucket):
-        return False
     for p, n in ((prep0, n0), (prep1, n1)):
         if n <= 0:
             continue
@@ -2440,6 +2534,20 @@ def _can_merge_opp_preps(
         and n1 > 0
         and ("opp_obs_bin" in prep0) != ("opp_obs_bin" in prep1)
     )
+
+
+def _can_merge_opp_preps(
+    prep0: dict[str, Any],
+    prep1: dict[str, Any],
+    opp_type: str,
+    max_bucket: int,
+) -> bool:
+    """Check whether two cohort preps expose compatible opponent arrays for tail merging."""
+    n0 = int(prep0.get("n_opp", 0))
+    n1 = int(prep1.get("n_opp", 0))
+    if n0 + n1 > int(max_bucket):
+        return False
+    return _opp_preps_structurally_mergeable(prep0, prep1, opp_type)
 
 
 def _merge_opp_preps(
@@ -3993,16 +4101,23 @@ def evaluate_ext_tpu(
                         else (ready[ci].n_alive if ready[ci] is not None else cohort_b + 1)
                         for ci in range(2)
                     ]
-                    merge_alive_cap = min(256, int(cfg.cohort_batch), cohort_b)
-                    can_tail_merge = (opp_type in ("mortal0308", "v71", "v72")) and (
-                        replay_search_meta_fn is None
-                    )
-                    tail_merge_disabled = False
                     merged_hero_selector = (
                         getattr(hero_action_selector, "select_merged_cohort_actions", None)
                         if hero_action_selector is not None
                         else None
                     )
+                    merge_alive_cap = _resolve_tail_merge_alive_cap(
+                        buckets,
+                        int(cfg.cohort_batch),
+                        cohort_b,
+                        has_merged_hero_selector=(
+                            hero_action_selector is not None and merged_hero_selector is not None
+                        ),
+                    )
+                    can_tail_merge = (opp_type in ("mortal0308", "v71", "v72")) and (
+                        replay_search_meta_fn is None
+                    )
+                    tail_merge_disabled = False
 
                     def _can_enter_tail_merge() -> bool:
                         return (
@@ -4228,25 +4343,30 @@ def evaluate_ext_tpu(
                                             c_i, eval_pool, None if done_dr else prep_dr
                                         )
 
-                            can_lockstep = (
+                            max_bucket = int(buckets[-1])
+                            r0_dr = ready[0]
+                            r1_dr = ready[1]
+                            p0_dr = r0_dr.raw_prep if r0_dr is not None else None
+                            p1_dr = r1_dr.raw_prep if r1_dr is not None else None
+                            opp_struct_ok = (
                                 (not cohort_done[0])
                                 and (not cohort_done[1])
-                                and ready[0] is not None
-                                and ready[1] is not None
-                                and ready[0].raw_prep is not None
-                                and ready[1].raw_prep is not None
+                                and p0_dr is not None
+                                and p1_dr is not None
+                                and _opp_preps_structurally_mergeable(p0_dr, p1_dr, opp_type)
+                            )
+                            can_lockstep = (
+                                opp_struct_ok
+                                and p0_dr is not None
+                                and p1_dr is not None
                                 and (cohort_n_alive[0] + cohort_n_alive[1] <= merge_alive_cap)
-                                and _can_merge_opp_preps(
-                                    ready[0].raw_prep, ready[1].raw_prep, opp_type, buckets[-1]
-                                )
+                                and _can_merge_hero_counts(p0_dr, p1_dr, max_bucket)
+                                and _can_merge_opp_preps(p0_dr, p1_dr, opp_type, max_bucket)
                             )
                             if can_lockstep:
-                                assert ready[0] is not None and ready[1] is not None
-                                assert (
-                                    ready[0].raw_prep is not None and ready[1].raw_prep is not None
-                                )
-                                prep0 = ready[0].raw_prep
-                                prep1 = ready[1].raw_prep
+                                assert p0_dr is not None and p1_dr is not None
+                                prep0 = p0_dr
+                                prep1 = p1_dr
                                 ready[0] = None
                                 ready[1] = None
                                 while (
@@ -4254,7 +4374,8 @@ def evaluate_ext_tpu(
                                     and (not cohort_done[1])
                                     and (cohort_n_alive[0] + cohort_n_alive[1] <= merge_alive_cap)
                                     and ticks < eff_max_ticks
-                                    and _can_merge_opp_preps(prep0, prep1, opp_type, buckets[-1])
+                                    and _can_merge_hero_counts(prep0, prep1, max_bucket)
+                                    and _can_merge_opp_preps(prep0, prep1, opp_type, max_bucket)
                                 ):
                                     if xprof_dir and (not xprof_active) and ticks == xprof_start:
                                         Path(xprof_dir).mkdir(parents=True, exist_ok=True)
@@ -4485,6 +4606,13 @@ def evaluate_ext_tpu(
                                                     dtype=np.int32,
                                                 )
 
+                                    # Keep cohort 0 and cohort 1 stepping strictly sequential here:
+                                    # C++ `ExtEvalPool::step_and_prepare_{mortal,indexed}` locks a
+                                    # single pool-wide `exec_mu_` (sharing the non-reentrant
+                                    # `ExtWorkPool` that already fans out across `num_threads_`
+                                    # plus pool-wide scratch buffers). Overlapping them on
+                                    # `host_exec` yields zero C++ concurrency and introduces
+                                    # non-deterministic refill queue ordering.
                                     prep0 = _submit_step(0, h_np_0, o_np_0, p2_np_0)
                                     cohort_done[0] = bool(prep0.get("cohort_done", False))
                                     cohort_n_alive[0] = (
@@ -4528,10 +4656,15 @@ def evaluate_ext_tpu(
                                     cur = 1
                                 continue
 
+                            # Only latch `tail_merge_disabled` on structural prep incompatibility
+                            # (missing raw_prep or required opponent keys / packed mismatch).
+                            # Transient `n_opp` or `n_hero` capacity spikes fall back to unmerged
+                            # stepping for this tick and automatically resume lockstep next tick.
                             if (
                                 (not cohort_done[0])
                                 and (not cohort_done[1])
                                 and (cohort_n_alive[0] + cohort_n_alive[1] <= merge_alive_cap)
+                                and (not opp_struct_ok)
                             ):
                                 tail_merge_disabled = True
                             for c_i in (0, 1):

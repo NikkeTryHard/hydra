@@ -22,6 +22,7 @@ Implements Report #7 Breakthroughs #16, #20, and #21 (Theorems #145-#148) in pur
 from __future__ import annotations
 
 import argparse
+import ctypes
 import json
 import math
 import time
@@ -33,8 +34,7 @@ from typing import Any, Literal
 import numpy as np
 from scipy.linalg import cho_factor, cho_solve
 from scipy.optimize import linprog, minimize
-from scipy.special import erfc, expit, logsumexp
-from scipy.stats import binom
+from scipy.special import erfc, expit, gammaln, logsumexp
 
 _LN10: float = math.log(10.0)
 _INV_SQRT2: float = 1.0 / math.sqrt(2.0)
@@ -292,6 +292,45 @@ class RadiusGordanFloorResult:
         }
 
 
+_BLAS_CAPPED: bool = False
+
+
+def _cap_openblas_threads(num_threads: int = 1) -> None:
+    """Cap loaded OpenBLAS pools to avoid 20+ thread spinlock thrashing on small CPU GEMMs."""
+    global _BLAS_CAPPED
+    if _BLAS_CAPPED:
+        return
+    _BLAS_CAPPED = True
+    maps_path = Path("/proc/self/maps")
+    if not maps_path.exists():
+        return
+    try:
+        maps_text = maps_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return
+    libs = sorted(
+        {
+            parts[-1]
+            for line in maps_text.splitlines()
+            if "openblas" in line.lower() and ".so" in line and (parts := line.split())
+        }
+    )
+    for lib_path in libs:
+        try:
+            lib = ctypes.CDLL(lib_path)
+        except OSError:
+            continue
+        for sym in (
+            "scipy_openblas_set_num_threads64_",
+            "scipy_openblas_set_num_threads",
+            "openblas_set_num_threads",
+        ):
+            fn = getattr(lib, sym, None)
+            if fn is not None:
+                fn(int(num_threads))
+                break
+
+
 def _sanitize_json(obj: Any) -> Any:
     """Recursively convert numpy types and non-finite floats into strict RFC-8259 JSON values."""
     if isinstance(obj, Mapping):
@@ -307,7 +346,7 @@ def _sanitize_json(obj: Any) -> Any:
     if isinstance(obj, (np.floating, float)):
         f = float(obj)
         if math.isnan(f):
-            return 0.0
+            return None
         if math.isinf(f):
             return 1.0e300 if f > 0.0 else -1.0e300
         return f
@@ -650,6 +689,7 @@ def fit_bregman_boundary_readout(
     trust-region and optional ordinary-play perturbation penalty using L-BFGS-B with exact
     analytical gradients, enforcing `||d||_2 <= r` via smooth Augmented Lagrangian steps when active.
     """
+    _cap_openblas_threads(1)
     x_f64 = np.asarray(x, dtype=np.float64)
     y_f64 = np.asarray(y, dtype=np.float64)
     w0_f64 = np.asarray(w0, dtype=np.float64).reshape(-1)
@@ -827,8 +867,19 @@ def fit_bregman_boundary_readout(
     # Enforce Euclidean ball ||d||_2 <= r via Rockafellar Augmented Lagrangian only if active.
     d_norm_raw = float(np.linalg.norm(params[:dim]))
     if d_norm_raw > r_val * (1.0 + 1e-9):
+        # Project d back to the ball and reset log_alpha to calibrated la0 so an unconstrained
+        # alpha blowup cannot trap AL in the vanishing-gradient step-function regime.
+        params[:dim] *= r_val / d_norm_raw
+        params[dim] = la0
         al_nu = 0.0
-        al_rho = max(1.0 / max(r_val * r_val, 1e-8), 1.0)
+        al_rho = min(
+            max(
+                10.0 * max(loss_init, 1.0) / max(r_val**4, 1e-8),
+                1.0 / max(r_val**2, 1e-8),
+                1.0,
+            ),
+            1.0e8,
+        )
         prev_viol = abs(d_norm_raw * d_norm_raw - r_val * r_val)
         al_comp_tol = min(1.0e-10 * max(r_val * r_val, 1.0), 1.0e-8 * r_val * r_val)
         al_inner_maxiter = min(int(maxiter), max(int(maxiter) // 2, 120))
@@ -904,7 +955,8 @@ def fit_bregman_boundary_readout(
     )
 
     kkt_final = _kkt_proj_grad_inf(d_sol, float(params[dim]), grad_final)
-    kkt_tol = max(1.0e-5, 10.0 * float(tol))
+    kkt_scale = min(max(loss_init, 1.0), 10.0)
+    kkt_tol = max(1.0e-5 * kkt_scale, 10.0 * float(tol))
     converged = bool(lbfgs_ok and al_comp_ok and math.isfinite(kkt_final) and kkt_final <= kkt_tol)
 
     return BregmanBoundaryResult(
@@ -1179,6 +1231,7 @@ def fit_un_adpo_dr_dpo_readout(
     exact analytical FP64 gradients, enforcing optional Euclidean ball `||d||_2 <= r_max` via
     smooth Augmented Lagrangian steps consistent with `fit_bregman_boundary_readout`.
     """
+    _cap_openblas_threads(1)
     w0_f64 = np.asarray(w0, dtype=np.float64).reshape(-1)
     if w0_f64.size < 1 or not np.all(np.isfinite(w0_f64)):
         raise ValueError(f"w0 must be non-empty finite 1D vector, got {w0_f64.shape}")
@@ -1450,9 +1503,20 @@ def cover_separability_prob(n_samples: int, dim: int) -> CoverBaseline:
             log_one_minus_p_sep=-math.inf,
             log10_one_minus_p_sep=-math.inf,
         )
-    p_sep = float(binom.cdf(d - 1, n - 1, 0.5))
-    log_p = float(binom.logcdf(d - 1, n - 1, 0.5))
-    log_sf = float(binom.logsf(d - 1, n - 1, 0.5))
+    log_norm = float(gammaln(float(n))) - float(n - 1) * math.log(2.0)
+    if n > 2 * d:
+        ks = np.arange(d, dtype=np.float64)
+        log_terms = log_norm - gammaln(ks + 1.0) - gammaln(float(n) - ks)
+        log_p = min(0.0, float(logsumexp(log_terms)))
+        p_sep = math.exp(log_p) if log_p > -745.0 else 0.0
+        log_sf = math.log1p(-p_sep) if p_sep < 1.0 else -math.inf
+    else:
+        js = np.arange(n - d, dtype=np.float64)
+        log_terms = log_norm - gammaln(js + 1.0) - gammaln(float(n) - js)
+        log_sf = min(0.0, float(logsumexp(log_terms)))
+        sf = math.exp(log_sf) if log_sf > -745.0 else 0.0
+        log_p = math.log1p(-sf) if sf < 1.0 else -math.inf
+        p_sep = 1.0 - sf
     return CoverBaseline(
         n_samples=n,
         dim=d,
@@ -1717,7 +1781,7 @@ def solve_radius_gordan_max_margin(
     r: float,
     *,
     tol: float = 1e-8,
-    max_iter: int = 80,
+    max_iter: int = 200,
 ) -> tuple[float, float, float, np.ndarray, np.ndarray]:
     """Solve `gamma(r) = max_{||d||<=r} min_i z_i^T (w0 + d) = min_{lam in Delta} w0^T Z_lam + r||Z_lam||`.
 
@@ -1725,6 +1789,7 @@ def solve_radius_gordan_max_margin(
     (`Z_lam != 0`) and non-smooth (`Z_lam == 0`) optima reach `< 1e-8` primal-dual gap.
     Returns `(gamma_r, gamma_primal, gamma_dual, d_opt, lam_opt)`.
     """
+    _cap_openblas_threads(1)
     z_f64 = np.asarray(z_mat, dtype=np.float64)
     w0_f64 = np.asarray(w0, dtype=np.float64).reshape(-1)
     if z_f64.ndim != 2 or z_f64.shape[1] != w0_f64.shape[0]:
@@ -1923,7 +1988,7 @@ def solve_mistake_floor_dual(
     b_quant: float | np.ndarray = 0.0,
     m_bounds: np.ndarray | None = None,
     tol: float = 1e-8,
-    max_iter: int = 80,
+    max_iter: int = 200,
 ) -> tuple[float, float, np.ndarray, np.ndarray, np.ndarray]:
     """Solve certified unavoidable weighted mistake floor (§10.2 / Theorem #148b).
 
@@ -1932,6 +1997,7 @@ def solve_mistake_floor_dual(
     via Mehrotra primal-dual interior-point 1-cone SOCP.
     Returns `(certified_floor, primal_hinge_upper, d_hinge_min, lam_opt, m_bounds_used)`.
     """
+    _cap_openblas_threads(1)
     z_f64 = np.asarray(z_mat, dtype=np.float64)
     w0_f64 = np.asarray(w0, dtype=np.float64).reshape(-1)
     if z_f64.ndim != 2 or z_f64.shape[1] != w0_f64.shape[0]:
@@ -2180,15 +2246,19 @@ def solve_radius_gordan_and_mistake_floor(
     b_quant: float | np.ndarray = 0.0,
     m_bounds: np.ndarray | None = None,
     tol: float = 1e-8,
+    max_iter: int = 200,
 ) -> RadiusGordanFloorResult:
     """Compute both Theorem #148 certificates: `gamma(r)` and unavoidable weighted mistake floor."""
+    _cap_openblas_threads(1)
     z_f64 = np.asarray(z_mat, dtype=np.float64)
     w0_f64 = np.asarray(w0, dtype=np.float64).reshape(-1)
     v_arr = _as_nonneg_vector(v_weights, int(z_f64.shape[0]), "v_weights")
 
-    gamma_r, gp, gd, d_mm, lam_mm = solve_radius_gordan_max_margin(z_f64, w0_f64, r, tol=tol)
+    gamma_r, gp, gd, d_mm, lam_mm = solve_radius_gordan_max_margin(
+        z_f64, w0_f64, r, tol=tol, max_iter=max_iter
+    )
     floor_val, hinge_ub, d_h, lam_fl, m_used = solve_mistake_floor_dual(
-        z_f64, w0_f64, r, v_arr, b_quant=b_quant, m_bounds=m_bounds, tol=tol
+        z_f64, w0_f64, r, v_arr, b_quant=b_quant, m_bounds=m_bounds, tol=tol, max_iter=max_iter
     )
 
     total_v = float(np.sum(v_arr))
@@ -2239,10 +2309,20 @@ def _test_cover_and_perm_null() -> dict[str, Any]:
     """Verify Cover's Theorem extremes + stratified permutation null invariants."""
     cov_310 = cover_separability_prob(310, 256)
     cov_2000 = cover_separability_prob(2000, 256)
+    cov_2500 = cover_separability_prob(2500, 256)
     if not (cov_310.p_sep > 0.999999 and cov_310.log10_one_minus_p_sep < -29.0):
         raise AssertionError(f"Cover(310, 256) failed: {cov_310}")
     if not (cov_2000.p_sep < 1e-200 and cov_2000.log10_p_sep < -240.0):
         raise AssertionError(f"Cover(2000, 256) failed: {cov_2000}")
+    if not (
+        cov_2500.p_sep == 0.0
+        and math.isfinite(cov_2500.log10_p_sep)
+        and abs(cov_2500.log10_p_sep - (-396.146)) < 0.01
+    ):
+        raise AssertionError(f"Cover(2500, 256) underflow guard failed: {cov_2500}")
+    san_nan = _sanitize_json({"nan": float("nan"), "np_nan": np.float64("nan")})
+    if san_nan != {"nan": None, "np_nan": None}:
+        raise AssertionError(f"_sanitize_json must map NaN -> None (fail-closed), got {san_nan}")
 
     # Stratified permutation null on planted separable d=64 problem (N=220, 4 strata).
     rng = np.random.default_rng(202607)
@@ -2297,6 +2377,7 @@ def _test_cover_and_perm_null() -> dict[str, Any]:
         "cover_310_256_log10_1mp": cov_310.log10_one_minus_p_sep,
         "cover_2000_256_p_sep": cov_2000.p_sep,
         "cover_2000_256_log10_p": cov_2000.log10_p_sep,
+        "cover_2500_256_log10_p": cov_2500.log10_p_sep,
         "perm_obs_margin": perm_res.observed_max_margin,
         "perm_null_feas_rate": perm_res.null_feasible_rate,
         "perm_empirical_p": perm_res.empirical_p_value_margin,
@@ -2553,6 +2634,45 @@ def _test_bregman_boundary_and_grads() -> dict[str, Any]:
             f"kkt={breg_al.kkt_proj_grad_norm_inf:.3e}"
         )
 
+    # 5. Mahjong-scale PL120 active-ball Bregman convergence check (Wave-120F P0):
+    # N_rel = 2,500, d = 256, r = 0.304, eps = 15.0, top-2 close margins (without the
+    # AL projection + log_alpha reset + scaled al_rho fix, step-0 alpha blows up and stalls AL).
+    rng_mj = np.random.default_rng(120257)
+    n_mj, d_mj, r_mj, eps_mj = 2500, 256, 0.304, 15.0
+    w0_mj = rng_mj.standard_normal((d_mj,))
+    w0_mj *= 0.8688 / float(np.linalg.norm(w0_mj))
+    w0_mj_sq = float(np.dot(w0_mj, w0_mj))
+    x_orth_mj = rng_mj.normal(scale=15.0 / math.sqrt(float(d_mj)), size=(n_mj, d_mj))
+    x_orth_mj -= np.outer(x_orth_mj @ w0_mj, w0_mj) / w0_mj_sq
+    m_inc_mj = rng_mj.uniform(0.01, 0.3, size=(n_mj,))
+    x_mj = x_orth_mj - np.outer(m_inc_mj, w0_mj / w0_mj_sq)
+    d_true_mj = rng_mj.standard_normal((d_mj,))
+    d_true_mj -= float(np.dot(d_true_mj, w0_mj)) * w0_mj / w0_mj_sq
+    d_true_mj *= 0.4 / float(np.linalg.norm(d_true_mj))
+    y_mj = 15.0 * (x_mj @ (w0_mj + d_true_mj)) + rng_mj.normal(scale=45.0, size=(n_mj,))
+    breg_mj = fit_bregman_boundary_readout(
+        x_mj,
+        y_mj,
+        w0_mj,
+        r=r_mj,
+        eps=eps_mj,
+        l2_reg=0.5,
+        mode="pairwise",
+    )
+    if (
+        (not breg_mj.converged)
+        or (not math.isfinite(breg_mj.kkt_proj_grad_norm_inf))
+        or breg_mj.kkt_proj_grad_norm_inf > 1.0e-4
+        or breg_mj.loss_final >= breg_mj.loss_initial
+        or breg_mj.d_norm > r_mj + 1.0e-9
+    ):
+        raise AssertionError(
+            f"Mahjong-scale Bregman convergence failed: conv={breg_mj.converged}, "
+            f"kkt={breg_mj.kkt_proj_grad_norm_inf:.3e}, "
+            f"loss={breg_mj.loss_final:.6f} vs init={breg_mj.loss_initial:.6f}, "
+            f"d_norm={breg_mj.d_norm:.6f}, alpha={breg_mj.alpha:.4f}"
+        )
+
     return {
         "fd_err_pairwise": fd_pw,
         "fd_err_lse_mean_consistent": fd_lse_mc,
@@ -2566,6 +2686,12 @@ def _test_bregman_boundary_and_grads() -> dict[str, Any]:
         "bregman_kkt_proj_grad_norm_inf": breg_res.kkt_proj_grad_norm_inf,
         "bregman_al_kkt_proj_grad_norm_inf": breg_al.kkt_proj_grad_norm_inf,
         "bregman_al_rel_radius_err": breg_al_rel,
+        "bregman_mahjong_d256_converged": breg_mj.converged,
+        "bregman_mahjong_d256_kkt": breg_mj.kkt_proj_grad_norm_inf,
+        "bregman_mahjong_d256_loss_init": breg_mj.loss_initial,
+        "bregman_mahjong_d256_loss_final": breg_mj.loss_final,
+        "bregman_mahjong_d256_alpha": breg_mj.alpha,
+        "bregman_mahjong_d256_d_norm": breg_mj.d_norm,
         "lse_loss_init": lse_res.loss_initial,
         "lse_loss_final": lse_res.loss_final,
     }
@@ -3136,6 +3262,7 @@ def _test_un_adpo_dr_dpo_d256() -> dict[str, Any]:
 
 def run_self_test(*, json_out: str = "") -> dict[str, Any]:
     """Run pure-CPU self-test covering Report #7 primitives + UN-ADPO/Dr.DPO/DDR in < 3s."""
+    _cap_openblas_threads(1)
     t0 = time.perf_counter()
     cov_rep = _test_cover_and_perm_null()
     reach_rep = _test_reachable_margins_d256()
@@ -3369,6 +3496,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    _cap_openblas_threads(1)
     args = build_arg_parser().parse_args(argv)
     if args.self_test:
         run_self_test(json_out=str(args.json_out))

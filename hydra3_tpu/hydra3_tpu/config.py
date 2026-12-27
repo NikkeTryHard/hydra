@@ -1146,6 +1146,12 @@ class V72RlConfig:
     )
     kl_bc_beta: float = 0.0  # Pure Zero-RL
     kl_old_beta: float = 0.0
+    # Opt-in KL-Cov / Clip-Cov surgical entropy-collapse guard (Cui et al., May 2025, arXiv:2505.22617).
+    # Active iff BOTH kl_cov_frac > 0.0 and kl_cov_coef > 0.0 (0.00% overhead when disabled).
+    # Penalty/damping is normalized by pg_denom in actor_minibatch_loss (matching l_pg and l_reg).
+    kl_cov_frac: float = 0.0
+    kl_cov_coef: float = 0.0
+    kl_cov_mode: str = "clip_cov"  # "clip_cov" (1-step PG damping), "ema" (D_KL(pi_ema||pi)), or "old" (multi-mb D_KL(pi_old||pi))
     kl_unif_beta: float = 0.0
     kl_unif_end: float = -1.0
     ent_scale_start: float = 1.0
@@ -1509,6 +1515,38 @@ class V72RlConfig:
             raise ValueError(
                 "kickstart_teacher_ckpt must be non-empty when kickstart_beta_start > 0.0 "
                 "and kickstart_decay_gens > 0"
+            )
+        kl_cov_f = float(self.kl_cov_frac)
+        if (not math.isfinite(kl_cov_f)) or kl_cov_f < 0.0 or kl_cov_f > 1.0:
+            raise ValueError(
+                f"kl_cov_frac must be finite and in [0.0, 1.0], got {self.kl_cov_frac!r}"
+            )
+        kl_cov_c = float(self.kl_cov_coef)
+        if (not math.isfinite(kl_cov_c)) or kl_cov_c < 0.0:
+            raise ValueError(f"kl_cov_coef must be finite and >= 0.0, got {self.kl_cov_coef!r}")
+        kl_cov_m = str(self.kl_cov_mode).strip().lower()
+        if kl_cov_m not in ("clip_cov", "ema", "old"):
+            raise ValueError(
+                f"Unsupported kl_cov_mode={self.kl_cov_mode!r}; expected clip_cov|ema|old"
+            )
+        object.__setattr__(self, "kl_cov_mode", kl_cov_m)
+        if kl_cov_m == "clip_cov" and kl_cov_c > 1.0:
+            raise ValueError(
+                f"kl_cov_coef must be in [0.0, 1.0] when kl_cov_mode='clip_cov', "
+                f"got {self.kl_cov_coef!r}"
+            )
+        if (
+            kl_cov_m == "old"
+            and kl_cov_f > 0.0
+            and kl_cov_c > 0.0
+            and int(self.ppo_epochs) == 1
+            and int(self.num_minibatches) == 1
+        ):
+            raise ValueError(
+                "kl_cov_mode='old' with kl_cov_frac > 0 and kl_cov_coef > 0 is a no-op when "
+                "ppo_epochs == 1 and num_minibatches == 1 (grad D_KL(pi_old || pi_new) == 0 at "
+                "theta == theta_old); use kl_cov_mode='clip_cov' or 'ema', or set "
+                "ppo_epochs > 1 / num_minibatches > 1"
             )
         er_beta = float(self.entropic_risk_beta)
         if (not math.isfinite(er_beta)) or abs(er_beta) > 5.0:
