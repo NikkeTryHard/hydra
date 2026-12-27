@@ -4,6 +4,7 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
@@ -29,7 +30,9 @@
 #include "ext_eval_pool_tpu.hpp"
 #include "mahcu_tpu_belief_search.hpp"
 #include "mahcu_tpu_pool.hpp"
+#include "v8_bernoulli_ep_batch.hpp"
 #include "v8_defensive_mis_sampler.hpp"
+#include "v8_rank_cube_batch.hpp"
 #ifdef HYDRA3_HAS_BC_RUST
 #include "mahcu_tpu_bc.hpp"
 #endif
@@ -5259,7 +5262,10 @@ struct DefensiveMisWorldsBatchWorker {
                 seat.use_tenpai_mixture = false;
                 seat.theta = theta_ten[s];
                 seat.genbutsu_mask = meta.genb[s] & kJointDfaMask34;
-            } else if (use_a2_mixture && p_ten[s] > 1.0e-4 && p_ten[s] < 1.0 - 1.0e-4) {
+            } else if (use_a2_mixture && p_ten[s] > 1.0e-4) {
+                // Clamp non-Riichi p_ten strictly below 1 so the A2 bag+tenpai mixture keeps full
+                // support over both bag and tenpai hands under one unified partition function.
+                const double p_eff = std::min(p_ten[s], 1.0 - 1.0e-4);
                 seat.tenpai_required = false;
                 seat.use_tenpai_mixture = true;
                 seat.mix_shared_theta = false;
@@ -5267,30 +5273,45 @@ struct DefensiveMisWorldsBatchWorker {
                 seat.theta_tenpai = theta_ten[s];
                 seat.genbutsu_mask = nr_gb;
 
-                // Calibrate (mix_b0, mix_b1) so conditional tenpai branch mass matches p_ten[s].
+                // Calibrate (mix_b0, mix_b1) so conditional tenpai branch mass matches p_eff.
                 auto& calib_ws = tls.mis_ws.joint_ws.seat(0);
-                const bool prep_ok =
+                bool prep_ok =
                     calib_ws
                         .prepare_with_automata(fast_dfa, marked_aut, seat, supply34.data(), true);
+                if ((!prep_ok || !calib_ws.mix_tenpai_valid()) && seat.genbutsu_mask != 0ULL) {
+                    seat.genbutsu_mask = 0ULL;
+                    ++loc_fallback;
+                    prep_ok = calib_ws.prepare_with_automata(
+                        fast_dfa,
+                        marked_aut,
+                        seat,
+                        supply34.data(),
+                        true
+                    );
+                }
                 if (prep_ok && calib_ws.mix_bag_valid() && calib_ws.mix_tenpai_valid()) {
                     const double log_z_bag = calib_ws.mix_log_z_bag();
                     const double log_z_ten = calib_ws.mix_log_z_tenpai();
                     if (std::isfinite(log_z_bag) && std::isfinite(log_z_ten)) {
                         seat.mix_b0 = 0.0;
                         seat.mix_b1 = std::clamp(
-                            std::log(p_ten[s] / (1.0 - p_ten[s])) + (log_z_bag - log_z_ten),
+                            std::log(p_eff / (1.0 - p_eff)) + (log_z_bag - log_z_ten),
                             -40.0,
                             40.0
                         );
                     } else {
                         seat.use_tenpai_mixture = false;
                         seat.tenpai_required = false;
+                        seat.genbutsu_mask = 0ULL;
+                        ++loc_fallback;
                     }
                 } else {
                     seat.use_tenpai_mixture = false;
                     seat.tenpai_required = false;
+                    seat.genbutsu_mask = 0ULL;
+                    ++loc_fallback;
                 }
-            } else if (p_ten[s] >= 1.0 - 1.0e-4) {
+            } else if (!use_a2_mixture && p_ten[s] >= 1.0 - 1.0e-4) {
                 seat.tenpai_required = true;
                 seat.use_tenpai_mixture = false;
                 seat.theta = theta_ten[s];
@@ -5299,7 +5320,7 @@ struct DefensiveMisWorldsBatchWorker {
                 seat.tenpai_required = false;
                 seat.use_tenpai_mixture = false;
                 seat.theta = theta_bag[s];
-                seat.genbutsu_mask = nr_gb;
+                seat.genbutsu_mask = 0ULL;
             }
         }
 
@@ -5554,6 +5575,11 @@ nb::dict sample_defensive_mis_worlds_batch_py(
     const std::uint8_t* p_gb = parse_opt_u8_flat(genbutsu_3x34, gu * 102U, "genbutsu_3x34", h_gb);
     const ParsedWTrueU8 parsed_w_true =
         parse_opt_w_true_u8(w_true_u8, G, "sample_defensive_mis_worlds_batch", h_w_true);
+    if (parsed_w_true.present && parsed_w_true.width == 34U && k_marked_hv > 0) {
+        throw std::invalid_argument(
+            "sample_defensive_mis_worlds_batch: w_true_u8 must be 37-wide when k_marked_hv > 0"
+        );
+    }
 
     std::vector<std::uint64_t> req_masks;
     parse_opt_shortlist_masks(shortlist_tile_faces, G, req_masks);
@@ -5816,6 +5842,348 @@ nb::dict marked_wait_4cell_batch_py(
     nb::dict out;
     out["probs_4"] = wrap_owned_nd(probs_buf, {gu, 4U});
     out["valid_u8"] = wrap_owned_nd(valid_buf, {gu});
+    return out;
+}
+
+struct BernoulliEpBatchOutputs {
+    double* delta_lw = nullptr;
+    double* lam_eff = nullptr;
+    double* kl_div = nullptr;
+    double* ess_ratio = nullptr;
+    std::uint8_t* tr_active = nullptr;
+    std::uint8_t* converged = nullptr;
+};
+
+template <typename PhiT>
+void run_bernoulli_ep_batch_typed(
+    const hydra3::v8_bep::BernoulliEpBatchView<PhiT>& base_view,
+    const hydra3::v8_bep::BernoulliEpConfig& cfg,
+    int pool_threads,
+    const BernoulliEpBatchOutputs& out_ptrs
+) {
+    const int G = base_view.n_roots;
+    const int K = base_view.k_worlds;
+    if (G <= 0 || K <= 0) {
+        return;
+    }
+    const auto gu = static_cast<std::size_t>(G);
+    const auto mu = static_cast<std::size_t>(base_view.m_stride);
+    std::vector<hydra3::v8_bep::BernoulliEpOneResult> results(gu);
+
+    hydra3::v8_bep::BernoulliEpBatchView<PhiT> view = base_view;
+    view.delta_lw = out_ptrs.delta_lw;
+    view.p_tilde = nullptr;
+    view.results = results.data();
+
+    auto worker = [&](int lo, int hi) noexcept {
+        (void)hydra3::v8_bep::solve_bernoulli_ep_batch(view, cfg, lo, hi);
+        for (int g = lo; g < hi; ++g) {
+            const auto g_idx = static_cast<std::size_t>(g);
+            const auto& r = results[g_idx];
+            if (mu > 0U) {
+                double* lam_dst = out_ptrs.lam_eff + g_idx * mu;
+                for (std::size_t d = 0U; d < mu; ++d) {
+                    lam_dst[d] = r.lam_eff[d];
+                }
+            }
+            out_ptrs.kl_div[g_idx] = r.kl_div;
+            out_ptrs.ess_ratio[g_idx] = r.ess_ratio;
+            out_ptrs.tr_active[g_idx] = r.trust_region_active ? 1U : 0U;
+            out_ptrs.converged[g_idx] = r.converged ? 1U : 0U;
+        }
+    };
+
+    nb::gil_scoped_release release;
+    if (G >= 16 && pool_threads > 1) {
+        JointDfaPoolLease lease(pool_threads);
+        const int eff_threads = std::min(pool_threads, G);
+        const std::size_t raw_chunk = gu / (static_cast<std::size_t>(eff_threads) * 4U);
+        const int chunk = static_cast<int>(std::clamp<std::size_t>(raw_chunk, 1U, 4U));
+        lease.pool->parallel_for_dynamic(G, chunk, worker);
+    } else {
+        worker(0, G);
+    }
+}
+
+nb::dict bernoulli_ep_batch_py(
+    nb::ndarray<const double, nb::shape<-1, -1>, nb::c_contig, nb::device::cpu> p_prior_f64,
+    nb::ndarray<nb::ro, nb::shape<-1, -1, -1>, nb::c_contig, nb::device::cpu> phi_u8_or_f64,
+    nb::ndarray<const double, nb::shape<-1, -1>, nb::c_contig, nb::device::cpu> q_target_f64,
+    nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> m_per_root_i32,
+    double tau_scalar,
+    double eta_ess,
+    int max_iter,
+    double tol,
+    int num_threads
+) {
+    static_assert(std::same_as<int, std::int32_t>, "int must match int32_t");
+    constexpr auto kMaxInt = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    const std::size_t gu = p_prior_f64.shape(0);
+    const std::size_t ku = p_prior_f64.shape(1);
+    const std::size_t mu = phi_u8_or_f64.shape(1);
+    if (gu > kMaxInt || ku > kMaxInt || mu > kMaxInt) {
+        throw std::invalid_argument("bernoulli_ep_batch: tensor dimension exceeds int range");
+    }
+    if (phi_u8_or_f64.shape(0) != gu || phi_u8_or_f64.shape(2) != ku) {
+        throw std::invalid_argument(
+            "bernoulli_ep_batch: phi_u8_or_f64 must have shape (G, M_stride, K)"
+        );
+    }
+    if (mu > static_cast<std::size_t>(hydra3::v8_bep::kMaxConstraints)) {
+        throw std::invalid_argument("bernoulli_ep_batch: M_stride must satisfy 0 <= M_stride <= 8");
+    }
+    const int G = static_cast<int>(gu);
+    const int K = static_cast<int>(ku);
+    const int M_stride = static_cast<int>(mu);
+    if (q_target_f64.shape(0) != gu || q_target_f64.shape(1) != mu) {
+        throw std::invalid_argument(
+            "bernoulli_ep_batch: q_target_f64 must have shape (G, M_stride)"
+        );
+    }
+    if (m_per_root_i32.shape(0) != gu) {
+        throw std::invalid_argument("bernoulli_ep_batch: m_per_root_i32 length must equal G");
+    }
+    if (!std::isfinite(tau_scalar) || tau_scalar <= 0.0) {
+        throw std::invalid_argument("bernoulli_ep_batch: tau_scalar must be finite and > 0");
+    }
+    if (std::isnan(eta_ess) || eta_ess < 0.0) {
+        throw std::invalid_argument("bernoulli_ep_batch: eta_ess must be >= 0 or +inf");
+    }
+    if (max_iter < 1) {
+        throw std::invalid_argument("bernoulli_ep_batch: max_iter must be >= 1");
+    }
+    if (!std::isfinite(tol) || tol <= 0.0) {
+        throw std::invalid_argument("bernoulli_ep_batch: tol must be finite and > 0");
+    }
+    if (num_threads < 0) {
+        throw std::invalid_argument("bernoulli_ep_batch: num_threads must be >= 0");
+    }
+
+    static_assert(sizeof(bool) == 1U, "bool must be 1 byte");
+    const auto phi_dt = phi_u8_or_f64.dtype();
+    const bool phi_scalar_lane = (phi_dt.lanes == 1U);
+    const bool phi_is_u8 = phi_scalar_lane && (phi_dt.bits == 8U) &&
+        (phi_dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::UInt) ||
+         phi_dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Bool));
+    const bool phi_is_f64 = phi_scalar_lane && (phi_dt.bits == 64U) &&
+        (phi_dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Float));
+    if (!phi_is_u8 && !phi_is_f64) {
+        throw std::invalid_argument(
+            "bernoulli_ep_batch: phi_u8_or_f64 must have scalar uint8, bool, or float64 dtype"
+        );
+    }
+
+    const int* m_ptr = m_per_root_i32.data();
+    for (int g = 0; g < G; ++g) {
+        if (m_ptr[g] < 0 || m_ptr[g] > M_stride) {
+            throw std::invalid_argument(
+                "bernoulli_ep_batch: m_per_root_i32 entries must satisfy 0 <= m <= M_stride"
+            );
+        }
+    }
+
+    const unsigned hw_raw = std::thread::hardware_concurrency();
+    const int hw_cap = (hw_raw > 0U)
+        ? static_cast<int>(
+              std::min<unsigned>(hw_raw, static_cast<unsigned>(std::numeric_limits<int>::max()))
+          )
+        : 1;
+    const int pool_threads =
+        (num_threads == 0) ? std::min(hw_cap, 18) : std::min(num_threads, hw_cap);
+
+    auto delta_lw_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu * ku));
+    auto lam_eff_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu * mu));
+    auto kl_div_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu));
+    auto ess_ratio_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu));
+    auto tr_active_buf = std::make_unique<std::uint8_t[]>(std::max<std::size_t>(1U, gu));
+    auto converged_buf = std::make_unique<std::uint8_t[]>(std::max<std::size_t>(1U, gu));
+
+    const BernoulliEpBatchOutputs out_ptrs{
+        delta_lw_buf.get(),
+        lam_eff_buf.get(),
+        kl_div_buf.get(),
+        ess_ratio_buf.get(),
+        tr_active_buf.get(),
+        converged_buf.get(),
+    };
+    const hydra3::v8_bep::BernoulliEpConfig cfg{eta_ess, max_iter, tol};
+
+    if (phi_is_u8) {
+        hydra3::v8_bep::BernoulliEpBatchView<std::uint8_t> view{};
+        view.p_prior = p_prior_f64.data();
+        view.phi =
+            (M_stride > 0) ? static_cast<const std::uint8_t*>(phi_u8_or_f64.data()) : nullptr;
+        view.q_target = (M_stride > 0) ? q_target_f64.data() : nullptr;
+        view.tau = nullptr;
+        view.m_per_root = m_ptr;
+        view.n_roots = G;
+        view.k_worlds = K;
+        view.m_stride = M_stride;
+        view.tau_scalar = tau_scalar;
+        view.tau_per_root = false;
+        run_bernoulli_ep_batch_typed(view, cfg, pool_threads, out_ptrs);
+    } else {
+        hydra3::v8_bep::BernoulliEpBatchView<double> view{};
+        view.p_prior = p_prior_f64.data();
+        view.phi = (M_stride > 0) ? static_cast<const double*>(phi_u8_or_f64.data()) : nullptr;
+        view.q_target = (M_stride > 0) ? q_target_f64.data() : nullptr;
+        view.tau = nullptr;
+        view.m_per_root = m_ptr;
+        view.n_roots = G;
+        view.k_worlds = K;
+        view.m_stride = M_stride;
+        view.tau_scalar = tau_scalar;
+        view.tau_per_root = false;
+        run_bernoulli_ep_batch_typed(view, cfg, pool_threads, out_ptrs);
+    }
+
+    nb::dict out;
+    out["delta_lw_f64"] = wrap_owned_nd(delta_lw_buf, {gu, ku});
+    out["lam_eff_f64"] = wrap_owned_nd(lam_eff_buf, {gu, mu});
+    out["kl_div_f64"] = wrap_owned_nd(kl_div_buf, {gu});
+    out["ess_ratio_f64"] = wrap_owned_nd(ess_ratio_buf, {gu});
+    out["tr_active_u8"] = wrap_owned_nd(tr_active_buf, {gu});
+    out["converged_u8"] = wrap_owned_nd(converged_buf, {gu});
+    return out;
+}
+
+using RankCubeMaskNd = nb::ndarray<nb::ro, nb::shape<-1, -1>, nb::c_contig, nb::device::cpu>;
+
+inline const std::uint8_t* parse_rank_cube_mask(
+    const std::optional<RankCubeMaskNd>& mask_opt,
+    std::size_t gu,
+    std::size_t ku,
+    const char* arg_name
+) {
+    if (!mask_opt.has_value()) {
+        return nullptr;
+    }
+    const RankCubeMaskNd& arr = *mask_opt;
+    if (arr.shape(0) != gu || arr.shape(1) != ku) {
+        throw std::invalid_argument(
+            std::string("rank_cube_compress_batch: ") + arg_name + " must have shape (G, K)"
+        );
+    }
+    static_assert(sizeof(bool) == 1U, "bool must be 1 byte");
+    const auto dt = arr.dtype();
+    const bool ok_u8_or_bool = (dt.lanes == 1U) && (dt.bits == 8U) &&
+        (dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::UInt) ||
+         dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Bool));
+    if (!ok_u8_or_bool) {
+        throw std::invalid_argument(
+            std::string("rank_cube_compress_batch: ") + arg_name +
+            " must have scalar uint8 or bool dtype"
+        );
+    }
+    return (gu > 0U && ku > 0U) ? static_cast<const std::uint8_t*>(arr.data()) : nullptr;
+}
+
+nb::dict rank_cube_compress_batch_py(
+    nb::ndarray<const double, nb::shape<-1, -1>, nb::c_contig, nb::device::cpu> p_in_f64,
+    nb::ndarray<const double, nb::shape<-1, -1, -1>, nb::c_contig, nb::device::cpu> phi_in_f64,
+    const std::optional<RankCubeMaskNd>& valid_mask_opt,
+    const std::optional<RankCubeMaskNd>& rare_mask_opt,
+    std::int32_t k_target,
+    bool rank_cap_mode,
+    std::int32_t prefix_k,
+    double tol,
+    std::uint64_t seed,
+    std::int32_t num_threads
+) {
+    static_assert(std::same_as<int, std::int32_t>, "int must match int32_t");
+    constexpr auto kMaxInt = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    const std::size_t gu = p_in_f64.shape(0);
+    const std::size_t ku = p_in_f64.shape(1);
+    const std::size_t du = phi_in_f64.shape(2);
+    if (gu > kMaxInt) {
+        throw std::invalid_argument("rank_cube_compress_batch: G exceeds int32 range");
+    }
+    if (phi_in_f64.shape(0) != gu || phi_in_f64.shape(1) != ku) {
+        throw std::invalid_argument(
+            "rank_cube_compress_batch: phi_in_f64 must have shape (G, K, D)"
+        );
+    }
+    if (ku > static_cast<std::size_t>(hydra3::tpu::v8::kMaxRankCubeWorlds)) {
+        throw std::invalid_argument("rank_cube_compress_batch: K must satisfy 0 <= K <= 256");
+    }
+    if (du > static_cast<std::size_t>(hydra3::tpu::v8::kMaxRankCubeFeatures)) {
+        throw std::invalid_argument("rank_cube_compress_batch: D must satisfy 0 <= D <= 31");
+    }
+    if (k_target < 1 || k_target > hydra3::tpu::v8::kMaxRankCubeTarget) {
+        throw std::invalid_argument(
+            "rank_cube_compress_batch: k_target must satisfy 1 <= k_target <= 128"
+        );
+    }
+    if (prefix_k < 1) {
+        throw std::invalid_argument("rank_cube_compress_batch: prefix_k must be >= 1");
+    }
+    if (!std::isfinite(tol) || tol <= 0.0) {
+        throw std::invalid_argument("rank_cube_compress_batch: tol must be finite and > 0");
+    }
+    if (num_threads < 0) {
+        throw std::invalid_argument("rank_cube_compress_batch: num_threads must be >= 0");
+    }
+
+    const std::uint8_t* valid_ptr = parse_rank_cube_mask(valid_mask_opt, gu, ku, "valid_mask");
+    const std::uint8_t* rare_ptr = parse_rank_cube_mask(rare_mask_opt, gu, ku, "rare_mask");
+
+    const std::int32_t G = static_cast<std::int32_t>(gu);
+    const std::int32_t K = static_cast<std::int32_t>(ku);
+    const std::int32_t D = static_cast<std::int32_t>(du);
+    const auto ktu = static_cast<std::size_t>(k_target);
+
+    auto out_idx_buf = std::make_unique<std::int32_t[]>(std::max<std::size_t>(1U, gu * ktu));
+    auto out_w_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu * ktu));
+    auto out_err_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu));
+    auto out_rank_buf = std::make_unique<std::int32_t[]>(std::max<std::size_t>(1U, gu));
+
+    if (G > 0 && K > 0) {
+        hydra3::tpu::v8::RankCubeBatchView view{};
+        view.p_in = p_in_f64.data();
+        view.phi_in = (D > 0) ? phi_in_f64.data() : nullptr;
+        view.valid_mask = valid_ptr;
+        view.rare_mask = rare_ptr;
+        view.G = G;
+        view.K = K;
+        view.D = D;
+        view.k_target = k_target;
+        view.prefix_k = prefix_k;
+        view.rank_cap_mode = rank_cap_mode;
+        view.tol = tol;
+        view.seed = seed;
+        view.out_idx = out_idx_buf.get();
+        view.out_effective_rank = out_rank_buf.get();
+        view.out_w = out_w_buf.get();
+        view.out_max_moment_err = out_err_buf.get();
+
+        const unsigned hw_raw = std::thread::hardware_concurrency();
+        const int hw_cap = (hw_raw > 0U)
+            ? static_cast<int>(
+                  std::min<unsigned>(hw_raw, static_cast<unsigned>(std::numeric_limits<int>::max()))
+              )
+            : 1;
+        const int pool_threads =
+            (num_threads == 0) ? std::min(hw_cap, 18) : std::min(num_threads, hw_cap);
+        const int eff_threads = std::min(pool_threads, static_cast<int>(G));
+
+        nb::gil_scoped_release release;
+        if (eff_threads <= 1 || G < 8) {
+            hydra3::tpu::v8::compress_rank_cube_slice(view, 0, G);
+        } else {
+            JointDfaPoolLease lease(pool_threads);
+            const std::size_t raw_chunk = gu / (static_cast<std::size_t>(eff_threads) * 4U);
+            const int chunk = static_cast<int>(std::clamp<std::size_t>(raw_chunk, 1U, 4U));
+            lease.pool->parallel_for_dynamic(G, chunk, [&view](int lo, int hi) noexcept {
+                hydra3::tpu::v8::compress_rank_cube_slice(view, lo, hi);
+            });
+        }
+    }
+
+    nb::dict out;
+    out["indices"] = wrap_owned_nd(out_idx_buf, {gu, ktu});
+    out["weights"] = wrap_owned_nd(out_w_buf, {gu, ktu});
+    out["max_moment_err"] = wrap_owned_nd(out_err_buf, {gu});
+    out["effective_rank"] = wrap_owned_nd(out_rank_buf, {gu});
     return out;
 }
 
@@ -9788,6 +10156,40 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("num_threads") = 0,
         "Compute exact Report #6 Primitive A3 two-action 4-cell marked-wait simplex probabilities "
         "(p_fn_gn, p_fp_gn, p_fn_gp, p_fp_gp) across G single-seat configurations."
+    );
+
+    m.def(
+        "bernoulli_ep_batch",
+        &bernoulli_ep_batch_py,
+        nb::arg("p_prior_f64"),
+        nb::arg("phi_u8_or_f64"),
+        nb::arg("q_target_f64"),
+        nb::arg("m_per_root_i32"),
+        nb::arg("tau_scalar"),
+        nb::arg("eta_ess"),
+        nb::arg("max_iter") = 40,
+        nb::arg("tol") = 1.0e-12,
+        nb::arg("num_threads") = 0,
+        "Solve M-D (M <= 8) Bernoulli-Deviance Trust-Region EP across G roots in parallel "
+        "using C++23 AVX-512 solve_bernoulli_ep_batch with GIL released."
+    );
+
+    m.def(
+        "rank_cube_compress_batch",
+        &rank_cube_compress_batch_py,
+        nb::arg("p_in_f64"),
+        nb::arg("phi_in_f64"),
+        nb::arg("valid_mask").none(),
+        nb::arg("rare_mask").none(),
+        nb::arg("k_target"),
+        nb::arg("rank_cap_mode") = true,
+        nb::arg("prefix_k") = 16,
+        nb::arg("tol") = 1.0e-12,
+        nb::arg("seed") = 0ULL,
+        nb::arg("num_threads") = 0,
+        "Compress [G, K] world distributions to [G, k_target] using C++23 AVX-512 batched "
+        "Rank-Cap Box-Split Tille Cube compression (Deep Report #6 s14.2, Lean #113 & #169) "
+        "with GIL released."
     );
 
     m.attr("STEP_STATS_EXT_COUNT") = nb::int_(kStepStatsExtCount);

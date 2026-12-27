@@ -49,6 +49,31 @@ inline constexpr u32 kInvalidPair = 0xFFFFFFFFU;
 inline constexpr int kNumDoraStates = 4;
 inline constexpr int kRedFaces[3] = {4, 13, 22};
 
+struct alignas(32) DoraVec {
+    double v[kNumDoraStates];
+
+    constexpr double& operator[](std::size_t i) noexcept {
+        return v[i];
+    }
+
+    constexpr const double& operator[](std::size_t i) const noexcept {
+        return v[i];
+    }
+
+    constexpr double* data() noexcept {
+        return v;
+    }
+
+    constexpr const double* data() const noexcept {
+        return v;
+    }
+};
+
+static_assert(
+    sizeof(DoraVec) == 32U && alignof(DoraVec) == 32U,
+    "DoraVec must be 32-byte aligned for AVX2"
+);
+
 inline constexpr double kNegInf = hydra3::v8_joint_dfa::detail::kNegInf;
 inline constexpr double kPosInf = hydra3::v8_joint_dfa::detail::kPosInf;
 
@@ -248,6 +273,25 @@ struct TargetPairDag {
     std::array<u32, kSuitRanks + 2> layer_off{};
     std::vector<u32> state_pairs;
     std::vector<std::array<u32, 5>> fwd;
+    // Flat CSR reverse edges: rev_edges[rev_offsets[v] .. rev_offsets[v + 1]) holds packed
+    // (prev_u << 3) | c incoming transitions into state v. Built once per root for O(n_layers)
+    // exact reverse-sampling without any backward DAG sweeps.
+    std::vector<u32> rev_offsets;
+    std::vector<u32> rev_edges;
+    std::vector<u32> rev_cursor;
+    u32 max_rev_in_deg = 0U;
+
+    static constexpr u32 pack_rev_edge(u32 prev_u, u8 c) noexcept {
+        return (prev_u << 3U) | static_cast<u32>(c);
+    }
+
+    static constexpr u32 unpack_rev_prev(u32 e) noexcept {
+        return e >> 3U;
+    }
+
+    static constexpr u8 unpack_rev_count(u32 e) noexcept {
+        return static_cast<u8>(e & 7U);
+    }
 
     u32 num_states() const noexcept {
         return layer_off[static_cast<std::size_t>(n_layers + 1)];
@@ -329,6 +373,45 @@ struct TargetPairDag {
                 }
             }
             layer_off[static_cast<std::size_t>(r + 2)] = static_cast<u32>(state_pairs.size());
+        }
+
+        const u32 n_states = num_states();
+        const u32 n_nonterm = term_begin();
+        assert(n_nonterm < (1U << 29U));
+        rev_offsets.assign(static_cast<std::size_t>(n_states) + 1U, 0U);
+        for (u32 ui = 0U; ui < n_nonterm; ++ui) {
+            const auto& row = fwd[ui];
+            for (int c = 0; c <= 4; ++c) {
+                const u32 ni = row[static_cast<std::size_t>(c)];
+                if (ni != kInvalidPair) {
+                    ++rev_offsets[static_cast<std::size_t>(ni) + 1U];
+                }
+            }
+        }
+        u32 max_in = 0U;
+        for (u32 i = 0U; i < n_states; ++i) {
+            const u32 deg = rev_offsets[static_cast<std::size_t>(i) + 1U];
+            if (deg > max_in) {
+                max_in = deg;
+            }
+            rev_offsets[static_cast<std::size_t>(i) + 1U] = rev_offsets[i] + deg;
+        }
+        max_rev_in_deg = max_in;
+
+        const u32 total_edges = rev_offsets[n_states];
+        rev_edges.resize(total_edges);
+        rev_cursor.assign(
+            rev_offsets.begin(),
+            rev_offsets.begin() + static_cast<std::ptrdiff_t>(n_states)
+        );
+        for (u32 ui = 0U; ui < n_nonterm; ++ui) {
+            const auto& row = fwd[ui];
+            for (int c = 0; c <= 4; ++c) {
+                const u32 ni = row[static_cast<std::size_t>(c)];
+                if (ni != kInvalidPair) {
+                    rev_edges[rev_cursor[ni]++] = pack_rev_edge(ui, static_cast<u8>(c));
+                }
+            }
         }
     }
 
@@ -492,9 +575,9 @@ struct DoraScalarForwardExport {
     const u8* eff_cap = nullptr;
     const double (*w0)[5] = nullptr;
     const double (*w1)[5] = nullptr;
-    const std::array<double, kNumDoraStates>* nontarget_f[4] = {};
-    const std::array<double, kNumDoraStates>* target_z_pair[4] = {};
-    u32 target_n_terms[4] = {};
+    const DoraVec* nontarget_f[4] = {};
+    const DoraVec* target_fwd_dora[4] = {};
+    u32 target_n_states[4] = {};
 };
 
 inline constexpr std::size_t kGroupDpStride =
@@ -796,6 +879,22 @@ inline void sample_kokushi_from_weights(
     }
 }
 
+inline double dora_pred_sum(const DoraVec& fp, int cur_dg, int del) noexcept {
+    if (cur_dg < 3) {
+        return (del <= cur_dg) ? fp[static_cast<std::size_t>(cur_dg - del)] : 0.0;
+    }
+    if (del == 0) {
+        return fp[3];
+    }
+    if (del == 1) {
+        return fp[2] + fp[3];
+    }
+    if (del == 2) {
+        return fp[1] + fp[2] + fp[3];
+    }
+    return fp[0] + fp[1] + fp[2] + fp[3];
+}
+
 // 4-state saturating dora forward DP over a single MarkedLayeredDfaTable.
 template <int kLayers, u16 kStateCap, u16 kFwdCap, u16 kMaxWidth, u16 kEdgeCap, u16 kTermCap>
 inline void forward_dora_table(
@@ -808,26 +907,23 @@ inline void forward_dora_table(
     const u8 (*d1)[5],
     u16 group_g_mask,
     int rc_o,
-    std::array<double, kNumDoraStates>* f_buf
+    DoraVec* f_buf
 ) noexcept {
-    f_buf[0] = {1.0, 0.0, 0.0, 0.0};
+    f_buf[0] = DoraVec{{1.0, 0.0, 0.0, 0.0}};
     for (int r = 0; r < kLayers; ++r) {
         const u16 prev_off = tbl.layer_off[r];
         const u16 curr_off = tbl.layer_off[r + 1];
         const u16 prev_end = tbl.layer_tot_end[r][rc_o];
         const u16 curr_end = tbl.layer_tot_end[r + 1][rc_o];
         auto* const curr = f_buf + curr_off;
-        std::memset(
-            curr,
-            0,
-            static_cast<std::size_t>(curr_end) * sizeof(std::array<double, kNumDoraStates>)
-        );
+        std::fill_n(curr, static_cast<std::size_t>(curr_end), DoraVec{{0.0, 0.0, 0.0, 0.0}});
         const auto* const prev = f_buf + prev_off;
         const int cap = static_cast<int>(eff_cap[r]);
         const double* const w0_r = w0[r];
         const double* const w1_r = w1[r];
         const u8* const d0_r = d0[r];
         const u8* const d1_r = d1[r];
+        const bool has_w1 = (w1_r[1] > 0.0 || w1_r[2] > 0.0 || w1_r[3] > 0.0 || w1_r[4] > 0.0);
         const int g = static_cast<int>((group_g_mask >> static_cast<unsigned>(r)) & 1U);
 
         for (u16 u = 0U; u < prev_end; ++u) {
@@ -838,6 +934,15 @@ inline void forward_dora_table(
             if (fu0 == 0.0 && fu1 == 0.0 && fu2 == 0.0 && fu3 == 0.0) {
                 continue;
             }
+            const double s23 = fu2 + fu3;
+            const double s123 = fu1 + s23;
+            const double s0123 = fu0 + s123;
+            alignas(32) const double sh[4][4] = {
+                {fu0, fu1, fu2, fu3},
+                {0.0, fu0, fu1, s23},
+                {0.0, 0.0, fu0, s123},
+                {0.0, 0.0, 0.0, s0123},
+            };
             const int rem = rc_o - static_cast<int>(tbl.state_tot[prev_off + u]);
             const int cmax = (cap < rem) ? cap : rem;
             const u16* const row = tbl.fwd[prev_off + u][g];
@@ -846,38 +951,23 @@ inline void forward_dora_table(
                 if (v == kMarkedDeadState) {
                     continue;
                 }
-                auto& dst = curr[v];
+                double* const dst = curr[v].data();
                 const double wt0 = w0_r[c];
                 if (wt0 > 0.0) {
-                    const u8 del = d0_r[c];
-                    if (del == 0U) {
-                        dst[0] += fu0 * wt0;
-                        dst[1] += fu1 * wt0;
-                        dst[2] += fu2 * wt0;
-                        dst[3] += fu3 * wt0;
-                    } else if (del == 1U) {
-                        dst[1] += fu0 * wt0;
-                        dst[2] += fu1 * wt0;
-                        dst[3] += (fu2 + fu3) * wt0;
-                    } else if (del == 2U) {
-                        dst[2] += fu0 * wt0;
-                        dst[3] += (fu1 + fu2 + fu3) * wt0;
-                    } else {
-                        dst[3] += (fu0 + fu1 + fu2 + fu3) * wt0;
+                    assert(std::isfinite(wt0));
+                    const double* const sv = sh[d0_r[c]];
+                    for (int d = 0; d < kNumDoraStates; ++d) {
+                        dst[d] += sv[d] * wt0;
                     }
                 }
-                const double wt1 = w1_r[c];
-                if (wt1 > 0.0) {
-                    const u8 del = d1_r[c];
-                    if (del == 1U) {
-                        dst[1] += fu0 * wt1;
-                        dst[2] += fu1 * wt1;
-                        dst[3] += (fu2 + fu3) * wt1;
-                    } else if (del == 2U) {
-                        dst[2] += fu0 * wt1;
-                        dst[3] += (fu1 + fu2 + fu3) * wt1;
-                    } else {
-                        dst[3] += (fu0 + fu1 + fu2 + fu3) * wt1;
+                if (has_w1) {
+                    const double wt1 = w1_r[c];
+                    if (wt1 > 0.0) {
+                        assert(std::isfinite(wt1));
+                        const double* const sv = sh[d1_r[c]];
+                        for (int d = 0; d < kNumDoraStates; ++d) {
+                            dst[d] += sv[d] * wt1;
+                        }
                     }
                 }
             }
@@ -896,7 +986,7 @@ inline void reverse_sample_dora_table(
     const double (*w1)[5],
     const u8 (*d0)[5],
     const u8 (*d1)[5],
-    const std::array<double, kNumDoraStates>* f_buf,
+    const DoraVec* f_buf,
     u16 group_g_mask,
     u8 term_id,
     int init_grp_dora,
@@ -934,25 +1024,11 @@ inline void reverse_sample_dora_table(
             double w_edge = 0.0;
             const double wt0 = w0_r[ec];
             if (wt0 > 0.0) {
-                const int del = static_cast<int>(d0_r[ec]);
-                double s0 = 0.0;
-                for (int dp = 0; dp < kNumDoraStates; ++dp) {
-                    if (sat3_add(dp, del) == cur_dg) {
-                        s0 += fp[static_cast<std::size_t>(dp)];
-                    }
-                }
-                w_edge += s0 * wt0;
+                w_edge += dora_pred_sum(fp, cur_dg, static_cast<int>(d0_r[ec])) * wt0;
             }
             const double wt1 = w1_r[ec];
             if (wt1 > 0.0) {
-                const int del = static_cast<int>(d1_r[ec]);
-                double s1 = 0.0;
-                for (int dp = 0; dp < kNumDoraStates; ++dp) {
-                    if (sat3_add(dp, del) == cur_dg) {
-                        s1 += fp[static_cast<std::size_t>(dp)];
-                    }
-                }
-                w_edge += s1 * wt1;
+                w_edge += dora_pred_sum(fp, cur_dg, static_cast<int>(d1_r[ec])) * wt1;
             }
             edge_w[n_cand++] = w_edge;
             total_in += w_edge;
@@ -1028,26 +1104,23 @@ inline void forward_dora_fast_table(
     const u8 (*d0)[5],
     const u8 (*d1)[5],
     int rc_o,
-    std::array<double, kNumDoraStates>* f_buf
+    DoraVec* f_buf
 ) noexcept {
-    f_buf[0] = {1.0, 0.0, 0.0, 0.0};
+    f_buf[0] = DoraVec{{1.0, 0.0, 0.0, 0.0}};
     for (int r = 0; r < kLayers; ++r) {
         const u16 prev_off = tbl.layer_off[r];
         const u16 curr_off = tbl.layer_off[r + 1];
         const u16 prev_end = tbl.layer_tot_end[r][rc_o];
         const u16 curr_end = tbl.layer_tot_end[r + 1][rc_o];
         auto* const curr = f_buf + curr_off;
-        std::memset(
-            curr,
-            0,
-            static_cast<std::size_t>(curr_end) * sizeof(std::array<double, kNumDoraStates>)
-        );
+        std::fill_n(curr, static_cast<std::size_t>(curr_end), DoraVec{{0.0, 0.0, 0.0, 0.0}});
         const auto* const prev = f_buf + prev_off;
         const int cap = static_cast<int>(eff_cap[r]);
         const double* const w0_r = w0[r];
         const double* const w1_r = w1[r];
         const u8* const d0_r = d0[r];
         const u8* const d1_r = d1[r];
+        const bool has_w1 = (w1_r[1] > 0.0 || w1_r[2] > 0.0 || w1_r[3] > 0.0 || w1_r[4] > 0.0);
 
         for (u16 u = 0U; u < prev_end; ++u) {
             const double fu0 = prev[u][0];
@@ -1057,6 +1130,15 @@ inline void forward_dora_fast_table(
             if (fu0 == 0.0 && fu1 == 0.0 && fu2 == 0.0 && fu3 == 0.0) {
                 continue;
             }
+            const double s23 = fu2 + fu3;
+            const double s123 = fu1 + s23;
+            const double s0123 = fu0 + s123;
+            alignas(32) const double sh[4][4] = {
+                {fu0, fu1, fu2, fu3},
+                {0.0, fu0, fu1, s23},
+                {0.0, 0.0, fu0, s123},
+                {0.0, 0.0, 0.0, s0123},
+            };
             const int rem = rc_o - static_cast<int>(tbl.state_tot[prev_off + u]);
             const int cmax = (cap < rem) ? cap : rem;
             const u8* const row = tbl.fwd[prev_off + u];
@@ -1065,38 +1147,23 @@ inline void forward_dora_fast_table(
                 if (v == hydra3::v8_dfa::kDeadState) {
                     continue;
                 }
-                auto& dst = curr[v];
+                double* const dst = curr[v].data();
                 const double wt0 = w0_r[c];
                 if (wt0 > 0.0) {
-                    const u8 del = d0_r[c];
-                    if (del == 0U) {
-                        dst[0] += fu0 * wt0;
-                        dst[1] += fu1 * wt0;
-                        dst[2] += fu2 * wt0;
-                        dst[3] += fu3 * wt0;
-                    } else if (del == 1U) {
-                        dst[1] += fu0 * wt0;
-                        dst[2] += fu1 * wt0;
-                        dst[3] += (fu2 + fu3) * wt0;
-                    } else if (del == 2U) {
-                        dst[2] += fu0 * wt0;
-                        dst[3] += (fu1 + fu2 + fu3) * wt0;
-                    } else {
-                        dst[3] += (fu0 + fu1 + fu2 + fu3) * wt0;
+                    assert(std::isfinite(wt0));
+                    const double* const sv = sh[d0_r[c]];
+                    for (int d = 0; d < kNumDoraStates; ++d) {
+                        dst[d] += sv[d] * wt0;
                     }
                 }
-                const double wt1 = w1_r[c];
-                if (wt1 > 0.0) {
-                    const u8 del = d1_r[c];
-                    if (del == 1U) {
-                        dst[1] += fu0 * wt1;
-                        dst[2] += fu1 * wt1;
-                        dst[3] += (fu2 + fu3) * wt1;
-                    } else if (del == 2U) {
-                        dst[2] += fu0 * wt1;
-                        dst[3] += (fu1 + fu2 + fu3) * wt1;
-                    } else {
-                        dst[3] += (fu0 + fu1 + fu2 + fu3) * wt1;
+                if (has_w1) {
+                    const double wt1 = w1_r[c];
+                    if (wt1 > 0.0) {
+                        assert(std::isfinite(wt1));
+                        const double* const sv = sh[d1_r[c]];
+                        for (int d = 0; d < kNumDoraStates; ++d) {
+                            dst[d] += sv[d] * wt1;
+                        }
                     }
                 }
             }
@@ -1115,7 +1182,7 @@ inline void reverse_sample_dora_fast_table(
     const double (*w1)[5],
     const u8 (*d0)[5],
     const u8 (*d1)[5],
-    const std::array<double, kNumDoraStates>* f_buf,
+    const DoraVec* f_buf,
     u8 term_id,
     int init_grp_dora,
     u64& rng,
@@ -1149,25 +1216,11 @@ inline void reverse_sample_dora_fast_table(
             double w_edge = 0.0;
             const double wt0 = w0_r[e.count];
             if (wt0 > 0.0) {
-                const int del = static_cast<int>(d0_r[e.count]);
-                double s0 = 0.0;
-                for (int dp = 0; dp < kNumDoraStates; ++dp) {
-                    if (sat3_add(dp, del) == cur_dg) {
-                        s0 += fp[static_cast<std::size_t>(dp)];
-                    }
-                }
-                w_edge += s0 * wt0;
+                w_edge += dora_pred_sum(fp, cur_dg, static_cast<int>(d0_r[e.count])) * wt0;
             }
             const double wt1 = w1_r[e.count];
             if (wt1 > 0.0) {
-                const int del = static_cast<int>(d1_r[e.count]);
-                double s1 = 0.0;
-                for (int dp = 0; dp < kNumDoraStates; ++dp) {
-                    if (sat3_add(dp, del) == cur_dg) {
-                        s1 += fp[static_cast<std::size_t>(dp)];
-                    }
-                }
-                w_edge += s1 * wt1;
+                w_edge += dora_pred_sum(fp, cur_dg, static_cast<int>(d1_r[e.count])) * wt1;
             }
             edge_w[n_cand++] = w_edge;
             total_in += w_edge;
@@ -1408,16 +1461,16 @@ public:
                 }
             }
             for (int pos = 0; pos < n_target_; ++pos) {
-                const auto& dag = active_dag(pos);
+                const u32 ns = dora_export->target_n_states[static_cast<std::size_t>(pos)];
+                assert(ns == active_dag(pos).num_states());
                 auto& fw = target_fwd_w_[static_cast<std::size_t>(pos)];
-                if (fw.size() < dag.term_end()) {
-                    fw.resize(dag.term_end(), 0.0);
+                if (fw.size() < ns) {
+                    fw.resize(ns, 0.0);
                 }
-                const auto* const zp = dora_export->target_z_pair[static_cast<std::size_t>(pos)];
-                const u32 t_beg = dag.term_begin();
-                const u32 n_t = dora_export->target_n_terms[static_cast<std::size_t>(pos)];
-                for (u32 li = 0U; li < n_t; ++li) {
-                    fw[t_beg + li] = zp[li][0] + zp[li][1] + zp[li][2] + zp[li][3];
+                const auto* const src = dora_export->target_fwd_dora[static_cast<std::size_t>(pos)];
+                for (u32 ui = 0U; ui < ns; ++ui) {
+                    const auto& v = src[ui];
+                    fw[ui] = v[0] + v[1] + v[2] + v[3];
                 }
             }
             run_forced_bwd_from_forward(aut, false);
@@ -1856,6 +1909,9 @@ public:
         return forced_prepared_ && has_forced_;
     }
 
+    // Single-thread-per-workspace ownership: mutates internal `mutable` scratch vectors
+    // (`rev_term_*`, `rev_edge_*`) while `const`, so callers must not invoke concurrently
+    // on the same workspace instance.
     bool sample_forced(
         const MarkedGenbutsuAutomaton& aut,
         u64& rng,
@@ -1907,56 +1963,105 @@ public:
 
             if (pos < n_target_) {
                 const auto& dag = active_dag(pos);
-                const double* bwd_ptr = nullptr;
-                if (pos == 0) {
-                    bwd_ptr = pair_bwd_0_.data();
-                } else {
-                    compute_pair_bwd_scalar(
-                        aut,
-                        dag,
-                        pos,
-                        agg_g,
-                        agg_gp,
-                        cur_t,
-                        scratch_bwd_.data()
-                    );
-                    bwd_ptr = scratch_bwd_.data();
-                }
+                const auto& fw = target_fwd_w_[static_cast<std::size_t>(pos)];
+                const u32 t_beg = dag.term_begin();
+                const u32 t_end = dag.term_end();
 
-                u32 pi = 0U;
-                for (int r = 0; r < dag.n_layers; ++r) {
-                    const int face = f_off + r;
-                    const int cap = static_cast<int>(eff_cap_forced_[face]);
-                    const double* const wp = b_pow_forced_[face];
-                    const auto& row = dag.fwd[pi];
-                    double w[5] = {};
-                    double sum_w = 0.0;
-                    for (int c = 0; c <= cap; ++c) {
-                        const u32 ni = row[static_cast<std::size_t>(c)];
-                        if (ni != detail_v8_mwd::kInvalidPair) {
-                            const double wc = wp[c] * bwd_ptr[ni];
-                            w[c] = wc;
+                int n_cand = 0;
+                double sum_w = 0.0;
+                for (u32 ti_idx = t_beg; ti_idx < t_end; ++ti_idx) {
+                    const double zt = fw[ti_idx];
+                    if (zt == 0.0) {
+                        continue;
+                    }
+                    const u32 pk = dag.state_pairs[ti_idx];
+                    const hydra3::v8_dfa::TermInfo ti_g = terms[static_cast<u16>(pk >> 16U)];
+                    const int nt = cur_t + static_cast<int>(ti_g.tot);
+                    if (nt > rc_o_) {
+                        continue;
+                    }
+                    const u8 na_g = aut.fwd_agg(cmode, agg_g, ti_g.std_cls, ti_g.chii_cls);
+                    if (na_g == kMarkedAggBothDead) {
+                        continue;
+                    }
+                    const hydra3::v8_dfa::TermInfo ti_gp = terms[static_cast<u16>(pk & 0xFFFFU)];
+                    const u8 na_gp = aut.fwd_agg(cmode, agg_gp, ti_gp.std_cls, ti_gp.chii_cls);
+                    const u8 nidx = detail_v8_mwd::lookup_agg_flip_idx(na_g, na_gp);
+                    const double d_nxt = d_grp_at(pos + 1, nidx, nt);
+                    if (d_nxt > 0.0) {
+                        const double wc = zt * d_nxt;
+                        if (wc > 0.0) {
+                            rev_term_ti_[static_cast<std::size_t>(n_cand)] = ti_idx;
+                            rev_term_nidx_[static_cast<std::size_t>(n_cand)] = nidx;
+                            rev_term_tot_[static_cast<std::size_t>(n_cand)] = ti_g.tot;
+                            rev_term_w_[static_cast<std::size_t>(n_cand)] = wc;
+                            ++n_cand;
                             sum_w += wc;
                         }
                     }
-                    const int chosen =
-                        hydra3::v8_dfa::detail::sample_discrete(w, cap + 1, sum_w, rng);
-                    out_h34[face] = static_cast<u8>(chosen);
-                    if (out_log_q_fb != nullptr) {
-                        log_q += std::log(w[chosen]) - std::log(sum_w);
-                    }
-                    pi = row[static_cast<std::size_t>(chosen)];
+                }
+                if (n_cand == 0 || !(sum_w > 0.0)) {
+                    return false;
+                }
+                const int ci = (n_cand == 1) ? 0
+                                             : hydra3::v8_dfa::detail::sample_discrete(
+                                                   rev_term_w_.data(),
+                                                   n_cand,
+                                                   sum_w,
+                                                   rng
+                                               );
+                u32 v = rev_term_ti_[static_cast<std::size_t>(ci)];
+                const u8 chosen_nidx = rev_term_nidx_[static_cast<std::size_t>(ci)];
+                const u8 chosen_tot = rev_term_tot_[static_cast<std::size_t>(ci)];
+                if (out_log_q_fb != nullptr) {
+                    log_q += std::log(rev_term_w_[static_cast<std::size_t>(ci)]) - std::log(sum_w);
                 }
 
-                const u32 tpk = dag.state_pairs[pi];
-                const u16 q_g = static_cast<u16>(tpk >> 16U);
-                const u16 q_gp = static_cast<u16>(tpk & 0xFFFFU);
-                const hydra3::v8_dfa::TermInfo ti_g = terms[q_g];
-                const hydra3::v8_dfa::TermInfo ti_gp = terms[q_gp];
-                const u8 na_g = aut.fwd_agg(cmode, agg_g, ti_g.std_cls, ti_g.chii_cls);
-                const u8 na_gp = aut.fwd_agg(cmode, agg_gp, ti_gp.std_cls, ti_gp.chii_cls);
-                cur_idx = detail_v8_mwd::lookup_agg_flip_idx(na_g, na_gp);
-                cur_t += static_cast<int>(ti_g.tot);
+                for (int r = dag.n_layers - 1; r >= 0; --r) {
+                    const int face = f_off + r;
+                    const u8 cap = eff_cap_forced_[face];
+                    const double* const wp = b_pow_forced_[face];
+                    const u32 e_beg = dag.rev_offsets[v];
+                    const u32 e_end = dag.rev_offsets[v + 1U];
+
+                    int n_e = 0;
+                    double total_in = 0.0;
+                    for (u32 ei = e_beg; ei < e_end; ++ei) {
+                        const u32 pe = dag.rev_edges[ei];
+                        const u8 ec = detail_v8_mwd::TargetPairDag::unpack_rev_count(pe);
+                        if (ec > cap) {
+                            continue;
+                        }
+                        const u32 ep = detail_v8_mwd::TargetPairDag::unpack_rev_prev(pe);
+                        const double ew = fw[ep] * wp[ec];
+                        if (ew > 0.0) {
+                            rev_edge_w_[static_cast<std::size_t>(n_e)] = ew;
+                            rev_edge_pe_[static_cast<std::size_t>(n_e)] = pe;
+                            ++n_e;
+                            total_in += ew;
+                        }
+                    }
+                    if (n_e == 0 || !(total_in > 0.0)) {
+                        return false;
+                    }
+                    const int ei_pick = (n_e == 1) ? 0
+                                                   : hydra3::v8_dfa::detail::sample_discrete(
+                                                         rev_edge_w_.data(),
+                                                         n_e,
+                                                         total_in,
+                                                         rng
+                                                     );
+                    const u32 chosen_pe = rev_edge_pe_[static_cast<std::size_t>(ei_pick)];
+                    out_h34[face] = detail_v8_mwd::TargetPairDag::unpack_rev_count(chosen_pe);
+                    if (out_log_q_fb != nullptr) {
+                        log_q += std::log(rev_edge_w_[static_cast<std::size_t>(ei_pick)]) -
+                            std::log(total_in);
+                    }
+                    v = detail_v8_mwd::TargetPairDag::unpack_rev_prev(chosen_pe);
+                }
+                assert(v == 0U);
+                cur_idx = chosen_nidx;
+                cur_t += static_cast<int>(chosen_tot);
             } else {
                 const bool is_fast = nontarget_uses_fast_[static_cast<std::size_t>(g)];
                 const double* const f_grp = forced_nontarget_f_ptr(g);
@@ -1990,12 +2095,17 @@ public:
                     const double d_nxt = d_grp_at(pos + 1, nidx, cur_t + static_cast<int>(ti.tot));
                     if (d_nxt > 0.0) {
                         const double wc = zq * d_nxt;
-                        cand_q[n_cand] = static_cast<u8>(q);
-                        cand_nidx[n_cand] = nidx;
-                        cand_w[n_cand] = wc;
-                        ++n_cand;
-                        sum_w += wc;
+                        if (wc > 0.0) {
+                            cand_q[n_cand] = static_cast<u8>(q);
+                            cand_nidx[n_cand] = nidx;
+                            cand_w[n_cand] = wc;
+                            ++n_cand;
+                            sum_w += wc;
+                        }
                     }
+                }
+                if (n_cand == 0 || !(sum_w > 0.0)) {
+                    return false;
                 }
                 const int ci = hydra3::v8_dfa::detail::sample_discrete(cand_w, n_cand, sum_w, rng);
                 const u8 q = cand_q[ci];
@@ -2176,8 +2286,13 @@ private:
     std::vector<double> d_grp_;
     std::array<detail_v8_mwd::TargetPairDag, 4> target_dags_{};
     std::array<std::vector<double>, 4> target_fwd_w_{};
-    std::vector<double> pair_bwd_0_;
     mutable std::vector<double> scratch_bwd_;
+    mutable std::vector<u32> rev_term_ti_;
+    mutable std::vector<u8> rev_term_nidx_;
+    mutable std::vector<u8> rev_term_tot_;
+    mutable std::vector<double> rev_term_w_;
+    mutable std::vector<double> rev_edge_w_;
+    mutable std::vector<u32> rev_edge_pe_;
     detail_v8_mwd::FlatPairMap pair_map_{};
 
     static constexpr std::size_t kGroupDpBaseStride =
@@ -2805,73 +2920,34 @@ private:
         }
     }
 
-    void compute_pair_bwd_scalar(
-        const MarkedGenbutsuAutomaton& aut,
-        const detail_v8_mwd::TargetPairDag& dag,
-        int pos,
-        u8 agg_g,
-        u8 agg_gp,
-        int cur_t,
-        double* bwd_out
-    ) const noexcept {
-        const int cmode = allow_chii_ ? 1 : 0;
-        const int f_off = detail_v8_mwd::group_face_offset(dag.group_id);
-        const hydra3::v8_dfa::TermInfo* const terms =
-            (dag.group_id < 3) ? aut.suit().terms : aut.honor().terms;
-
-        const u32 t_beg = dag.term_begin();
-        const u32 t_end = dag.term_end();
-        for (u32 ti_idx = t_beg; ti_idx < t_end; ++ti_idx) {
-            const u32 pk = dag.state_pairs[ti_idx];
-            const u16 q_g = static_cast<u16>(pk >> 16U);
-            const u16 q_gp = static_cast<u16>(pk & 0xFFFFU);
-            const hydra3::v8_dfa::TermInfo ti_g = terms[q_g];
-            const int nt = cur_t + static_cast<int>(ti_g.tot);
-            if (nt > rc_o_) {
-                bwd_out[ti_idx] = 0.0;
-                continue;
-            }
-            const u8 na_g = aut.fwd_agg(cmode, agg_g, ti_g.std_cls, ti_g.chii_cls);
-            if (na_g == kMarkedAggBothDead) {
-                bwd_out[ti_idx] = 0.0;
-                continue;
-            }
-            const hydra3::v8_dfa::TermInfo ti_gp = terms[q_gp];
-            const u8 na_gp = aut.fwd_agg(cmode, agg_gp, ti_gp.std_cls, ti_gp.chii_cls);
-            const u8 nidx = detail_v8_mwd::lookup_agg_flip_idx(na_g, na_gp);
-            bwd_out[ti_idx] = d_grp_at(pos + 1, nidx, nt);
-        }
-
-        for (int r = dag.n_layers - 1; r >= 0; --r) {
-            const int face = f_off + r;
-            const int cap = static_cast<int>(eff_cap_forced_[face]);
-            const double* const wp = b_pow_forced_[face];
-            const u32 u_beg = dag.layer_off[static_cast<std::size_t>(r)];
-            const u32 u_end = dag.layer_off[static_cast<std::size_t>(r + 1)];
-            for (u32 ui = u_beg; ui < u_end; ++ui) {
-                const auto& row = dag.fwd[ui];
-                double acc = 0.0;
-                for (int c = 0; c <= cap; ++c) {
-                    const u32 ni = row[static_cast<std::size_t>(c)];
-                    if (ni != detail_v8_mwd::kInvalidPair) {
-                        acc += wp[c] * bwd_out[ni];
-                    }
-                }
-                bwd_out[ui] = acc;
-            }
-        }
-    }
-
     void run_forced_bwd_from_forward(const MarkedGenbutsuAutomaton& aut, bool rescaled) {
         u32 max_dag_states = 0U;
+        u32 max_terms = 0U;
+        u32 max_in_deg = 0U;
         for (int pos = 0; pos < n_target_; ++pos) {
-            const u32 ns = active_dag(pos).num_states();
-            if (ns > max_dag_states) {
-                max_dag_states = ns;
+            const auto& dag = active_dag(pos);
+            if (dag.num_states() > max_dag_states) {
+                max_dag_states = dag.num_states();
+            }
+            if (dag.num_terms() > max_terms) {
+                max_terms = dag.num_terms();
+            }
+            if (dag.max_rev_in_deg > max_in_deg) {
+                max_in_deg = dag.max_rev_in_deg;
             }
         }
-        if (scratch_bwd_.size() < max_dag_states) {
+        if (!prepared_for_mis_ && scratch_bwd_.size() < max_dag_states) {
             scratch_bwd_.resize(max_dag_states, 0.0);
+        }
+        if (rev_term_ti_.size() < max_terms) {
+            rev_term_ti_.resize(max_terms, 0U);
+            rev_term_nidx_.resize(max_terms, 0U);
+            rev_term_tot_.resize(max_terms, 0U);
+            rev_term_w_.resize(max_terms, 0.0);
+        }
+        if (rev_edge_w_.size() < max_in_deg) {
+            rev_edge_w_.resize(max_in_deg, 0.0);
+            rev_edge_pe_.resize(max_in_deg, 0U);
         }
 
         if (d_grp_.size() < 5U * kDGrpPosStride) {
@@ -2889,10 +2965,16 @@ private:
         }
 
         const int cmode = allow_chii_ ? 1 : 0;
+        const u8 init_agg = allow_chii_ ? 0U : 3U;
+        const u8 init_idx = detail_v8_mwd::kAggFlip.to_idx[init_agg][0];
+
         for (int pos = 3; pos >= 0; --pos) {
             const int g = perm_[pos];
             const hydra3::v8_dfa::TermInfo* const terms =
                 (g < 3) ? aut.suit().terms : aut.honor().terms;
+            const int idx_beg = (pos == 0) ? static_cast<int>(init_idx) : 0;
+            const int idx_end =
+                (pos == 0) ? (static_cast<int>(init_idx) + 1) : detail_v8_mwd::kNumAggFlip;
 
             if (pos >= n_target_) {
                 const bool is_fast = nontarget_uses_fast_[static_cast<std::size_t>(g)];
@@ -2923,7 +3005,7 @@ private:
                 if (n_active == 0U) {
                     continue;
                 }
-                for (int idx = 0; idx < detail_v8_mwd::kNumAggFlip; ++idx) {
+                for (int idx = idx_beg; idx < idx_end; ++idx) {
                     if (detail_v8_mwd::kAggFlip.flipped[static_cast<std::size_t>(idx)] == 0U) {
                         continue;
                     }
@@ -2932,26 +3014,36 @@ private:
                         continue;
                     }
                     const u8 agg_gp = detail_v8_mwd::kAggFlip.agg_gp[static_cast<std::size_t>(idx)];
-                    for (int t = 0; t <= rc_o_; ++t) {
-                        double acc = 0.0;
-                        for (u16 ai = 0U; ai < n_active; ++ai) {
-                            const int nt = t + static_cast<int>(active_tot[ai]);
-                            if (nt > rc_o_) {
-                                break;
+                    for (u16 ai = 0U; ai < n_active; ++ai) {
+                        const u8 na_g = aut.fwd_agg(cmode, agg_g, active_scls[ai], active_ccls[ai]);
+                        if (na_g == kMarkedAggBothDead) {
+                            continue;
+                        }
+                        const u8 na_gp =
+                            aut.fwd_agg(cmode, agg_gp, active_scls[ai], active_ccls[ai]);
+                        const u8 nidx = detail_v8_mwd::lookup_agg_flip_idx(na_g, na_gp);
+                        if (detail_v8_mwd::kAggFlip.flipped[nidx] == 0U) {
+                            continue;
+                        }
+                        const int dt = static_cast<int>(active_tot[ai]);
+                        if (dt > rc_o_) {
+                            continue;
+                        }
+                        const double za = active_z[ai];
+                        if (pos == 3) {
+                            const double dn = d_grp_at(4, nidx, rc_o_);
+                            if (dn > 0.0) {
+                                d_grp_at(3, idx, rc_o_ - dt) += za * dn;
                             }
-                            const u8 na_g =
-                                aut.fwd_agg(cmode, agg_g, active_scls[ai], active_ccls[ai]);
-                            if (na_g == kMarkedAggBothDead) {
-                                continue;
-                            }
-                            const u8 na_gp =
-                                aut.fwd_agg(cmode, agg_gp, active_scls[ai], active_ccls[ai]);
-                            const u8 nidx = detail_v8_mwd::lookup_agg_flip_idx(na_g, na_gp);
-                            if (detail_v8_mwd::kAggFlip.flipped[nidx] != 0U) {
-                                acc += active_z[ai] * d_grp_at(pos + 1, nidx, nt);
+                        } else {
+                            const int t_max = (pos == 0) ? 0 : (rc_o_ - dt);
+                            for (int t = 0; t <= t_max; ++t) {
+                                const double dn = d_grp_at(pos + 1, nidx, t + dt);
+                                if (dn > 0.0) {
+                                    d_grp_at(pos, idx, t) += za * dn;
+                                }
                             }
                         }
-                        d_grp_at(pos, idx, t) = acc;
                     }
                 }
             } else {
@@ -2960,7 +3052,7 @@ private:
                 const u32 t_beg = dag.term_begin();
                 const u32 t_end = dag.term_end();
 
-                for (int idx = 0; idx < detail_v8_mwd::kNumAggFlip; ++idx) {
+                for (int idx = idx_beg; idx < idx_end; ++idx) {
                     const u8 agg_g = detail_v8_mwd::kAggFlip.agg_g[static_cast<std::size_t>(idx)];
                     if (!allow_chii_ && (agg_g % 4U) != 3U) {
                         continue;
@@ -2973,6 +3065,10 @@ private:
                         }
                         const u32 pk = dag.state_pairs[ti_idx];
                         const hydra3::v8_dfa::TermInfo ti_g = terms[static_cast<u16>(pk >> 16U)];
+                        const int dt = static_cast<int>(ti_g.tot);
+                        if (dt > rc_o_) {
+                            continue;
+                        }
                         const u8 na_g = aut.fwd_agg(cmode, agg_g, ti_g.std_cls, ti_g.chii_cls);
                         if (na_g == kMarkedAggBothDead) {
                             continue;
@@ -2981,11 +3077,18 @@ private:
                             terms[static_cast<u16>(pk & 0xFFFFU)];
                         const u8 na_gp = aut.fwd_agg(cmode, agg_gp, ti_gp.std_cls, ti_gp.chii_cls);
                         const u8 nidx = detail_v8_mwd::lookup_agg_flip_idx(na_g, na_gp);
-                        const int dt = static_cast<int>(ti_g.tot);
-                        for (int t = 0; t + dt <= rc_o_; ++t) {
-                            const double dn = d_grp_at(pos + 1, nidx, t + dt);
+                        if (pos == 3) {
+                            const double dn = d_grp_at(4, nidx, rc_o_);
                             if (dn > 0.0) {
-                                d_grp_at(pos, idx, t) += zp * dn;
+                                d_grp_at(3, idx, rc_o_ - dt) += zp * dn;
+                            }
+                        } else {
+                            const int t_max = (pos == 0) ? 0 : (rc_o_ - dt);
+                            for (int t = 0; t <= t_max; ++t) {
+                                const double dn = d_grp_at(pos + 1, nidx, t + dt);
+                                if (dn > 0.0) {
+                                    d_grp_at(pos, idx, t) += zp * dn;
+                                }
                             }
                         }
                     }
@@ -2993,15 +3096,7 @@ private:
             }
         }
 
-        const u8 init_agg = allow_chii_ ? 0U : 3U;
-        const u8 init_idx = detail_v8_mwd::kAggFlip.to_idx[init_agg][0];
         z_sc_forced_hat_ = d_grp_at(0, init_idx, 0);
-
-        if (z_sc_forced_hat_ > 0.0 && std::isfinite(z_sc_forced_hat_)) {
-            const auto& dag0 = active_dag(0);
-            pair_bwd_0_.resize(dag0.num_states());
-            compute_pair_bwd_scalar(aut, dag0, 0, init_agg, init_agg, 0, pair_bwd_0_.data());
-        }
 
         std::memset(koku_w_forced_, 0, sizeof(koku_w_forced_));
         z_koku_forced_hat_ = 0.0;
@@ -4149,9 +4244,9 @@ public:
             out.nontarget_f[g] = nontarget_f_dora_ptr(g);
         }
         for (int pos = 0; pos < n_target_; ++pos) {
-            const auto& zp = target_z_pair_[static_cast<std::size_t>(pos)];
-            out.target_z_pair[pos] = zp.data();
-            out.target_n_terms[pos] = static_cast<u32>(zp.size());
+            const auto& fw = target_fwd_dora_[static_cast<std::size_t>(pos)];
+            out.target_fwd_dora[pos] = fw.data();
+            out.target_n_states[pos] = active_dag(pos).num_states();
         }
         return out;
     }
@@ -4438,6 +4533,9 @@ public:
         return prepared_ && has_forced_hv_;
     }
 
+    // Single-thread-per-workspace ownership: mutates internal `mutable` scratch vectors
+    // (`rev_term_*`, `rev_edge_*`) while `const`, so callers must not invoke concurrently
+    // on the same workspace instance.
     bool sample_forced_hv(
         const MarkedGenbutsuAutomaton& aut,
         u64& rng,
@@ -4492,94 +4590,195 @@ public:
 
             if (pos < n_target_) {
                 const auto& dag = active_dag(pos);
-                const std::array<double, detail_v8_mwd::kNumDoraStates>* bwd_ptr = nullptr;
-                if (pos == 0) {
-                    bwd_ptr = pair_bwd_dora_0_.data();
-                } else {
-                    compute_pair_bwd_dora(
-                        aut,
-                        dag,
-                        pos,
-                        agg_g,
-                        agg_gp,
-                        cur_t,
-                        scratch_bwd_dora_.data()
-                    );
-                    bwd_ptr = scratch_bwd_dora_.data();
+                const auto& fw = target_fwd_dora_[static_cast<std::size_t>(pos)];
+                const u32 t_beg = dag.term_begin();
+                const u32 t_end = dag.term_end();
+
+                int n_cand = 0;
+                double sum_w = 0.0;
+                for (u32 ti_idx = t_beg; ti_idx < t_end; ++ti_idx) {
+                    const DoraVec& zq = fw[ti_idx];
+                    if (zq[0] == 0.0 && zq[1] == 0.0 && zq[2] == 0.0 && zq[3] == 0.0) {
+                        continue;
+                    }
+                    const u32 pk = dag.state_pairs[ti_idx];
+                    const hydra3::v8_dfa::TermInfo ti_g = terms[static_cast<u16>(pk >> 16U)];
+                    const int nt = cur_t + static_cast<int>(ti_g.tot);
+                    if (nt > rc_o_) {
+                        continue;
+                    }
+                    const u8 na_g = aut.fwd_agg(cmode, agg_g, ti_g.std_cls, ti_g.chii_cls);
+                    if (na_g == kMarkedAggBothDead) {
+                        continue;
+                    }
+                    const hydra3::v8_dfa::TermInfo ti_gp = terms[static_cast<u16>(pk & 0xFFFFU)];
+                    const u8 na_gp = aut.fwd_agg(cmode, agg_gp, ti_gp.std_cls, ti_gp.chii_cls);
+                    const u8 nidx = detail_v8_mwd::lookup_agg_flip_idx(na_g, na_gp);
+                    const DoraVec& dn = d_grp_dora_at(pos + 1, nidx, nt);
+                    for (int dg = 0; dg < detail_v8_mwd::kNumDoraStates; ++dg) {
+                        const double zd = zq[static_cast<std::size_t>(dg)];
+                        if (zd == 0.0) {
+                            continue;
+                        }
+                        const int nd = detail_v8_mwd::sat3_add(cur_d, dg);
+                        const double d_nxt = dn[static_cast<std::size_t>(nd)];
+                        if (d_nxt > 0.0) {
+                            const double wc = zd * d_nxt;
+                            if (wc > 0.0) {
+                                rev_term_ti_[static_cast<std::size_t>(n_cand)] = ti_idx;
+                                rev_term_dg_[static_cast<std::size_t>(n_cand)] =
+                                    static_cast<u8>(dg);
+                                rev_term_nidx_[static_cast<std::size_t>(n_cand)] = nidx;
+                                rev_term_tot_[static_cast<std::size_t>(n_cand)] = ti_g.tot;
+                                rev_term_w_[static_cast<std::size_t>(n_cand)] = wc;
+                                ++n_cand;
+                                sum_w += wc;
+                            }
+                        }
+                    }
+                }
+                if (n_cand == 0 || !(sum_w > 0.0)) {
+                    return false;
                 }
 
-                u32 pi = 0U;
-                int d_cur = cur_d;
-                for (int r = 0; r < dag.n_layers; ++r) {
+                const int ci = (n_cand == 1) ? 0
+                                             : hydra3::v8_dfa::detail::sample_discrete(
+                                                   rev_term_w_.data(),
+                                                   n_cand,
+                                                   sum_w,
+                                                   rng
+                                               );
+                u32 v = rev_term_ti_[static_cast<std::size_t>(ci)];
+                const int chosen_dg = static_cast<int>(rev_term_dg_[static_cast<std::size_t>(ci)]);
+                const u8 chosen_nidx = rev_term_nidx_[static_cast<std::size_t>(ci)];
+                const u8 chosen_tot = rev_term_tot_[static_cast<std::size_t>(ci)];
+                if (out_log_q_fb != nullptr) {
+                    log_q += std::log(rev_term_w_[static_cast<std::size_t>(ci)]) - std::log(sum_w);
+                }
+
+                int cur_dg = chosen_dg;
+                for (int r = dag.n_layers - 1; r >= 0; --r) {
                     const int face = f_off + r;
-                    const int cap = static_cast<int>(eff_cap_[face]);
+                    const u8 cap = eff_cap_[face];
                     const double* const w0_r = w0_[face];
                     const double* const w1_r = w1_[face];
                     const u8* const d0_r = d0_[face];
                     const u8* const d1_r = d1_[face];
-                    const auto& row = dag.fwd[pi];
+                    const u32 e_beg = dag.rev_offsets[v];
+                    const u32 e_end = dag.rev_offsets[v + 1U];
 
-                    double cw[10] = {};
-                    u8 cc[10] = {};
-                    u8 cred[10] = {};
-                    int cnd[10] = {};
-                    int n_c = 0;
-                    double sum_w = 0.0;
-                    for (int c = 0; c <= cap; ++c) {
-                        const u32 ni = row[static_cast<std::size_t>(c)];
-                        if (ni == detail_v8_mwd::kInvalidPair) {
+                    int n_e = 0;
+                    double total_in = 0.0;
+                    for (u32 ei = e_beg; ei < e_end; ++ei) {
+                        const u32 pe = dag.rev_edges[ei];
+                        const u8 ec = detail_v8_mwd::TargetPairDag::unpack_rev_count(pe);
+                        if (ec > cap) {
                             continue;
                         }
-                        if (w0_r[c] > 0.0) {
-                            const int nd =
-                                detail_v8_mwd::sat3_add(d_cur, static_cast<int>(d0_r[c]));
-                            const double wt = w0_r[c] * bwd_ptr[ni][static_cast<std::size_t>(nd)];
-                            if (wt > 0.0) {
-                                cw[n_c] = wt;
-                                cc[n_c] = static_cast<u8>(c);
-                                cred[n_c] = 0U;
-                                cnd[n_c] = nd;
-                                ++n_c;
-                                sum_w += wt;
-                            }
+                        const u32 ep = detail_v8_mwd::TargetPairDag::unpack_rev_prev(pe);
+                        const DoraVec& fp = fw[ep];
+                        double w_edge = 0.0;
+                        const double wt0 = w0_r[ec];
+                        if (wt0 > 0.0) {
+                            w_edge += detail_v8_mwd::dora_pred_sum(
+                                          fp,
+                                          cur_dg,
+                                          static_cast<int>(d0_r[ec])
+                                      ) *
+                                wt0;
                         }
-                        if (w1_r[c] > 0.0) {
-                            const int nd =
-                                detail_v8_mwd::sat3_add(d_cur, static_cast<int>(d1_r[c]));
-                            const double wt = w1_r[c] * bwd_ptr[ni][static_cast<std::size_t>(nd)];
-                            if (wt > 0.0) {
-                                cw[n_c] = wt;
-                                cc[n_c] = static_cast<u8>(c);
-                                cred[n_c] = 1U;
-                                cnd[n_c] = nd;
-                                ++n_c;
-                                sum_w += wt;
+                        const double wt1 = w1_r[ec];
+                        if (wt1 > 0.0) {
+                            w_edge += detail_v8_mwd::dora_pred_sum(
+                                          fp,
+                                          cur_dg,
+                                          static_cast<int>(d1_r[ec])
+                                      ) *
+                                wt1;
+                        }
+                        if (w_edge > 0.0) {
+                            rev_edge_w_[static_cast<std::size_t>(n_e)] = w_edge;
+                            rev_edge_pe_[static_cast<std::size_t>(n_e)] = pe;
+                            ++n_e;
+                            total_in += w_edge;
+                        }
+                    }
+                    if (n_e == 0 || !(total_in > 0.0)) {
+                        return false;
+                    }
+
+                    const int ei_pick = (n_e == 1) ? 0
+                                                   : hydra3::v8_dfa::detail::sample_discrete(
+                                                         rev_edge_w_.data(),
+                                                         n_e,
+                                                         total_in,
+                                                         rng
+                                                     );
+                    const u32 chosen_pe = rev_edge_pe_[static_cast<std::size_t>(ei_pick)];
+                    const u8 ec = detail_v8_mwd::TargetPairDag::unpack_rev_count(chosen_pe);
+                    const u32 ep = detail_v8_mwd::TargetPairDag::unpack_rev_prev(chosen_pe);
+                    const DoraVec& fp = fw[ep];
+
+                    double sub_w[8] = {};
+                    int sub_red[8] = {};
+                    int sub_dp[8] = {};
+                    int n_sub = 0;
+                    double sub_tot = 0.0;
+                    const double wt0 = w0_r[ec];
+                    if (wt0 > 0.0) {
+                        const int del = static_cast<int>(d0_r[ec]);
+                        for (int dp = 0; dp < detail_v8_mwd::kNumDoraStates; ++dp) {
+                            if (detail_v8_mwd::sat3_add(dp, del) == cur_dg) {
+                                const double fval = fp[static_cast<std::size_t>(dp)] * wt0;
+                                if (fval > 0.0) {
+                                    sub_w[n_sub] = fval;
+                                    sub_red[n_sub] = 0;
+                                    sub_dp[n_sub] = dp;
+                                    ++n_sub;
+                                    sub_tot += fval;
+                                }
                             }
                         }
                     }
-                    const int ci = hydra3::v8_dfa::detail::sample_discrete(cw, n_c, sum_w, rng);
-                    const u8 chosen_c = cc[ci];
-                    out_h34[face] = chosen_c;
-                    if (cred[ci] != 0U) {
+                    const double wt1 = w1_r[ec];
+                    if (wt1 > 0.0) {
+                        const int del = static_cast<int>(d1_r[ec]);
+                        for (int dp = 0; dp < detail_v8_mwd::kNumDoraStates; ++dp) {
+                            if (detail_v8_mwd::sat3_add(dp, del) == cur_dg) {
+                                const double fval = fp[static_cast<std::size_t>(dp)] * wt1;
+                                if (fval > 0.0) {
+                                    sub_w[n_sub] = fval;
+                                    sub_red[n_sub] = 1;
+                                    sub_dp[n_sub] = dp;
+                                    ++n_sub;
+                                    sub_tot += fval;
+                                }
+                            }
+                        }
+                    }
+                    if (n_sub == 0 || !(sub_tot > 0.0)) {
+                        return false;
+                    }
+
+                    const int si = (n_sub == 1)
+                        ? 0
+                        : hydra3::v8_dfa::detail::sample_discrete(sub_w, n_sub, sub_tot, rng);
+                    out_h34[face] = ec;
+                    if (sub_red[si] != 0) {
                         assert(g < 3 && r == 4);
                         out_red_mask3 =
                             static_cast<u8>(out_red_mask3 | (1U << static_cast<unsigned>(g)));
                     }
                     if (out_log_q_fb != nullptr) {
-                        log_q += std::log(cw[ci]) - std::log(sum_w);
+                        log_q += std::log(sub_w[si]) - std::log(total_in);
                     }
-                    pi = row[static_cast<std::size_t>(chosen_c)];
-                    d_cur = cnd[ci];
+                    v = ep;
+                    cur_dg = sub_dp[si];
                 }
-
-                const u32 tpk = dag.state_pairs[pi];
-                const hydra3::v8_dfa::TermInfo ti_g = terms[static_cast<u16>(tpk >> 16U)];
-                const hydra3::v8_dfa::TermInfo ti_gp = terms[static_cast<u16>(tpk & 0xFFFFU)];
-                const u8 na_g = aut.fwd_agg(cmode, agg_g, ti_g.std_cls, ti_g.chii_cls);
-                const u8 na_gp = aut.fwd_agg(cmode, agg_gp, ti_gp.std_cls, ti_gp.chii_cls);
-                cur_idx = detail_v8_mwd::lookup_agg_flip_idx(na_g, na_gp);
-                cur_t += static_cast<int>(ti_g.tot);
-                cur_d = d_cur;
+                assert(v == 0U && cur_dg == 0);
+                cur_idx = chosen_nidx;
+                cur_t += static_cast<int>(chosen_tot);
+                cur_d = detail_v8_mwd::sat3_add(cur_d, chosen_dg);
             } else {
                 const bool is_fast = nontarget_uses_fast_[static_cast<std::size_t>(g)];
                 const auto* const f_grp = nontarget_f_dora_ptr(g);
@@ -4625,14 +4824,19 @@ public:
                         const double d_nxt = dn[static_cast<std::size_t>(nd)];
                         if (d_nxt > 0.0) {
                             const double wc = zd * d_nxt;
-                            cand_q[n_cand] = static_cast<u8>(q);
-                            cand_dg[n_cand] = static_cast<u8>(dg);
-                            cand_nidx[n_cand] = nidx;
-                            cand_w[n_cand] = wc;
-                            ++n_cand;
-                            sum_w += wc;
+                            if (wc > 0.0) {
+                                cand_q[n_cand] = static_cast<u8>(q);
+                                cand_dg[n_cand] = static_cast<u8>(dg);
+                                cand_nidx[n_cand] = nidx;
+                                cand_w[n_cand] = wc;
+                                ++n_cand;
+                                sum_w += wc;
+                            }
                         }
                     }
+                }
+                if (n_cand == 0 || !(sum_w > 0.0)) {
+                    return false;
                 }
 
                 const int ci = hydra3::v8_dfa::detail::sample_discrete(cand_w, n_cand, sum_w, rng);
@@ -4816,7 +5020,7 @@ public:
     }
 
 private:
-    using DoraVec = std::array<double, detail_v8_mwd::kNumDoraStates>;
+    using DoraVec = detail_v8_mwd::DoraVec;
 
     bool prepared_ = false;
     bool has_forced_hv_ = false;
@@ -4869,15 +5073,31 @@ private:
     u8 d1_[kTileFaces][5] = {};
     double koku_w_forced_hv_[kKokushiShapes] = {};
 
+    struct alignas(32) ActiveDoraTerm {
+        double c0[4];
+        double c1[4];
+        double c2[4];
+        double c3[4];
+        u8 scls_g;
+        u8 ccls_g;
+        u8 scls_gp;
+        u8 ccls_gp;
+        u8 tot;
+    };
+
     std::vector<DoraVec> suit_f_dora_buf_;
     std::vector<DoraVec> hon_f_dora_buf_;
     std::vector<DoraVec> d_grp_dora_;
     std::array<detail_v8_mwd::TargetPairDag, 4> target_dags_{};
-    std::array<std::vector<DoraVec>, 4> target_z_pair_{};
-    std::vector<DoraVec> pair_ping_;
-    std::vector<DoraVec> pair_pong_;
-    std::vector<DoraVec> pair_bwd_dora_0_;
-    mutable std::vector<DoraVec> scratch_bwd_dora_;
+    std::array<std::vector<DoraVec>, 4> target_fwd_dora_{};
+    std::vector<ActiveDoraTerm> active_dora_terms_;
+    mutable std::vector<u32> rev_term_ti_;
+    mutable std::vector<u8> rev_term_dg_;
+    mutable std::vector<u8> rev_term_nidx_;
+    mutable std::vector<u8> rev_term_tot_;
+    mutable std::vector<double> rev_term_w_;
+    mutable std::vector<double> rev_edge_w_;
+    mutable std::vector<u32> rev_edge_pe_;
     detail_v8_mwd::FlatPairMap pair_map_{};
 
     static constexpr std::size_t kDGrpPosStride =
@@ -5110,8 +5330,14 @@ private:
     void run_pair_dag_forward_dora(int pos) {
         const auto& dag = active_dag(pos);
         const int f_off = detail_v8_mwd::group_face_offset(dag.group_id);
+        const u32 n_states = dag.num_states();
+        auto& fw = target_fwd_dora_[static_cast<std::size_t>(pos)];
+        if (fw.size() < n_states) {
+            fw.resize(n_states);
+        }
+        std::fill_n(fw.data(), static_cast<std::size_t>(n_states), DoraVec{{0.0, 0.0, 0.0, 0.0}});
+        fw[0] = DoraVec{{1.0, 0.0, 0.0, 0.0}};
 
-        pair_ping_.assign(1U, DoraVec{1.0, 0.0, 0.0, 0.0});
         for (int r = 0; r < dag.n_layers; ++r) {
             const int face = f_off + r;
             const int cap = static_cast<int>(eff_cap_[face]);
@@ -5119,14 +5345,12 @@ private:
             const double* const w1_r = w1_[face];
             const u8* const d0_r = d0_[face];
             const u8* const d1_r = d1_[face];
+            const bool has_w1 = (w1_r[1] > 0.0 || w1_r[2] > 0.0 || w1_r[3] > 0.0 || w1_r[4] > 0.0);
             const u32 u_beg = dag.layer_off[static_cast<std::size_t>(r)];
             const u32 u_end = dag.layer_off[static_cast<std::size_t>(r + 1)];
-            const u32 v_beg = u_end;
-            const u32 v_end = dag.layer_off[static_cast<std::size_t>(r + 2)];
-            pair_pong_.assign(v_end - v_beg, DoraVec{0.0, 0.0, 0.0, 0.0});
 
             for (u32 ui = u_beg; ui < u_end; ++ui) {
-                const auto& fu = pair_ping_[ui - u_beg];
+                const auto& fu = fw[ui];
                 const double fu0 = fu[0];
                 const double fu1 = fu[1];
                 const double fu2 = fu[2];
@@ -5134,51 +5358,43 @@ private:
                 if (fu0 == 0.0 && fu1 == 0.0 && fu2 == 0.0 && fu3 == 0.0) {
                     continue;
                 }
+                const double s23 = fu2 + fu3;
+                const double s123 = fu1 + s23;
+                const double s0123 = fu0 + s123;
+                alignas(32) const double sh[4][4] = {
+                    {fu0, fu1, fu2, fu3},
+                    {0.0, fu0, fu1, s23},
+                    {0.0, 0.0, fu0, s123},
+                    {0.0, 0.0, 0.0, s0123},
+                };
                 const auto& row = dag.fwd[ui];
                 for (int c = 0; c <= cap; ++c) {
                     const u32 ni = row[static_cast<std::size_t>(c)];
                     if (ni == detail_v8_mwd::kInvalidPair) {
                         continue;
                     }
-                    auto& dst = pair_pong_[ni - v_beg];
+                    double* const dst = fw[ni].data();
                     const double wt0 = w0_r[c];
                     if (wt0 > 0.0) {
-                        const u8 del = d0_r[c];
-                        if (del == 0U) {
-                            dst[0] += fu0 * wt0;
-                            dst[1] += fu1 * wt0;
-                            dst[2] += fu2 * wt0;
-                            dst[3] += fu3 * wt0;
-                        } else if (del == 1U) {
-                            dst[1] += fu0 * wt0;
-                            dst[2] += fu1 * wt0;
-                            dst[3] += (fu2 + fu3) * wt0;
-                        } else if (del == 2U) {
-                            dst[2] += fu0 * wt0;
-                            dst[3] += (fu1 + fu2 + fu3) * wt0;
-                        } else {
-                            dst[3] += (fu0 + fu1 + fu2 + fu3) * wt0;
+                        assert(std::isfinite(wt0));
+                        const double* const sv = sh[d0_r[c]];
+                        for (int d = 0; d < detail_v8_mwd::kNumDoraStates; ++d) {
+                            dst[d] += sv[d] * wt0;
                         }
                     }
-                    const double wt1 = w1_r[c];
-                    if (wt1 > 0.0) {
-                        const u8 del = d1_r[c];
-                        if (del == 1U) {
-                            dst[1] += fu0 * wt1;
-                            dst[2] += fu1 * wt1;
-                            dst[3] += (fu2 + fu3) * wt1;
-                        } else if (del == 2U) {
-                            dst[2] += fu0 * wt1;
-                            dst[3] += (fu1 + fu2 + fu3) * wt1;
-                        } else {
-                            dst[3] += (fu0 + fu1 + fu2 + fu3) * wt1;
+                    if (has_w1) {
+                        const double wt1 = w1_r[c];
+                        if (wt1 > 0.0) {
+                            assert(std::isfinite(wt1));
+                            const double* const sv = sh[d1_r[c]];
+                            for (int d = 0; d < detail_v8_mwd::kNumDoraStates; ++d) {
+                                dst[d] += sv[d] * wt1;
+                            }
                         }
                     }
                 }
             }
-            pair_ping_.swap(pair_pong_);
         }
-        target_z_pair_[static_cast<std::size_t>(pos)] = pair_ping_;
     }
 
     void run_dora_forward_all(const MarkedGenbutsuAutomaton& aut, bool compute_base_buckets) {
@@ -5243,7 +5459,6 @@ private:
             }
         }
 
-        u32 max_sub_dag_states = 0U;
         for (int pos = 0; pos < n_target_; ++pos) {
             const int g = perm_[pos];
             const int f_off = detail_v8_mwd::group_face_offset(g);
@@ -5259,15 +5474,6 @@ private:
                 );
             }
             run_pair_dag_forward_dora(pos);
-            if (pos > 0) {
-                const u32 ns = active_dag(pos).num_states();
-                if (ns > max_sub_dag_states) {
-                    max_sub_dag_states = ns;
-                }
-            }
-        }
-        if (scratch_bwd_dora_.size() < max_sub_dag_states) {
-            scratch_bwd_dora_.resize(max_sub_dag_states);
         }
 
         if (!compute_base_buckets) {
@@ -5289,9 +5495,9 @@ private:
         for (int pos = 0; pos < n_target_; ++pos) {
             const int g = perm_[pos];
             const auto& dag = active_dag(pos);
-            const auto& zp = target_z_pair_[static_cast<std::size_t>(pos)];
             const u32 t_beg = dag.term_begin();
             const u32 n_t = dag.num_terms();
+            const auto* const zp = target_fwd_dora_[static_cast<std::size_t>(pos)].data() + t_beg;
             for (u32 li = 0U; li < n_t; ++li) {
                 const u16 q_g = static_cast<u16>(dag.state_pairs[t_beg + li] >> 16U);
                 for (int d = 0; d < detail_v8_mwd::kNumDoraStates; ++d) {
@@ -5421,88 +5627,36 @@ private:
             z_base_d_hat_[0] + z_base_d_hat_[1] + z_base_d_hat_[2] + z_base_d_hat_[3];
     }
 
-    void compute_pair_bwd_dora(
-        const MarkedGenbutsuAutomaton& aut,
-        const detail_v8_mwd::TargetPairDag& dag,
-        int pos,
-        u8 agg_g,
-        u8 agg_gp,
-        int cur_t,
-        DoraVec* bwd_out
-    ) const noexcept {
-        const int cmode = allow_chii_ ? 1 : 0;
-        const int f_off = detail_v8_mwd::group_face_offset(dag.group_id);
-        const hydra3::v8_dfa::TermInfo* const terms =
-            (dag.group_id < 3) ? aut.suit().terms : aut.honor().terms;
-
-        const u32 t_beg = dag.term_begin();
-        const u32 t_end = dag.term_end();
-        for (u32 ti_idx = t_beg; ti_idx < t_end; ++ti_idx) {
-            const u32 pk = dag.state_pairs[ti_idx];
-            const hydra3::v8_dfa::TermInfo ti_g = terms[static_cast<u16>(pk >> 16U)];
-            const int nt = cur_t + static_cast<int>(ti_g.tot);
-            if (nt > rc_o_) {
-                bwd_out[ti_idx] = {0.0, 0.0, 0.0, 0.0};
-                continue;
-            }
-            const u8 na_g = aut.fwd_agg(cmode, agg_g, ti_g.std_cls, ti_g.chii_cls);
-            if (na_g == kMarkedAggBothDead) {
-                bwd_out[ti_idx] = {0.0, 0.0, 0.0, 0.0};
-                continue;
-            }
-            const hydra3::v8_dfa::TermInfo ti_gp = terms[static_cast<u16>(pk & 0xFFFFU)];
-            const u8 na_gp = aut.fwd_agg(cmode, agg_gp, ti_gp.std_cls, ti_gp.chii_cls);
-            const u8 nidx = detail_v8_mwd::lookup_agg_flip_idx(na_g, na_gp);
-            bwd_out[ti_idx] = d_grp_dora_at(pos + 1, nidx, nt);
-        }
-
-        for (int r = dag.n_layers - 1; r >= 0; --r) {
-            const int face = f_off + r;
-            const int cap = static_cast<int>(eff_cap_[face]);
-            const double* const w0_r = w0_[face];
-            const double* const w1_r = w1_[face];
-            const u8* const d0_r = d0_[face];
-            const u8* const d1_r = d1_[face];
-            const u32 u_beg = dag.layer_off[static_cast<std::size_t>(r)];
-            const u32 u_end = dag.layer_off[static_cast<std::size_t>(r + 1)];
-            for (u32 ui = u_beg; ui < u_end; ++ui) {
-                const auto& row = dag.fwd[ui];
-                DoraVec acc = {0.0, 0.0, 0.0, 0.0};
-                for (int c = 0; c <= cap; ++c) {
-                    const u32 ni = row[static_cast<std::size_t>(c)];
-                    if (ni == detail_v8_mwd::kInvalidPair) {
-                        continue;
-                    }
-                    const auto& bn = bwd_out[ni];
-                    const double wt0 = w0_r[c];
-                    if (wt0 > 0.0) {
-                        const int del = static_cast<int>(d0_r[c]);
-                        for (int dc = 0; dc < detail_v8_mwd::kNumDoraStates; ++dc) {
-                            const int nd = detail_v8_mwd::sat3_add(dc, del);
-                            acc[static_cast<std::size_t>(dc)] +=
-                                wt0 * bn[static_cast<std::size_t>(nd)];
-                        }
-                    }
-                    const double wt1 = w1_r[c];
-                    if (wt1 > 0.0) {
-                        const int del = static_cast<int>(d1_r[c]);
-                        for (int dc = 0; dc < detail_v8_mwd::kNumDoraStates; ++dc) {
-                            const int nd = detail_v8_mwd::sat3_add(dc, del);
-                            acc[static_cast<std::size_t>(dc)] +=
-                                wt1 * bn[static_cast<std::size_t>(nd)];
-                        }
-                    }
-                }
-                bwd_out[ui] = acc;
-            }
-        }
-    }
-
     void run_forced_hv_bwd(const MarkedGenbutsuAutomaton& aut) {
+        u32 max_terms = 0U;
+        u32 max_in_deg = 0U;
+        for (int pos = 0; pos < n_target_; ++pos) {
+            const auto& dag = active_dag(pos);
+            if (dag.num_terms() > max_terms) {
+                max_terms = dag.num_terms();
+            }
+            if (dag.max_rev_in_deg > max_in_deg) {
+                max_in_deg = dag.max_rev_in_deg;
+            }
+        }
+        const std::size_t need_term_cands = static_cast<std::size_t>(max_terms) *
+            static_cast<std::size_t>(detail_v8_mwd::kNumDoraStates);
+        if (rev_term_ti_.size() < need_term_cands) {
+            rev_term_ti_.resize(need_term_cands, 0U);
+            rev_term_dg_.resize(need_term_cands, 0U);
+            rev_term_nidx_.resize(need_term_cands, 0U);
+            rev_term_tot_.resize(need_term_cands, 0U);
+            rev_term_w_.resize(need_term_cands, 0.0);
+        }
+        if (rev_edge_w_.size() < max_in_deg) {
+            rev_edge_w_.resize(max_in_deg, 0.0);
+            rev_edge_pe_.resize(max_in_deg, 0U);
+        }
+
         if (d_grp_dora_.size() < 5U * kDGrpPosStride) {
             d_grp_dora_.resize(5U * kDGrpPosStride);
         }
-        std::fill(d_grp_dora_.begin(), d_grp_dora_.end(), DoraVec{0.0, 0.0, 0.0, 0.0});
+        std::fill_n(d_grp_dora_.data(), d_grp_dora_.size(), DoraVec{{0.0, 0.0, 0.0, 0.0}});
 
         for (int idx = 0; idx < detail_v8_mwd::kNumAggFlip; ++idx) {
             const u8 ag = detail_v8_mwd::kAggFlip.agg_g[static_cast<std::size_t>(idx)];
@@ -5513,12 +5667,87 @@ private:
             }
         }
 
+        auto pack_active_term =
+            [](const DoraVec& zq, u8 scls_g, u8 ccls_g, u8 scls_gp, u8 ccls_gp, u8 tot) noexcept
+            -> ActiveDoraTerm {
+            const double z0 = zq[0];
+            const double z1 = zq[1];
+            const double z2 = zq[2];
+            const double z3 = zq[3];
+            const double z23 = z2 + z3;
+            const double z123 = z1 + z23;
+            const double z0123 = z0 + z123;
+            return ActiveDoraTerm{
+                {z0, 0.0, 0.0, 0.0},
+                {z1, z0, 0.0, 0.0},
+                {z2, z1, z0, 0.0},
+                {z3, z23, z123, z0123},
+                scls_g,
+                ccls_g,
+                scls_gp,
+                ccls_gp,
+                tot,
+            };
+        };
+
+        auto accum_bwd = [](double* dst, const ActiveDoraTerm& at, const DoraVec& dn) noexcept {
+            const double dn0 = dn[0];
+            const double dn1 = dn[1];
+            const double dn2 = dn[2];
+            const double dn3 = dn[3];
+            const double dn_sum = dn0 + dn1 + dn2 + dn3;
+            if (dn_sum == 0.0) {
+                return;
+            }
+            if (std::isfinite(dn_sum)) {
+                if (dn0 != 0.0) {
+                    dst[0] += at.c0[0] * dn0;
+                }
+                if (dn1 != 0.0) {
+                    dst[0] += at.c1[0] * dn1;
+                    dst[1] += at.c1[1] * dn1;
+                }
+                if (dn2 != 0.0) {
+                    dst[0] += at.c2[0] * dn2;
+                    dst[1] += at.c2[1] * dn2;
+                    dst[2] += at.c2[2] * dn2;
+                }
+                if (dn3 != 0.0) {
+                    for (int d = 0; d < detail_v8_mwd::kNumDoraStates; ++d) {
+                        dst[d] += at.c3[d] * dn3;
+                    }
+                }
+            } else {
+                auto acc_pos = [](double& acc, double a, double b) noexcept {
+                    if (a > 0.0 && b > 0.0) {
+                        acc += a * b;
+                    }
+                };
+                acc_pos(dst[0], at.c0[0], dn0);
+                acc_pos(dst[0], at.c1[0], dn1);
+                acc_pos(dst[1], at.c1[1], dn1);
+                acc_pos(dst[0], at.c2[0], dn2);
+                acc_pos(dst[1], at.c2[1], dn2);
+                acc_pos(dst[2], at.c2[2], dn2);
+                for (int d = 0; d < detail_v8_mwd::kNumDoraStates; ++d) {
+                    acc_pos(dst[d], at.c3[d], dn3);
+                }
+            }
+        };
+
         const int cmode = allow_chii_ ? 1 : 0;
+        const u8 init_agg = allow_chii_ ? 0U : 3U;
+        const u8 init_idx = detail_v8_mwd::kAggFlip.to_idx[init_agg][0];
+
         for (int pos = 3; pos >= 0; --pos) {
             const int g = perm_[pos];
             const hydra3::v8_dfa::TermInfo* const terms =
                 (g < 3) ? aut.suit().terms : aut.honor().terms;
+            const int idx_beg = (pos == 0) ? static_cast<int>(init_idx) : 0;
+            const int idx_end =
+                (pos == 0) ? (static_cast<int>(init_idx) + 1) : detail_v8_mwd::kNumAggFlip;
 
+            active_dora_terms_.clear();
             if (pos >= n_target_) {
                 const bool is_fast = nontarget_uses_fast_[static_cast<std::size_t>(g)];
                 const auto* const f_grp = nontarget_f_dora_ptr(g);
@@ -5526,30 +5755,29 @@ private:
                 const hydra3::v8_dfa::TermInfo* const nt_terms = nontarget_terms(aut, g);
                 const u16 q_end = nontarget_term_end(aut, g, rc_o_);
 
-                u8 active_q[kMarkedSuitTermCap] = {};
-                u8 active_scls[kMarkedSuitTermCap] = {};
-                u8 active_ccls[kMarkedSuitTermCap] = {};
-                u8 active_tot[kMarkedSuitTermCap] = {};
-                u16 n_active = 0U;
                 for (u16 q = 0U; q < q_end; ++q) {
                     const auto& zq = z_g[q];
-                    if (zq[0] > 0.0 || zq[1] > 0.0 || zq[2] > 0.0 || zq[3] > 0.0) {
-                        const hydra3::v8_dfa::TermInfo ti = nt_terms[q];
-                        active_q[n_active] = static_cast<u8>(q);
-                        active_scls[n_active] = is_fast
-                            ? hydra3::v8_joint_dfa::detail::kFastToMarkedStdCls[ti.std_cls]
-                            : ti.std_cls;
-                        active_ccls[n_active] = is_fast
-                            ? hydra3::v8_joint_dfa::detail::kFastToMarkedChiiCls[ti.chii_cls]
-                            : ti.chii_cls;
-                        active_tot[n_active] = ti.tot;
-                        ++n_active;
+                    if (zq[0] == 0.0 && zq[1] == 0.0 && zq[2] == 0.0 && zq[3] == 0.0) {
+                        continue;
                     }
+                    const hydra3::v8_dfa::TermInfo ti = nt_terms[q];
+                    if (static_cast<int>(ti.tot) > rc_o_) {
+                        continue;
+                    }
+                    const u8 scls = is_fast
+                        ? hydra3::v8_joint_dfa::detail::kFastToMarkedStdCls[ti.std_cls]
+                        : ti.std_cls;
+                    const u8 ccls = is_fast
+                        ? hydra3::v8_joint_dfa::detail::kFastToMarkedChiiCls[ti.chii_cls]
+                        : ti.chii_cls;
+                    active_dora_terms_.push_back(
+                        pack_active_term(zq, scls, ccls, scls, ccls, ti.tot)
+                    );
                 }
-                if (n_active == 0U) {
+                if (active_dora_terms_.empty()) {
                     continue;
                 }
-                for (int idx = 0; idx < detail_v8_mwd::kNumAggFlip; ++idx) {
+                for (int idx = idx_beg; idx < idx_end; ++idx) {
                     if (detail_v8_mwd::kAggFlip.flipped[static_cast<std::size_t>(idx)] == 0U) {
                         continue;
                     }
@@ -5558,84 +5786,96 @@ private:
                         continue;
                     }
                     const u8 agg_gp = detail_v8_mwd::kAggFlip.agg_gp[static_cast<std::size_t>(idx)];
-                    for (u16 ai = 0U; ai < n_active; ++ai) {
-                        const u8 na_g = aut.fwd_agg(cmode, agg_g, active_scls[ai], active_ccls[ai]);
+                    for (const ActiveDoraTerm& at : active_dora_terms_) {
+                        const u8 na_g = aut.fwd_agg(cmode, agg_g, at.scls_g, at.ccls_g);
                         if (na_g == kMarkedAggBothDead) {
                             continue;
                         }
-                        const u8 na_gp =
-                            aut.fwd_agg(cmode, agg_gp, active_scls[ai], active_ccls[ai]);
+                        const u8 na_gp = aut.fwd_agg(cmode, agg_gp, at.scls_gp, at.ccls_gp);
                         const u8 nidx = detail_v8_mwd::lookup_agg_flip_idx(na_g, na_gp);
                         if (detail_v8_mwd::kAggFlip.flipped[nidx] == 0U) {
                             continue;
                         }
-                        const auto& zq = z_g[active_q[ai]];
-                        const int dt = static_cast<int>(active_tot[ai]);
-                        for (int t = 0; t + dt <= rc_o_; ++t) {
-                            const auto& dn = d_grp_dora_at(pos + 1, nidx, t + dt);
-                            if (dn[0] == 0.0 && dn[1] == 0.0 && dn[2] == 0.0 && dn[3] == 0.0) {
-                                continue;
+                        const int dt = static_cast<int>(at.tot);
+                        if (pos == 3) {
+                            if (d_grp_dora_at(4, nidx, rc_o_)[3] != 0.0) {
+                                double* const dst = d_grp_dora_at(3, idx, rc_o_ - dt).data();
+                                for (int d = 0; d < detail_v8_mwd::kNumDoraStates; ++d) {
+                                    dst[d] += at.c3[d];
+                                }
                             }
-                            auto& dst = d_grp_dora_at(pos, idx, t);
-                            dst[0] += zq[0] * dn[0] + zq[1] * dn[1] + zq[2] * dn[2] + zq[3] * dn[3];
-                            dst[1] += zq[0] * dn[1] + zq[1] * dn[2] + (zq[2] + zq[3]) * dn[3];
-                            dst[2] += zq[0] * dn[2] + (zq[1] + zq[2] + zq[3]) * dn[3];
-                            dst[3] += (zq[0] + zq[1] + zq[2] + zq[3]) * dn[3];
+                        } else {
+                            const int t_max = (pos == 0) ? 0 : (rc_o_ - dt);
+                            for (int t = 0; t <= t_max; ++t) {
+                                const auto& dn = d_grp_dora_at(pos + 1, nidx, t + dt);
+                                accum_bwd(d_grp_dora_at(pos, idx, t).data(), at, dn);
+                            }
                         }
                     }
                 }
             } else {
                 const auto& dag = active_dag(pos);
-                const auto& zp = target_z_pair_[static_cast<std::size_t>(pos)];
                 const u32 t_beg = dag.term_begin();
                 const u32 n_t = dag.num_terms();
-                for (int idx = 0; idx < detail_v8_mwd::kNumAggFlip; ++idx) {
+                const auto* const zp =
+                    target_fwd_dora_[static_cast<std::size_t>(pos)].data() + t_beg;
+                for (u32 li = 0U; li < n_t; ++li) {
+                    const auto& zq = zp[li];
+                    if (zq[0] == 0.0 && zq[1] == 0.0 && zq[2] == 0.0 && zq[3] == 0.0) {
+                        continue;
+                    }
+                    const u32 pk = dag.state_pairs[t_beg + li];
+                    const hydra3::v8_dfa::TermInfo ti_g = terms[static_cast<u16>(pk >> 16U)];
+                    if (static_cast<int>(ti_g.tot) > rc_o_) {
+                        continue;
+                    }
+                    const hydra3::v8_dfa::TermInfo ti_gp = terms[static_cast<u16>(pk & 0xFFFFU)];
+                    active_dora_terms_.push_back(pack_active_term(
+                        zq,
+                        ti_g.std_cls,
+                        ti_g.chii_cls,
+                        ti_gp.std_cls,
+                        ti_gp.chii_cls,
+                        ti_g.tot
+                    ));
+                }
+                if (active_dora_terms_.empty()) {
+                    continue;
+                }
+                for (int idx = idx_beg; idx < idx_end; ++idx) {
                     const u8 agg_g = detail_v8_mwd::kAggFlip.agg_g[static_cast<std::size_t>(idx)];
                     if (!allow_chii_ && (agg_g % 4U) != 3U) {
                         continue;
                     }
                     const u8 agg_gp = detail_v8_mwd::kAggFlip.agg_gp[static_cast<std::size_t>(idx)];
-                    for (u32 li = 0U; li < n_t; ++li) {
-                        const auto& zq = zp[li];
-                        if (zq[0] == 0.0 && zq[1] == 0.0 && zq[2] == 0.0 && zq[3] == 0.0) {
-                            continue;
-                        }
-                        const u32 pk = dag.state_pairs[t_beg + li];
-                        const hydra3::v8_dfa::TermInfo ti_g = terms[static_cast<u16>(pk >> 16U)];
-                        const u8 na_g = aut.fwd_agg(cmode, agg_g, ti_g.std_cls, ti_g.chii_cls);
+                    for (const ActiveDoraTerm& at : active_dora_terms_) {
+                        const u8 na_g = aut.fwd_agg(cmode, agg_g, at.scls_g, at.ccls_g);
                         if (na_g == kMarkedAggBothDead) {
                             continue;
                         }
-                        const hydra3::v8_dfa::TermInfo ti_gp =
-                            terms[static_cast<u16>(pk & 0xFFFFU)];
-                        const u8 na_gp = aut.fwd_agg(cmode, agg_gp, ti_gp.std_cls, ti_gp.chii_cls);
+                        const u8 na_gp = aut.fwd_agg(cmode, agg_gp, at.scls_gp, at.ccls_gp);
                         const u8 nidx = detail_v8_mwd::lookup_agg_flip_idx(na_g, na_gp);
-                        const int dt = static_cast<int>(ti_g.tot);
-                        for (int t = 0; t + dt <= rc_o_; ++t) {
-                            const auto& dn = d_grp_dora_at(pos + 1, nidx, t + dt);
-                            if (dn[0] == 0.0 && dn[1] == 0.0 && dn[2] == 0.0 && dn[3] == 0.0) {
-                                continue;
+                        const int dt = static_cast<int>(at.tot);
+                        if (pos == 3) {
+                            if (d_grp_dora_at(4, nidx, rc_o_)[3] != 0.0) {
+                                double* const dst = d_grp_dora_at(3, idx, rc_o_ - dt).data();
+                                for (int d = 0; d < detail_v8_mwd::kNumDoraStates; ++d) {
+                                    dst[d] += at.c3[d];
+                                }
                             }
-                            auto& dst = d_grp_dora_at(pos, idx, t);
-                            dst[0] += zq[0] * dn[0] + zq[1] * dn[1] + zq[2] * dn[2] + zq[3] * dn[3];
-                            dst[1] += zq[0] * dn[1] + zq[1] * dn[2] + (zq[2] + zq[3]) * dn[3];
-                            dst[2] += zq[0] * dn[2] + (zq[1] + zq[2] + zq[3]) * dn[3];
-                            dst[3] += (zq[0] + zq[1] + zq[2] + zq[3]) * dn[3];
+                        } else {
+                            const int t_max = (pos == 0) ? 0 : (rc_o_ - dt);
+                            for (int t = 0; t <= t_max; ++t) {
+                                const auto& dn = d_grp_dora_at(pos + 1, nidx, t + dt);
+                                accum_bwd(d_grp_dora_at(pos, idx, t).data(), at, dn);
+                            }
                         }
                     }
                 }
             }
         }
 
-        const u8 init_agg = allow_chii_ ? 0U : 3U;
-        const u8 init_idx = detail_v8_mwd::kAggFlip.to_idx[init_agg][0];
         z_sc_forced_hv_hat_ = d_grp_dora_at(0, init_idx, 0)[static_cast<std::size_t>(d_init_)];
-
-        if (z_sc_forced_hv_hat_ > 0.0 && std::isfinite(z_sc_forced_hv_hat_)) {
-            const auto& dag0 = active_dag(0);
-            pair_bwd_dora_0_.resize(dag0.num_states());
-            compute_pair_bwd_dora(aut, dag0, 0, init_agg, init_agg, 0, pair_bwd_dora_0_.data());
-        }
 
         std::memset(koku_w_forced_hv_, 0, sizeof(koku_w_forced_hv_));
         z_koku_forced_hv_hat_ = 0.0;
@@ -5994,13 +6234,14 @@ private:
         int rc_o,
         DoraVec* f_buf
     ) noexcept {
-        constexpr DoraVec kNegVec = {
+        constexpr DoraVec kNegVec = {{
             detail_v8_mwd::kNegInf,
             detail_v8_mwd::kNegInf,
             detail_v8_mwd::kNegInf,
             detail_v8_mwd::kNegInf,
-        };
-        f_buf[0] = {0.0, detail_v8_mwd::kNegInf, detail_v8_mwd::kNegInf, detail_v8_mwd::kNegInf};
+        }};
+        f_buf[0] =
+            DoraVec{{0.0, detail_v8_mwd::kNegInf, detail_v8_mwd::kNegInf, detail_v8_mwd::kNegInf}};
         for (int r = 0; r < kLayers; ++r) {
             const u16 prev_off = tbl.layer_off[r];
             const u16 curr_off = tbl.layer_off[r + 1];
@@ -6067,13 +6308,14 @@ private:
         int rc_o,
         DoraVec* f_buf
     ) noexcept {
-        constexpr DoraVec kNegVec = {
+        constexpr DoraVec kNegVec = {{
             detail_v8_mwd::kNegInf,
             detail_v8_mwd::kNegInf,
             detail_v8_mwd::kNegInf,
             detail_v8_mwd::kNegInf,
-        };
-        f_buf[0] = {0.0, detail_v8_mwd::kNegInf, detail_v8_mwd::kNegInf, detail_v8_mwd::kNegInf};
+        }};
+        f_buf[0] =
+            DoraVec{{0.0, detail_v8_mwd::kNegInf, detail_v8_mwd::kNegInf, detail_v8_mwd::kNegInf}};
         for (int r = 0; r < kLayers; ++r) {
             const u16 prev_off = tbl.layer_off[r];
             const u16 curr_off = tbl.layer_off[r + 1];
@@ -6133,12 +6375,12 @@ private:
         u8 out_usable_cap[kTileFaces],
         double& out_max_log_w
     ) {
-        constexpr DoraVec kNegVec = {
+        constexpr DoraVec kNegVec = {{
             detail_v8_mwd::kNegInf,
             detail_v8_mwd::kNegInf,
             detail_v8_mwd::kNegInf,
             detail_v8_mwd::kNegInf,
-        };
+        }};
         double log_w0[kTileFaces][5];
         double log_w1[kTileFaces][5];
         u8 d0_u[kTileFaces][5];
@@ -6236,7 +6478,9 @@ private:
             const auto& dag = active_dag(pos);
             auto& fm = dag_trop[static_cast<std::size_t>(pos)];
             fm.assign(dag.num_states(), kNegVec);
-            fm[0] = {0.0, detail_v8_mwd::kNegInf, detail_v8_mwd::kNegInf, detail_v8_mwd::kNegInf};
+            fm[0] = DoraVec{
+                {0.0, detail_v8_mwd::kNegInf, detail_v8_mwd::kNegInf, detail_v8_mwd::kNegInf}
+            };
             for (int r = 0; r < dag.n_layers; ++r) {
                 const int face = f_off + r;
                 const int cap = static_cast<int>(eff_orig[face]);

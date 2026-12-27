@@ -1532,8 +1532,19 @@ def test_w_true_self_consistency_and_mis_contract() -> None:
     )
 
     w_pick_34 = _fold_hands_37_to_34(mis_worlds[rows, pick_ord])
+    raised_34_hv = False
+    try:
+        mext.sample_defensive_mis_worlds_batch(
+            bpool, sb_div, b1_div, b2_div, shortlist, w_true_u8=w_pick_34, **mis_kw
+        )
+    except ValueError:
+        raised_34_hv = True
+    assert raised_34_hv, "34-wide w_true_u8 with k_marked_hv > 0 must raise ValueError"
+
+    mis_kw_no_hv = dict(mis_kw)
+    mis_kw_no_hv["k_marked_hv"] = 0
     out_34 = mext.sample_defensive_mis_worlds_batch(
-        bpool, sb_div, b1_div, b2_div, shortlist, w_true_u8=w_pick_34, **mis_kw
+        bpool, sb_div, b1_div, b2_div, shortlist, w_true_u8=w_pick_34, **mis_kw_no_hv
     )
     assert bool(np.all(out_34["w_true_valid_u8"] == 1))
     assert float(np.max(np.abs(out_34["w_true_log_w_base_f64"] - mis_lwb[rows, pick_ord]))) <= 1e-12

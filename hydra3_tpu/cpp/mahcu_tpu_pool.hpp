@@ -6390,8 +6390,17 @@ private:
                     }
                     bid = 0U;
                 } else if (n_distinct == 1) {
-                    const int bk = 1 + (m0 % 3);
+                    int bk = 1 + (m0 % 3);
                     ++m0;
+                    if (n[bk] >= b_caps[bk]) {
+                        const int alt1 = (bk % 3) + 1;
+                        const int alt2 = ((bk + 1) % 3) + 1;
+                        if (n[alt1] < b_caps[alt1]) {
+                            bk = alt1;
+                        } else if (n[alt2] < b_caps[alt2]) {
+                            bk = alt2;
+                        }
+                    }
                     if (n[bk] < b_caps[bk]) {
                         fb.gids[bk].ptr[n[bk]++] = g;
                         bid = static_cast<u8>(bk);
@@ -6401,8 +6410,11 @@ private:
                     }
                 } else if (n_distinct == 2) {
                     if (sk == b_slots[0]) {
-                        const int bk = ((m0 & 1) == 0) ? 1 : 3;
+                        int bk = ((m0 & 1) == 0) ? 1 : 3;
                         ++m0;
+                        if (n[bk] >= b_caps[bk]) {
+                            bk = (bk == 1) ? 3 : 1;
+                        }
                         if (n[bk] < b_caps[bk]) {
                             fb.gids[bk].ptr[n[bk]++] = g;
                             bid = static_cast<u8>(bk);

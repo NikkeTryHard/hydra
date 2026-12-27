@@ -656,8 +656,10 @@ inline constexpr u8 kFastToMarkedChiiCls[hydra3::v8_dfa::kNumChiiCls] = {
 };
 
 // Prefix-memoized forward DP on the L1-resident UnifiedTenpaiAutomaton LayeredDfaTable.
-// Layers 0..prefix_len are reused directly from root_f without copying; layers
-// prefix_len+1..kLayers are computed into local_f. When prefix_len == 0, root_f is unused.
+// Layers 0..prefix_len are reused directly from root_f (indexed by root_layer_off) without
+// copying; layers prefix_len+1..kLayers are computed into local_f (indexed by local_layer_off).
+// When root_f == nullptr or prefix_len <= 0, root_f is unused and all layers 0..kLayers live in
+// local_f.
 template <int kLayers, u16 kStateCap, u16 kFwdCap, u16 kEdgeCap, u16 kTermCap>
 inline void fast_table_forward_dp_prefix(
     const hydra3::v8_dfa::LayeredDfaTable<kLayers, kStateCap, kFwdCap, kEdgeCap, kTermCap>& tbl,
@@ -665,27 +667,32 @@ inline void fast_table_forward_dp_prefix(
     const double (*b_pow)[5],
     int rc_o,
     const double* root_f,
+    const u16* root_layer_off,
     int prefix_len,
-    double* local_f
+    double* local_f,
+    const u16* local_layer_off
 ) noexcept {
     assert(rc_o >= 0 && rc_o <= kMaxConcealed);
-    if (rc_o < 0 || rc_o > kMaxConcealed || prefix_len >= kLayers) {
+    const int eff_prefix =
+        (root_f != nullptr && root_layer_off != nullptr && prefix_len > 0) ? prefix_len : 0;
+    if (rc_o < 0 || rc_o > kMaxConcealed || eff_prefix >= kLayers) {
         return;
     }
-    if (prefix_len <= 0) {
-        local_f[0] = 1.0;
+    if (eff_prefix == 0) {
+        local_f[local_layer_off[0]] = 1.0;
     }
-    const int r_start = (prefix_len > 0) ? prefix_len : 0;
-    for (int r = r_start; r < kLayers; ++r) {
-        const u16 prev_off = tbl.layer_off[r];
-        const u16 curr_off = tbl.layer_off[r + 1];
+    for (int r = eff_prefix; r < kLayers; ++r) {
+        const u16 tbl_prev_off = tbl.layer_off[r];
         const u16 prev_end = tbl.layer_tot_end[r][rc_o];
         const u16 curr_end = tbl.layer_tot_end[r + 1][rc_o];
-        double* const curr = local_f + curr_off;
-        std::memset(curr, 0, static_cast<std::size_t>(curr_end) * sizeof(double));
-        const double* const prev = (root_f != nullptr && prefix_len > 0 && r == prefix_len)
-            ? (root_f + prev_off)
-            : (local_f + prev_off);
+        double* const curr = local_f + local_layer_off[r + 1];
+        if (curr_end > 0U) {
+            std::memset(curr, 0, static_cast<std::size_t>(curr_end) * sizeof(double));
+        }
+        const double* const prev =
+            (root_f != nullptr && root_layer_off != nullptr && eff_prefix > 0 && r == eff_prefix)
+            ? (root_f + root_layer_off[r])
+            : (local_f + local_layer_off[r]);
         const int cap = static_cast<int>(eff_cap[r]);
         const double* const wp = b_pow[r];
         for (u16 u = 0U; u < prev_end; ++u) {
@@ -693,9 +700,9 @@ inline void fast_table_forward_dp_prefix(
             if (fu == 0.0) {
                 continue;
             }
-            const int rem = rc_o - static_cast<int>(tbl.state_tot[prev_off + u]);
+            const int rem = rc_o - static_cast<int>(tbl.state_tot[tbl_prev_off + u]);
             const int cmax = (cap < rem) ? cap : rem;
-            const u8* const row = tbl.fwd[prev_off + u];
+            const u8* const row = tbl.fwd[tbl_prev_off + u];
             for (int c = 0; c <= cmax; ++c) {
                 const u8 v = row[c];
                 if (v != hydra3::v8_dfa::kDeadState) {
@@ -707,15 +714,18 @@ inline void fast_table_forward_dp_prefix(
 }
 
 // Split-buffer backward marginals for UnifiedTenpaiAutomaton LayeredDfaTable matching
-// fast_table_forward_dp_prefix (layers <= prefix_len read from root_f, > prefix_len from local_f).
+// fast_table_forward_dp_prefix (layers <= prefix_len read from root_f + root_layer_off[r],
+// layers > prefix_len read from local_f + local_layer_off[r]).
 template <int kLayers, u16 kStateCap, u16 kFwdCap, u16 kEdgeCap, u16 kTermCap>
 inline void fast_table_backward_marginals_split(
     const hydra3::v8_dfa::LayeredDfaTable<kLayers, kStateCap, kFwdCap, kEdgeCap, kTermCap>& tbl,
     const u8* eff_cap,
     const double (*b_pow)[5],
     const double* root_f,
+    const u16* root_layer_off,
     int prefix_len,
     const double* local_f,
+    const u16* local_layer_off,
     const double* b_term,
     int rc_o,
     double* out_e_cnt
@@ -724,11 +734,14 @@ inline void fast_table_backward_marginals_split(
     if (rc_o < 0 || rc_o > kMaxConcealed) {
         return;
     }
+    const int eff_prefix =
+        (root_f != nullptr && root_layer_off != nullptr && prefix_len > 0) ? prefix_len : 0;
     double b_layer[2][256];
-    const u16 term_off = tbl.layer_off[kLayers];
     const u16 term_end = tbl.layer_tot_end[kLayers][rc_o];
     const double* const f_term =
-        ((root_f != nullptr && prefix_len >= kLayers) ? root_f : local_f) + term_off;
+        (root_f != nullptr && root_layer_off != nullptr && eff_prefix >= kLayers)
+        ? (root_f + root_layer_off[kLayers])
+        : (local_f + local_layer_off[kLayers]);
     double* const b_term_dst = b_layer[kLayers & 1];
     bool any_live = false;
     for (u16 q = 0U; q < term_end; ++q) {
@@ -745,13 +758,14 @@ inline void fast_table_backward_marginals_split(
         return;
     }
     for (int r = kLayers - 1; r >= 0; --r) {
-        const u16 prev_off = tbl.layer_off[r];
+        const u16 tbl_prev_off = tbl.layer_off[r];
         const u16 prev_end = tbl.layer_tot_end[r][rc_o];
         const double* const b_curr = b_layer[(r + 1) & 1];
         double* const b_prev = b_layer[r & 1];
         const double* const f_prev =
-            ((root_f != nullptr && prefix_len > 0 && r <= prefix_len) ? root_f : local_f) +
-            prev_off;
+            (root_f != nullptr && root_layer_off != nullptr && eff_prefix > 0 && r <= eff_prefix)
+            ? (root_f + root_layer_off[r])
+            : (local_f + local_layer_off[r]);
         const int cap = static_cast<int>(eff_cap[r]);
         const double* const wp = b_pow[r];
         double e_face = 0.0;
@@ -763,9 +777,9 @@ inline void fast_table_backward_marginals_split(
                 }
                 continue;
             }
-            const int rem = rc_o - static_cast<int>(tbl.state_tot[prev_off + u]);
+            const int rem = rc_o - static_cast<int>(tbl.state_tot[tbl_prev_off + u]);
             const int cmax = (cap < rem) ? cap : rem;
-            const u8* const row = tbl.fwd[prev_off + u];
+            const u8* const row = tbl.fwd[tbl_prev_off + u];
             const u8 v0 = row[0];
             double bu = (v0 != hydra3::v8_dfa::kDeadState) ? b_curr[v0] : 0.0;
             double fu_e = 0.0;
@@ -789,25 +803,31 @@ inline void fast_table_backward_marginals_split(
 }
 
 // Split-buffer reverse sampling for UnifiedTenpaiAutomaton LayeredDfaTable matching
-// fast_table_forward_dp_prefix (layers <= prefix_len read from root_f, > prefix_len from local_f).
+// fast_table_forward_dp_prefix (layers <= prefix_len read from root_f + root_layer_off[r],
+// layers > prefix_len read from local_f + local_layer_off[r]).
 template <int kLayers, u16 kStateCap, u16 kFwdCap, u16 kEdgeCap, u16 kTermCap>
 inline void fast_table_reverse_sample_split(
     const hydra3::v8_dfa::LayeredDfaTable<kLayers, kStateCap, kFwdCap, kEdgeCap, kTermCap>& tbl,
     const u8* eff_cap,
     const double (*b_pow)[5],
     const double* root_f,
+    const u16* root_layer_off,
     int prefix_len,
     const double* local_f,
+    const u16* local_layer_off,
     u8 term_id,
     u64& rng,
     u8* out_counts,
     double* out_log_q_fb
 ) noexcept {
+    const int eff_prefix =
+        (root_f != nullptr && root_layer_off != nullptr && prefix_len > 0) ? prefix_len : 0;
     u8 v = term_id;
     for (int r = kLayers - 1; r >= 0; --r) {
         const double* const prev =
-            ((root_f != nullptr && prefix_len > 0 && r <= prefix_len) ? root_f : local_f) +
-            tbl.layer_off[r];
+            (root_f != nullptr && root_layer_off != nullptr && eff_prefix > 0 && r <= eff_prefix)
+            ? (root_f + root_layer_off[r])
+            : (local_f + local_layer_off[r]);
         const u8 cap = eff_cap[r];
         const double* const wp = b_pow[r];
         const u16 base = tbl.rev_layer_off[r];
@@ -1666,27 +1686,32 @@ struct MarkedLayeredDfaTable {
         u16 group_g_mask,
         int rc_o,
         const double* root_f,
+        const u16* root_layer_off,
         int prefix_len,
-        double* local_f
+        double* local_f,
+        const u16* local_layer_off
     ) const noexcept {
         assert(rc_o >= 0 && rc_o <= kMaxConcealed);
-        if (rc_o < 0 || rc_o > kMaxConcealed || prefix_len >= kLayers) {
+        const int eff_prefix =
+            (root_f != nullptr && root_layer_off != nullptr && prefix_len > 0) ? prefix_len : 0;
+        if (rc_o < 0 || rc_o > kMaxConcealed || eff_prefix >= kLayers) {
             return;
         }
-        if (prefix_len <= 0) {
-            local_f[0] = 1.0;
+        if (eff_prefix == 0) {
+            local_f[local_layer_off[0]] = 1.0;
         }
-        const int r_start = (prefix_len > 0) ? prefix_len : 0;
-        for (int r = r_start; r < kLayers; ++r) {
-            const u16 prev_off = layer_off[r];
-            const u16 curr_off = layer_off[r + 1];
+        for (int r = eff_prefix; r < kLayers; ++r) {
+            const u16 tbl_prev_off = layer_off[r];
             const u16 prev_end = layer_tot_end[r][rc_o];
             const u16 curr_end = layer_tot_end[r + 1][rc_o];
-            double* const curr = local_f + curr_off;
-            std::memset(curr, 0, static_cast<std::size_t>(curr_end) * sizeof(double));
-            const double* const prev = (root_f != nullptr && prefix_len > 0 && r == prefix_len)
-                ? (root_f + prev_off)
-                : (local_f + prev_off);
+            double* const curr = local_f + local_layer_off[r + 1];
+            if (curr_end > 0U) {
+                std::memset(curr, 0, static_cast<std::size_t>(curr_end) * sizeof(double));
+            }
+            const double* const prev = (root_f != nullptr && root_layer_off != nullptr &&
+                                        eff_prefix > 0 && r == eff_prefix)
+                ? (root_f + root_layer_off[r])
+                : (local_f + local_layer_off[r]);
             const int cap = static_cast<int>(eff_cap[r]);
             const double* const wp = b_pow[r];
             const int g = static_cast<int>((group_g_mask >> static_cast<unsigned>(r)) & 1U);
@@ -1695,9 +1720,9 @@ struct MarkedLayeredDfaTable {
                 if (fu == 0.0) {
                     continue;
                 }
-                const int rem = rc_o - static_cast<int>(state_tot[prev_off + u]);
+                const int rem = rc_o - static_cast<int>(state_tot[tbl_prev_off + u]);
                 const int cmax = (cap < rem) ? cap : rem;
-                const u16* const row = fwd[prev_off + u][g];
+                const u16* const row = fwd[tbl_prev_off + u][g];
                 for (int c = 0; c <= cmax; ++c) {
                     const u16 v = row[c];
                     if (v != kMarkedDeadState) {
@@ -1715,7 +1740,17 @@ struct MarkedLayeredDfaTable {
         int rc_o,
         double* f_buf
     ) const noexcept {
-        forward_dp_prefix(eff_cap, b_pow, group_g_mask, rc_o, nullptr, 0, f_buf);
+        forward_dp_prefix(
+            eff_cap,
+            b_pow,
+            group_g_mask,
+            rc_o,
+            nullptr,
+            nullptr,
+            0,
+            f_buf,
+            layer_off
+        );
     }
 
     void forward_tropical_max(
@@ -1825,8 +1860,10 @@ struct MarkedLayeredDfaTable {
         const u8* eff_cap,
         const double (*b_pow)[5],
         const double* root_f,
+        const u16* root_layer_off,
         int prefix_len,
         const double* local_f,
+        const u16* local_layer_off,
         const double* b_term,
         u16 group_g_mask,
         int rc_o,
@@ -1836,11 +1873,14 @@ struct MarkedLayeredDfaTable {
         if (rc_o < 0 || rc_o > kMaxConcealed) {
             return;
         }
+        const int eff_prefix =
+            (root_f != nullptr && root_layer_off != nullptr && prefix_len > 0) ? prefix_len : 0;
         double b_layer[2][kMaxWidth];
-        const u16 term_off = layer_off[kLayers];
         const u16 term_end = layer_tot_end[kLayers][rc_o];
         const double* const f_term =
-            ((root_f != nullptr && prefix_len >= kLayers) ? root_f : local_f) + term_off;
+            (root_f != nullptr && root_layer_off != nullptr && eff_prefix >= kLayers)
+            ? (root_f + root_layer_off[kLayers])
+            : (local_f + local_layer_off[kLayers]);
         double* const b_term_dst = b_layer[kLayers & 1];
         bool any_live = false;
         for (u16 q = 0U; q < term_end; ++q) {
@@ -1857,13 +1897,14 @@ struct MarkedLayeredDfaTable {
             return;
         }
         for (int r = kLayers - 1; r >= 0; --r) {
-            const u16 prev_off = layer_off[r];
+            const u16 tbl_prev_off = layer_off[r];
             const u16 prev_end = layer_tot_end[r][rc_o];
             const double* const b_curr = b_layer[(r + 1) & 1];
             double* const b_prev = b_layer[r & 1];
-            const double* const f_prev =
-                ((root_f != nullptr && prefix_len > 0 && r <= prefix_len) ? root_f : local_f) +
-                prev_off;
+            const double* const f_prev = (root_f != nullptr && root_layer_off != nullptr &&
+                                          eff_prefix > 0 && r <= eff_prefix)
+                ? (root_f + root_layer_off[r])
+                : (local_f + local_layer_off[r]);
             const int cap = static_cast<int>(eff_cap[r]);
             const double* const wp = b_pow[r];
             const int g = static_cast<int>((group_g_mask >> static_cast<unsigned>(r)) & 1U);
@@ -1876,9 +1917,9 @@ struct MarkedLayeredDfaTable {
                     }
                     continue;
                 }
-                const int rem = rc_o - static_cast<int>(state_tot[prev_off + u]);
+                const int rem = rc_o - static_cast<int>(state_tot[tbl_prev_off + u]);
                 const int cmax = (cap < rem) ? cap : rem;
-                const u16* const row = fwd[prev_off + u][g];
+                const u16* const row = fwd[tbl_prev_off + u][g];
                 const u16 v0 = row[0];
                 double bu = (v0 != kMarkedDeadState) ? b_curr[v0] : 0.0;
                 double fu_e = 0.0;
@@ -1914,8 +1955,10 @@ struct MarkedLayeredDfaTable {
             eff_cap,
             b_pow,
             nullptr,
+            nullptr,
             0,
             f_buf,
+            layer_off,
             b_term,
             group_g_mask,
             rc_o,
@@ -1927,19 +1970,24 @@ struct MarkedLayeredDfaTable {
         const u8* eff_cap,
         const double (*b_pow)[5],
         const double* root_f,
+        const u16* root_layer_off,
         int prefix_len,
         const double* local_f,
+        const u16* local_layer_off,
         u16 group_g_mask,
         u8 term_id,
         u64& rng,
         u8* out_counts,
         double* out_log_q_fb
     ) const noexcept {
+        const int eff_prefix =
+            (root_f != nullptr && root_layer_off != nullptr && prefix_len > 0) ? prefix_len : 0;
         u16 v = static_cast<u16>(term_id);
         for (int r = kLayers - 1; r >= 0; --r) {
-            const double* const prev =
-                ((root_f != nullptr && prefix_len > 0 && r <= prefix_len) ? root_f : local_f) +
-                layer_off[r];
+            const double* const prev = (root_f != nullptr && root_layer_off != nullptr &&
+                                        eff_prefix > 0 && r <= eff_prefix)
+                ? (root_f + root_layer_off[r])
+                : (local_f + local_layer_off[r]);
             const u8 cap = eff_cap[r];
             const double* const wp = b_pow[r];
             const int g = static_cast<int>((group_g_mask >> static_cast<unsigned>(r)) & 1U);
@@ -1985,8 +2033,10 @@ struct MarkedLayeredDfaTable {
             eff_cap,
             b_pow,
             nullptr,
+            nullptr,
             0,
             f_buf,
+            layer_off,
             group_g_mask,
             term_id,
             rng,
@@ -2491,6 +2541,13 @@ inline MarkedSuitDfaCensus measure_fixed_mask_marked_suit_dfa(u16 suit_g_mask) {
     };
 }
 
+// Dense L1d-compact root forward DP cache for MarkedGenbutsuWorkspace.
+// All 4 groups (3 suits + 1 honor) are packed contiguously into `f_buf` using per-group
+// `grp_off[0..4]` and per-layer `layer_off[g][0..n_layers+1]` sized strictly to each group's
+// active table (`fast_dfa_` when `group_uses_fast[g]`, else marked table) and active tile bound
+// `[0 .. layer_tot_end[r][rc_o])` while preserving exact intra-layer DFA state IDs.
+// For 3 fast suits + 1 fast honor at rc_o=13, active DP storage is 3,454 doubles (26.98 KiB),
+// 5.18x smaller than fixed 3 * kMarkedSuitStateCap + kMarkedHonorStateCap (139.75 KiB).
 struct MarkedRootDpCache {
     bool valid = false;
     int rc_o = 0;
@@ -2500,6 +2557,8 @@ struct MarkedRootDpCache {
     double log_scale = 0.0;
     double min_lb = detail::kPosInf;
     bool group_uses_fast[4] = {};
+    u32 grp_off[5] = {};
+    u16 layer_off[4][kSuitRanks + 2] = {};
     std::array<double, kTileFaces> theta{};
     u8 root_avail[kTileFaces] = {};
     u8 root_orig_cap[kTileFaces] = {};
@@ -2508,15 +2567,34 @@ struct MarkedRootDpCache {
     double root_bh_pow[kTileFaces][5] = {};
     double root_b_pow[kTileFaces][5] = {};
     double root_log_b_pow[kTileFaces][5] = {};
-    std::vector<double> suit_f_buf;
-    double hon_f[kMarkedHonorStateCap] = {};
+    std::vector<double> f_buf;
+
+    const double* grp_f_ptr(int g) const noexcept {
+        return f_buf.data() + grp_off[g];
+    }
+
+    double* grp_f_ptr(int g) noexcept {
+        return f_buf.data() + grp_off[g];
+    }
+
+    const u16* grp_layer_off(int g) const noexcept {
+        return layer_off[g];
+    }
 
     const double* suit_f_ptr(int m) const noexcept {
-        return suit_f_buf.data() + static_cast<std::size_t>(m) * kMarkedSuitStateCap;
+        return grp_f_ptr(m);
     }
 
     double* suit_f_ptr(int m) noexcept {
-        return suit_f_buf.data() + static_cast<std::size_t>(m) * kMarkedSuitStateCap;
+        return grp_f_ptr(m);
+    }
+
+    const double* hon_f_ptr() const noexcept {
+        return grp_f_ptr(3);
+    }
+
+    std::size_t active_f_doubles() const noexcept {
+        return static_cast<std::size_t>(grp_off[4]);
     }
 };
 
@@ -2580,9 +2658,7 @@ public:
             group_uses_fast_[3] = (hgm == 0U);
         }
 
-        if (suit_f_buf_.size() < static_cast<std::size_t>(3U * kMarkedSuitStateCap)) {
-            suit_f_buf_.resize(static_cast<std::size_t>(3U * kMarkedSuitStateCap), 0.0);
-        }
+        configure_full_compact_layout(dfa);
 
         double lb[kTileFaces];
         double min_lb = detail::kPosInf;
@@ -2666,8 +2742,9 @@ public:
         if (!prepared_ || used_tropical_ || dfa_ == nullptr || root_cache_ != nullptr) {
             return;
         }
-        if (cache.suit_f_buf.size() < static_cast<std::size_t>(3U * kMarkedSuitStateCap)) {
-            cache.suit_f_buf.resize(static_cast<std::size_t>(3U * kMarkedSuitStateCap), 0.0);
+        const std::size_t need = static_cast<std::size_t>(grp_off_[4]);
+        if (cache.f_buf.size() < need) {
+            cache.f_buf.resize(need, 0.0);
         }
         cache.rc_o = rc_o_;
         cache.include_copy_mult = include_copy_mult_;
@@ -2678,6 +2755,8 @@ public:
         for (int g = 0; g < 4; ++g) {
             cache.group_uses_fast[g] = group_uses_fast_[g];
         }
+        std::memcpy(cache.grp_off, grp_off_, sizeof(cache.grp_off));
+        std::memcpy(cache.layer_off, local_layer_off_, sizeof(cache.layer_off));
         cache.theta = theta_;
         std::memcpy(cache.root_avail, avail_clamped_, sizeof(cache.root_avail));
         std::memcpy(cache.root_orig_cap, orig_cap_, sizeof(cache.root_orig_cap));
@@ -2686,18 +2765,9 @@ public:
         std::memcpy(cache.root_bh_pow, bh_pow_, sizeof(cache.root_bh_pow));
         std::memcpy(cache.root_b_pow, b_pow_, sizeof(cache.root_b_pow));
         std::memcpy(cache.root_log_b_pow, log_b_pow_, sizeof(cache.root_log_b_pow));
-        for (int m = 0; m < 3; ++m) {
-            const u16 n_st =
-                group_uses_fast_[m] ? fast_dfa_->suit().total_states : dfa_->suit().total_states;
-            std::memcpy(
-                cache.suit_f_ptr(m),
-                suit_f_ptr(m),
-                static_cast<std::size_t>(n_st) * sizeof(double)
-            );
+        if (need > 0U) {
+            std::memcpy(cache.f_buf.data(), f_buf_.data(), need * sizeof(double));
         }
-        const u16 hn_st =
-            group_uses_fast_[3] ? fast_dfa_->honor().total_states : dfa_->honor().total_states;
-        std::memcpy(cache.hon_f, hon_f_, static_cast<std::size_t>(hn_st) * sizeof(double));
         cache.valid = true;
     }
 
@@ -2787,10 +2857,6 @@ public:
             grp_prefix_len_[g] = 0;
         }
 
-        if (suit_f_buf_.size() < static_cast<std::size_t>(3U * kMarkedSuitStateCap)) {
-            suit_f_buf_.resize(static_cast<std::size_t>(3U * kMarkedSuitStateCap), 0.0);
-        }
-
         const double dbl_min = std::numeric_limits<double>::min();
         bool weights_ok = true;
         for (int g = 0; g < 4; ++g) {
@@ -2860,6 +2926,7 @@ public:
         }
 
         if (weights_ok) {
+            configure_suffix_compact_layout(cache);
             run_forward_all_cached(dfa, cache);
         }
 
@@ -2940,15 +3007,19 @@ public:
         sample_group_terminals(dfa, rng, chosen_q, lq_ptr);
         for (int m = 0; m < 3; ++m) {
             const double* const root_f =
-                (root_cache_ != nullptr) ? root_cache_->suit_f_ptr(m) : nullptr;
+                (root_cache_ != nullptr) ? root_cache_->grp_f_ptr(m) : nullptr;
+            const u16* const root_lo =
+                (root_cache_ != nullptr) ? root_cache_->grp_layer_off(m) : nullptr;
             if (group_uses_fast_[m]) {
                 detail::fast_table_reverse_sample_split(
                     fast_dfa_->suit(),
                     eff_cap_ + m * 9,
                     b_pow_ + m * 9,
                     root_f,
+                    root_lo,
                     grp_prefix_len_[m],
-                    suit_f_ptr(m),
+                    grp_f_ptr(m),
+                    local_layer_off_[m],
                     chosen_q[m],
                     rng,
                     out_h34 + m * 9,
@@ -2961,8 +3032,10 @@ public:
                     eff_cap_ + m * 9,
                     b_pow_ + m * 9,
                     root_f,
+                    root_lo,
                     grp_prefix_len_[m],
-                    suit_f_ptr(m),
+                    grp_f_ptr(m),
+                    local_layer_off_[m],
                     gm,
                     chosen_q[m],
                     rng,
@@ -2971,15 +3044,20 @@ public:
                 );
             }
         }
-        const double* const root_hf = (root_cache_ != nullptr) ? root_cache_->hon_f : nullptr;
+        const double* const root_hf =
+            (root_cache_ != nullptr) ? root_cache_->grp_f_ptr(3) : nullptr;
+        const u16* const root_hlo =
+            (root_cache_ != nullptr) ? root_cache_->grp_layer_off(3) : nullptr;
         if (group_uses_fast_[3]) {
             detail::fast_table_reverse_sample_split(
                 fast_dfa_->honor(),
                 eff_cap_ + 27,
                 b_pow_ + 27,
                 root_hf,
+                root_hlo,
                 grp_prefix_len_[3],
-                hon_f_,
+                grp_f_ptr(3),
+                local_layer_off_[3],
                 chosen_q[3],
                 rng,
                 out_h34 + 27,
@@ -2991,8 +3069,10 @@ public:
                 eff_cap_ + 27,
                 b_pow_ + 27,
                 root_hf,
+                root_hlo,
                 grp_prefix_len_[3],
-                hon_f_,
+                grp_f_ptr(3),
+                local_layer_off_[3],
                 hgm,
                 chosen_q[3],
                 rng,
@@ -3058,7 +3138,7 @@ public:
             double b_term[4][kMarkedSuitTermCap] = {};
             for (int g = 3; g >= 0; --g) {
                 const bool is_fast = group_uses_fast_[g];
-                const double* const z_g = grp_term_f_ptr(g) + group_term_off(dfa, g);
+                const double* const z_g = grp_term_ptr(g);
                 const hydra3::v8_dfa::TermInfo* const terms = group_terms(dfa, g);
                 const u16 q_end = group_term_end(dfa, g, rc_o_);
 
@@ -3122,15 +3202,19 @@ public:
 
             for (int m = 0; m < 3; ++m) {
                 const double* const root_f =
-                    (root_cache_ != nullptr) ? root_cache_->suit_f_ptr(m) : nullptr;
+                    (root_cache_ != nullptr) ? root_cache_->grp_f_ptr(m) : nullptr;
+                const u16* const root_lo =
+                    (root_cache_ != nullptr) ? root_cache_->grp_layer_off(m) : nullptr;
                 if (group_uses_fast_[m]) {
                     detail::fast_table_backward_marginals_split(
                         fast_dfa_->suit(),
                         eff_cap_ + m * 9,
                         b_pow_ + m * 9,
                         root_f,
+                        root_lo,
                         grp_prefix_len_[m],
-                        suit_f_ptr(m),
+                        grp_f_ptr(m),
+                        local_layer_off_[m],
                         b_term[m],
                         rc_o_,
                         out_e_cnt + m * 9
@@ -3142,8 +3226,10 @@ public:
                         eff_cap_ + m * 9,
                         b_pow_ + m * 9,
                         root_f,
+                        root_lo,
                         grp_prefix_len_[m],
-                        suit_f_ptr(m),
+                        grp_f_ptr(m),
+                        local_layer_off_[m],
                         b_term[m],
                         gm,
                         rc_o_,
@@ -3151,15 +3237,20 @@ public:
                     );
                 }
             }
-            const double* const root_hf = (root_cache_ != nullptr) ? root_cache_->hon_f : nullptr;
+            const double* const root_hf =
+                (root_cache_ != nullptr) ? root_cache_->grp_f_ptr(3) : nullptr;
+            const u16* const root_hlo =
+                (root_cache_ != nullptr) ? root_cache_->grp_layer_off(3) : nullptr;
             if (group_uses_fast_[3]) {
                 detail::fast_table_backward_marginals_split(
                     fast_dfa_->honor(),
                     eff_cap_ + 27,
                     b_pow_ + 27,
                     root_hf,
+                    root_hlo,
                     grp_prefix_len_[3],
-                    hon_f_,
+                    grp_f_ptr(3),
+                    local_layer_off_[3],
                     b_term[3],
                     rc_o_,
                     out_e_cnt + 27
@@ -3170,8 +3261,10 @@ public:
                     eff_cap_ + 27,
                     b_pow_ + 27,
                     root_hf,
+                    root_hlo,
                     grp_prefix_len_[3],
-                    hon_f_,
+                    grp_f_ptr(3),
+                    local_layer_off_[3],
                     b_term[3],
                     hgm,
                     rc_o_,
@@ -3251,25 +3344,96 @@ private:
     double b_pow_[kTileFaces][5] = {};
     double log_b_pow_[kTileFaces][5] = {};
 
-    std::vector<double> suit_f_buf_;
-    double hon_f_[kMarkedHonorStateCap] = {};
+    std::vector<double> f_buf_;
+    u32 grp_off_[5] = {};
+    u16 local_layer_off_[4][kSuitRanks + 2] = {};
     double group_dp_[5][kMarkedNumLiveAgg][kMaxConcealed + 1] = {};
     double koku_w_[kKokushiShapes] = {};
 
-    double* suit_f_ptr(int m) noexcept {
-        return suit_f_buf_.data() + static_cast<std::size_t>(m) * kMarkedSuitStateCap;
+    double* grp_f_ptr(int g) noexcept {
+        return f_buf_.data() + grp_off_[g];
     }
 
-    const double* suit_f_ptr(int m) const noexcept {
-        return suit_f_buf_.data() + static_cast<std::size_t>(m) * kMarkedSuitStateCap;
+    const double* grp_f_ptr(int g) const noexcept {
+        return f_buf_.data() + grp_off_[g];
     }
 
-    const double* grp_term_f_ptr(int g) const noexcept {
+    const double* grp_term_ptr(int g) const noexcept {
         const int n_layers = (g < 3) ? kSuitRanks : kHonorFaces;
         if (root_cache_ != nullptr && grp_prefix_len_[g] >= n_layers) {
-            return (g < 3) ? root_cache_->suit_f_ptr(g) : root_cache_->hon_f;
+            return root_cache_->grp_f_ptr(g) + root_cache_->grp_layer_off(g)[n_layers];
         }
-        return (g < 3) ? suit_f_ptr(g) : hon_f_;
+        return grp_f_ptr(g) + local_layer_off_[g][n_layers];
+    }
+
+    void configure_full_compact_layout(const MarkedGenbutsuAutomaton& dfa) {
+        u32 total = 0U;
+        for (int g = 0; g < 3; ++g) {
+            grp_off_[g] = total;
+            u16 cur = 0U;
+            const auto& suit_end =
+                group_uses_fast_[g] ? fast_dfa_->suit().layer_tot_end : dfa.suit().layer_tot_end;
+            for (int r = 0; r <= kSuitRanks; ++r) {
+                local_layer_off_[g][r] = cur;
+                cur = static_cast<u16>(cur + suit_end[r][rc_o_]);
+            }
+            local_layer_off_[g][kSuitRanks + 1] = cur;
+            total += static_cast<u32>(cur);
+        }
+        {
+            constexpr int g = 3;
+            grp_off_[g] = total;
+            u16 cur = 0U;
+            const auto& hon_end =
+                group_uses_fast_[g] ? fast_dfa_->honor().layer_tot_end : dfa.honor().layer_tot_end;
+            for (int r = 0; r <= kHonorFaces; ++r) {
+                local_layer_off_[g][r] = cur;
+                cur = static_cast<u16>(cur + hon_end[r][rc_o_]);
+            }
+            local_layer_off_[g][kHonorFaces + 1] = cur;
+            for (int r = kHonorFaces + 2; r < kSuitRanks + 2; ++r) {
+                local_layer_off_[g][r] = 0U;
+            }
+            total += static_cast<u32>(cur);
+        }
+        grp_off_[4] = total;
+        if (f_buf_.size() < static_cast<std::size_t>(total)) {
+            f_buf_.resize(static_cast<std::size_t>(total), 0.0);
+        }
+    }
+
+    // Pack only dirty suffix layers (r > prefix_len, or 0..n_layers when prefix_len == 0)
+    // contiguously from f_buf_.data() + 0 so per-world writes stay L1d-resident.
+    void configure_suffix_compact_layout(const MarkedRootDpCache& cache) {
+        u32 total = 0U;
+        for (int g = 0; g < 4; ++g) {
+            const int n_layers = (g < 3) ? kSuitRanks : kHonorFaces;
+            grp_off_[g] = total;
+            const int p = grp_prefix_len_[g];
+            if (p >= n_layers) {
+                for (int r = 0; r < kSuitRanks + 2; ++r) {
+                    local_layer_off_[g][r] = 0U;
+                }
+                continue;
+            }
+            const int r_first = (p > 0) ? (p + 1) : 0;
+            const u16 base = cache.layer_off[g][r_first];
+            const u16 end = cache.layer_off[g][n_layers + 1];
+            for (int r = 0; r < r_first; ++r) {
+                local_layer_off_[g][r] = 0U;
+            }
+            for (int r = r_first; r <= n_layers + 1; ++r) {
+                local_layer_off_[g][r] = static_cast<u16>(cache.layer_off[g][r] - base);
+            }
+            for (int r = n_layers + 2; r < kSuitRanks + 2; ++r) {
+                local_layer_off_[g][r] = 0U;
+            }
+            total += static_cast<u32>(end - base);
+        }
+        grp_off_[4] = total;
+        if (f_buf_.size() < static_cast<std::size_t>(total)) {
+            f_buf_.resize(static_cast<std::size_t>(total), 0.0);
+        }
     }
 
     u16 group_term_off(const MarkedGenbutsuAutomaton& dfa, int g) const noexcept {
@@ -3365,19 +3529,58 @@ private:
     void run_forward_all(const MarkedGenbutsuAutomaton& dfa) noexcept {
         for (int m = 0; m < 3; ++m) {
             if (group_uses_fast_[m]) {
-                fast_dfa_->suit()
-                    .forward_dp(eff_cap_ + m * 9, b_pow_ + m * 9, rc_o_, suit_f_ptr(m));
+                detail::fast_table_forward_dp_prefix(
+                    fast_dfa_->suit(),
+                    eff_cap_ + m * 9,
+                    b_pow_ + m * 9,
+                    rc_o_,
+                    nullptr,
+                    nullptr,
+                    0,
+                    grp_f_ptr(m),
+                    local_layer_off_[m]
+                );
             } else {
                 const u16 gm =
                     static_cast<u16>((genbutsu_mask_ >> static_cast<unsigned>(m * 9)) & 0x1FFU);
-                dfa.suit().forward_dp(eff_cap_ + m * 9, b_pow_ + m * 9, gm, rc_o_, suit_f_ptr(m));
+                dfa.suit().forward_dp_prefix(
+                    eff_cap_ + m * 9,
+                    b_pow_ + m * 9,
+                    gm,
+                    rc_o_,
+                    nullptr,
+                    nullptr,
+                    0,
+                    grp_f_ptr(m),
+                    local_layer_off_[m]
+                );
             }
         }
         if (group_uses_fast_[3]) {
-            fast_dfa_->honor().forward_dp(eff_cap_ + 27, b_pow_ + 27, rc_o_, hon_f_);
+            detail::fast_table_forward_dp_prefix(
+                fast_dfa_->honor(),
+                eff_cap_ + 27,
+                b_pow_ + 27,
+                rc_o_,
+                nullptr,
+                nullptr,
+                0,
+                grp_f_ptr(3),
+                local_layer_off_[3]
+            );
         } else {
             const u16 hgm = static_cast<u16>((genbutsu_mask_ >> 27U) & 0x7FU);
-            dfa.honor().forward_dp(eff_cap_ + 27, b_pow_ + 27, hgm, rc_o_, hon_f_);
+            dfa.honor().forward_dp_prefix(
+                eff_cap_ + 27,
+                b_pow_ + 27,
+                hgm,
+                rc_o_,
+                nullptr,
+                nullptr,
+                0,
+                grp_f_ptr(3),
+                local_layer_off_[3]
+            );
         }
         run_group_dp(dfa);
         if (allow_koku_) {
@@ -3402,9 +3605,11 @@ private:
                     eff_cap_ + m * 9,
                     b_pow_ + m * 9,
                     rc_o_,
-                    cache.suit_f_ptr(m),
+                    cache.grp_f_ptr(m),
+                    cache.grp_layer_off(m),
                     grp_prefix_len_[m],
-                    suit_f_ptr(m)
+                    grp_f_ptr(m),
+                    local_layer_off_[m]
                 );
             } else {
                 const u16 gm =
@@ -3414,9 +3619,11 @@ private:
                     b_pow_ + m * 9,
                     gm,
                     rc_o_,
-                    cache.suit_f_ptr(m),
+                    cache.grp_f_ptr(m),
+                    cache.grp_layer_off(m),
                     grp_prefix_len_[m],
-                    suit_f_ptr(m)
+                    grp_f_ptr(m),
+                    local_layer_off_[m]
                 );
             }
         }
@@ -3427,9 +3634,11 @@ private:
                     eff_cap_ + 27,
                     b_pow_ + 27,
                     rc_o_,
-                    cache.hon_f,
+                    cache.grp_f_ptr(3),
+                    cache.grp_layer_off(3),
                     grp_prefix_len_[3],
-                    hon_f_
+                    grp_f_ptr(3),
+                    local_layer_off_[3]
                 );
             } else {
                 const u16 hgm = static_cast<u16>((genbutsu_mask_ >> 27U) & 0x7FU);
@@ -3438,9 +3647,11 @@ private:
                     b_pow_ + 27,
                     hgm,
                     rc_o_,
-                    cache.hon_f,
+                    cache.grp_f_ptr(3),
+                    cache.grp_layer_off(3),
                     grp_prefix_len_[3],
-                    hon_f_
+                    grp_f_ptr(3),
+                    local_layer_off_[3]
                 );
             }
         }
@@ -3459,7 +3670,24 @@ private:
         const double lb[kTileFaces],
         u8 out_usable_cap[kTileFaces],
         double& out_max_log_w
-    ) noexcept {
+    ) {
+        u32 trop_off[5] = {};
+        u32 trop_total = 0U;
+        for (int g = 0; g < 4; ++g) {
+            trop_off[g] = trop_total;
+            const u16 n_st = group_uses_fast_[g]
+                ? ((g < 3) ? fast_dfa_->suit().total_states : fast_dfa_->honor().total_states)
+                : ((g < 3) ? dfa.suit().total_states : dfa.honor().total_states);
+            trop_total += static_cast<u32>(n_st);
+        }
+        trop_off[4] = trop_total;
+        if (f_buf_.size() < static_cast<std::size_t>(trop_total)) {
+            f_buf_.resize(static_cast<std::size_t>(trop_total), 0.0);
+        }
+        auto trop_ptr = [&](int g) noexcept -> double* {
+            return f_buf_.data() + trop_off[g];
+        };
+
         double log_w[kTileFaces][5];
         for (int t = 0; t < kTileFaces; ++t) {
             log_w[t][0] = 0.0;
@@ -3477,24 +3705,19 @@ private:
         for (int m = 0; m < 3; ++m) {
             if (group_uses_fast_[m]) {
                 fast_dfa_->suit()
-                    .forward_tropical_max(orig_cap + m * 9, log_w + m * 9, rc_o_, suit_f_ptr(m));
+                    .forward_tropical_max(orig_cap + m * 9, log_w + m * 9, rc_o_, trop_ptr(m));
             } else {
                 const u16 gm =
                     static_cast<u16>((genbutsu_mask_ >> static_cast<unsigned>(m * 9)) & 0x1FFU);
-                dfa.suit().forward_tropical_max(
-                    orig_cap + m * 9,
-                    log_w + m * 9,
-                    gm,
-                    rc_o_,
-                    suit_f_ptr(m)
-                );
+                dfa.suit()
+                    .forward_tropical_max(orig_cap + m * 9, log_w + m * 9, gm, rc_o_, trop_ptr(m));
             }
         }
         if (group_uses_fast_[3]) {
-            fast_dfa_->honor().forward_tropical_max(orig_cap + 27, log_w + 27, rc_o_, hon_f_);
+            fast_dfa_->honor().forward_tropical_max(orig_cap + 27, log_w + 27, rc_o_, trop_ptr(3));
         } else {
             const u16 hgm = static_cast<u16>((genbutsu_mask_ >> 27U) & 0x7FU);
-            dfa.honor().forward_tropical_max(orig_cap + 27, log_w + 27, hgm, rc_o_, hon_f_);
+            dfa.honor().forward_tropical_max(orig_cap + 27, log_w + 27, hgm, rc_o_, trop_ptr(3));
         }
 
         const int cmode = allow_chii_ ? 1 : 0;
@@ -3510,7 +3733,7 @@ private:
         bool grp_possible = true;
         for (int g = 0; g < 4; ++g) {
             const bool is_fast = group_uses_fast_[g];
-            const double* const z_g = ((g < 3) ? suit_f_ptr(g) : hon_f_) + group_term_off(dfa, g);
+            const double* const z_g = trop_ptr(g) + group_term_off(dfa, g);
             const hydra3::v8_dfa::TermInfo* const terms = group_terms(dfa, g);
             const u16 q_end = group_term_end(dfa, g, rc_o_);
 
@@ -3640,8 +3863,7 @@ private:
             bool term_live[4][kMarkedSuitTermCap] = {};
             for (int g = 3; g >= 0; --g) {
                 const bool is_fast = group_uses_fast_[g];
-                const double* const z_g =
-                    ((g < 3) ? suit_f_ptr(g) : hon_f_) + group_term_off(dfa, g);
+                const double* const z_g = trop_ptr(g) + group_term_off(dfa, g);
                 const hydra3::v8_dfa::TermInfo* const terms = group_terms(dfa, g);
                 const u16 q_end = group_term_end(dfa, g, rc_o_);
                 for (u8 cur_agg = 0U; cur_agg < kMarkedNumLiveAgg; ++cur_agg) {
@@ -3682,7 +3904,7 @@ private:
                 if (group_uses_fast_[m]) {
                     fast_dfa_->suit().backward_usable_caps(
                         orig_cap + m * 9,
-                        suit_f_ptr(m),
+                        trop_ptr(m),
                         term_live[m],
                         rc_o_,
                         out_usable_cap + m * 9
@@ -3692,7 +3914,7 @@ private:
                         static_cast<u16>((genbutsu_mask_ >> static_cast<unsigned>(m * 9)) & 0x1FFU);
                     dfa.suit().backward_usable_caps(
                         orig_cap + m * 9,
-                        suit_f_ptr(m),
+                        trop_ptr(m),
                         term_live[m],
                         gm,
                         rc_o_,
@@ -3703,7 +3925,7 @@ private:
             if (group_uses_fast_[3]) {
                 fast_dfa_->honor().backward_usable_caps(
                     orig_cap + 27,
-                    hon_f_,
+                    trop_ptr(3),
                     term_live[3],
                     rc_o_,
                     out_usable_cap + 27
@@ -3712,7 +3934,7 @@ private:
                 const u16 hgm = static_cast<u16>((genbutsu_mask_ >> 27U) & 0x7FU);
                 dfa.honor().backward_usable_caps(
                     orig_cap + 27,
-                    hon_f_,
+                    trop_ptr(3),
                     term_live[3],
                     hgm,
                     rc_o_,
@@ -3756,7 +3978,7 @@ private:
 
         for (int g = 0; g < 4; ++g) {
             const bool is_fast = group_uses_fast_[g];
-            const double* const z_g = grp_term_f_ptr(g) + group_term_off(dfa, g);
+            const double* const z_g = grp_term_ptr(g);
             const hydra3::v8_dfa::TermInfo* const terms = group_terms(dfa, g);
             const u16 q_end = group_term_end(dfa, g, rc_o_);
 
@@ -3957,7 +4179,7 @@ private:
         int cur_t = rc_o_;
         for (int g = 3; g >= 0; --g) {
             const bool is_fast = group_uses_fast_[g];
-            const double* const z_g = grp_term_f_ptr(g) + group_term_off(dfa, g);
+            const double* const z_g = grp_term_ptr(g);
             const hydra3::v8_dfa::TermInfo* const terms = group_terms(dfa, g);
             const u16 q_end = group_term_end(dfa, g, cur_t);
 

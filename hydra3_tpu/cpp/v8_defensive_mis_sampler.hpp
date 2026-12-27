@@ -397,6 +397,15 @@ inline bool sample_3seat_defensive_mis_batch(
 
     out_samples.assign(static_cast<std::size_t>(k_tot), DefensiveMisSample{});
 
+    // Precompute the 3 exact balance-heuristic ratios and logs once per root (in_v implies in_e).
+    const double r00 = out_summary.lam[0];
+    const double r10 = r00 + ((out_summary.lam[1] > 0.0) ? (out_summary.lam[1] / p_e) : 0.0);
+    const double r11 = r10 + ((out_summary.lam[2] > 0.0) ? (out_summary.lam[2] / p_v) : 0.0);
+    const double log_r00 = (r00 > 0.0 && std::isfinite(r00)) ? std::log(r00) : detail::kNegInf;
+    const double log_r10 = (r10 > 0.0 && std::isfinite(r10)) ? std::log(r10) : detail::kNegInf;
+    const double log_r11 = (r11 > 0.0 && std::isfinite(r11)) ? std::log(r11) : detail::kNegInf;
+    const bool s0_always_in_g = !s0_tilted.use_tenpai_mixture && s0_tilted.tenpai_required;
+
     // 4. Deterministic-quota slot sampling with strict ZERO-RETRY dead-end semantics.
     std::array<u8, kTileFaces> r1{};
     std::array<u8, kTileFaces> r2{};
@@ -583,30 +592,94 @@ inline bool sample_3seat_defensive_mis_batch(
         }
 
         // 6. Exact balance heuristic weight evaluated on every valid world regardless of branch.
-        const bool in_e = (req_eff != 0ULL) &&
-            HalfSuitGenbutsuWitness::global().accepts(
-                h0,
-                s0_tilted.rc_o,
-                g_mask,
-                s0_tilted.allow_chiitoi,
-                s0_tilted.allow_kokushi
-            ) &&
-            !HalfSuitGenbutsuWitness::global().accepts(
-                h0,
-                s0_tilted.rc_o,
-                g_mask | req_eff,
-                s0_tilted.allow_chiitoi,
-                s0_tilted.allow_kokushi
+        bool in_e = false;
+        bool in_v = false;
+        if (branch_id == 2U) {
+            in_e = true;
+            in_v = true;
+            assert(
+                req_eff != 0ULL &&
+                HalfSuitGenbutsuWitness::global().accepts(
+                    h0,
+                    s0_tilted.rc_o,
+                    g_mask,
+                    s0_tilted.allow_chiitoi,
+                    s0_tilted.allow_kokushi
+                ) &&
+                !HalfSuitGenbutsuWitness::global().accepts(
+                    h0,
+                    s0_tilted.rc_o,
+                    g_mask | req_eff,
+                    s0_tilted.allow_chiitoi,
+                    s0_tilted.allow_kokushi
+                ) &&
+                dora_count_37(samp.hands37[u0], cfg.dora_mult34, cfg.d_meld, eff_red_mask3) >= 3
             );
-        const bool in_v = in_e &&
-            (dora_count_37(samp.hands37[u0], cfg.dora_mult34, cfg.d_meld, eff_red_mask3) >= 3);
+        } else if (branch_id == 1U) {
+            in_e = true;
+            assert(
+                req_eff != 0ULL &&
+                HalfSuitGenbutsuWitness::global().accepts(
+                    h0,
+                    s0_tilted.rc_o,
+                    g_mask,
+                    s0_tilted.allow_chiitoi,
+                    s0_tilted.allow_kokushi
+                ) &&
+                !HalfSuitGenbutsuWitness::global().accepts(
+                    h0,
+                    s0_tilted.rc_o,
+                    g_mask | req_eff,
+                    s0_tilted.allow_chiitoi,
+                    s0_tilted.allow_kokushi
+                )
+            );
+            in_v =
+                (dora_count_37(samp.hands37[u0], cfg.dora_mult34, cfg.d_meld, eff_red_mask3) >= 3);
+        } else if (req_eff != 0ULL) {
+            if (s0_always_in_g) {
+                assert(
+                    HalfSuitGenbutsuWitness::global().accepts(
+                        h0,
+                        s0_tilted.rc_o,
+                        g_mask,
+                        s0_tilted.allow_chiitoi,
+                        s0_tilted.allow_kokushi
+                    )
+                );
+                in_e = !HalfSuitGenbutsuWitness::global().accepts(
+                    h0,
+                    s0_tilted.rc_o,
+                    g_mask | req_eff,
+                    s0_tilted.allow_chiitoi,
+                    s0_tilted.allow_kokushi
+                );
+            } else {
+                in_e = HalfSuitGenbutsuWitness::global().accepts(
+                           h0,
+                           s0_tilted.rc_o,
+                           g_mask,
+                           s0_tilted.allow_chiitoi,
+                           s0_tilted.allow_kokushi
+                       ) &&
+                    !HalfSuitGenbutsuWitness::global().accepts(
+                        h0,
+                        s0_tilted.rc_o,
+                        g_mask | req_eff,
+                        s0_tilted.allow_chiitoi,
+                        s0_tilted.allow_kokushi
+                    );
+            }
+            in_v = in_e &&
+                (dora_count_37(samp.hands37[u0], cfg.dora_mult34, cfg.d_meld, eff_red_mask3) >= 3);
+        }
 
         const double log_r_suffix = (log_a1_r1 - log_phi1_h0) + (log_z2_r2 - log_phi2_h01);
         const double log_w_base = log_a0_c + log_r_suffix;
-        const double ratio = out_summary.lam[0] +
-            ((in_e && out_summary.lam[1] > 0.0) ? (out_summary.lam[1] / p_e) : 0.0) +
-            ((in_v && out_summary.lam[2] > 0.0) ? (out_summary.lam[2] / p_v) : 0.0);
-        if (!(ratio > 0.0) || !std::isfinite(ratio) || !std::isfinite(log_w_base)) {
+        const double ratio = in_v ? r11 : (in_e ? r10 : r00);
+        const double log_ratio = in_v ? log_r11 : (in_e ? log_r10 : log_r00);
+        if (!(ratio > 0.0) || !std::isfinite(ratio) || !std::isfinite(log_ratio) ||
+            !std::isfinite(log_w_base)) {
             ++out_summary.dead_end_count;
             continue;
         }
@@ -615,7 +688,7 @@ inline bool sample_3seat_defensive_mis_batch(
         samp.in_v = in_v;
         samp.log_w_base = log_w_base;
         samp.ratio_rmix_over_r0 = ratio;
-        samp.log_w_mis = log_w_base - std::log(ratio);
+        samp.log_w_mis = log_w_base - log_ratio;
         samp.valid = true;
         ++out_summary.valid_count;
     }
@@ -683,13 +756,27 @@ inline bool eval_3seat_defensive_mis_world(
 
     u8 h37_u0[37]{};
     std::memcpy(h37_u0, h_opp34[u0], kTileFaces);
+    if (red_cnt == nullptr && summary.lam[2] > 0.0 && summary.eff_red_mask3 != 0U) {
+        return false;
+    }
     if (red_cnt != nullptr) {
-        for (int s = 0; s < kOpponents; ++s) {
-            for (int m = 0; m < 3; ++m) {
-                const int f = 4 + m * 9;
+        for (int m = 0; m < 3; ++m) {
+            const int f = 4 + m * 9;
+            const int eff_red_bit =
+                (((summary.eff_red_mask3 >> static_cast<unsigned>(m)) & 1U) != 0U) ? 1 : 0;
+            int sum_red = 0;
+            int sum_plain = 0;
+            for (int s = 0; s < kOpponents; ++s) {
                 if (red_cnt[s][m] > h_opp34[s][f]) {
                     return false;
                 }
+                sum_red += static_cast<int>(red_cnt[s][m]);
+                sum_plain += static_cast<int>(h_opp34[s][f]) - static_cast<int>(red_cnt[s][m]);
+            }
+            if (sum_red > eff_red_bit ||
+                sum_plain >
+                    static_cast<int>(spec.supply[static_cast<std::size_t>(f)]) - eff_red_bit) {
+                return false;
             }
         }
         for (int m = 0; m < 3; ++m) {
@@ -704,8 +791,14 @@ inline bool eval_3seat_defensive_mis_world(
     if (!std::isfinite(lq0)) {
         return false;
     }
-    if (!ws.joint_ws.seat(1)
-             .prepare_with_automata(fast_dfa, marked_aut, plan.seat1_tilted, r1.data(), true)) {
+    if (!ws.joint_ws.seat(1).prepare_with_root_cache(
+            fast_dfa,
+            marked_aut,
+            plan.seat1_tilted,
+            r1.data(),
+            true,
+            ws.seat1_root_cache
+        )) {
         return false;
     }
     const double lq1 = ws.joint_ws.seat(1).eval_log_q(h_opp34[u1]);
@@ -714,8 +807,14 @@ inline bool eval_3seat_defensive_mis_world(
     }
     const double log_a1_r1 = ws.joint_ws.seat(1).log_z_total();
 
-    if (!ws.joint_ws.seat(2)
-             .prepare_with_automata(fast_dfa, marked_aut, plan.seat2_orig, r2.data(), true)) {
+    if (!ws.joint_ws.seat(2).prepare_with_root_cache(
+            fast_dfa,
+            marked_aut,
+            plan.seat2_orig,
+            r2.data(),
+            true,
+            ws.seat2_root_cache
+        )) {
         return false;
     }
     const double lq2 = ws.joint_ws.seat(2).eval_log_q(h_opp34[u2]);
