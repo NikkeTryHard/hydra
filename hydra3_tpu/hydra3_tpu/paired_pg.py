@@ -253,14 +253,15 @@ def paired_pg_component_grads(
 
     logits, vjp_fn = jax.vjp(lambda p: forward_fn(p, batch).astype(jnp.float32), params)
     d_logits = jax.grad(paired_pg_surrogate_loss, argnums=0)
+    g_first = vjp_fn(-d_logits(logits, lc, act_a, act_b, z_ne, du_f, active))[0]
+    g_top2 = vjp_fn(-d_logits(logits, lc, act_a, act_b, z_ne, du_t, active))[0]
+    g_avoid4 = vjp_fn(-d_logits(logits, lc, act_a, act_b, z_ne, du_a, active))[0]
+    g_total = jax.tree_util.tree_map(lambda gf, gt, ga: gf + gt + ga, g_first, g_top2, g_avoid4)
     return {
-        name: vjp_fn(-d_logits(logits, lc, act_a, act_b, z_ne, dy, active))[0]
-        for name, dy in (
-            ("total", du_f + du_t + du_a),
-            ("first", du_f),
-            ("top2", du_t),
-            ("avoid4", du_a),
-        )
+        "total": g_total,
+        "first": g_first,
+        "top2": g_top2,
+        "avoid4": g_avoid4,
     }
 
 
@@ -284,9 +285,15 @@ def single_rollout_component_grads(
 
     logits, vjp_fn = jax.vjp(lambda p: forward_fn(p, batch).astype(jnp.float32), params)
     d_logits = jax.grad(single_rollout_pg_surrogate_loss, argnums=0)
+    g_first = vjp_fn(-d_logits(logits, lc, act, u_f, active))[0]
+    g_top2 = vjp_fn(-d_logits(logits, lc, act, u_t, active))[0]
+    g_avoid4 = vjp_fn(-d_logits(logits, lc, act, u_a, active))[0]
+    g_total = jax.tree_util.tree_map(lambda gf, gt, ga: gf + gt + ga, g_first, g_top2, g_avoid4)
     return {
-        name: vjp_fn(-d_logits(logits, lc, act, yv, active))[0]
-        for name, yv in (("total", u_f + u_t + u_a), ("first", u_f), ("top2", u_t), ("avoid4", u_a))
+        "total": g_total,
+        "first": g_first,
+        "top2": g_top2,
+        "avoid4": g_avoid4,
     }
 
 
@@ -325,7 +332,11 @@ def sample_paired_gumbel_actions_dense_bk(
 
 
 def make_rollout_step_fn(
-    actor_cfg: V72ModelConfig, *, paired_gumbel: bool = True, temperature: float = 1.0
+    actor_cfg: V72ModelConfig,
+    *,
+    paired_gumbel: bool = True,
+    temperature: float = 1.0,
+    kernel_ops: dict[str, Any] | None = None,
 ) -> Callable[..., jax.Array]:
     """Compile a static-shape TPU actor rollout step (paired shared Gumbel or independent Gumbel)."""
     has_ext = wire_has_tok_ext(actor_cfg.wire_version)
@@ -364,6 +375,8 @@ def make_rollout_step_fn(
             return_dense_bk=True,
             skip_value_head=True,
             skip_belief_heads=True,
+            skip_q_pub_head=True,
+            kernel_ops=kernel_ops,
         )
         assert out.action_logits is not None
         if paired_gumbel:
@@ -496,9 +509,10 @@ def _run_fork_continuations_tpu(
         cont_lane[alive] += 1
         steps_taken += 1
         key, sk = jax.random.split(key)
+        tok_key = "tok_pub_pad128_u16" if "tok_pub_pad128_u16" in v else "tok_pub_u16"
         ch_j = roll_fn(
             actor_params,
-            jnp.asarray(v["tok_pub_u16"][:b_step]),
+            jnp.asarray(v[tok_key][:b_step]),
             jnp.asarray(v["tok_ext_u16"][:b_step]) if (has_ext and "tok_ext_u16" in v) else None,
             jnp.asarray(v["events_u32"][:b_step]),
             jnp.asarray(v["event_lens"][:b_step]),
@@ -566,9 +580,9 @@ def rollout_paired_continuations_tpu(
         )
 
     bc = int(pool.batch_per_cohort)
-    b_step = min(bc, 2 * n_pairs)
-    if b_step % 2 != 0:
-        b_step = min(bc, 2 * int(aidx.size))
+    # Keep b_step strictly static and even (independent of dynamic active count aidx.size)
+    # so varying active masks never trigger XLA recompiles in paired rollout_step_fn.
+    b_step = min(bc - (bc % 2), 2 * n_pairs)
     root_local = np.empty((2 * int(aidx.size),), dtype=np.int32)
     root_local[0::2] = act_a_all[aidx]
     root_local[1::2] = act_b_all[aidx]

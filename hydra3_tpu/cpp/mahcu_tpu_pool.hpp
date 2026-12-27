@@ -5779,7 +5779,7 @@ private:
         }
         std::atomic<int> total_tc{frozen_tc};
         const int work_chunk =
-            (n_work <= 128) ? 2 : std::clamp(n_work / std::max(1, pool_.num_threads() * 2), 4, 16);
+            (n_work <= 128) ? 2 : std::clamp(n_work / std::max(1, pool_.num_threads() * 4), 2, 4);
 
         pool_.parallel_for_dynamic(n_work, work_chunk, [&](int lo, int hi) {
             u32 loc_stats[kStepStatsExtCount] = {};
@@ -5998,9 +5998,9 @@ private:
         }
 
         const int work_chunk_p1 =
-            (n_work <= 128) ? 2 : std::clamp(n_work / std::max(1, pool_.num_threads() * 2), 4, 16);
+            (n_work <= 128) ? 2 : std::clamp(n_work / std::max(1, pool_.num_threads() * 4), 2, 4);
         const int n_chunks_p1 = (n_work + work_chunk_p1 - 1) / work_chunk_p1;
-        const int est_pack_chunks = std::max(1, (b_maj + b_min + 7) / 8);
+        const int est_pack_chunks = std::max(1, (b_maj + b_min + 3) / 4);
         const int n_thr =
             std::clamp(std::max(n_chunks_p1, est_pack_chunks), 1, pool_.num_threads());
 
@@ -6025,7 +6025,7 @@ private:
         int p2_n_min = 0;
         int p2_work_maj = 0;
         int p2_total_work = 0;
-        int p2_chunk = 8;
+        int p2_chunk = 4;
 
         pool_.parallel_run_all(n_thr, [&](int tid, int active_thr) {
             u32 loc_stats[kStepStatsExtCount] = {};
@@ -6488,10 +6488,10 @@ private:
         }
 
         const int work_chunk_p1 =
-            (n_work <= 128) ? 2 : std::clamp(n_work / std::max(1, pool_.num_threads() * 2), 4, 16);
+            (n_work <= 128) ? 2 : std::clamp(n_work / std::max(1, pool_.num_threads() * 4), 2, 4);
         const int n_chunks_p1 = (n_work + work_chunk_p1 - 1) / work_chunk_p1;
         const int est_pack_chunks =
-            std::max(1, (b_caps[0] + b_caps[1] + b_caps[2] + b_caps[3] + 7) / 8);
+            std::max(1, (b_caps[0] + b_caps[1] + b_caps[2] + b_caps[3] + 3) / 4);
         const int n_thr =
             std::clamp(std::max(n_chunks_p1, est_pack_chunks), 1, pool_.num_threads());
 
@@ -6515,7 +6515,7 @@ private:
         int p2_n[4] = {0, 0, 0, 0};
         int p2_off[4] = {0, 0, 0, 0};
         int p2_total_work = 0;
-        int p2_chunk = 8;
+        int p2_chunk = 4;
 
         pool_.parallel_run_all(n_thr, [&](int tid, int active_thr) {
             u32 loc_stats[kStepStatsExtCount] = {};
@@ -8835,7 +8835,7 @@ private:
     }
 
     [[nodiscard]] int mem_copy_chunk(int total_work) const noexcept {
-        return std::clamp(total_work / std::max(1, pool_.num_threads() * 2), 4, 32);
+        return std::clamp(total_work / std::max(1, pool_.num_threads() * 4), 4, 32);
     }
 
     static FlatPartSplitView make_flat_part_split_view(FlatPartBuffer* fb) noexcept {

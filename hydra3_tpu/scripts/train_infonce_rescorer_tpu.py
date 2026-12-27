@@ -1257,9 +1257,6 @@ def resolve_model_cfg_from_ckpt(
 ) -> V72ModelConfig:
     """Infer full V72ModelConfig (preset + 7.4/no-event-gru flags) from safetensors header+metadata."""
     resolved_arch = resolve_arch_from_ckpt(ckpt_path, requested)
-    if resolved_arch == "tiny":
-        wv = WIRE_VERSION_V72 if wire_version is None else int(wire_version)
-        return V72ModelConfig.from_preset("tiny", is_priv_qcritic=is_priv_qcritic, wire_version=wv)
     with st_safe_open(str(ckpt_path), framework="numpy") as f:
         ckpt_keys = list(f.keys())
         ckpt_shapes = {k: tuple(int(d) for d in f.get_slice(k).get_shape()) for k in ckpt_keys}
@@ -3254,8 +3251,14 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         use_tier2 = False
     tpu_info = detect_tpu_kernel_config("tier2" if use_tier2 else "xla")
     actor_cfg = resolve_model_cfg_from_ckpt(
-        args.actor_ckpt, args.arch, is_priv_qcritic=False, wire_version=wire_version
+        args.actor_ckpt, args.arch, is_priv_qcritic=False, wire_version=None
     )
+    if int(actor_cfg.wire_version) != wire_version:
+        raise ValueError(
+            f"Actor checkpoint {args.actor_ckpt!r} has wire_version={int(actor_cfg.wire_version)}, "
+            f"but --wire-version={wire_version} was passed; "
+            f"pass --wire-version {int(actor_cfg.wire_version)}."
+        )
     actor_arch = actor_cfg.preset
     _, rollout_ops = make_kernel_ops(
         tpu_info.backend, directed_graph_bias=actor_cfg.directed_graph_bias
@@ -3349,6 +3352,12 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         o_cfg = resolve_model_cfg_from_ckpt(
             op_path, "auto", is_priv_qcritic=False, wire_version=None
         )
+        if (o_cfg.has_tok_ext or o_cfg.has_cand_feat) and int(o_cfg.wire_version) != wire_version:
+            raise ValueError(
+                f"Opponent checkpoint {op_path!r} requires wire_version={int(o_cfg.wire_version)} "
+                f"(has_tok_ext={bool(o_cfg.has_tok_ext)}), "
+                f"incompatible with pool --wire-version={wire_version}."
+            )
         o_dir = bool(o_cfg.directed_graph_bias)
         if o_dir not in opp_ops_by_dir:
             _, opp_ops_by_dir[o_dir] = make_kernel_ops(tpu_info.backend, directed_graph_bias=o_dir)

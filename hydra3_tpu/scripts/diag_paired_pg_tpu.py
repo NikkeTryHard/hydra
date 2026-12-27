@@ -30,6 +30,7 @@ from hydra3_tpu.config import (  # noqa: E402
     PUBLIC_WIRE_WIDTH,
     SEQ_LEN,
     V72ModelConfig,
+    detect_tpu_kernel_config,
     infer_model_cfg_from_ckpt,
     wire_has_cand_feat,
     wire_has_tok_ext,
@@ -51,6 +52,11 @@ from hydra3_tpu.rl_loss import sample_gumbel_actions_dense_bk  # noqa: E402
 from hydra3_tpu.safetensors_io import init_model_params, load_safetensors_params  # noqa: E402
 
 STRATA: tuple[str, str, str] = ("uniform", "south", "s34_close")
+_BASE_COMPONENTS: tuple[str, str, str] = ("first", "top2", "avoid4")
+_ROUND_LABELS: tuple[str, ...] = ("E1", "E2", "E3", "E4", "S1", "S2", "S3", "S4", "W+")
+DEFAULT_BURN_IN_TICKS: int = 640
+DEFAULT_WAVE_DECORR_TICKS: int = 400
+DEFAULT_MAX_COLLECT_TICKS: int = 2048
 Z_BIAS_THRESHOLD: float = 2.8
 CHI2_BIAS_THRESHOLD: float = 1.5
 MIN_ESNR_PROMOTE_RATIO: float = 1.15
@@ -264,7 +270,33 @@ def _stratum_mask(views: Mapping[str, Any], stratum: str) -> np.ndarray:
     raise ValueError(f"Unknown stratum: {stratum!r}")
 
 
-def _make_actor_helpers(actor_cfg: V72ModelConfig) -> dict[str, Any]:
+def _resolve_kernel_ops(
+    actor_cfg: V72ModelConfig,
+    *,
+    kernel_backend: str = "auto",
+    synthetic_smoke: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any], str]:
+    """Resolve TPU Mosaic Pallas `(train_ops, rollout_ops, backend_name)` with safe CPU/XLA fallback."""
+    if synthetic_smoke or kernel_backend == "xla":
+        return {}, {}, "xla"
+    req_backend = "tier2" if kernel_backend == "auto" else str(kernel_backend)
+    kcfg = detect_tpu_kernel_config(req_backend)  # type: ignore[arg-type]
+    if kcfg.backend == "xla" or (int(actor_cfg.width) % 128 != 0):
+        return {}, {}, "xla"
+    from hydra3_tpu.kernels.dispatch import make_kernel_ops
+
+    tr_ops, ro_ops = make_kernel_ops(
+        kcfg.backend, directed_graph_bias=bool(actor_cfg.directed_graph_bias)
+    )
+    return tr_ops, ro_ops, str(kcfg.backend)
+
+
+def _make_actor_helpers(
+    actor_cfg: V72ModelConfig,
+    *,
+    train_ops: dict[str, Any] | None = None,
+    rollout_ops: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     has_ext = wire_has_tok_ext(actor_cfg.wire_version)
     has_cf = wire_has_cand_feat(actor_cfg.wire_version)
 
@@ -277,7 +309,9 @@ def _make_actor_helpers(actor_cfg: V72ModelConfig) -> dict[str, Any]:
             else x.astype(jnp.bfloat16)
         )
 
-    def _fwd(params: ParamsDict, batch: Mapping[str, Any]) -> jax.Array:
+    def _fwd_impl(
+        params: ParamsDict, batch: Mapping[str, Any], ops: dict[str, Any] | None
+    ) -> jax.Array:
         out = forward_model(
             params,
             actor_cfg,
@@ -291,9 +325,17 @@ def _make_actor_helpers(actor_cfg: V72ModelConfig) -> dict[str, Any]:
             return_dense_bk=True,
             skip_value_head=True,
             skip_belief_heads=True,
+            skip_q_pub_head=True,
+            kernel_ops=ops,
         )
         assert out.action_logits is not None
         return out.action_logits
+
+    def _fwd_rollout(params: ParamsDict, batch: Mapping[str, Any]) -> jax.Array:
+        return _fwd_impl(params, batch, rollout_ops)
+
+    def _fwd_train(params: ParamsDict, batch: Mapping[str, Any]) -> jax.Array:
+        return _fwd_impl(params, batch, train_ops)
 
     @jax.jit
     def _logits_and_sample(
@@ -307,7 +349,7 @@ def _make_actor_helpers(actor_cfg: V72ModelConfig) -> dict[str, Any]:
         lc: jax.Array,
         key: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
-        logits = _fwd(
+        logits = _fwd_rollout(
             params,
             {
                 "tok_pub": tok_u16,
@@ -326,18 +368,20 @@ def _make_actor_helpers(actor_cfg: V72ModelConfig) -> dict[str, Any]:
     def _pair_grads(
         p: ParamsDict, b: Mapping[str, Any], f: jax.Array, t: jax.Array, a: jax.Array
     ) -> dict[str, Any]:
-        return paired_pg_component_grads(p, _fwd, b, f, t, a)
+        grads = paired_pg_component_grads(p, _fwd_train, b, f, t, a)
+        return {k: grads[k] for k in _BASE_COMPONENTS}
 
     @jax.jit
     def _std_grads(
         p: ParamsDict, b: Mapping[str, Any], f: jax.Array, t: jax.Array, a: jax.Array
     ) -> dict[str, Any]:
-        return single_rollout_component_grads(p, _fwd, b, f, t, a)
+        grads = single_rollout_component_grads(p, _fwd_train, b, f, t, a)
+        return {k: grads[k] for k in _BASE_COMPONENTS}
 
     return {
         "logits_and_sample": _logits_and_sample,
-        "pair_step": make_rollout_step_fn(actor_cfg, paired_gumbel=True),
-        "std_step": make_rollout_step_fn(actor_cfg, paired_gumbel=False),
+        "pair_step": make_rollout_step_fn(actor_cfg, paired_gumbel=True, kernel_ops=rollout_ops),
+        "std_step": make_rollout_step_fn(actor_cfg, paired_gumbel=False, kernel_ops=rollout_ops),
         "pair_grads": _pair_grads,
         "std_grads": _std_grads,
         "has_ext": has_ext,
@@ -350,10 +394,11 @@ def _step_cohort0(
 ) -> tuple[np.ndarray, np.ndarray]:
     v = pool.views(0)
     bc = int(pool.batch_per_cohort)
+    tok_key = "tok_pub_pad128_u16" if "tok_pub_pad128_u16" in v else "tok_pub_u16"
     key, sk = jax.random.split(key)
     logits_j, ch_j = helpers["logits_and_sample"](
         actor_params,
-        jnp.asarray(v["tok_pub_u16"]),
+        jnp.asarray(v[tok_key]),
         jnp.asarray(v["tok_ext_u16"]) if (helpers["has_ext"] and "tok_ext_u16" in v) else None,
         jnp.asarray(v["events_u32"]),
         jnp.asarray(v["event_lens"]),
@@ -368,6 +413,208 @@ def _step_cohort0(
     return np.asarray(logits_j, dtype=np.float32), acts
 
 
+def _advance_cohort0(
+    pool: Any,
+    actor_params: ParamsDict,
+    helpers: Mapping[str, Any],
+    *,
+    n_ticks: int,
+    key: jax.Array,
+    stagger_reset: bool = False,
+    stagger_seed: int = 0,
+) -> jax.Array:
+    """Advance cohort 0 on-policy for `n_ticks`, optionally staggering lane ages across E1..S4."""
+    steps = max(0, int(n_ticks))
+    if steps <= 0:
+        return key
+    bc = int(pool.batch_per_cohort)
+    reset_buckets: dict[int, np.ndarray] = {}
+    rng: np.random.Generator | None = None
+    if stagger_reset and steps >= 16 and hasattr(pool, "reset_lanes_from_kyoku_specs"):
+        rng = np.random.default_rng(int(stagger_seed) & 0xFFFFFFFF)
+        # Stratify even and odd lane banks independently across [0, steps) so each ping-pong bank
+        # starts Wave 0 uniformly distributed across the full E1..S4 hanchan lifecycle.
+        lane_groups = [
+            rng.permutation(np.arange(0, bc, 2, dtype=np.int32)),
+            rng.permutation(np.arange(1, bc, 2, dtype=np.int32)),
+        ]
+        by_tick: dict[int, list[int]] = {}
+        for grp in lane_groups:
+            n_g = int(grp.size)
+            if n_g == 0:
+                continue
+            r_ticks = np.floor(
+                ((np.arange(n_g, dtype=np.float64) + rng.random(n_g)) / float(n_g)) * float(steps)
+            ).astype(np.int32)
+            r_ticks = np.clip(r_ticks, 0, steps - 1)
+            for lane_id, t_val in zip(grp.tolist(), r_ticks.tolist()):
+                if t_val > 0:
+                    by_tick.setdefault(t_val, []).append(lane_id)
+        for t_val, l_ids in by_tick.items():
+            reset_buckets[t_val] = np.ascontiguousarray(l_ids, dtype=np.int32)
+
+    for tick in range(steps):
+        lanes_to_reset = reset_buckets.get(tick)
+        if lanes_to_reset is not None and lanes_to_reset.size > 0 and rng is not None:
+            n_r = int(lanes_to_reset.size)
+            dealers = rng.integers(0, 4, size=(n_r,), dtype=np.int32)
+            seeds = rng.integers(1, (1 << 63) - 1, size=(n_r,), dtype=np.uint64)
+            pool.reset_lanes_from_kyoku_specs(
+                0,
+                lanes_to_reset,
+                np.zeros((n_r,), dtype=np.int32),
+                np.zeros((n_r,), dtype=np.int32),
+                np.zeros((n_r,), dtype=np.int32),
+                np.full((n_r, 4), 250, dtype=np.int32),
+                np.ascontiguousarray(dealers, dtype=np.int32),
+                np.ascontiguousarray(seeds, dtype=np.uint64),
+                encode_priv=False,
+                skip_compact=True,
+                scores_in_pts=False,
+            )
+        key, sk = jax.random.split(key)
+        _, acts_w = _step_cohort0(pool, actor_params, helpers, sk)
+        pool.step_and_encode(
+            0,
+            acts_w,
+            encode_priv=False,
+            auto_reset=True,
+            skip_compact=True,
+            stop_at_kyoku=False,
+            compute_aivat=False,
+            encode_belief=False,
+        )
+    return key
+
+
+def _warmup_jits(
+    *,
+    pool: Any | None,
+    actor_params: ParamsDict,
+    actor_cfg: V72ModelConfig,
+    helpers: Mapping[str, Any],
+    half_pairs: int,
+    synthetic_smoke: bool,
+) -> float:
+    """Run untimed warmup of all rollout & gradient JITs with exact Wave-0 shapes/dtypes."""
+    t0 = time.perf_counter()
+    has_ext = bool(helpers["has_ext"])
+    has_cf = bool(helpers["has_cf"])
+    wkey = jax.random.PRNGKey(0)
+
+    if not synthetic_smoke:
+        assert pool is not None
+        v0 = pool.views(0)
+        bc = int(pool.batch_per_cohort)
+        use_ext = has_ext and ("tok_ext_u16" in v0)
+        use_cf = has_cf and ("cand_feat_u16" in v0)
+        tok_key = "tok_pub_pad128_u16" if "tok_pub_pad128_u16" in v0 else "tok_pub_u16"
+
+        out_ls = helpers["logits_and_sample"](
+            actor_params,
+            jnp.asarray(v0[tok_key]),
+            jnp.asarray(v0["tok_ext_u16"]) if use_ext else None,
+            jnp.asarray(v0["events_u32"]),
+            jnp.asarray(v0["event_lens"]),
+            jnp.asarray(v0["desc_bk"]),
+            jnp.asarray(v0["cand_feat_u16"]) if use_cf else None,
+            jnp.asarray(v0["legal_counts"]),
+            wkey,
+        )
+        jax.block_until_ready(out_ls)
+
+        b_pair = min(bc - (bc % 2), 2 * int(half_pairs))
+        out_ps = helpers["pair_step"](
+            actor_params,
+            jnp.asarray(v0[tok_key][:b_pair]),
+            jnp.asarray(v0["tok_ext_u16"][:b_pair]) if use_ext else None,
+            jnp.asarray(v0["events_u32"][:b_pair]),
+            jnp.asarray(v0["event_lens"][:b_pair]),
+            jnp.asarray(v0["desc_bk"][:b_pair]),
+            jnp.asarray(v0["cand_feat_u16"][:b_pair]) if use_cf else None,
+            jnp.asarray(v0["legal_counts"][:b_pair]),
+            wkey,
+        )
+        jax.block_until_ready(out_ps)
+
+        b_std = min(bc, int(half_pairs))
+        out_ss = helpers["std_step"](
+            actor_params,
+            jnp.asarray(v0[tok_key][:b_std]),
+            jnp.asarray(v0["tok_ext_u16"][:b_std]) if use_ext else None,
+            jnp.asarray(v0["events_u32"][:b_std]),
+            jnp.asarray(v0["event_lens"][:b_std]),
+            jnp.asarray(v0["desc_bk"][:b_std]),
+            jnp.asarray(v0["cand_feat_u16"][:b_std]) if use_cf else None,
+            jnp.asarray(v0["legal_counts"][:b_std]),
+            wkey,
+        )
+        jax.block_until_ready(out_ss)
+
+        base_b: dict[str, Any] = {
+            "tok_pub": jnp.asarray(v0[tok_key][:half_pairs]),
+            "events_u32": jnp.asarray(v0["events_u32"][:half_pairs]),
+            "event_lens": jnp.asarray(v0["event_lens"][:half_pairs]),
+            "desc_bk": jnp.asarray(v0["desc_bk"][:half_pairs]),
+            "legal_counts": jnp.asarray(v0["legal_counts"][:half_pairs]),
+        }
+        if use_ext:
+            base_b["tok_ext"] = jnp.asarray(v0["tok_ext_u16"][:half_pairs])
+        if use_cf:
+            base_b["cand_feat"] = jnp.asarray(v0["cand_feat_u16"][:half_pairs])
+    else:
+        ev_len = int(actor_cfg.max_events)
+        base_b = {
+            "tok_pub": jnp.zeros((half_pairs, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=jnp.bfloat16),
+            "events_u32": jnp.zeros((half_pairs, ev_len), dtype=jnp.uint32),
+            "event_lens": jnp.ones((half_pairs,), dtype=jnp.int32),
+            "desc_bk": jnp.zeros((half_pairs, 32, 16), dtype=jnp.int8),
+            "legal_counts": jnp.full((half_pairs,), 2, dtype=jnp.int32),
+        }
+        out_ls = helpers["logits_and_sample"](
+            actor_params,
+            base_b["tok_pub"],
+            None,
+            base_b["events_u32"],
+            base_b["event_lens"],
+            base_b["desc_bk"],
+            None,
+            base_b["legal_counts"],
+            wkey,
+        )
+        jax.block_until_ready(out_ls)
+
+    z_i32 = jnp.zeros((half_pairs,), dtype=jnp.int32)
+    o_i32 = jnp.ones((half_pairs,), dtype=jnp.int32)
+    z_f32 = jnp.zeros((half_pairs,), dtype=jnp.float32)
+    o_bool = jnp.ones((half_pairs,), dtype=jnp.bool_)
+
+    out_pg = helpers["pair_grads"](
+        actor_params,
+        {
+            **base_b,
+            "act_a": z_i32,
+            "act_b": o_i32,
+            "z_ne": jnp.full((half_pairs,), 0.5, dtype=jnp.float32),
+            "active_mask": o_bool,
+        },
+        z_f32,
+        z_f32,
+        z_f32,
+    )
+    jax.block_until_ready(out_pg)
+
+    out_sg = helpers["std_grads"](
+        actor_params,
+        {**base_b, "act_std": z_i32, "active_mask": o_bool},
+        z_f32,
+        z_f32,
+        z_f32,
+    )
+    jax.block_until_ready(out_sg)
+    return float(time.perf_counter() - t0)
+
+
 def _collect_live_roots(
     pool: Any,
     actor_params: ParamsDict,
@@ -376,50 +623,94 @@ def _collect_live_roots(
     n_roots: int,
     stratum: str,
     seed: int,
-    max_ticks: int = 2000,
+    max_ticks: int = DEFAULT_MAX_COLLECT_TICKS,
+    wave_idx: int = 0,
+    last_sampled_gen: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Advance cohort 0 and snapshot `n_roots` roots matching `stratum` into `fork_snaps_`."""
+    """Advance cohort 0 and snapshot `n_roots` strictly-independent roots matching `stratum`."""
     bc = int(pool.batch_per_cohort)
-    has_ext, has_cf = bool(helpers["has_ext"]), bool(helpers["has_cf"])
+    v0 = pool.views(0)
+    tok_key = "tok_pub_pad128_u16" if "tok_pub_pad128_u16" in v0 else "tok_pub_u16"
+    use_ext = bool(helpers["has_ext"]) and ("tok_ext_u16" in v0)
+    use_cf = bool(helpers["has_cf"]) and ("cand_feat_u16" in v0)
+    has_qgen = "quad_gen" in v0
+    has_rkey = "round_key" in v0
+    use_lane_bank = (stratum == "uniform") and (bc >= 2 * n_roots)
+    bank_mask = (np.arange(bc, dtype=np.int32) % 2) == (int(wave_idx) % 2)
+    max_per_tick = max(1, (int(n_roots) + 15) // 16)
+
     key = jax.random.PRNGKey(int(seed) & 0xFFFFFFFF)
     rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
     pool.clear_fork_snaps()
 
     collected = 0
+    ticks_used = 0
+    stratum_leaks = 0
     used_lanes = np.zeros((bc,), dtype=np.bool_)
-    ev_len0 = int(pool.views(0)["events_u32"].shape[1])
+    ev_len0 = int(v0["events_u32"].shape[1])
     root_tok = np.empty((n_roots, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16)
-    root_ext = np.empty((n_roots, SEQ_LEN, 16), dtype=np.uint16) if has_ext else None
-    root_cf = np.empty((n_roots, 32, 16), dtype=np.uint16) if has_cf else None
+    root_ext = np.empty((n_roots, SEQ_LEN, 16), dtype=np.uint16) if use_ext else None
+    root_cf = np.empty((n_roots, 32, 16), dtype=np.uint16) if use_cf else None
     root_ev = np.empty((n_roots, ev_len0), dtype=np.uint32)
     root_evl = np.empty((n_roots,), dtype=np.int32)
     root_dbk = np.empty((n_roots, 32, 16), dtype=np.int8)
     root_lc = np.empty((n_roots,), dtype=np.int32)
     root_logits = np.empty((n_roots, 32), dtype=np.float32)
+    root_rounds = np.full((n_roots,), -1, dtype=np.int32)
+    root_lanes = np.empty((n_roots,), dtype=np.int32)
+    root_qgens = np.full((n_roots,), -1, dtype=np.int64)
 
     for tick in range(int(max_ticks)):
+        ticks_used = tick + 1
         v = pool.views(0)
         key, sk = jax.random.split(key)
         logits_np, acts = _step_cohort0(pool, actor_params, helpers, sk)
         mask = _stratum_mask(v, stratum)
-        if tick < max_ticks // 2:
-            avail = mask & (~used_lanes)
+        if has_qgen and last_sampled_gen is not None:
+            qgen = np.asarray(v["quad_gen"], dtype=np.int64)
+            fresh_hanchan = qgen != last_sampled_gen
         else:
-            avail = mask if np.any(mask) else (np.asarray(v["legal_counts"], dtype=np.int32) >= 1)
+            qgen = None
+            fresh_hanchan = np.ones((bc,), dtype=np.bool_)
+
+        if tick < max_ticks // 2:
+            avail = mask & (~used_lanes) & fresh_hanchan
+            if use_lane_bank:
+                bank_avail = avail & bank_mask
+                if np.any(bank_avail):
+                    avail = bank_avail
+        else:
+            # Strict stratum enforcement: NEVER fall back to `legal_counts >= 1`.
+            # Allow reusing a lane only once it enters a brand-new physical hanchan (`fresh_hanchan`).
+            avail = (mask & fresh_hanchan) if (qgen is not None) else (mask & (~used_lanes))
+
         cand = np.flatnonzero(avail)
+        if (
+            cand.size > 0
+            and stratum == "s34_close"
+            and tick < (max_ticks // 2)
+            and max_ticks >= 256
+        ):
+            # Bernoulli thinning spreads S3/S4-close samples across S3..S4 instead of S3 tick 0.
+            cand = cand[rng.random(cand.size) < 0.03]
+
         if cand.size > 0:
             need = n_roots - collected
+            take_cap = min(need, max_per_tick) if tick < (max_ticks // 2) else need
             pick = (
-                rng.choice(cand, size=need, replace=False).astype(np.int32)
-                if cand.size > need
+                rng.choice(cand, size=take_cap, replace=False).astype(np.int32)
+                if cand.size > take_cap
                 else cand.astype(np.int32)
             )
+            if not bool(np.all(mask[pick])):
+                stratum_leaks += int(np.sum(~mask[pick]))
+                raise AssertionError(f"Stratum leak detected for stratum={stratum!r}")
             pool.save_fork_snaps(0, np.ascontiguousarray(pick, dtype=np.int32), collected, tick)
             sl = slice(collected, collected + int(pick.size))
-            root_tok[sl] = v["tok_pub_u16"][pick]
-            if root_ext is not None and "tok_ext_u16" in v:
+            root_tok[sl] = v[tok_key][pick]
+            if root_ext is not None:
                 root_ext[sl] = v["tok_ext_u16"][pick]
-            if root_cf is not None and "cand_feat_u16" in v:
+            if root_cf is not None:
                 root_cf[sl] = v["cand_feat_u16"][pick]
             root_ev[sl], root_evl[sl] = v["events_u32"][pick], v["event_lens"][pick]
             root_dbk[sl], root_lc[sl], root_logits[sl] = (
@@ -427,6 +718,13 @@ def _collect_live_roots(
                 v["legal_counts"][pick],
                 logits_np[pick],
             )
+            if has_rkey:
+                root_rounds[sl] = np.asarray(v["round_key"], dtype=np.int32)[pick] >> 8
+            root_lanes[sl] = pick
+            if qgen is not None:
+                root_qgens[sl] = qgen[pick]
+                if last_sampled_gen is not None:
+                    last_sampled_gen[pick] = qgen[pick]
             used_lanes[pick] = True
             collected += int(pick.size)
 
@@ -444,7 +742,10 @@ def _collect_live_roots(
             break
 
     if collected < n_roots:
-        raise RuntimeError(f"Only collected {collected}/{n_roots} roots for stratum={stratum!r}")
+        raise RuntimeError(
+            f"Only collected {collected}/{n_roots} roots for stratum={stratum!r} "
+            f"within max_ticks={max_ticks} (strict stratum mask; no non-stratum fallback)"
+        )
     out: dict[str, Any] = {
         "tok_pub": jnp.asarray(root_tok),
         "events_u32": jnp.asarray(root_ev),
@@ -453,6 +754,11 @@ def _collect_live_roots(
         "legal_counts": jnp.asarray(root_lc),
         "root_logits_np": root_logits,
         "root_lc_np": root_lc,
+        "root_rounds_np": root_rounds,
+        "root_lanes_np": root_lanes,
+        "root_qgens_np": root_qgens,
+        "collect_ticks": int(ticks_used),
+        "stratum_leaks": int(stratum_leaks),
         "snap_indices": np.arange(n_roots, dtype=np.int32),
     }
     if root_ext is not None:
@@ -474,6 +780,9 @@ def _eval_half_batch(
     per_seat_draw_queues: bool,
     max_cont_steps: int,
     synthetic_smoke: bool,
+    wave_idx: int = 0,
+    last_sampled_gen: np.ndarray | None = None,
+    max_collect_ticks: int = DEFAULT_MAX_COLLECT_TICKS,
 ) -> dict[str, Any]:
     """Evaluate paired `g_pair` and matched single-rollout `g_std` on identical roots."""
     rng = np.random.default_rng((int(seed) ^ 0x51A7F00D) & 0xFFFFFFFF)
@@ -543,11 +852,29 @@ def _eval_half_batch(
             np.int32
         )
         pair_roll_s, std_roll_s = 0.0, 0.0
+        root_rounds = np.full((n_roots,), -1, dtype=np.int32)
+        root_lanes = np.arange(n_roots, dtype=np.int32)
+        root_qgens = np.full((n_roots,), int(wave_idx), dtype=np.int64)
+        collect_ticks = 0
+        stratum_leaks = 0
     else:
         assert pool is not None
         roots = _collect_live_roots(
-            pool, actor_params, helpers, n_roots=n_roots, stratum=stratum, seed=seed
+            pool,
+            actor_params,
+            helpers,
+            n_roots=n_roots,
+            stratum=stratum,
+            seed=seed,
+            max_ticks=max_collect_ticks,
+            wave_idx=wave_idx,
+            last_sampled_gen=last_sampled_gen,
         )
+        root_rounds = np.asarray(roots["root_rounds_np"], dtype=np.int32)
+        root_lanes = np.asarray(roots["root_lanes_np"], dtype=np.int32)
+        root_qgens = np.asarray(roots["root_qgens_np"], dtype=np.int64)
+        collect_ticks = int(roots["collect_ticks"])
+        stratum_leaks = int(roots["stratum_leaks"])
         logits_np = np.asarray(roots["root_logits_np"], dtype=np.float64)
         lc = np.asarray(roots["root_lc_np"], dtype=np.int32)
         probs = _softmax_legal_f64(logits_np, lc)
@@ -646,7 +973,31 @@ def _eval_half_batch(
         "rank_b": rank_b,
         "d_pair_arr": d_pair_arr,
         "d_std_arr": d_std_arr,
+        "root_rounds": root_rounds,
+        "root_lanes": root_lanes,
+        "root_qgens": root_qgens,
+        "collect_ticks": collect_ticks,
+        "stratum_leaks": stratum_leaks,
     }
+
+
+def _round_hist_dict(rounds: np.ndarray) -> dict[str, int]:
+    """Build compact round histogram (`E1..S4`, `W+`) from integer `round_idx >= 0`."""
+    hist = dict.fromkeys(_ROUND_LABELS, 0)
+    valid = rounds[rounds >= 0]
+    for r in valid.tolist():
+        hist[_ROUND_LABELS[min(int(r), len(_ROUND_LABELS) - 1)]] += 1
+    return hist
+
+
+def _comp_waves(store: Mapping[str, list[np.ndarray]], comp: str) -> list[np.ndarray]:
+    """Return wave vectors for `comp`, computing `total = first + top2 + avoid4` on the fly."""
+    if comp != "total":
+        return store[comp]
+    return [
+        store["first"][k] + store["top2"][k] + store["avoid4"][k]
+        for k in range(len(store["first"]))
+    ]
 
 
 def run_diagnostic(
@@ -662,6 +1013,10 @@ def run_diagnostic(
     cpu_threads: int = 16,
     max_cont_steps: int = 2048,
     synthetic_smoke: bool = False,
+    burn_in_ticks: int = DEFAULT_BURN_IN_TICKS,
+    wave_decorr_ticks: int = DEFAULT_WAVE_DECORR_TICKS,
+    max_collect_ticks: int = DEFAULT_MAX_COLLECT_TICKS,
+    kernel_backend: str = "auto",
 ) -> dict[str, Any]:
     """Run paired split-batch §18.4 kill-gate diagnostic across Total / First / Top-2 / Avoid4."""
     if stratum not in STRATA:
@@ -669,10 +1024,20 @@ def run_diagnostic(
     if waves < 2:
         raise ValueError(f"waves must be >= 2 for split-batch zero-bias test, got {waves}")
     half_pairs = max(1, int(pairs_per_wave) // 2)
-    helpers = _make_actor_helpers(actor_cfg)
+    train_ops, rollout_ops, eff_backend = _resolve_kernel_ops(
+        actor_cfg, kernel_backend=kernel_backend, synthetic_smoke=synthetic_smoke
+    )
+    helpers = _make_actor_helpers(actor_cfg, train_ops=train_ops, rollout_ops=rollout_ops)
 
     pool_a: Any = None
     pool_b: Any = None
+    eff_burn_in = 0 if synthetic_smoke else max(0, int(burn_in_ticks))
+    eff_decorr = 0 if synthetic_smoke else max(0, int(wave_decorr_ticks))
+    last_gen_a: np.ndarray | None = None
+    last_gen_b: np.ndarray | None = None
+    decorr_key_a = jax.random.PRNGKey((int(seed) + 7919) & 0xFFFFFFFF)
+    decorr_key_b = jax.random.PRNGKey((int(seed) + 15838) & 0xFFFFFFFF)
+
     if not synthetic_smoke:
         try:
             import _mahcu_tpu_ext as mext  # type: ignore[import-not-found]
@@ -680,6 +1045,7 @@ def run_diagnostic(
             raise RuntimeError(
                 "Live TPU diagnostic requires compiled `_mahcu_tpu_ext`; pass `--synthetic-smoke`."
             ) from exc
+        actor_params = jax.device_put(actor_params)
         tdir = tables_dir or str(_REPO_ROOT / "mahcu" / "assets")
         bc = max(2 * half_pairs, 64)
         pkw: dict[str, Any] = {
@@ -691,35 +1057,82 @@ def run_diagnostic(
         }
         pool_a = mext.MahCuTpuPool(tdir, bc, 2, int(cpu_threads), int(seed), 0, 16, **pkw)
         pool_b = mext.MahCuTpuPool(tdir, bc, 2, int(cpu_threads), int(seed) + 104729, 1, 16, **pkw)
-        for p_idx, p_obj in enumerate((pool_a, pool_b)):
-            p_obj.reset_cohort(0, False, True, False)
-            wkey = jax.random.PRNGKey((int(seed) + 7919 * (p_idx + 1)) & 0xFFFFFFFF)
-            for _ in range(32):
-                wkey, sk = jax.random.split(wkey)
-                _, acts_w = _step_cohort0(p_obj, actor_params, helpers, sk)
-                p_obj.step_and_encode(
-                    0,
-                    acts_w,
-                    encode_priv=False,
-                    auto_reset=True,
-                    skip_compact=True,
-                    stop_at_kyoku=False,
-                    compute_aivat=False,
-                    encode_belief=False,
-                )
+        pool_a.reset_cohort(0, False, True, False)
+        pool_b.reset_cohort(0, False, True, False)
+        last_gen_a = np.full((bc,), -1, dtype=np.int64)
+        last_gen_b = np.full((bc,), -1, dtype=np.int64)
+
+    # Untimed explicit warmup of all rollout & gradient JITs so Wave 0 has zero XLA compile noise.
+    warmup_s = _warmup_jits(
+        pool=pool_a,
+        actor_params=actor_params,
+        actor_cfg=actor_cfg,
+        helpers=helpers,
+        half_pairs=half_pairs,
+        synthetic_smoke=synthetic_smoke,
+    )
+
+    burn_in_s = 0.0
+    if (not synthetic_smoke) and eff_burn_in > 0:
+        t_bi = time.perf_counter()
+        decorr_key_a = _advance_cohort0(
+            pool_a,
+            actor_params,
+            helpers,
+            n_ticks=eff_burn_in,
+            key=decorr_key_a,
+            stagger_reset=True,
+            stagger_seed=int(seed) + 31337,
+        )
+        decorr_key_b = _advance_cohort0(
+            pool_b,
+            actor_params,
+            helpers,
+            n_ticks=eff_burn_in,
+            key=decorr_key_b,
+            stagger_reset=True,
+            stagger_seed=int(seed) + 62674,
+        )
+        burn_in_s = float(time.perf_counter() - t_bi)
 
     param_keys = sorted(actor_params)
     _, _, param_slices = flatten_params_f64(actor_params, param_keys)
     w_out_slice = param_slices.get("scorer.w_out")
 
-    gp_a: dict[str, list[np.ndarray]] = {c: [] for c in PLACEMENT_COMPONENTS}
-    gp_b: dict[str, list[np.ndarray]] = {c: [] for c in PLACEMENT_COMPONENTS}
-    gs_a: dict[str, list[np.ndarray]] = {c: [] for c in PLACEMENT_COMPONENTS}
-    gs_b: dict[str, list[np.ndarray]] = {c: [] for c in PLACEMENT_COMPONENTS}
+    # Store only base components (`first`, `top2`, `avoid4`) and form `total` on the fly (25% RAM saved).
+    gp_a: dict[str, list[np.ndarray]] = {c: [] for c in _BASE_COMPONENTS}
+    gp_b: dict[str, list[np.ndarray]] = {c: [] for c in _BASE_COMPONENTS}
+    gs_a: dict[str, list[np.ndarray]] = {c: [] for c in _BASE_COMPONENTS}
+    gs_b: dict[str, list[np.ndarray]] = {c: [] for c in _BASE_COMPONENTS}
     pair_secs, std_secs, wave_xdec, wave_sdec = [], [], [], []
     all_z, all_act, all_ra, all_rb, all_dp, all_ds = [], [], [], [], [], []
+    all_rounds: list[np.ndarray] = []
+    hanchan_ids: list[tuple[int, int, int]] = []
+    collect_ticks_list: list[int] = []
+    total_stratum_leaks = 0
+    decorr_s = 0.0
 
     for w_idx in range(int(waves)):
+        if (not synthetic_smoke) and w_idx > 0 and eff_decorr > 0:
+            t_dc = time.perf_counter()
+            decorr_key_a = _advance_cohort0(
+                pool_a,
+                actor_params,
+                helpers,
+                n_ticks=eff_decorr,
+                key=decorr_key_a,
+                stagger_reset=False,
+            )
+            decorr_key_b = _advance_cohort0(
+                pool_b,
+                actor_params,
+                helpers,
+                n_ticks=eff_decorr,
+                key=decorr_key_b,
+                stagger_reset=False,
+            )
+            decorr_s += float(time.perf_counter() - t_dc)
+
         hb_a = _eval_half_batch(
             pool_a,
             actor_params,
@@ -731,6 +1144,9 @@ def run_diagnostic(
             per_seat_draw_queues=per_seat_draw_queues,
             max_cont_steps=max_cont_steps,
             synthetic_smoke=synthetic_smoke,
+            wave_idx=w_idx,
+            last_sampled_gen=last_gen_a,
+            max_collect_ticks=max_collect_ticks,
         )
         hb_b = _eval_half_batch(
             pool_b,
@@ -743,8 +1159,11 @@ def run_diagnostic(
             per_seat_draw_queues=per_seat_draw_queues,
             max_cont_steps=max_cont_steps,
             synthetic_smoke=synthetic_smoke,
+            wave_idx=w_idx,
+            last_sampled_gen=last_gen_b,
+            max_collect_ticks=max_collect_ticks,
         )
-        for comp in PLACEMENT_COMPONENTS:
+        for comp in _BASE_COMPONENTS:
             gp_a[comp].append(flatten_params_f64(hb_a["g_pair"][comp], param_keys)[0])
             gp_b[comp].append(flatten_params_f64(hb_b["g_pair"][comp], param_keys)[0])
             gs_a[comp].append(flatten_params_f64(hb_a["g_std"][comp], param_keys)[0])
@@ -753,13 +1172,33 @@ def run_diagnostic(
         std_secs.append(float(hb_a["std_s"] + hb_b["std_s"]))
         wave_xdec.append(float(np.sum(hb_a["d_pair_arr"]) + np.sum(hb_b["d_pair_arr"])))
         wave_sdec.append(float(np.sum(hb_a["d_std_arr"]) + np.sum(hb_b["d_std_arr"])))
-        for hb in (hb_a, hb_b):
+        for p_idx, hb in enumerate((hb_a, hb_b)):
             all_z.append(hb["z_ne"])
             all_act.append(hb["active"])
             all_ra.append(hb["rank_a"])
             all_rb.append(hb["rank_b"])
             all_dp.append(hb["d_pair_arr"])
             all_ds.append(hb["d_std_arr"])
+            all_rounds.append(hb["root_rounds"])
+            collect_ticks_list.append(int(hb["collect_ticks"]))
+            total_stratum_leaks += int(hb["stratum_leaks"])
+            for ln, qg in zip(hb["root_lanes"].tolist(), hb["root_qgens"].tolist()):
+                hanchan_ids.append((p_idx, int(ln), int(qg)))
+
+    rounds_cat = np.concatenate(all_rounds, axis=0).astype(np.int32)
+    valid_rounds = rounds_cat[rounds_cat >= 0]
+    total_roots = int(rounds_cat.size)
+    unique_hanchans = len(set(hanchan_ids))
+    shared_hanchan_roots = int(total_roots - unique_hanchans)
+    mean_round = float(np.mean(valid_rounds)) if valid_rounds.size > 0 else 0.0
+    east_frac = float(np.mean(valid_rounds < 4)) if valid_rounds.size > 0 else 0.0
+    south_frac = float(np.mean(valid_rounds >= 4)) if valid_rounds.size > 0 else 0.0
+    s34_frac = float(np.mean(valid_rounds >= 6)) if valid_rounds.size > 0 else 0.0
+    if stratum == "south" and valid_rounds.size > 0:
+        total_stratum_leaks = max(total_stratum_leaks, int(np.sum(valid_rounds < 4)))
+    elif stratum == "s34_close" and valid_rounds.size > 0:
+        total_stratum_leaks = max(total_stratum_leaks, int(np.sum(valid_rounds < 6)))
+    round_hist = _round_hist_dict(rounds_cat)
 
     z_cat = np.concatenate(all_z, axis=0).astype(np.float64)
     act_cat = np.concatenate(all_act, axis=0).astype(np.bool_)
@@ -783,10 +1222,14 @@ def run_diagnostic(
 
     components_out: dict[str, Any] = {}
     for c_idx, comp in enumerate(PLACEMENT_COMPONENTS):
-        snr_p = compute_split_batch_snr(gp_a[comp], gp_b[comp], pair_secs)
-        snr_s = compute_split_batch_snr(gs_a[comp], gs_b[comp], std_secs)
-        s_means = [0.5 * (gs_a[comp][k] + gs_b[comp][k]) for k in range(int(waves))]
-        p_means = [0.5 * (gp_a[comp][k] + gp_b[comp][k]) for k in range(int(waves))]
+        gpa_c = _comp_waves(gp_a, comp)
+        gpb_c = _comp_waves(gp_b, comp)
+        gsa_c = _comp_waves(gs_a, comp)
+        gsb_c = _comp_waves(gs_b, comp)
+        snr_p = compute_split_batch_snr(gpa_c, gpb_c, pair_secs)
+        snr_s = compute_split_batch_snr(gsa_c, gsb_c, std_secs)
+        s_means = [0.5 * (gsa_c[k] + gsb_c[k]) for k in range(int(waves))]
+        p_means = [0.5 * (gpa_c[k] + gpb_c[k]) for k in range(int(waves))]
         pooled_waves = [0.5 * (p_means[k] + s_means[k]) for k in range(int(waves))]
         zb = compute_paired_zero_bias_test(
             [p_means[k] - s_means[k] for k in range(int(waves))],
@@ -846,6 +1289,26 @@ def run_diagnostic(
         "pairs_per_wave": int(2 * half_pairs),
         "per_seat_draw_queues": bool(per_seat_draw_queues),
         "synthetic_smoke": bool(synthetic_smoke),
+        "kernel_backend": eff_backend,
+        "warmup_s": float(warmup_s),
+        "burn_in_ticks": int(eff_burn_in),
+        "wave_decorr_ticks": int(eff_decorr),
+        "root_sampling": {
+            "total_roots": total_roots,
+            "mean_round": mean_round,
+            "round_hist": round_hist,
+            "east_frac": east_frac,
+            "south_frac": south_frac,
+            "s34_frac": s34_frac,
+            "stratum_leak_count": int(total_stratum_leaks),
+            "unique_hanchans": int(unique_hanchans),
+            "shared_hanchan_roots": int(shared_hanchan_roots),
+            "collect_ticks_mean": (
+                float(np.mean(collect_ticks_list)) if collect_ticks_list else 0.0
+            ),
+            "burn_in_s": float(burn_in_s),
+            "decorr_s": float(decorr_s),
+        },
         "summary": {
             "e_z_ne": e_z_ne,
             "active_frac": float(np.mean(act_cat)) if act_cat.size > 0 else 0.0,
@@ -890,6 +1353,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--max-cont-steps", type=int, default=2048, help="Max continuation ticks/rollout"
     )
+    p.add_argument(
+        "--burn-in-ticks",
+        type=int,
+        default=DEFAULT_BURN_IN_TICKS,
+        help="Staggered on-policy startup burn-in ticks across E1..S4 (live pool only)",
+    )
+    p.add_argument(
+        "--wave-decorr-ticks",
+        type=int,
+        default=DEFAULT_WAVE_DECORR_TICKS,
+        help="Inter-wave decorrelation ticks between consecutive waves (live pool only)",
+    )
+    p.add_argument(
+        "--max-collect-ticks",
+        type=int,
+        default=DEFAULT_MAX_COLLECT_TICKS,
+        help="Max strict-stratum root collection ticks per half-batch",
+    )
+    p.add_argument(
+        "--kernel-backend",
+        type=str,
+        choices=("auto", "xla", "tier15", "tier2"),
+        default="auto",
+        help="TPU kernel backend ('auto' uses tier2 Pallas on TPU, xla on CPU)",
+    )
     p.add_argument("--json-out", type=str, default="", help="Optional JSON report output path")
     p.add_argument(
         "--synthetic-smoke",
@@ -901,13 +1389,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def _print_report(rep: Mapping[str, Any]) -> None:
     s = rep["summary"]
+    rs = rep.get("root_sampling", {})
     print(
         f"[paired_pg_diag] stratum={rep['stratum']} waves={rep['waves']} "
         f"pairs/wave={rep['pairs_per_wave']} psq={rep['per_seat_draw_queues']} "
+        f"backend={rep.get('kernel_backend', 'xla')} warmup={rep.get('warmup_s', 0.0):.2f}s "
         f"E[Z_ne]={s['e_z_ne']:.4f} P(L_a!=L_b)={s['p_l_diff']:.4f} "
         f"Corr(L_a,L_b)={s['corr_l']:.4f} D_pair={s['d_pair']:.1f} (D_std={s['d_std']:.1f})",
         flush=True,
     )
+    if rs:
+        rh = rs.get("round_hist", {})
+        rh_str = " ".join(f"{k}:{rh.get(k, 0)}" for k in _ROUND_LABELS if rh.get(k, 0) > 0)
+        print(
+            f"[paired_pg_diag] roots mean_round={rs.get('mean_round', 0.0):.2f} "
+            f"E/S/S34={rs.get('east_frac', 0.0):.2f}/{rs.get('south_frac', 0.0):.2f}/"
+            f"{rs.get('s34_frac', 0.0):.2f} leaks={rs.get('stratum_leak_count', 0)} "
+            f"shared_hanchans={rs.get('shared_hanchan_roots', 0)}/{rs.get('total_roots', 0)} "
+            f"burn_in={rs.get('burn_in_s', 0.0):.2f}s decorr={rs.get('decorr_s', 0.0):.2f}s"
+            + (f" hist=[{rh_str}]" if rh_str else ""),
+            flush=True,
+        )
     print(
         f"{'comp':<7} {'P(d!=0)':>7} {'Corr':>6} {'rho_p':>7} {'SNR_p':>7} "
         f"{'SNR/xDec':>10} {'eSNR/s_p':>9} {'eSNR/s_s':>9} {'eSNR_r':>7} "
@@ -976,6 +1478,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         cpu_threads=int(args.cpu_threads),
         max_cont_steps=int(args.max_cont_steps),
         synthetic_smoke=bool(args.synthetic_smoke),
+        burn_in_ticks=int(args.burn_in_ticks),
+        wave_decorr_ticks=int(args.wave_decorr_ticks),
+        max_collect_ticks=int(args.max_collect_ticks),
+        kernel_backend=str(args.kernel_backend),
     )
     _print_report(report)
     if args.json_out:

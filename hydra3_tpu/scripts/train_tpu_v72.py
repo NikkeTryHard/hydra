@@ -78,6 +78,8 @@ from hydra3_tpu.kernels.dispatch import make_kernel_ops
 from hydra3_tpu.optim import resolve_opt_mode
 from hydra3_tpu.s3_symmetry import project_s3_equiv_params
 from hydra3_tpu.safetensors_io import (
+    CAND_TARGET_KEYS,
+    READING_HEAD_KEYS,
     compute_canary_logit_hash,
     count_params,
     ensure_cand_target_params,
@@ -4981,18 +4983,40 @@ def main() -> None:
     league_pool: list[dict[str, jax.Array]] = []
     league_ckpt_paths: list[str] = []
     league_init_style4: list[list[float]] = []
+    league_inc_reading = all(k in ap for k in READING_HEAD_KEYS)
+    league_inc_cand_target = all(k in ap for k in CAND_TARGET_KEYS)
     if pin_init_anchor:
         if all_external_anchors:
             for anc_p in all_external_anchors:
                 _validate_league_anchor_cfg_compat(anc_p, actor_cfg)
                 league_pool.append(
-                    jax.device_put(load_safetensors_params(anc_p, actor_cfg, strict=True), dev)
+                    jax.device_put(
+                        load_safetensors_params(
+                            anc_p,
+                            actor_cfg,
+                            strict=True,
+                            include_reading_heads=league_inc_reading,
+                            include_cand_target_head=league_inc_cand_target,
+                        ),
+                        dev,
+                    )
                 )
                 league_ckpt_paths.append(anc_p)
                 league_init_style4.append(_extract_style4_from_metadata(anc_p))
         else:
             if eval_ref_cfg == actor_cfg:
-                league_pool.append(s1_ref)
+                s1_league = s1_ref
+                if league_inc_reading and not all(k in s1_league for k in READING_HEAD_KEYS):
+                    s1_league = ensure_reading_head_params(s1_league, actor_cfg)
+                elif (not league_inc_reading) and any(k in s1_league for k in READING_HEAD_KEYS):
+                    s1_league = {k: v for k, v in s1_league.items() if k not in READING_HEAD_KEYS}
+                if league_inc_cand_target and not all(k in s1_league for k in CAND_TARGET_KEYS):
+                    s1_league = ensure_cand_target_params(s1_league, actor_cfg)
+                elif (not league_inc_cand_target) and any(k in s1_league for k in CAND_TARGET_KEYS):
+                    s1_league = {k: v for k, v in s1_league.items() if k not in CAND_TARGET_KEYS}
+                if s1_league is not s1_ref:
+                    s1_league = jax.device_put(s1_league, dev)
+                league_pool.append(s1_league)
                 league_ckpt_paths.append("")
                 league_init_style4.append(_extract_style4_from_metadata(eval_ref_root_path))
             else:
@@ -5033,7 +5057,16 @@ def main() -> None:
             if lp_cand.resolve() != dst_lp.resolve():
                 _link_or_copy_atomic(lp_cand, dst_lp)
             league_pool.append(
-                jax.device_put(load_safetensors_params(dst_lp, actor_cfg, strict=True), dev)
+                jax.device_put(
+                    load_safetensors_params(
+                        dst_lp,
+                        actor_cfg,
+                        strict=True,
+                        include_reading_heads=league_inc_reading,
+                        include_cand_target_head=league_inc_cand_target,
+                    ),
+                    dev,
+                )
             )
             try:
                 rel_lp = str(dst_lp.resolve().relative_to(out_dir.resolve()))

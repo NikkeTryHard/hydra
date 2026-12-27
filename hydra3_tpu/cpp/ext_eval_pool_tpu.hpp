@@ -477,7 +477,6 @@ inline void accumulate_combat_on_kyoku_end(
 
     const int pre_kyotaku_u100 = pre.kyotaku * mahcu::kRiichiBetScore;
     const bool is_oorasu = (pre.round >= 7);
-    const bool is_s4 = (pre.round == 7);
     const bool dealer_extended = !post_term && act != mahcu::kActionKyuushu &&
         static_cast<int>(post.round.round) == pre.round &&
         (static_cast<int>(post.round.dealer) & 3) == pre.dealer;
@@ -543,7 +542,7 @@ inline void accumulate_combat_on_kyoku_end(
                 if (no_improve) {
                     ++cb[kCombatWinNoRankImprove];
                 }
-                if (is_s4) {
+                if (is_oorasu) {
                     ++cb[kCombatOorasuNon1stWins];
                     if (no_improve) {
                         ++cb[kCombatOorasuWinNoRankImprove];
