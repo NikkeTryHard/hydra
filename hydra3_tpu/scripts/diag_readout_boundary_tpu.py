@@ -84,6 +84,7 @@ class BregmanBoundaryResult:
     loss_final: float
     reg_loss_final: float
     grad_norm_inf: float
+    kkt_proj_grad_norm_inf: float
     constraint_violation: float
     nit: int
     converged: bool
@@ -101,6 +102,7 @@ class BregmanBoundaryResult:
             "loss_final": self.loss_final,
             "reg_loss_final": self.reg_loss_final,
             "grad_norm_inf": self.grad_norm_inf,
+            "kkt_proj_grad_norm_inf": self.kkt_proj_grad_norm_inf,
             "constraint_violation": self.constraint_violation,
             "nit": self.nit,
             "converged": self.converged,
@@ -154,7 +156,8 @@ class GordanPermNullResult:
     null_margin_q95: float
     null_margin_max: float
     empirical_p_value_margin: float
-    margin_z_score: float
+    margin_z_score: float | None
+    null_degenerate: bool = False
 
     def to_summary_dict(self) -> dict[str, Any]:
         return {
@@ -176,6 +179,7 @@ class GordanPermNullResult:
             "null_margin_max": self.null_margin_max,
             "empirical_p_value_margin": self.empirical_p_value_margin,
             "margin_z_score": self.margin_z_score,
+            "null_degenerate": self.null_degenerate,
         }
 
 
@@ -648,7 +652,7 @@ def fit_bregman_boundary_readout(
 
     params = np.zeros((dim + 1,), dtype=np.float64)
     params[dim] = la0
-    loss_init, _ = _bregman_objective_and_grad(
+    loss_init, grad_init = _bregman_objective_and_grad(
         params,
         x=x_f64,
         y=y_f64,
@@ -666,8 +670,31 @@ def fit_bregman_boundary_readout(
         al_rho=0.0,
     )
 
+    def _kkt_proj_grad_inf(d_vec: np.ndarray, log_a: float, grad_vec: np.ndarray) -> float:
+        """Compute active-set KKT residual norm for `||d||_2 <= r` and `log_a in [lo, hi]`."""
+        g_d = grad_vec[:dim]
+        g_la = float(grad_vec[dim])
+        if r_val <= 0.0 or dim == 0:
+            g_d_proj_inf = 0.0
+        else:
+            dn = float(np.linalg.norm(d_vec))
+            if dn >= r_val * (1.0 - 1.0e-6) and dn > 1.0e-15:
+                u_hat = d_vec / dn
+                lam_ball = max(0.0, -float(np.dot(u_hat, g_d)))
+                g_d_kkt = g_d + lam_ball * u_hat
+            else:
+                g_d_kkt = g_d
+            g_d_proj_inf = float(np.max(np.abs(g_d_kkt)))
+
+        if log_a <= log_a_lo + 1.0e-12:
+            g_la_kkt = min(g_la, 0.0)
+        elif log_a >= log_a_hi - 1.0e-12:
+            g_la_kkt = max(g_la, 0.0)
+        else:
+            g_la_kkt = g_la
+        return float(max(g_d_proj_inf, abs(g_la_kkt)))
+
     if r_val == 0.0:
-        w0_norm = float(np.linalg.norm(w0_f64))
         return BregmanBoundaryResult(
             mode=mode,
             d=np.zeros((dim,), dtype=np.float64),
@@ -682,6 +709,9 @@ def fit_bregman_boundary_readout(
             loss_final=loss_init,
             reg_loss_final=loss_init,
             grad_norm_inf=0.0,
+            kkt_proj_grad_norm_inf=_kkt_proj_grad_inf(
+                np.zeros((dim,), dtype=np.float64), la0, grad_init
+            ),
             constraint_violation=0.0,
             nit=0,
             converged=True,
@@ -810,6 +840,7 @@ def fit_bregman_boundary_readout(
         loss_final=data_loss_final,
         reg_loss_final=reg_loss_final,
         grad_norm_inf=float(np.max(np.abs(grad_final))),
+        kkt_proj_grad_norm_inf=_kkt_proj_grad_inf(d_sol, float(params[dim]), grad_final),
         constraint_violation=viol_before_proj,
         nit=total_nit,
         converged=converged,
@@ -959,7 +990,17 @@ def gordan_cover_and_perm_null(
         null_max = float(np.max(null_margins))
         n_ge = int(np.sum(null_margins >= obs_margin - 1.0e-12))
         emp_p = float(n_ge + 1) / float(n_perm_i + 1)
-        z_score = (obs_margin - null_mean) / null_std if null_std > 1.0e-15 else 0.0
+        if null_std > 1.0e-15:
+            null_degenerate = False
+            z_score: float | None = float((obs_margin - null_mean) / null_std)
+        else:
+            null_degenerate = True
+            if obs_margin > null_mean + 1.0e-12:
+                z_score = float("inf")
+            elif obs_margin < null_mean - 1.0e-12:
+                z_score = float("-inf")
+            else:
+                z_score = None
     else:
         null_feas_rate = 0.0
         null_mean = 0.0
@@ -968,7 +1009,8 @@ def gordan_cover_and_perm_null(
         null_q95 = 0.0
         null_max = 0.0
         emp_p = 1.0
-        z_score = 0.0
+        null_degenerate = True
+        z_score = None
 
     n_rev = int(np.sum(signs > 0.0))
     return GordanPermNullResult(
@@ -990,7 +1032,8 @@ def gordan_cover_and_perm_null(
         null_margin_q95=null_q95,
         null_margin_max=null_max,
         empirical_p_value_margin=emp_p,
-        margin_z_score=float(z_score),
+        margin_z_score=z_score,
+        null_degenerate=null_degenerate,
     )
 
 
@@ -1639,6 +1682,29 @@ def _test_cover_and_perm_null() -> dict[str, Any]:
     counted_rev = sum(cnt[1] for cnt in perm_res.stratum_counts.values())
     if counted_rev != expected_rev:
         raise AssertionError(f"Stratum reversal count mismatch: {counted_rev} != {expected_rev}")
+    # Degenerate zero-variance null (all permutations infeasible -> null_std == 0) must never report
+    # a misleading 0.0 z-score when observed margin > null_mean + 1e-12, and must serialize cleanly.
+    if perm_res.null_margin_std <= 1.0e-15 and (
+        (not perm_res.null_degenerate) or perm_res.margin_z_score != float("inf")
+    ):
+        raise AssertionError(
+            f"Degenerate perm null z-score mismatch: degenerate={perm_res.null_degenerate}, "
+            f"z={perm_res.margin_z_score!r}"
+        )
+    sanitized_perm = _sanitize_json(perm_res.to_summary_dict())
+    json.dumps(sanitized_perm, allow_nan=False)
+
+    # Indeterminate 0/0 degenerate null (both observed and all permutations infeasible -> None).
+    x_infeas = np.vstack([x[:40], -x[:40]])
+    lbl_infeas = np.ones((80,), dtype=np.float64)
+    lbl_infeas[:40] = 1.0
+    lbl_infeas[40:] = 1.0
+    perm_00 = gordan_cover_and_perm_null(x_infeas, lbl_infeas, n_perm=5, seed=3)
+    if (not perm_00.null_degenerate) or (perm_00.margin_z_score is not None):
+        raise AssertionError(
+            f"Expected indeterminate 0/0 perm null to yield None z-score, got {perm_00}"
+        )
+    json.dumps(_sanitize_json(perm_00.to_summary_dict()), allow_nan=False)
 
     return {
         "cover_310_256_p_sep": cov_310.p_sep,
@@ -1648,6 +1714,8 @@ def _test_cover_and_perm_null() -> dict[str, Any]:
         "perm_obs_margin": perm_res.observed_max_margin,
         "perm_null_feas_rate": perm_res.null_feasible_rate,
         "perm_empirical_p": perm_res.empirical_p_value_margin,
+        "perm_margin_z_score": perm_res.margin_z_score,
+        "perm_null_degenerate": perm_res.null_degenerate,
     }
 
 
@@ -1828,6 +1896,13 @@ def _test_bregman_boundary_and_grads() -> dict[str, Any]:
     )
     if breg_res.d_norm > r_ball + 1e-9:
         raise AssertionError(f"Bregman violated ball constraint: {breg_res.d_norm} > {r_ball}")
+    if (
+        not math.isfinite(breg_res.kkt_proj_grad_norm_inf)
+    ) or breg_res.kkt_proj_grad_norm_inf > 1e-3:
+        raise AssertionError(
+            f"Bregman active-set KKT residual too large: {breg_res.kkt_proj_grad_norm_inf:.3e} "
+            f"(unconstrained grad_norm_inf={breg_res.grad_norm_inf:.3e})"
+        )
 
     # Evaluate deployed greedy decision gain E[mu * 1{(w0 + d)^T x > 0}] on held-out split.
     flips_breg = (x_te @ (w0 + breg_res.d)) > 0.0
@@ -1877,6 +1952,8 @@ def _test_bregman_boundary_and_grads() -> dict[str, Any]:
         "cos_bregman_u_star": cos_breg,
         "cos_ridge_u_star": cos_ridge,
         "bregman_d_norm": breg_res.d_norm,
+        "bregman_grad_norm_inf": breg_res.grad_norm_inf,
+        "bregman_kkt_proj_grad_norm_inf": breg_res.kkt_proj_grad_norm_inf,
         "lse_loss_init": lse_res.loss_initial,
         "lse_loss_final": lse_res.loss_final,
     }
@@ -2014,21 +2091,23 @@ def run_self_test(*, json_out: str = "") -> dict[str, Any]:
 
 def _run_npz_audit(args: argparse.Namespace) -> dict[str, Any]:
     """Run all 4 Report #7 boundary/certificate diagnostics on a saved `.npz` comparison bank."""
-    data = np.load(args.npz_in, allow_pickle=False)
-    x = np.asarray(data["x"], dtype=np.float64)
-    y = np.asarray(data["y"], dtype=np.float64).reshape(-1)
-    w0 = np.asarray(data["w0"], dtype=np.float64).reshape(-1)
-    strata = np.asarray(data["strata"], dtype=np.int64).reshape(-1) if "strata" in data else None
-    v_weights = (
-        np.asarray(data["v_weights"], dtype=np.float64).reshape(-1)
-        if "v_weights" in data
-        else np.abs(y)
-    )
-    b_quant: float | np.ndarray = (
-        np.asarray(data["b_quant"], dtype=np.float64).reshape(-1)
-        if "b_quant" in data
-        else float(args.b_quant)
-    )
+    with np.load(args.npz_in, allow_pickle=False) as data:
+        x = np.asarray(data["x"], dtype=np.float64)
+        y = np.asarray(data["y"], dtype=np.float64).reshape(-1)
+        w0 = np.asarray(data["w0"], dtype=np.float64).reshape(-1)
+        strata = (
+            np.asarray(data["strata"], dtype=np.int64).reshape(-1) if "strata" in data else None
+        )
+        v_weights = (
+            np.asarray(data["v_weights"], dtype=np.float64).reshape(-1)
+            if "v_weights" in data
+            else np.abs(y)
+        )
+        b_quant: float | np.ndarray = (
+            np.asarray(data["b_quant"], dtype=np.float64).reshape(-1)
+            if "b_quant" in data
+            else float(args.b_quant)
+        )
 
     reach = filter_reachable_margins(x, w0, float(args.radius), b_quant=b_quant)
     breg = fit_bregman_boundary_readout(

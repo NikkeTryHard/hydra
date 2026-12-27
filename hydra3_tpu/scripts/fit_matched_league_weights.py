@@ -12,8 +12,8 @@ Implements Deep Research Report #7 Breakthrough #15 (§4.1-§4.2) in pure NumPy/
    (for `eta = 0`), certifying KKT optimality (`< 1e-9`) and exact Frank-Wolfe duality gap.
 3. Unregularized convex-hull feasibility test (§4.2): computes
    `d_star = min_{lam in Delta_m} ||sum_j lam_j f_j - f_star||_Omega` and compares against
-   `se_norm = ||se_star||_Omega` (`<= 1.5x` -> `REWEIGHT_SUFFICIENT`, `> 2.0x` ->
-   `ARCHIVE_MISSING_CHALLENGE`, otherwise `BORDERLINE`).
+   `combined_se_norm = hypot(||se_star||_Omega, sqrt(sum_j lam_j^2 ||se_j||_Omega^2))`
+   (`<= 1.5x` -> `REWEIGHT_SUFFICIENT`, `> 2.0x` -> `ARCHIVE_MISSING_CHALLENGE`, else `BORDERLINE`).
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ import math
 import shlex
 import sys
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -49,6 +49,14 @@ BASE_SIGNATURE_FEATURES: tuple[str, ...] = (
     "dealin_rank_drop_per_game",
     "dealin_drop_to_4th_per_game",
     "kyokus_per_game",
+)
+
+# Non-collinear optimization basis (14 base features; 28D for direction='both').
+# Excludes `pl120_total` because `pl120_total == pl120_first + pl120_top2 + pl120_avoid4`
+# identically, which would double-weight PL120 under diagonal `Omega = diag(1 / se^2)`.
+# `pl120_total` remains computed and displayed in all signature tables & consistency reports.
+DEFAULT_WEIGHTED_FEATURES: tuple[str, ...] = tuple(
+    feat for feat in BASE_SIGNATURE_FEATURES if feat != "pl120_total"
 )
 
 DirectionMode = Literal["both", "1v3", "3v1", "pooled"]
@@ -133,6 +141,9 @@ class MatchedLeagueResult:
     d_star_floored: float
     d_fitted: float
     se_norm: float
+    target_se_norm: float
+    archive_se_norm: float
+    combined_se_norm: float
     feasibility_ratio: float
     verdict: FeasibilityVerdict
     objective: float
@@ -148,6 +159,7 @@ class MatchedLeagueResult:
     hull_kkt_residual: float
     hull_fw_gap: float
     cli_flags: str
+    pl120_total_summary: dict[str, dict[str, float]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -163,6 +175,9 @@ class MatchedLeagueResult:
             "d_star_floored": float(self.d_star_floored),
             "d_fitted": float(self.d_fitted),
             "se_norm": float(self.se_norm),
+            "target_se_norm": float(self.target_se_norm),
+            "archive_se_norm": float(self.archive_se_norm),
+            "combined_se_norm": float(self.combined_se_norm),
             "feasibility_ratio": (
                 float(self.feasibility_ratio) if math.isfinite(self.feasibility_ratio) else None
             ),
@@ -175,6 +190,10 @@ class MatchedLeagueResult:
             "hull_kkt_residual": float(self.hull_kkt_residual),
             "hull_fw_gap": float(self.hull_fw_gap),
             "cli_flags": self.cli_flags,
+            "pl120_total_summary": {
+                k: {sk: float(sv) for sk, sv in v.items()}
+                for k, v in self.pl120_total_summary.items()
+            },
             "per_feature": [
                 {
                     "name": name,
@@ -1243,18 +1262,102 @@ def format_league_cli_flags(
     return f"--league-ckpts {ckpt_arg} --league-opp-weights {weight_arg}"
 
 
-def classify_hull_feasibility(d_star: float, se_norm: float) -> tuple[FeasibilityVerdict, float]:
-    """Emit Report #7 §4.2 feasibility verdict comparing convex-hull distance to target SE norm."""
-    if se_norm <= 0.0:
+def compute_archive_se_norm(
+    lam: Sequence[float] | np.ndarray,
+    archive_se_omega_sq: Sequence[float] | np.ndarray | None,
+) -> float:
+    """Compute Omega-norm estimation SE of archive mixture `sum_j lam_j f_j`."""
+    if archive_se_omega_sq is None:
+        return 0.0
+    w = np.asarray(lam, dtype=np.float64).reshape(-1)
+    se_sq = np.asarray(archive_se_omega_sq, dtype=np.float64).reshape(-1)
+    if w.shape != se_sq.shape:
+        raise ValueError(
+            f"lam length {w.shape} does not match archive_se_omega_sq length {se_sq.shape}"
+        )
+    if (not bool(np.all(np.isfinite(se_sq)))) or bool(np.any(se_sq < 0.0)):
+        raise ValueError("archive_se_omega_sq must be finite and >= 0")
+    return math.sqrt(sum((float(w[j]) ** 2) * float(se_sq[j]) for j in range(w.size)))
+
+
+def classify_hull_feasibility(
+    d_star: float,
+    target_se_norm: float,
+    *,
+    archive_se_norm: float | None = None,
+    lam: Sequence[float] | np.ndarray | None = None,
+    archive_se_omega_sq: Sequence[float] | np.ndarray | None = None,
+) -> tuple[FeasibilityVerdict, float]:
+    """Emit Report #7 §4.2 feasibility verdict comparing `d_star` to combined target + archive SE."""
+    if target_se_norm < 0.0 or (not math.isfinite(target_se_norm)):
+        raise ValueError(f"target_se_norm must be finite and >= 0, got {target_se_norm!r}")
+    if archive_se_norm is not None:
+        arch_se = float(archive_se_norm)
+        if arch_se < 0.0 or (not math.isfinite(arch_se)):
+            raise ValueError(f"archive_se_norm must be finite and >= 0, got {archive_se_norm!r}")
+    elif lam is not None and archive_se_omega_sq is not None:
+        arch_se = compute_archive_se_norm(lam, archive_se_omega_sq)
+    else:
+        arch_se = 0.0
+
+    combined_se_norm = math.hypot(float(target_se_norm), arch_se)
+    if combined_se_norm <= 0.0:
         if d_star <= 1.0e-9:
             return "REWEIGHT_SUFFICIENT", 0.0
         return "ARCHIVE_MISSING_CHALLENGE", float("inf")
-    ratio = d_star / se_norm
-    if d_star <= 1.5 * se_norm + 1.0e-12:
+    ratio = d_star / combined_se_norm
+    if d_star <= 1.5 * combined_se_norm + 1.0e-12:
         return "REWEIGHT_SUFFICIENT", ratio
-    if d_star > 2.0 * se_norm + 1.0e-12:
+    if d_star > 2.0 * combined_se_norm + 1.0e-12:
         return "ARCHIVE_MISSING_CHALLENGE", ratio
     return "BORDERLINE", ratio
+
+
+def _compute_pl120_total_summary(
+    feature_names: Sequence[str],
+    target_signature: np.ndarray,
+    fitted_signature: np.ndarray,
+    hull_fitted_signature: np.ndarray,
+    *,
+    raw_target_totals: Mapping[str, float] | None = None,
+    raw_fitted_totals: Mapping[str, float] | None = None,
+) -> dict[str, dict[str, float]]:
+    """Reconstruct per-direction `pl120_total = pl120_first + pl120_top2 + pl120_avoid4` for reports."""
+    idx_by_name = {name: i for i, name in enumerate(feature_names)}
+    prefixes: list[str] = []
+    for name in feature_names:
+        prefix, _, base = name.rpartition(".")
+        if base == "pl120_first" and prefix not in prefixes:
+            prefixes.append(prefix)
+    summary: dict[str, dict[str, float]] = {}
+    for prefix in prefixes:
+        keys = [
+            f"{prefix}.{b}" if prefix else b for b in ("pl120_first", "pl120_top2", "pl120_avoid4")
+        ]
+        if not all(k in idx_by_name for k in keys):
+            continue
+        idxs = [idx_by_name[k] for k in keys]
+        t_tot = float(sum(float(target_signature[i]) for i in idxs))
+        f_tot = float(sum(float(fitted_signature[i]) for i in idxs))
+        h_tot = float(sum(float(hull_fitted_signature[i]) for i in idxs))
+        dir_key = prefix or "default"
+        entry: dict[str, float] = {
+            "target_pl120_total": t_tot,
+            "fitted_pl120_total": f_tot,
+            "hull_pl120_total": h_tot,
+            "residual": f_tot - t_tot,
+            "hull_residual": h_tot - t_tot,
+        }
+        if raw_target_totals is not None and dir_key in raw_target_totals:
+            raw_t = float(raw_target_totals[dir_key])
+            entry["raw_target_pl120_total"] = raw_t
+            entry["target_algebraic_err"] = abs(t_tot - raw_t)
+        if raw_fitted_totals is not None and dir_key in raw_fitted_totals:
+            raw_f = float(raw_fitted_totals[dir_key])
+            entry["raw_fitted_pl120_total"] = raw_f
+            entry["fitted_algebraic_err"] = abs(f_tot - raw_f)
+        summary[dir_key] = entry
+    return summary
 
 
 def solve_matched_league_weights(
@@ -1263,6 +1366,7 @@ def solve_matched_league_weights(
     *,
     sigma_diag: np.ndarray | None = None,
     se_star: np.ndarray | None = None,
+    archive_se: np.ndarray | None = None,
     lam_0: np.ndarray | None = None,
     eta: float = 0.0,
     lam_min: float | np.ndarray = 0.0,
@@ -1277,7 +1381,7 @@ def solve_matched_league_weights(
     Minimizes `||sum_j lam_j f_j - f_star||_Omega^2 + eta * KL(lam || lam_0)` over
     `lam in Delta_m, lam >= lam_min`, where `Omega = diag(1 / sigma_diag^2)`. Also computes the
     unregularized convex-hull feasibility distance `d_star = min_{lam in Delta_m} ||F^T lam - f*||_Omega`
-    and compares it against `se_norm = ||se_star||_Omega`.
+    and compares it against `combined_se_norm = hypot(||se_star||_Omega, archive_se_norm)`.
     """
     F = np.asarray(F_mat, dtype=np.float64)
     if F.ndim != 2 or F.shape[0] < 1 or F.shape[1] < 1:
@@ -1302,6 +1406,16 @@ def solve_matched_league_weights(
         or bool(np.any(se_vec < 0.0))
     ):
         raise ValueError(f"se_star must be finite and >= 0 with shape ({d},)")
+
+    arch_se_mat: np.ndarray | None = None
+    if archive_se is not None:
+        arch_se_mat = np.asarray(archive_se, dtype=np.float64)
+        if (
+            arch_se_mat.shape != (m, d)
+            or (not bool(np.all(np.isfinite(arch_se_mat))))
+            or bool(np.any(arch_se_mat < 0.0))
+        ):
+            raise ValueError(f"archive_se must be finite and >= 0 with shape ({m}, {d})")
 
     if sigma_diag is None:
         if se_star is not None and bool(np.all(se_vec > 0.0)):
@@ -1373,12 +1487,22 @@ def solve_matched_league_weights(
     residual = fitted - f_t
     std_residual = residual * inv_sig
     d_fitted = float(np.linalg.norm(std_residual))
-    se_norm = float(np.linalg.norm(se_vec * inv_sig))
-    verdict, ratio = classify_hull_feasibility(d_star, se_norm)
+    target_se_norm = float(np.linalg.norm(se_vec * inv_sig))
+    archive_se_omega_sq: np.ndarray | None = (
+        np.sum((arch_se_mat * inv_sig[None, :]) ** 2, axis=1) if arch_se_mat is not None else None
+    )
+    archive_se_norm = compute_archive_se_norm(hull_w, archive_se_omega_sq)
+    combined_se_norm = math.hypot(target_se_norm, archive_se_norm)
+    verdict, ratio = classify_hull_feasibility(
+        d_star,
+        target_se_norm,
+        archive_se_norm=archive_se_norm,
+    )
     kl_val = _kl_divergence(lam_opt, prior, log_lam=log_lam_opt)
     obj_val = d_fitted * d_fitted + float(eta) * kl_val
     ess = 1.0 / max(float(np.dot(lam_opt, lam_opt)), 1.0e-30)
     cli_flags = format_league_cli_flags(lam_opt, opp_names, opp_ckpts, prune_below=prune_below)
+    pl120_summary = _compute_pl120_total_summary(feat_names, f_t, fitted, hull_fitted)
 
     return MatchedLeagueResult(
         weights=lam_opt,
@@ -1395,7 +1519,10 @@ def solve_matched_league_weights(
         d_star=d_star,
         d_star_floored=d_star_floored,
         d_fitted=d_fitted,
-        se_norm=se_norm,
+        se_norm=combined_se_norm,
+        target_se_norm=target_se_norm,
+        archive_se_norm=archive_se_norm,
+        combined_se_norm=combined_se_norm,
         feasibility_ratio=ratio,
         verdict=verdict,
         objective=obj_val,
@@ -1411,7 +1538,28 @@ def solve_matched_league_weights(
         hull_kkt_residual=hull_kkt,
         hull_fw_gap=hull_gap,
         cli_flags=cli_flags,
+        pl120_total_summary=pl120_summary,
     )
+
+
+def _select_weighted_feature_indices(
+    feature_names: Sequence[str],
+    weighted_features: Sequence[str] | None,
+) -> list[int]:
+    """Select column indices matching `weighted_features` (by exact or base feature name)."""
+    if weighted_features is None:
+        return list(range(len(feature_names)))
+    allowed = set(weighted_features)
+    indices = [
+        i
+        for i, name in enumerate(feature_names)
+        if (name in allowed) or (name.rpartition(".")[2] in allowed)
+    ]
+    if not indices:
+        raise ValueError(
+            f"No signature features matched weighted_features={list(weighted_features)!r}"
+        )
+    return indices
 
 
 def fit_matched_league_from_signatures(
@@ -1419,27 +1567,45 @@ def fit_matched_league_from_signatures(
     target_sigs: Sequence[OpponentSignature],
     *,
     target_weights: Sequence[float] | None = None,
+    weighted_features: Sequence[str] | None = DEFAULT_WEIGHTED_FEATURES,
     sigma_diag: np.ndarray | None = None,
     lam_0: np.ndarray | None = None,
     eta: float = 0.1,
     lam_min: float | np.ndarray = 0.0,
     prune_below: float = 0.0,
 ) -> MatchedLeagueResult:
-    """Convenience wrapper fitting `archive_sigs` to combined `target_sigs`."""
+    """Convenience wrapper fitting `archive_sigs` to combined `target_sigs`.
+
+    Defaults to `DEFAULT_WEIGHTED_FEATURES` (excludes collinear `pl120_total` from Omega so PL120
+    is never double-weighted) while propagating both target and archive estimation SEs into the
+    convex-hull feasibility test and preserving `pl120_total` in the algebraic consistency summary.
+    """
     if not archive_sigs:
         raise ValueError("archive_sigs must be non-empty")
-    f_star, se_star, feat_names = combine_target_signatures(target_sigs, weights=target_weights)
+    f_star_full, se_star_full, feat_names_full = combine_target_signatures(
+        target_sigs, weights=target_weights
+    )
     for sig in archive_sigs:
-        if sig.feature_names != feat_names:
+        if sig.feature_names != feat_names_full:
             raise ValueError(
                 f"Archive signature {sig.label!r} features do not match target features"
             )
-    F_mat = np.stack([s.values for s in archive_sigs], axis=0)
-    return solve_matched_league_weights(
+    F_full = np.stack([s.values for s in archive_sigs], axis=0)
+    arch_se_full = np.stack([s.se for s in archive_sigs], axis=0)
+
+    sel_idx = _select_weighted_feature_indices(feat_names_full, weighted_features)
+    F_mat = F_full[:, sel_idx]
+    arch_se_mat = arch_se_full[:, sel_idx]
+    f_star = f_star_full[sel_idx]
+    se_star = se_star_full[sel_idx]
+    feat_names = tuple(feat_names_full[i] for i in sel_idx)
+
+    res = solve_matched_league_weights(
         F_mat,
         f_star,
         sigma_diag=sigma_diag,
         se_star=se_star,
+        archive_se=arch_se_mat,
         lam_0=lam_0,
         eta=eta,
         lam_min=lam_min,
@@ -1449,13 +1615,72 @@ def fit_matched_league_from_signatures(
         prune_below=prune_below,
     )
 
+    # Cross-check derived `pl120_total = first + top2 + avoid4` against raw signature `pl120_total`.
+    raw_target_totals: dict[str, float] = {}
+    raw_fitted_totals: dict[str, float] = {}
+    fitted_full = F_full.T @ res.weights
+    for i, name in enumerate(feat_names_full):
+        prefix, _, base = name.rpartition(".")
+        if base == "pl120_total":
+            dir_key = prefix or "default"
+            raw_target_totals[dir_key] = float(f_star_full[i])
+            raw_fitted_totals[dir_key] = float(fitted_full[i])
+    if raw_target_totals:
+        enriched_summary = _compute_pl120_total_summary(
+            res.feature_names,
+            res.target_signature,
+            res.fitted_signature,
+            res.target_signature + res.hull_residual,
+            raw_target_totals=raw_target_totals,
+            raw_fitted_totals=raw_fitted_totals,
+        )
+        res = MatchedLeagueResult(
+            weights=res.weights,
+            hull_weights=res.hull_weights,
+            floored_hull_weights=res.floored_hull_weights,
+            opponent_names=res.opponent_names,
+            opponent_ckpts=res.opponent_ckpts,
+            feature_names=res.feature_names,
+            eta=res.eta,
+            lam_0=res.lam_0,
+            lam_min=res.lam_min,
+            sigma_diag=res.sigma_diag,
+            se_star=res.se_star,
+            d_star=res.d_star,
+            d_star_floored=res.d_star_floored,
+            d_fitted=res.d_fitted,
+            se_norm=res.se_norm,
+            target_se_norm=res.target_se_norm,
+            archive_se_norm=res.archive_se_norm,
+            combined_se_norm=res.combined_se_norm,
+            feasibility_ratio=res.feasibility_ratio,
+            verdict=res.verdict,
+            objective=res.objective,
+            kl_div=res.kl_div,
+            ess=res.ess,
+            fitted_signature=res.fitted_signature,
+            target_signature=res.target_signature,
+            residual=res.residual,
+            standardized_residual=res.standardized_residual,
+            hull_residual=res.hull_residual,
+            kkt_residual=res.kkt_residual,
+            fw_gap=res.fw_gap,
+            hull_kkt_residual=res.hull_kkt_residual,
+            hull_fw_gap=res.hull_fw_gap,
+            cli_flags=res.cli_flags,
+            pl120_total_summary=enriched_summary,
+        )
+    return res
+
 
 def format_result_report(res: MatchedLeagueResult, *, top_k_residuals: int = 8) -> str:
     """Format a compact human-readable report of weights, hull verdict, and top residuals."""
     ratio_str = f"{res.feasibility_ratio:.3f}x" if math.isfinite(res.feasibility_ratio) else "inf"
     lines = [
         (
-            f"Verdict: {res.verdict} (d_star={res.d_star:.4f}, se_norm={res.se_norm:.4f}, "
+            f"Verdict: {res.verdict} (d_star={res.d_star:.4f}, "
+            f"combined_se={res.combined_se_norm:.4f} "
+            f"[target={res.target_se_norm:.4f}, archive={res.archive_se_norm:.4f}], "
             f"ratio={ratio_str})"
         ),
         (
@@ -1472,6 +1697,14 @@ def format_result_report(res: MatchedLeagueResult, *, top_k_residuals: int = 8) 
         res.opponent_names, res.weights, res.hull_weights, res.lam_0, res.lam_min
     ):
         lines.append(f"  {name:<18s} lam={w:.6f}  hull={hw:.6f}  prior={p0:.4f}  min={lb:.4f}")
+    if res.pl120_total_summary:
+        lines.append("PL120 total consistency (derived first+top2+avoid4, excluded from Omega):")
+        for dkey, rec in res.pl120_total_summary.items():
+            lines.append(
+                f"  {dkey:<10s} target={rec['target_pl120_total']:+8.4f} "
+                f"fit={rec['fitted_pl120_total']:+8.4f} "
+                f"resid={rec['residual']:+8.4f}"
+            )
     order = np.argsort(-np.abs(res.standardized_residual))[
         : min(top_k_residuals, len(res.feature_names))
     ]
@@ -1607,6 +1840,112 @@ def _run_self_test(summary_path: Path) -> None:
     )
     assert neg_vals == (-6.0, -1.0, -2.0, -3.0), f"Unexpected negated pl120 fallback: {neg_vals}"
 
+    # Test 3b (P1 #7a): Noisy archive estimation SE prevents false ARCHIVE_MISSING_CHALLENGE.
+    # Without archive SE: d_star=3.0, target_se_norm=1.0 -> ratio=3.0 -> ARCHIVE_MISSING_CHALLENGE.
+    # With noisy archive SEs (se_j_omega_sq = 10.0 on each of 3 opponents, hull_w=[0.5,0.3,0.2]):
+    # archive_se_norm = sqrt((0.25 + 0.09 + 0.04) * 10.0) = sqrt(3.8) ≈ 1.9494,
+    # combined_se_norm = hypot(1.0, sqrt(3.8)) = sqrt(4.8) ≈ 2.1909 -> ratio ≈ 1.369 <= 1.5!
+    arch_se_noisy = np.full((3, 4), math.sqrt(10.0 / 4.0), dtype=np.float64)
+    r_noisy_arch = solve_matched_league_weights(
+        F_ext,
+        f_star_ext,
+        sigma_diag=sigma_ext,
+        se_star=np.full((4,), 0.5, dtype=np.float64),  # target_se_norm = 1.0
+        archive_se=arch_se_noisy,
+        eta=0.05,
+    )
+    exp_arch_se = math.sqrt((0.5**2 + 0.3**2 + 0.2**2) * 10.0)
+    exp_comb_se = math.hypot(1.0, exp_arch_se)
+    assert abs(r_noisy_arch.target_se_norm - 1.0) < 1.0e-12
+    assert abs(r_noisy_arch.archive_se_norm - exp_arch_se) < 1.0e-12
+    assert abs(r_noisy_arch.combined_se_norm - exp_comb_se) < 1.0e-12
+    assert abs(r_noisy_arch.feasibility_ratio - (delta_out / exp_comb_se)) < 1.0e-12
+    assert r_noisy_arch.verdict == "REWEIGHT_SUFFICIENT", (
+        f"Expected noisy archive SE to prevent false ARCHIVE_MISSING_CHALLENGE, "
+        f"got {r_noisy_arch.verdict} (ratio={r_noisy_arch.feasibility_ratio:.3f})"
+    )
+    r_noisy_dict = r_noisy_arch.to_dict()
+    assert abs(r_noisy_dict["target_se_norm"] - 1.0) < 1.0e-12
+    assert abs(r_noisy_dict["archive_se_norm"] - exp_arch_se) < 1.0e-12
+    assert abs(r_noisy_dict["combined_se_norm"] - exp_comb_se) < 1.0e-12
+    v_direct, ratio_direct = classify_hull_feasibility(
+        delta_out,
+        1.0,
+        lam=lam_proj_exact,
+        archive_se_omega_sq=[10.0, 10.0, 10.0],
+    )
+    assert v_direct == "REWEIGHT_SUFFICIENT" and abs(ratio_direct - delta_out / exp_comb_se) < 1e-12
+
+    # Test 3c (P1 #7b): Non-collinear DEFAULT_WEIGHTED_FEATURES basis excludes pl120_total from
+    # Omega while keeping pl120_total computed and consistent in signatures and summary reports.
+    assert "pl120_total" in BASE_SIGNATURE_FEATURES and len(BASE_SIGNATURE_FEATURES) == 15
+    assert "pl120_total" not in DEFAULT_WEIGHTED_FEATURES and len(DEFAULT_WEIGHTED_FEATURES) == 14
+    synth_counts = {
+        "s1_2nd_count": 200.0,
+        "s1_3rd_count": 200.0,
+        "s1_2nd_to_4th_count": 30.0,
+        "s1_3rd_to_4th_count": 60.0,
+        "s4_4th_count": 250.0,
+        "s4_4th_stay_count": 150.0,
+        "s4_23_to_4th_count": 80.0,
+        "dealins": 1000.0,
+        "dealin_rank_drop": 400.0,
+        "dealin_drop_to_4th": 180.0,
+        "kyokus": 8000.0,
+    }
+
+    def _make_synth_sig(label: str, pl3: tuple[float, float, float]) -> OpponentSignature:
+        pl_tot = sum(pl3)
+        ds = _build_direction_signature(
+            "1v3",
+            pl_vals=(pl_tot, pl3[0], pl3[1], pl3[2]),
+            pl_ses=(2.0, 1.0, 1.0, 1.0),
+            counts=synth_counts,
+            games=1024,
+            seat_games=1024,
+            pl120_source="synthetic",
+        )
+        return OpponentSignature(
+            label=label,
+            opp_ckpt=f"{label}.safetensors",
+            source_path="",
+            direction_mode="1v3",
+            feature_names=tuple(f"1v3.{n}" for n in BASE_SIGNATURE_FEATURES),
+            values=ds.values.copy(),
+            se=ds.se.copy(),
+            by_direction={"1v3": ds},
+            games_1v3=1024,
+            games_3v1=0,
+            pl120_dir_split_exact=True,
+        )
+
+    s_a1 = _make_synth_sig("arch_a", (4.0, 6.0, 2.0))
+    s_a2 = _make_synth_sig("arch_b", (-4.0, -6.0, -2.0))
+    s_tgt = _make_synth_sig("target", (2.0, 3.0, 1.0))
+    # All 11 combat features match identically; target shifts +1.0 on each of the 3 PL120 components
+    # relative to the archive midpoint (0,0,0), wait: tgt=(2,3,1) is exact 0.75*a1 + 0.25*a2!
+    # Shift target outside hull purely in PL120 so d_star measures exact PL120 weighting.
+    s_tgt_out = _make_synth_sig("target_out", (5.0, 7.0, 3.0))  # +1 on each of 3 PL120 comps vs a1
+    r_noncol = fit_matched_league_from_signatures([s_a1, s_a2], [s_tgt_out], eta=0.0)
+    r_collinear = fit_matched_league_from_signatures(
+        [s_a1, s_a2], [s_tgt_out], weighted_features=BASE_SIGNATURE_FEATURES, eta=0.0
+    )
+    assert len(r_noncol.feature_names) == 14
+    assert all(not n.endswith("pl120_total") for n in r_noncol.feature_names)
+    # Non-collinear d_star^2 = (1/1)^2 + (1/1)^2 + (1/1)^2 = 3.0 (no extra (3/2)^2=2.25 double count!)
+    assert abs(r_noncol.d_star - math.sqrt(3.0)) < 1.0e-12
+    assert abs(r_collinear.d_star - math.sqrt(3.0 + (3.0 / 2.0) ** 2)) < 1.0e-12
+    assert r_noncol.d_star < r_collinear.d_star
+    assert "1v3" in r_noncol.pl120_total_summary
+    assert abs(r_noncol.pl120_total_summary["1v3"]["target_pl120_total"] - 15.0) < 1.0e-12
+    assert abs(r_noncol.pl120_total_summary["1v3"]["fitted_pl120_total"] - 12.0) < 1.0e-12
+    assert r_noncol.pl120_total_summary["1v3"]["target_algebraic_err"] < 1.0e-12
+    assert r_noncol.pl120_total_summary["1v3"]["fitted_algebraic_err"] < 1.0e-12
+    # Exact interior recovery on non-collinear basis: 0.75 * arch_a + 0.25 * arch_b == target.
+    r_synth_int = fit_matched_league_from_signatures([s_a1, s_a2], [s_tgt], eta=0.0)
+    assert r_synth_int.d_star < 1.0e-12
+    assert abs(float(r_synth_int.weights[0]) - 0.75) < 1.0e-12
+
     # Test 4: Live JSON extraction & strict linearity audit on avoid4_summary.json (if present).
     live_msg = "skipped (file not found)"
     if summary_path.is_file():
@@ -1681,11 +2020,27 @@ def _run_self_test(summary_path: Path) -> None:
             [sigs_full["hydra711"]],
             eta=0.1,
         )
+        assert len(live_res.feature_names) == 28
+        assert all(not n.endswith("pl120_total") for n in live_res.feature_names)
+        assert live_res.archive_se_norm > 0.0
+        assert (
+            abs(
+                live_res.combined_se_norm
+                - math.hypot(live_res.target_se_norm, live_res.archive_se_norm)
+            )
+            < 1.0e-12
+        )
+        assert set(live_res.pl120_total_summary) == {"1v3", "3v1"}
+        for d_rec in live_res.pl120_total_summary.values():
+            assert d_rec["target_algebraic_err"] < 1.0e-10
+            assert d_rec["fitted_algebraic_err"] < 1.0e-10
         assert live_res.kkt_residual < 1.0e-9 and live_res.hull_kkt_residual < 1.0e-9
         live_msg = (
-            f"3 bots OK (30D exact 1v3+3v1, linear-mixing err<1e-13; "
+            f"3 bots OK (30D sig / 28D weighted non-collinear, linear-mixing err<1e-13; "
             f"[mortal,eps]->h711: {live_res.verdict}, d*={live_res.d_star:.3f}, "
-            f"se={live_res.se_norm:.3f}, ratio={live_res.feasibility_ratio:.2f}x, "
+            f"comb_se={live_res.combined_se_norm:.3f} "
+            f"[tgt={live_res.target_se_norm:.3f}, arch={live_res.archive_se_norm:.3f}], "
+            f"ratio={live_res.feasibility_ratio:.2f}x, "
             f"ESS={live_res.ess:.2f}, kkt={live_res.kkt_residual:.1e})"
         )
 
@@ -1694,7 +2049,9 @@ def _run_self_test(summary_path: Path) -> None:
         f"  [1] Interior recovery (eta->0) & active floor KKT: PASS (final L1 err={prev_err:.2e})"
     )
     print("  [2] Exterior projection & 3-band verdict logic:    PASS (d* err<1e-12, KKT<1e-9)")
-    print("  [3] Rank-deficient / duplicate archive + tiny eta: PASS (KKT<1e-9)")
+    print(
+        "  [3] Rank-deficient / archive SE / non-collinear:   PASS (P1 #7a/#7b verified, KKT<1e-9)"
+    )
     print(f"  [4] Live avoid4_summary.json check:                PASS ({live_msg})")
 
 
@@ -1746,7 +2103,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--direction",
         default="both",
         choices=("both", "1v3", "3v1", "pooled"),
-        help="Direction signature layout (default: both = 30D 1v3+3v1)",
+        help="Direction signature layout (default: both = 30D full sig / 28D weighted non-collinear)",
     )
     p.add_argument("--eta", type=float, default=0.1, help="KL regularization weight eta >= 0")
     p.add_argument("--lam-0", default="", help="Comma-separated prior distribution lam_0")

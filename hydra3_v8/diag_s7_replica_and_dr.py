@@ -218,6 +218,24 @@ def _bernoulli_kl(mu: float, m: float) -> float:
     return max(0.0, term)
 
 
+def _project_symmetric_psd(gram: np.ndarray) -> np.ndarray:
+    """Project a symmetric matrix to the PSD cone by clamping negative eigenvalues to zero."""
+    arr = np.asarray(gram, dtype=np.float64)
+    sym = 0.5 * (arr + arr.T)
+    eigvals, eigvecs = np.linalg.eigh(sym)
+    if eigvals.size == 0 or float(eigvals[0]) >= 0.0:
+        return sym
+    clipped = np.maximum(eigvals, 0.0)
+    proj = (eigvecs * clipped) @ eigvecs.T
+    return 0.5 * (proj + proj.T)
+
+
+def _quadratic_risk_reduction(gram_psd: np.ndarray, rhs: np.ndarray, beta: np.ndarray) -> float:
+    """Exact quadratic MSE reduction `2 c^T beta - beta^T G_psd beta` (clamped >= 0 for fuzz)."""
+    val = float(2.0 * np.dot(rhs, beta) - beta @ gram_psd @ beta)
+    return max(0.0, val)
+
+
 def _solve_symmetric_linear(gram: np.ndarray, rhs: np.ndarray, *, ridge: float = 0.0) -> np.ndarray:
     """Solve `(gram + ridge * I) beta = rhs`, falling back to SVD pseudoinverse if singular."""
     dim = int(gram.shape[0])
@@ -259,7 +277,7 @@ class ReplicaBrierDecompResult:
     d_mean: float
     y_mean: float
     alpha_mean: float
-    verdict: Literal["VARIANCE_DOMINATED", "SYSTEMATIC_GAP"]
+    verdict: Literal["WORLDS_MATCH_OR_BEAT_DIRECT", "VARIANCE_DOMINATED", "SYSTEMATIC_GAP"]
     bs_w_se: float
     bs_d_se: float
     brier_gap_se: float
@@ -357,9 +375,13 @@ def independent_replica_brier_decomp(
         (y_mean - w_mean) / (d_mean - w_mean) if abs(d_mean - w_mean) > 1.0e-15 else math.nan
     )
 
-    verdict: Literal["VARIANCE_DOMINATED", "SYSTEMATIC_GAP"] = (
-        "VARIANCE_DOMINATED" if finite_bank_var > brier_gap else "SYSTEMATIC_GAP"
-    )
+    verdict: Literal["WORLDS_MATCH_OR_BEAT_DIRECT", "VARIANCE_DOMINATED", "SYSTEMATIC_GAP"]
+    if brier_gap <= 0.0:
+        verdict = "WORLDS_MATCH_OR_BEAT_DIRECT"
+    elif finite_bank_var > brier_gap:
+        verdict = "VARIANCE_DOMINATED"
+    else:
+        verdict = "SYSTEMATIC_GAP"
     return ReplicaBrierDecompResult(
         n_samples=n,
         n_clusters=n_cl,
@@ -426,14 +448,16 @@ class CrossReplicaActionValueResult:
         return self.c_cross + inv_n * self.c_noise
 
     def beta_n_star(self, n: float) -> np.ndarray:
-        """Predicted optimal `n`-replica linear correction `G_n^{-1} c_n`."""
-        return _solve_symmetric_linear(self.G_n(n), self.c_n(n), ridge=self.ridge)
+        """Predicted optimal `n`-replica linear correction `(G_n_psd + ridge * I)^{-1} c_n`."""
+        gn_psd = _project_symmetric_psd(self.G_n(n))
+        return _solve_symmetric_linear(gn_psd, self.c_n(n), ridge=self.ridge)
 
     def risk_improvement_n(self, n: float) -> float:
-        """Predicted `n`-replica squared-risk improvement `c_n^T beta_n_star`."""
+        """Predicted `n`-replica quadratic MSE reduction `2 c_n^T beta - beta^T G_n_psd beta`."""
+        gn_psd = _project_symmetric_psd(self.G_n(n))
         cn = self.c_n(n)
-        bn = self.beta_n_star(n)
-        return float(np.dot(cn, bn))
+        bn = _solve_symmetric_linear(gn_psd, cn, ridge=self.ridge)
+        return _quadratic_risk_reduction(gn_psd, cn, bn)
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -502,8 +526,10 @@ def cross_replica_action_value_decomp(
     g_noise = 0.5 * (g_noise + g_noise.T)
     c_noise = c1 - c_cross
 
-    beta_1 = _solve_symmetric_linear(g1, c1, ridge=ridge)
-    beta_inf = _solve_symmetric_linear(g_cross, c_cross, ridge=ridge)
+    g1_psd = _project_symmetric_psd(g1)
+    g_cross_psd = _project_symmetric_psd(g_cross)
+    beta_1 = _solve_symmetric_linear(g1_psd, c1, ridge=ridge)
+    beta_inf = _solve_symmetric_linear(g_cross_psd, c_cross, ridge=ridge)
 
     beta_by_n: dict[int | float, np.ndarray] = {}
     risk_by_n: dict[int | float, float] = {}
@@ -513,20 +539,18 @@ def cross_replica_action_value_decomp(
             math.inf if inv_n == 0.0 else int(nv) if float(nv).is_integer() else float(nv)
         )
         gn = g_cross + inv_n * g_noise
+        gn_psd = g_cross_psd if inv_n == 0.0 else _project_symmetric_psd(gn)
         cn = c_cross + inv_n * c_noise
-        bn = _solve_symmetric_linear(gn, cn, ridge=ridge)
+        bn = _solve_symmetric_linear(gn_psd, cn, ridge=ridge)
         beta_by_n[key] = bn
-        risk_by_n[key] = float(np.dot(cn, bn))
+        risk_by_n[key] = _quadratic_risk_reduction(gn_psd, cn, bn)
 
-    risk_imp_1 = float(np.dot(c1, beta_1))
+    risk_imp_1 = _quadratic_risk_reduction(g1_psd, c1, beta_1)
     base_mse_1 = float(0.5 * (np.mean(ar1 * ar1) + np.mean(ar2 * ar2)))
     res1_post = ar1 - az1 @ beta_1
     res2_post = ar2 - az2 @ beta_1
     post_mse_1 = float(0.5 * (np.mean(res1_post * res1_post) + np.mean(res2_post * res2_post)))
-    expected_reduction = (
-        risk_imp_1 if ridge == 0.0 else float(2.0 * np.dot(c1, beta_1) - beta_1 @ g1 @ beta_1)
-    )
-    risk_identity_err = abs((base_mse_1 - post_mse_1) - expected_reduction)
+    risk_identity_err = abs((base_mse_1 - post_mse_1) - risk_imp_1)
     g_cross_min_eig = float(np.min(np.linalg.eigvalsh(g_cross)))
 
     return CrossReplicaActionValueResult(
@@ -2646,6 +2670,13 @@ def format_bank_replicas_report(res: Mapping[str, Any]) -> str:
             if s_name not in s85_map:
                 continue
             s = s85_map[s_name]
+            if int(s.get("n_pairs", 0)) == 0 or s.get("cov_mean") is None:
+                lines.append(
+                    f"  [{s_name:<10}] pairs={int(s.get('n_pairs', 0))} "
+                    f"act={int(s.get('n_active_ron_pairs', 0))} "
+                    f"verdict={s.get('verdict', 'NO_DATA')}"
+                )
+                continue
             act = s.get("active_ron", {})
             wr = s.get("within_root_ge2", {})
             lines.append(
@@ -3125,6 +3156,24 @@ def run_self_test(*, tol: float = 1.0e-11) -> dict[str, Any]:
     _assert_lt("brier_sys_decomp_id", res_sys.decomp_identity_err)
     _assert_lt("brier_sys_alpha_id", res_sys.alpha_identity_err)
 
+    # brier_gap <= 0.0 must report WORLDS_MATCH_OR_BEAT_DIRECT (never VARIANCE_DOMINATED).
+    res_beat = independent_replica_brier_decomp(
+        p_true, p_true, np.clip(p_true + 0.08, 0.0, 1.0), y_ev, cluster_ids=cl_ids
+    )
+    if res_beat.brier_gap >= 0.0 or res_beat.verdict != "WORLDS_MATCH_OR_BEAT_DIRECT":
+        raise AssertionError(
+            f"Expected WORLDS_MATCH_OR_BEAT_DIRECT with negative brier_gap, "
+            f"got verdict={res_beat.verdict}, gap={res_beat.brier_gap:.6f}"
+        )
+    _assert_lt("brier_beat_decomp_id", res_beat.decomp_identity_err)
+    res_tie = independent_replica_brier_decomp(p_true, p_true, p_true, y_ev, cluster_ids=cl_ids)
+    if abs(res_tie.brier_gap) > 1.0e-15 or res_tie.verdict != "WORLDS_MATCH_OR_BEAT_DIRECT":
+        raise AssertionError(
+            f"Expected WORLDS_MATCH_OR_BEAT_DIRECT on exact tie (brier_gap==0), "
+            f"got verdict={res_tie.verdict}, gap={res_tie.brier_gap:.6f}"
+        )
+    _assert_lt("brier_tie_decomp_id", res_tie.decomp_identity_err)
+
     # 2. Cross-replica action-value decomposition and exact n-replica G_n/c_n scaling.
     n_av, dim_av = 2048, 4
     z_sys = rng.normal(0.0, 1.0, size=(n_av, dim_av))
@@ -3163,6 +3212,56 @@ def run_self_test(*, tol: float = 1.0e-11) -> dict[str, Any]:
         res_lin = av.G_n(nv) @ av.beta_by_n[nv] - av.c_n(nv)
         tag = "inf" if math.isinf(float(nv)) else str(int(nv))
         _assert_lt(f"av_normal_eq_n{tag}", float(np.max(np.abs(res_lin))))
+
+    # Indefinite finite-sample G_cross: PSD projection prevents sign inversion & ridge uses true quadratic MSE reduction.
+    rng_ind = np.random.default_rng(20261228)
+    u_pos = rng_ind.normal(0.0, 1.0, size=256)
+    u_neg = rng_ind.normal(0.0, 1.0, size=256)
+    z1_ind = np.column_stack([u_pos, u_neg])
+    z2_ind = np.column_stack([u_pos, -u_neg])
+    r1_ind = 0.7 * u_pos + 0.4 * u_neg + rng_ind.normal(0.0, 0.1, size=256)
+    r2_ind = 0.7 * u_pos - 0.4 * u_neg + rng_ind.normal(0.0, 0.1, size=256)
+    for ridge_v, r_tag in ((0.0, "r0"), (0.05, "r0p05")):
+        av_ind = cross_replica_action_value_decomp(z1_ind, z2_ind, r1_ind, r2_ind, ridge=ridge_v)
+        if av_ind.g_cross_min_eig >= -0.2:
+            raise AssertionError(
+                f"Expected strictly indefinite G_cross, got min_eig={av_ind.g_cross_min_eig:.4f}"
+            )
+        _assert_lt(f"av_indef_risk_id_{r_tag}", av_ind.risk_identity_err)
+        if av_ind.beta_inf_star[0] * av_ind.c_cross[0] < -1.0e-12:
+            raise AssertionError("Sign inversion along positive eigendirection of G_cross")
+        if av_ind.beta_inf_star[1] * av_ind.c_cross[1] < -1.0e-12:
+            raise AssertionError(
+                "Sign inversion along projected negative eigendirection of G_cross"
+            )
+        g_cross_psd_chk = _project_symmetric_psd(av_ind.G_cross)
+        expected_quad_inf = max(
+            0.0,
+            float(
+                2.0 * np.dot(av_ind.c_cross, av_ind.beta_inf_star)
+                - av_ind.beta_inf_star @ g_cross_psd_chk @ av_ind.beta_inf_star
+            ),
+        )
+        _assert_lt(
+            f"av_indef_quad_inf_{r_tag}",
+            abs(av_ind.risk_improvement_by_n[math.inf] - expected_quad_inf),
+        )
+        if ridge_v > 0.0:
+            naive_dot = float(np.dot(av_ind.c_cross, av_ind.beta_inf_star))
+            if av_ind.risk_improvement_by_n[math.inf] <= naive_dot:
+                raise AssertionError(
+                    f"Expected true quadratic MSE reduction ({av_ind.risk_improvement_by_n[math.inf]:.6f}) "
+                    f"> naive c^T beta ({naive_dot:.6f}) when ridge > 0"
+                )
+        for nv in DEFAULT_REPLICA_N_VALUES:
+            rv = av_ind.risk_improvement_by_n[nv]
+            if rv < 0.0:
+                raise AssertionError(f"Negative risk_improvement_by_n[{nv}]={rv}")
+            tag = "inf" if math.isinf(float(nv)) else str(int(nv))
+            _assert_lt(
+                f"av_indef_risk_n{tag}_{r_tag}",
+                abs(rv - av_ind.risk_improvement_n(nv)),
+            )
 
     # 3. Doubly Robust immediate-Ron rectification: p_world == 0 exact recovery & grouped K-fold OOF.
     n_dr = 1200
@@ -3555,6 +3654,29 @@ def run_self_test(*, tol: float = 1.0e-11) -> dict[str, Any]:
     if "[s7-replicas]" not in rep_txt or "Wave-91C Primitive #3" not in rep_txt:
         raise AssertionError("format_bank_replicas_report missing expected sections")
     json.dumps(_to_json_value(mk_res), allow_nan=False)
+
+    # Empty n_pairs == 0 slice formatting must never raise KeyError on missing cov_mean.
+    empty_res = analyze_bank_replicas_np(
+        p_rep1=p1_mk[:2],
+        p_rep2=p2_mk[:2],
+        worlds_rep1=worlds1_mk[:2],
+        phys_rep1=phys1_mk[:2],
+        phys_rep2=phys2_mk[:2],
+        phys_true=physt_mk[:2],
+        b2_danger_probs=b2d_mk[:2],
+        tok_pub=tok_u16_mk[:2],
+        desc_bk=desc_mk[:2],
+        cand_slots=cands_mk[:2],
+        quad_ids=qids_mk[:2],
+        valid_roots=np.zeros(2, dtype=bool),
+    )
+    if empty_res["survival_wall_usefulness_cov"]["all_roots"]["n_pairs"] != 0:
+        raise AssertionError("Expected n_pairs == 0 on all-invalid bank slice")
+    empty_rep_txt = format_bank_replicas_report(empty_res)
+    if "NO_DATA" not in empty_rep_txt:
+        raise AssertionError(
+            f"Expected NO_DATA line in empty format_bank_replicas_report, got:\n{empty_rep_txt}"
+        )
 
     max_err = max(checks.values()) if checks else 0.0
     return {

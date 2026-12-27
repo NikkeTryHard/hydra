@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import importlib
 import json
 import math
 import os
@@ -1398,6 +1399,151 @@ def _parse_arms(raw: str) -> tuple[str, ...]:
     return tuple(seen)
 
 
+_EPS_BUCKET2_SHAPE: tuple[int, int, int] = (112, 96, 48)
+_EPS_ALL_SHAPES: tuple[tuple[int, int, int], ...] = (
+    (32, 48, 48),
+    (64, 64, 48),
+    (112, 96, 48),
+)
+
+
+def _configure_epsilon_pool(eval_pool: Any, opp_adapter: Any) -> bool:
+    """Configure Epsilon-760 `ExtEvalPool` flags and pin Bucket-2 `(112, 96, 48)` before the 4-arm loop."""
+    if hasattr(eval_pool, "epsilon_rel_attr"):
+        eval_pool.epsilon_rel_attr = True
+    if hasattr(eval_pool, "epsilon_2d_pack"):
+        eval_pool.epsilon_2d_pack = bool(getattr(opp_adapter, "use_pallas", False))
+    if hasattr(eval_pool, "epsilon_force_max_bucket"):
+        eval_pool.epsilon_force_max_bucket = True
+    return bool(getattr(eval_pool, "epsilon_force_max_bucket", False))
+
+
+def _build_epsilon_warmup_batch(
+    bsz: int,
+    ev_m: int,
+    tr_m: int,
+    act_m: int,
+    *,
+    rel_attr_only: bool,
+) -> dict[str, np.ndarray]:
+    """Build a synthetic 18-key Epsilon-760 batch matching C++ `eps_batch_buf_to_dict`."""
+    bi = int(bsz)
+    ev = int(ev_m)
+    tr = int(tr_m)
+    act = int(act_m)
+    s_len = 39 + ev
+    wb: dict[str, np.ndarray] = {
+        "round_cat": np.zeros((bi, 21), dtype=np.int32),
+        "round_scalar": np.zeros((bi, 1), dtype=np.float32),
+        "seat_cat": np.zeros((bi, 4, 21), dtype=np.int32),
+        "seat_scalar": np.zeros((bi, 4, 2), dtype=np.float32),
+        "tile_cat": np.zeros((bi, 34, 18), dtype=np.int32),
+        "event_cat": np.zeros((bi, ev, 12), dtype=np.int32),
+        "event_scalar": np.zeros((bi, ev, 1), dtype=np.float32),
+        "n_events": np.full((bi,), ev, dtype=np.int32),
+        "trans_cat": np.zeros((bi, tr, 18), dtype=np.int32),
+        "trans_scalar": np.zeros((bi, tr, 6), dtype=np.float32),
+        "trans_code": np.zeros((bi, tr, 39), dtype=np.int32),
+        "discard_exact": np.zeros((bi, tr, 8), dtype=np.float32),
+        "n_trans": np.zeros((bi,), dtype=np.int32),
+        "action_col": np.zeros((bi, act, 6), dtype=np.int32),
+        "action_exact": np.zeros((bi, act, 10), dtype=np.float32),
+        "prior": np.zeros((bi, act), dtype=np.float32),
+        "n_actions": np.full((bi,), min(act, 14), dtype=np.int32),
+    }
+    if rel_attr_only:
+        rel_attr = np.zeros((bi, s_len, 9), dtype=np.int16)
+        rel_attr[:, 0, 2] = ev + 1
+        wb["rel_attr"] = rel_attr
+    else:
+        wb["rel_codes"] = np.zeros((bi, s_len, s_len, 2), dtype=np.int16)
+    return wb
+
+
+def _warmup_epsilon_once(
+    eval_pool: Any,
+    opp_adapter: Any,
+    buckets: Sequence[int],
+    *,
+    is_cpu: bool = False,
+    pack_2d_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+    pack_flat_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+) -> int:
+    """Warm up Epsilon-760 Bucket-2 `(112, 96, 48)` across `buckets` strictly once before Arm 1.
+
+    `evaluate_ext_tpu(..., opp_adapter_override=opp_adapter)` skips its internal Epsilon warmup
+    path, so warming once up front avoids cold mid-eval XLA/Pallas compilations on Arm 1 while
+    never re-running warmup on Arms 2-4.
+    """
+    if is_cpu or bool(getattr(opp_adapter, "_eps_bucket2_warmed", False)):
+        return 0
+    force_max_b = _configure_epsilon_pool(eval_pool, opp_adapter)
+    rel_attr_only = bool(getattr(eval_pool, "epsilon_rel_attr", True))
+    use_2d = (
+        rel_attr_only
+        and bool(getattr(eval_pool, "epsilon_2d_pack", False))
+        and (getattr(opp_adapter, "eps_jit_2d", None) is not None)
+    )
+    use_flat = (not use_2d) and (getattr(opp_adapter, "eps_jit_flat", None) is not None)
+
+    pack_2d: Callable[[dict[str, Any]], dict[str, Any]] | None = pack_2d_fn
+    pack_flat: Callable[[dict[str, Any]], dict[str, Any]] | None = pack_flat_fn
+    if use_2d and pack_2d is None:
+        pack_2d = importlib.import_module("hydra3_tpu.ext.epsilon_vmem").pack_eps_dict_to_2d
+    elif use_flat and pack_flat is None:
+        pack_flat = importlib.import_module("hydra3_tpu.ext.eval_ext_tpu")._pack_eps_dict_to_flat
+
+    b_set = {int(b) for b in buckets}
+    if force_max_b:
+        eps_b = tuple(sorted(b_set))
+        eps_shapes: tuple[tuple[int, int, int], ...] = (_EPS_BUCKET2_SHAPE,)
+    else:
+        if b_set and max(b_set) >= 128:
+            b_set.add(64)
+        eps_b = tuple(sorted(b_set))
+        eps_shapes = _EPS_ALL_SHAPES
+
+    n_launches = 0
+    for bi in eps_b:
+        for ev_m, tr_m, act_m in eps_shapes:
+            wb = _build_epsilon_warmup_batch(bi, ev_m, tr_m, act_m, rel_attr_only=rel_attr_only)
+            w_prep: dict[str, Any] = {"n_opp": int(bi), "opp_batch": wb}
+            if use_2d and pack_2d is not None:
+                w_prep["opp_batch_2d"] = pack_2d(wb)
+            elif use_flat and pack_flat is not None:
+                w_prep["opp_batch_flat"] = pack_flat(wb)
+            out_w = opp_adapter.put_and_launch(w_prep, False)
+            if out_w is not None and hasattr(out_w, "block_until_ready"):
+                out_w.block_until_ready()
+            n_launches += 1
+    opp_adapter._eps_bucket2_warmed = True
+    return n_launches
+
+
+def _install_warmup_buckets_once_guard(opp_adapter: Any) -> None:
+    """Prevent redundant `opp_adapter.warmup_buckets` calls across arms 2-4 without wrapping type."""
+    orig_warmup = getattr(opp_adapter, "warmup_buckets", None)
+    if not callable(orig_warmup) or bool(
+        getattr(opp_adapter, "_warmup_buckets_once_guarded", False)
+    ):
+        return
+    warmed_keys: set[tuple[tuple[int, ...], tuple[int, ...], bool]] = set()
+
+    def _warmup_once(buckets: Sequence[int], p2_buckets: Sequence[int]) -> None:
+        key = (
+            tuple(int(b) for b in buckets),
+            tuple(int(b) for b in p2_buckets),
+            bool(getattr(opp_adapter, "use_packed_mortal", False)),
+        )
+        if key in warmed_keys:
+            return
+        orig_warmup(buckets, p2_buckets)
+        warmed_keys.add(key)
+
+    opp_adapter.warmup_buckets = _warmup_once
+    opp_adapter._warmup_buckets_once_guarded = True
+
+
 def _verify_routing_counters(arm: str, counts: Mapping[str, int]) -> None:
     sa = int(counts["slots_a"])
     sb = int(counts["slots_b"])
@@ -1664,6 +1810,9 @@ def run_east_south_switch_eval(args: argparse.Namespace) -> dict[str, Any]:
 
     eval_pool: Any = create_ext_eval_pool(pool_cfg, is_cpu=is_cpu)
     buckets = pool_cfg.resolve_buckets(int(eval_pool.batch_per_cohort))
+    if opp_type == "epsilon760":
+        _configure_epsilon_pool(eval_pool, opp_adapter)
+    _install_warmup_buckets_once_guard(opp_adapter)
     selector = EastSouthSwitchSelector(
         actor_a,
         actor_b,
@@ -1678,6 +1827,8 @@ def run_east_south_switch_eval(args: argparse.Namespace) -> dict[str, Any]:
             warm_a=any("A" in ARM_POLICIES[a] for a in arms),
             warm_b=any("B" in ARM_POLICIES[a] for a in arms),
         )
+        if opp_type == "epsilon760":
+            _warmup_epsilon_once(eval_pool, opp_adapter, buckets, is_cpu=is_cpu)
 
     arm_payoffs: dict[str, ArmQuadPayoffs] = {}
     arms_json: dict[str, dict[str, Any]] = {}
@@ -2286,15 +2437,115 @@ def run_self_test() -> int:
     assert ev72[0, 0] == ev96[0, 0] and np.array_equal(ev72[0, 1:], ev96[0, 80 - 71 : 80])
     assert ev72[2, 0] == ev96[2, 0] and np.array_equal(ev72[2, 1:], ev96[2, 96 - 71 : 96])
 
+    # 8. Epsilon-760 Bucket-2 pinning + once-only warmup + idempotent per-arm warmup guard.
+    class _FakeOut:
+        def __init__(self, log: list[str]) -> None:
+            self._log = log
+
+        def block_until_ready(self) -> None:
+            self._log.append("blocked")
+
+    class _MockEpsPool:
+        def __init__(self, *, has_force_max: bool = True) -> None:
+            self.epsilon_rel_attr = False
+            self.epsilon_2d_pack = False
+            if has_force_max:
+                self.epsilon_force_max_bucket = False
+
+    class _MockOppAdapter:
+        def __init__(self, *, use_pallas: bool = True) -> None:
+            self.use_pallas = use_pallas
+            self.use_packed_mortal = True
+            self.eps_jit_2d: Any = object() if use_pallas else None
+            self.eps_jit_flat: Any = object()
+            self.launches: list[dict[str, Any]] = []
+            self.blocked_log: list[str] = []
+            self.warmup_buckets_calls: int = 0
+
+        def put_and_launch(self, prep: dict[str, Any], is_cpu: bool) -> _FakeOut:
+            assert is_cpu is False
+            self.launches.append(prep)
+            return _FakeOut(self.blocked_log)
+
+        def warmup_buckets(self, _buckets: Sequence[int], _p2_buckets: Sequence[int]) -> None:
+            self.warmup_buckets_calls += 1
+
+    mock_pool = _MockEpsPool(has_force_max=True)
+    mock_opp = _MockOppAdapter(use_pallas=True)
+    assert _configure_epsilon_pool(mock_pool, mock_opp) is True
+    assert mock_pool.epsilon_rel_attr is True
+    assert mock_pool.epsilon_2d_pack is True
+    assert mock_pool.epsilon_force_max_bucket is True
+
+    pack2d_seen: list[tuple[int, int, int, int]] = []
+
+    def _mock_pack_2d(wb: dict[str, Any]) -> dict[str, Any]:
+        spec = (
+            int(wb["round_cat"].shape[0]),
+            int(wb["event_cat"].shape[1]),
+            int(wb["trans_cat"].shape[1]),
+            int(wb["action_col"].shape[1]),
+        )
+        pack2d_seen.append(spec)
+        return {"bsz": spec[0], "max_ev": spec[1], "max_tr": spec[2], "max_act": spec[3]}
+
+    n_w1 = _warmup_epsilon_once(
+        mock_pool, mock_opp, (32, 64, 256), is_cpu=False, pack_2d_fn=_mock_pack_2d
+    )
+    assert n_w1 == 3 and len(mock_opp.launches) == 3 and len(mock_opp.blocked_log) == 3
+    assert pack2d_seen == [(32, 112, 96, 48), (64, 112, 96, 48), (256, 112, 96, 48)]
+    for b_exp, launch in zip((32, 64, 256), mock_opp.launches, strict=True):
+        assert launch["n_opp"] == b_exp
+        assert "opp_batch_2d" in launch and "opp_batch_flat" not in launch
+        ob = launch["opp_batch"]
+        assert ob["rel_attr"].shape == (b_exp, 151, 9)
+        assert np.all(ob["rel_attr"][:, 0, 2] == 113)
+        assert np.all(ob["n_events"] == 112) and np.all(ob["n_actions"] == 14)
+
+    # Calling warmup a second time must be a strict no-op (zero extra launches).
+    n_w2 = _warmup_epsilon_once(
+        mock_pool, mock_opp, (32, 64, 256), is_cpu=False, pack_2d_fn=_mock_pack_2d
+    )
+    assert n_w2 == 0 and len(mock_opp.launches) == 3
+
+    # Flat-pack fallback + legacy pool lacking `epsilon_force_max_bucket` attribute.
+    mock_pool_legacy = _MockEpsPool(has_force_max=False)
+    mock_opp_flat = _MockOppAdapter(use_pallas=False)
+    flat_seen: list[tuple[int, int, int, int]] = []
+
+    def _mock_pack_flat(wb: dict[str, Any]) -> dict[str, Any]:
+        spec = (
+            int(wb["round_cat"].shape[0]),
+            int(wb["event_cat"].shape[1]),
+            int(wb["trans_cat"].shape[1]),
+            int(wb["action_col"].shape[1]),
+        )
+        flat_seen.append(spec)
+        return {"bsz": spec[0], "max_ev": spec[1], "max_tr": spec[2], "max_act": spec[3]}
+
+    assert _configure_epsilon_pool(mock_pool_legacy, mock_opp_flat) is False
+    n_w_flat = _warmup_epsilon_once(
+        mock_pool_legacy, mock_opp_flat, (32, 128), is_cpu=False, pack_flat_fn=_mock_pack_flat
+    )
+    # Without `epsilon_force_max_bucket`, buckets {32, 64, 128} x 3 shapes = 9 launches.
+    assert n_w_flat == 9 and len(flat_seen) == 9
+    assert all("opp_batch_flat" in lp and "opp_batch_2d" not in lp for lp in mock_opp_flat.launches)
+
+    # Once-per-bucket-signature guard prevents redundant `warmup_buckets` calls across arms 2-4.
+    _install_warmup_buckets_once_guard(mock_opp)
+    for _ in range(4):
+        mock_opp.warmup_buckets((32, 64, 256), (32, 128))
+    assert mock_opp.warmup_buckets_calls == 1
+
     # Verify strict JSON serializability of full attribution & combat payloads (no numpy scalars).
     json.dumps({"decomposition": det_res, "combat": cb_res})
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     print(
-        "[eval-east-south-switch-tpu] SELF-TEST PASS (7/7 suites: exact E_East+E_South==Delta "
+        "[eval-east-south-switch-tpu] SELF-TEST PASS (8/8 suites: exact E_East+E_South==Delta "
         "<1e-12, zero-interaction collapse, nonzero interaction recovery, BF16 tok_pub round-wind "
         "decode, quad-clustered/Welch SEs, directional combat B1/B2/B5, mixed-wire zero-copy & "
-        f"tail-merge selector) in {elapsed_ms:.1f} ms"
+        f"tail-merge selector, Epsilon-760 Bucket-2 pin & once-only warmup) in {elapsed_ms:.1f} ms"
     )
     return 0
 

@@ -265,6 +265,55 @@ def _parse_float4(
     return (parts[0], parts[1], parts[2], parts[3])
 
 
+def parse_league_opp_weights(
+    spec: str,
+    league_ckpts: str,
+    *,
+    league_ckpt: str = "",
+) -> list[float] | None:
+    """Parse and normalize static `--league-opp-weights` (or return `None` when unset)."""
+    s = str(spec).strip()
+    if not s:
+        return None
+    ckpts = [tok.strip() for tok in str(league_ckpts).split(",") if tok.strip()]
+    if not ckpts:
+        raise ValueError("--league-opp-weights requires non-empty --league-ckpts")
+    if str(league_ckpt).strip():
+        raise ValueError(
+            "--league-opp-weights cannot be combined with --league-ckpt; "
+            "pass all weighted checkpoints via --league-ckpts"
+        )
+    if len(dict.fromkeys(ckpts)) != len(ckpts):
+        raise ValueError("--league-opp-weights requires unique checkpoints in --league-ckpts")
+    raw_tokens = [tok.strip() for tok in s.split(",")]
+    if any(not tok for tok in raw_tokens):
+        raise ValueError(f"--league-opp-weights contains empty entry: {spec!r}")
+    raw: list[float] = []
+    for tok in raw_tokens:
+        try:
+            val = float(tok)
+        except ValueError as exc:
+            raise ValueError(
+                f"--league-opp-weights contains non-numeric value {tok!r} in {spec!r}"
+            ) from exc
+        if (not math.isfinite(val)) or val < 0.0:
+            raise ValueError(
+                f"--league-opp-weights values must be finite and >= 0, got {tok!r} in {spec!r}"
+            )
+        raw.append(val)
+    if len(raw) != len(ckpts):
+        raise ValueError(
+            f"--league-opp-weights count ({len(raw)}) must match "
+            f"--league-ckpts count ({len(ckpts)})"
+        )
+    sum_w = float(sum(raw))
+    if (not math.isfinite(sum_w)) or sum_w <= 0.0:
+        raise ValueError(
+            f"--league-opp-weights must have finite sum > 0, got sum={sum_w!r} from {spec!r}"
+        )
+    return [w / sum_w for w in raw]
+
+
 def _pool_cls_supports_kwarg(pool_cls: Any, attr_name: str, kwarg_name: str) -> bool:
     """Detect nanobind / Python MahCuTpuPool constructor kwarg support safely."""
     if hasattr(pool_cls, attr_name):
@@ -1769,6 +1818,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional comma-separated multi-anchor style opponent safetensors list",
     )
     p.add_argument(
+        "--league-opp-weights",
+        type=str,
+        default="",
+        help=(
+            "Optional comma-separated non-negative finite floats (one per --league-ckpts entry); "
+            "when non-empty, normalizes to sum 1.0 and overrides PFSP weights"
+        ),
+    )
+    p.add_argument(
         "--league-anchor-weight",
         type=float,
         default=-1.0,
@@ -3035,6 +3093,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         raise ValueError(
             f"--league-deficit-draw-prob must be in [0, 1], got {args.league_deficit_draw_prob}"
         )
+    parse_league_opp_weights(
+        args.league_opp_weights,
+        args.league_ckpts,
+        league_ckpt=args.league_ckpt,
+    )
     if (
         float(args.nap_w_out_cap) < 0.0
         or float(args.nap_gamma_decay) < 0.0
@@ -4942,6 +5005,16 @@ def main() -> None:
     # `out_dir/eval_ref.safetensors` (copied into `resume_bundle/` on atomic save; avoids pre-creating
     # empty `resume_bundle/` before Save #1!) and reload it on resume — NEVER overwrite s1_ref with trained ap!
     extra_anchor_paths = [tok.strip() for tok in str(args.league_ckpts).split(",") if tok.strip()]
+    static_league_opp_weights_list = parse_league_opp_weights(
+        args.league_opp_weights,
+        args.league_ckpts,
+        league_ckpt=args.league_ckpt,
+    )
+    static_league_opp_weights: np.ndarray | None = (
+        np.asarray(static_league_opp_weights_list, dtype=np.float64)
+        if static_league_opp_weights_list is not None
+        else None
+    )
     all_external_anchors: list[str] = []
     if args.league_ckpt:
         all_external_anchors.append(str(args.league_ckpt).strip())
@@ -5069,7 +5142,7 @@ def main() -> None:
         else (0.65 if n_pinned_anchors >= 2 else 0.35)
     )
     eff_league_max_pool = max(int(args.league_max_pool), n_pinned_anchors + 1)
-    if league_enabled and resumed_league_paths:
+    if league_enabled and resumed_league_paths and static_league_opp_weights is None:
         resume_iter = (
             resumed_league_paths[n_pinned_anchors:] if pin_init_anchor else resumed_league_paths
         )
@@ -5113,6 +5186,14 @@ def main() -> None:
                 rel_lp = f"league/{dst_lp.name}"
             league_ckpt_paths.append(rel_lp)
             league_init_style4.append(_extract_style4_from_metadata(dst_lp))
+
+    if static_league_opp_weights is not None:
+        w_fmt = ", ".join(f"{float(w):.6f}" for w in static_league_opp_weights)
+        print(
+            f"[league] static --league-opp-weights active: [{w_fmt}] "
+            f"(n={len(static_league_opp_weights)}, league_enabled={league_enabled})",
+            flush=True,
+        )
 
     n_lp_init = len(league_pool)
     if len(resumed_league_slot_pl_sum) == n_lp_init and len(resumed_league_slot_games) == n_lp_init:
@@ -5641,6 +5722,8 @@ def main() -> None:
             "trainer_state": trainer.export_trainer_state(),
             "ts": time.time(),
         }
+        if static_league_opp_weights is not None:
+            ts_dict["league_opp_weights"] = [float(w) for w in static_league_opp_weights]
         meta_dict = {
             "gen": int(cur_gen),
             "total_decisions": int(total_decs),
@@ -5670,6 +5753,8 @@ def main() -> None:
             "canary_logit_hash_eval": canary_eval,
             "ts": time.time(),
         }
+        if static_league_opp_weights is not None:
+            meta_dict["league_opp_weights"] = [float(w) for w in static_league_opp_weights]
 
         # Stage TV ring snapshot into resume_bundle.tmp/ on the main thread (zero in-place tearing!)
         stage_dir = bundle_dir.parent / f"{bundle_dir.name}.tmp"
@@ -5765,28 +5850,35 @@ def main() -> None:
             lam_shor_cur = float(rl_cfg.league_pfsp_lam_shor_start) + stage_prog * (
                 float(rl_cfg.league_pfsp_lam_shor_end) - float(rl_cfg.league_pfsp_lam_shor_start)
             )
-            pfsp_w = (
-                _compute_pfsp_weights(
-                    len(league_pool),
-                    anchor_weight=eff_anchor_weight,
-                    has_anchor=pin_init_anchor,
-                    n_anchors=n_pinned_anchors,
-                    slot_pl_sum=league_slot_pl_sum,
-                    slot_games=league_slot_eff_n,
-                    mode=args.league_pfsp_mode,
-                    eb_prior_n=float(rl_cfg.league_pfsp_prior_n),
-                    pl_scale=float(rl_cfg.league_pfsp_t_pl),
-                    pfsp_power=float(rl_cfg.league_pfsp_power),
-                    c_ucb=float(rl_cfg.league_pfsp_c_ucb),
-                    lam_shor=lam_shor_cur,
-                    min_anchor_weight=float(rl_cfg.league_min_anchor_weight),
-                    min_dynamic_weight=float(rl_cfg.league_min_dynamic_weight),
-                    anchor_relax_pl=float(args.league_anchor_relax_pl),
-                    anchor_weight_floor=float(args.league_anchor_weight_floor),
-                )
-                if league_pool
-                else None
-            )
+            if league_pool:
+                if static_league_opp_weights is not None:
+                    if len(static_league_opp_weights) != len(league_pool):
+                        raise RuntimeError(
+                            f"Static --league-opp-weights count ({len(static_league_opp_weights)}) "
+                            f"!= league_pool size ({len(league_pool)})"
+                        )
+                    pfsp_w: np.ndarray | None = static_league_opp_weights
+                else:
+                    pfsp_w = _compute_pfsp_weights(
+                        len(league_pool),
+                        anchor_weight=eff_anchor_weight,
+                        has_anchor=pin_init_anchor,
+                        n_anchors=n_pinned_anchors,
+                        slot_pl_sum=league_slot_pl_sum,
+                        slot_games=league_slot_eff_n,
+                        mode=args.league_pfsp_mode,
+                        eb_prior_n=float(rl_cfg.league_pfsp_prior_n),
+                        pl_scale=float(rl_cfg.league_pfsp_t_pl),
+                        pfsp_power=float(rl_cfg.league_pfsp_power),
+                        c_ucb=float(rl_cfg.league_pfsp_c_ucb),
+                        lam_shor=lam_shor_cur,
+                        min_anchor_weight=float(rl_cfg.league_min_anchor_weight),
+                        min_dynamic_weight=float(rl_cfg.league_min_dynamic_weight),
+                        anchor_relax_pl=float(args.league_anchor_relax_pl),
+                        anchor_weight_floor=float(args.league_anchor_weight_floor),
+                    )
+            else:
+                pfsp_w = None
             league_slot_deficit = (
                 np.array(
                     [
@@ -5947,6 +6039,7 @@ def main() -> None:
             )
             if (
                 league_enabled
+                and static_league_opp_weights is None
                 and league_mature
                 and args.league_snapshot_every > 0
                 and gen % args.league_snapshot_every == 0

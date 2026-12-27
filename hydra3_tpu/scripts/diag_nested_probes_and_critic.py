@@ -6,14 +6,16 @@ Implements three zero-bloat CPU diagnostics for Hydra3 v8:
    with quad-clustered paired SEs and automated allocation verdict (`READOUT_EXPRESSIVITY`,
    `TRUNK_CAPACITY_10M`, `WIRE8_FRESH_BC`, or `NO_INCREMENTAL_SIGNAL`).
 2. Wave-91B #4 `SP3O` critic value-flattening diagnostic (`audit_critic_value_flattening`):
-   exact OLS slope `beta_flat = Cov(Delta_v_priv, Delta_v_mc) / Var(Delta_v_mc)`, cluster-robust
-   and cluster-bootstrap SEs, R^2, mean bias, and within-episode variance ratio, flagging
-   `VALUE_FLATTENING_DETECTED` when `beta_flat < 0.80`.
+   exact OLS slope `beta_flat = Cov(Delta_v_priv, Delta_v_mc) / Var(Delta_v_mc)`, attenuation-free
+   reverse calibration slope `beta_rev = Cov(Delta_v_mc, Delta_v_priv) / Var(Delta_v_priv)`,
+   optional split-half IV slope `beta_iv`, cluster-robust and cluster-bootstrap SEs, R^2, mean
+   bias, and within-episode variance ratio, flagging `VALUE_FLATTENING_DETECTED` only when the
+   upper 95% cluster CI bound `beta_ci95_cluster[1] < threshold` without EIV MC attenuation.
 3. Wave-91B #2 `SCO` on-policy public macro-state kyoku-boundary continuation probe
    (`audit_sco_macro_continuation`): ~6k-8k param 2-layer MLP (`D_macro -> 64 -> 64 -> 4`)
    trained with exact 4-rank cross-entropy via L-BFGS-B on 80% of hanchans and graded on
-   held-out 20% hanchans for 4-rank CE, South 1-3 ECE, `w4_err` (PL120), and kyoku-boundary
-   variance reduction ratio (`PROMOTE_SCO` vs `HOLD_SCO`).
+   held-out 20% hanchans for 4-rank CE, South 1-3 ECE, real West-4 `w4_err` (PL120), and
+   kyoku-boundary variance reduction ratio (`PROMOTE_SCO` vs `HOLD_SCO`).
 """
 
 from __future__ import annotations
@@ -47,7 +49,12 @@ NestedVerdict = Literal[
     "WIRE8_FRESH_BC",
     "NO_INCREMENTAL_SIGNAL",
 ]
-FlatteningVerdict = Literal["VALUE_FLATTENING_DETECTED", "CALIBRATED"]
+FlatteningVerdict = Literal[
+    "VALUE_FLATTENING_DETECTED",
+    "EIV_ATTENUATION_WARNING",
+    "CALIBRATED",
+    "DEGENERATE_MC_ZERO_VAR",
+]
 ScoVerdict = Literal["PROMOTE_SCO", "HOLD_SCO"]
 
 
@@ -109,6 +116,8 @@ class NestedProbesResult:
     delta_trunk: ClusteredEstimate
     delta_wire: ClusteredEstimate
     delta_total: ClusteredEstimate
+    delta_r6_vs_l6: ClusteredEstimate
+    delta_r8_vs_n6: ClusteredEstimate
     remaining_opportunity: float
     nonlinear_share: float
     trunk_share: float
@@ -135,6 +144,8 @@ class NestedProbesResult:
             "delta_trunk": self.delta_trunk.to_summary_dict(),
             "delta_wire": self.delta_wire.to_summary_dict(),
             "delta_total": self.delta_total.to_summary_dict(),
+            "delta_r6_vs_l6": self.delta_r6_vs_l6.to_summary_dict(),
+            "delta_r8_vs_n6": self.delta_r8_vs_n6.to_summary_dict(),
             "remaining_opportunity": self.remaining_opportunity,
             "nonlinear_share": self.nonlinear_share,
             "trunk_share": self.trunk_share,
@@ -158,6 +169,10 @@ class CriticFlatteningResult:
 
     beta_flat: float
     alpha_flat: float
+    beta_rev: float
+    beta_implied: float
+    beta_iv: float | None
+    mc_reliability: float | None
     beta_se_cluster: float
     beta_se_bootstrap: float
     beta_ci95_cluster: tuple[float, float]
@@ -174,6 +189,7 @@ class CriticFlatteningResult:
     std_ratio: float
     flattening_threshold: float
     flattening_detected: bool
+    eiv_attenuation_warning: bool
     verdict: FlatteningVerdict
     n_transitions: int
     n_clusters: int
@@ -183,6 +199,10 @@ class CriticFlatteningResult:
         return {
             "beta_flat": self.beta_flat,
             "alpha_flat": self.alpha_flat,
+            "beta_rev": self.beta_rev,
+            "beta_implied": self.beta_implied,
+            "beta_iv": self.beta_iv,
+            "mc_reliability": self.mc_reliability,
             "beta_se_cluster": self.beta_se_cluster,
             "beta_se_bootstrap": self.beta_se_bootstrap,
             "beta_ci95_cluster": list(self.beta_ci95_cluster),
@@ -199,6 +219,7 @@ class CriticFlatteningResult:
             "std_ratio": self.std_ratio,
             "flattening_threshold": self.flattening_threshold,
             "flattening_detected": self.flattening_detected,
+            "eiv_attenuation_warning": self.eiv_attenuation_warning,
             "verdict": self.verdict,
             "n_transitions": self.n_transitions,
             "n_clusters": self.n_clusters,
@@ -339,10 +360,8 @@ def _sanitize_json(obj: Any) -> Any:
         return int(obj)
     if isinstance(obj, (np.floating, float)):
         f = float(obj)
-        if math.isnan(f):
-            return 0.0
-        if math.isinf(f):
-            return 1.0e300 if f > 0.0 else -1.0e300
+        if not math.isfinite(f):
+            return None
         return f
     return obj
 
@@ -602,6 +621,116 @@ def _fit_mlp1_probe(
     return np.asarray(res2.x, dtype=np.float64)
 
 
+@dataclass(frozen=True)
+class _NestedVerdictSummary:
+    delta_nonlinear: ClusteredEstimate
+    delta_trunk: ClusteredEstimate
+    delta_wire: ClusteredEstimate
+    delta_total: ClusteredEstimate
+    delta_r6_vs_l6: ClusteredEstimate
+    delta_r8_vs_n6: ClusteredEstimate
+    remaining_opportunity: float
+    nonlinear_share: float
+    trunk_share: float
+    wire8_share: float
+    verdict: NestedVerdict
+    verdict_reason: str
+    qualifying_pivots: tuple[str, ...]
+
+
+def _decide_nested_probes_verdict(
+    u_l6: np.ndarray,
+    u_n6: np.ndarray,
+    u_r6: np.ndarray,
+    u_r8: np.ndarray,
+    quad_id: np.ndarray,
+    *,
+    wire8_share_threshold: float = DEFAULT_WIRE8_SHARE_THRESHOLD,
+    trunk_share_threshold: float = DEFAULT_TRUNK_SHARE_THRESHOLD,
+) -> _NestedVerdictSummary:
+    """Compute paired cluster-robust deltas and Report #7 s11.5 allocation verdict."""
+    d_nl = _clustered_mean_estimate(u_n6 - u_l6, quad_id)
+    d_tr = _clustered_mean_estimate(u_r6 - u_n6, quad_id)
+    d_w8 = _clustered_mean_estimate(u_r8 - u_r6, quad_id)
+    d_tot = _clustered_mean_estimate(u_r8 - u_l6, quad_id)
+    d_r6_l6 = _clustered_mean_estimate(u_r6 - u_l6, quad_id)
+    d_r8_n6 = _clustered_mean_estimate(u_r8 - u_n6, quad_id)
+
+    # Cap incremental shares by net gain over all earlier predecessors to prevent overfit-rebound inflation.
+    nl_eff = max(d_nl.estimate, 0.0)
+    tr_eff = max(min(d_tr.estimate, d_r6_l6.estimate), 0.0)
+    w8_eff = max(min(d_w8.estimate, d_r8_n6.estimate, d_tot.estimate), 0.0)
+    pos_sum = nl_eff + tr_eff + w8_eff
+    rem_opp = max(d_tot.estimate, pos_sum)
+    if rem_opp > 1.0e-12:
+        nl_share = nl_eff / rem_opp
+        tr_share = tr_eff / rem_opp
+        w8_share = w8_eff / rem_opp
+    else:
+        nl_share = 0.0
+        tr_share = 0.0
+        w8_share = 0.0
+
+    # Require positive 95% LCB over ALL predecessors so an overfitted R_6/N_6 rebound cannot fake a win.
+    sig_nl = d_nl.ci_lo > 0.0
+    sig_tr = (d_tr.ci_lo > 0.0) and (d_r6_l6.ci_lo > 0.0)
+    sig_w8 = (d_w8.ci_lo > 0.0) and (d_tot.ci_lo > 0.0) and (d_r8_n6.ci_lo > 0.0)
+
+    qualifying: list[str] = []
+    if sig_w8 and w8_share >= float(wire8_share_threshold):
+        qualifying.append("WIRE8_FRESH_BC")
+    if sig_tr:
+        qualifying.append("TRUNK_CAPACITY_10M")
+    if sig_nl:
+        qualifying.append("READOUT_EXPRESSIVITY")
+
+    # Report #7 s11.5 allocation rule: Wire-8 BC if significant over R_6, N_6, L_6 and >= 20% share;
+    # else 10-14M trunk if R_6 beats both N_6 and L_6 and is not dominated by readout expressivity;
+    # else readout expressivity if N_6 beats L_6; else no incremental signal.
+    verdict: NestedVerdict
+    if sig_w8 and w8_share >= float(wire8_share_threshold):
+        verdict = "WIRE8_FRESH_BC"
+        reason = (
+            f"Delta_wire={d_w8.estimate:+.4f} (95% LCB {d_w8.ci_lo:+.4f} > 0; "
+            f"vs L_6 LCB {d_tot.ci_lo:+.4f} > 0, vs N_6 LCB {d_r8_n6.ci_lo:+.4f} > 0) captures "
+            f"{100.0 * w8_share:.1f}% >= {100.0 * wire8_share_threshold:.0f}% of remaining opportunity."
+        )
+    elif sig_tr and (not sig_nl or tr_eff >= float(trunk_share_threshold) * (nl_eff + tr_eff)):
+        verdict = "TRUNK_CAPACITY_10M"
+        reason = (
+            f"Delta_trunk={d_tr.estimate:+.4f} (95% LCB {d_tr.ci_lo:+.4f} > 0; "
+            f"vs L_6 LCB {d_r6_l6.ci_lo:+.4f} > 0) confirms "
+            f"usable Wire-6 signal lost by the frozen trunk ({100.0 * tr_share:.1f}% share)."
+        )
+    elif sig_nl:
+        verdict = "READOUT_EXPRESSIVITY"
+        reason = (
+            f"Delta_nonlinear={d_nl.estimate:+.4f} (95% LCB {d_nl.ci_lo:+.4f} > 0) recovers "
+            f"signal inside the frozen trunk ({100.0 * nl_share:.1f}% share) without extra inputs."
+        )
+    else:
+        verdict = "NO_INCREMENTAL_SIGNAL"
+        reason = (
+            "No nested probe achieves a positive 95% lower confidence bound over its predecessors."
+        )
+
+    return _NestedVerdictSummary(
+        delta_nonlinear=d_nl,
+        delta_trunk=d_tr,
+        delta_wire=d_w8,
+        delta_total=d_tot,
+        delta_r6_vs_l6=d_r6_l6,
+        delta_r8_vs_n6=d_r8_n6,
+        remaining_opportunity=float(rem_opp),
+        nonlinear_share=float(nl_share),
+        trunk_share=float(tr_share),
+        wire8_share=float(w8_share),
+        verdict=verdict,
+        verdict_reason=reason,
+        qualifying_pivots=tuple(qualifying),
+    )
+
+
 def run_nested_probes(
     h_diff: np.ndarray,
     raw_w6_diff: np.ndarray,
@@ -728,82 +857,35 @@ def run_nested_probes(
     s_r6, u_r6 = _grade_probe("R_6", int(x_r6.shape[1]), oof_r6)
     s_r8, u_r8 = _grade_probe("R_8", int(x_r8.shape[1]), oof_r8)
 
-    d_nl = _clustered_mean_estimate(u_n6 - u_l6, q_arr)
-    d_tr = _clustered_mean_estimate(u_r6 - u_n6, q_arr)
-    d_w8 = _clustered_mean_estimate(u_r8 - u_r6, q_arr)
-    d_tot = _clustered_mean_estimate(u_r8 - u_l6, q_arr)
-
-    pos_sum = max(d_nl.estimate, 0.0) + max(d_tr.estimate, 0.0) + max(d_w8.estimate, 0.0)
-    rem_opp = max(d_tot.estimate, pos_sum)
-    if rem_opp > 1.0e-12:
-        nl_share = max(d_nl.estimate, 0.0) / rem_opp
-        tr_share = max(d_tr.estimate, 0.0) / rem_opp
-        w8_share = max(d_w8.estimate, 0.0) / rem_opp
-    else:
-        nl_share = 0.0
-        tr_share = 0.0
-        w8_share = 0.0
-
-    sig_nl = d_nl.ci_lo > 0.0
-    sig_tr = d_tr.ci_lo > 0.0
-    sig_w8 = d_w8.ci_lo > 0.0
-
-    qualifying: list[str] = []
-    if sig_w8 and w8_share >= float(wire8_share_threshold):
-        qualifying.append("WIRE8_FRESH_BC")
-    if sig_tr:
-        qualifying.append("TRUNK_CAPACITY_10M")
-    if sig_nl:
-        qualifying.append("READOUT_EXPRESSIVITY")
-
-    # Report #7 s11.5 allocation rule: Wire-8 BC if significant and >= 20% of remaining opportunity;
-    # else 10-14M trunk if Wire-6 trunk loss is significant and not dominated by readout expressivity;
-    # else readout expressivity if N_6 beats L_6; else no incremental signal.
-    verdict: NestedVerdict
-    if sig_w8 and w8_share >= float(wire8_share_threshold):
-        verdict = "WIRE8_FRESH_BC"
-        reason = (
-            f"Delta_wire={d_w8.estimate:+.4f} (95% LCB {d_w8.ci_lo:+.4f} > 0) captures "
-            f"{100.0 * w8_share:.1f}% >= {100.0 * wire8_share_threshold:.0f}% of remaining opportunity."
-        )
-    elif sig_tr and (
-        not sig_nl
-        or d_tr.estimate >= float(trunk_share_threshold) * (max(d_nl.estimate, 0.0) + d_tr.estimate)
-    ):
-        verdict = "TRUNK_CAPACITY_10M"
-        reason = (
-            f"Delta_trunk={d_tr.estimate:+.4f} (95% LCB {d_tr.ci_lo:+.4f} > 0) confirms "
-            f"usable Wire-6 signal lost by the frozen trunk ({100.0 * tr_share:.1f}% share)."
-        )
-    elif sig_nl:
-        verdict = "READOUT_EXPRESSIVITY"
-        reason = (
-            f"Delta_nonlinear={d_nl.estimate:+.4f} (95% LCB {d_nl.ci_lo:+.4f} > 0) recovers "
-            f"signal inside the frozen trunk ({100.0 * nl_share:.1f}% share) without extra inputs."
-        )
-    else:
-        verdict = "NO_INCREMENTAL_SIGNAL"
-        reason = (
-            "No nested probe achieves a positive 95% lower confidence bound over its predecessor."
-        )
+    dec = _decide_nested_probes_verdict(
+        u_l6,
+        u_n6,
+        u_r6,
+        u_r8,
+        q_arr,
+        wire8_share_threshold=wire8_share_threshold,
+        trunk_share_threshold=trunk_share_threshold,
+    )
 
     return NestedProbesResult(
         l6=s_l6,
         n6=s_n6,
         r6=s_r6,
         r8=s_r8,
-        delta_nonlinear=d_nl,
-        delta_trunk=d_tr,
-        delta_wire=d_w8,
-        delta_total=d_tot,
-        remaining_opportunity=float(rem_opp),
-        nonlinear_share=float(nl_share),
-        trunk_share=float(tr_share),
-        wire8_share=float(w8_share),
+        delta_nonlinear=dec.delta_nonlinear,
+        delta_trunk=dec.delta_trunk,
+        delta_wire=dec.delta_wire,
+        delta_total=dec.delta_total,
+        delta_r6_vs_l6=dec.delta_r6_vs_l6,
+        delta_r8_vs_n6=dec.delta_r8_vs_n6,
+        remaining_opportunity=dec.remaining_opportunity,
+        nonlinear_share=dec.nonlinear_share,
+        trunk_share=dec.trunk_share,
+        wire8_share=dec.wire8_share,
         sample_oracle_utility=float(np.mean(np.maximum(y_arr, 0.0))),
-        verdict=verdict,
-        verdict_reason=reason,
-        qualifying_pivots=tuple(qualifying),
+        verdict=dec.verdict,
+        verdict_reason=dec.verdict_reason,
+        qualifying_pivots=dec.qualifying_pivots,
         n_samples=n,
         n_quads=s_l6.utility.n_clusters,
         n_folds=k_eff,
@@ -824,11 +906,17 @@ def audit_critic_value_flattening(
     v_mc_post: np.ndarray,
     *,
     cluster_id: np.ndarray | None = None,
+    v_mc_a: np.ndarray | None = None,
+    v_mc_b: np.ndarray | None = None,
     flattening_threshold: float = DEFAULT_FLATTENING_THRESHOLD,
     n_bootstrap: int = 500,
     seed: int = 0,
 ) -> CriticFlatteningResult:
-    """Audit SP3O critic value flattening via OLS slope of critic vs MC transition deltas."""
+    """Audit SP3O critic value flattening with EIV-safe reverse calibration and cluster-CI gating.
+
+    Optional `v_mc_a` and `v_mc_b` supply two independent split-half MC transition-delta
+    estimates (shape `[N]`) for instrumental-variables de-attenuation (`beta_iv`).
+    """
     vp0 = np.asarray(v_pre, dtype=np.float64).reshape(-1)
     vp1 = np.asarray(v_post, dtype=np.float64).reshape(-1)
     vm0 = np.asarray(v_mc_pre, dtype=np.float64).reshape(-1)
@@ -846,12 +934,27 @@ def audit_critic_value_flattening(
     ):
         raise ValueError("Critic and MC value arrays must be finite")
 
+    if (v_mc_a is None) != (v_mc_b is None):
+        raise ValueError("v_mc_a and v_mc_b must both be provided or both omitted")
+    vm_a = None if v_mc_a is None else np.asarray(v_mc_a, dtype=np.float64).reshape(-1)
+    vm_b = None if v_mc_b is None else np.asarray(v_mc_b, dtype=np.float64).reshape(-1)
+    if vm_a is not None and vm_b is not None:
+        if vm_a.size != n or vm_b.size != n:
+            raise ValueError(
+                f"Split-half MC arrays must match length {n}, got {vm_a.size} and {vm_b.size}"
+            )
+        if not (np.all(np.isfinite(vm_a)) and np.all(np.isfinite(vm_b))):
+            raise ValueError("Split-half MC arrays v_mc_a and v_mc_b must be finite")
+
     if cluster_id is None:
         cid = np.arange(n, dtype=np.int64)
     else:
         cid = np.asarray(cluster_id).reshape(-1)
         if cid.size != n:
             raise ValueError(f"cluster_id length {cid.size} != transition count {n}")
+
+    _, inv = np.unique(cid, return_inverse=True)
+    g = int(np.max(inv)) + 1
 
     dv_priv = vp1 - vp0
     dv_mc = vm1 - vm0
@@ -863,14 +966,73 @@ def audit_critic_value_flattening(
     ss_m = float(np.dot(dm, dm))
     ss_p = float(np.dot(dp, dp))
     ss_pm = float(np.dot(dp, dm))
-    if ss_m <= 1.0e-18:
-        raise ValueError("Var(Delta_v_mc) is zero; cannot estimate OLS flattening slope")
-
     var_mc = ss_m / float(n - 1)
     var_priv = ss_p / float(n - 1)
+    n_boot = max(20, int(n_bootstrap))
+    mean_delta_bias = float(np.mean(dv_priv - dv_mc))
+    mean_pre_bias = float(np.mean(vp0 - vm0))
+    mean_post_bias = float(np.mean(vp1 - vm1))
+    rmse_delta = float(math.sqrt(float(np.mean((dv_priv - dv_mc) ** 2))))
+
+    if var_mc <= 1.0e-12:
+        nan = float("nan")
+        return CriticFlatteningResult(
+            beta_flat=nan,
+            alpha_flat=nan,
+            beta_rev=nan,
+            beta_implied=nan,
+            beta_iv=None,
+            mc_reliability=None,
+            beta_se_cluster=nan,
+            beta_se_bootstrap=nan,
+            beta_ci95_cluster=(nan, nan),
+            beta_ci95_bootstrap=(nan, nan),
+            r_squared=0.0,
+            corr=0.0,
+            mean_delta_bias=mean_delta_bias,
+            mean_pre_bias=mean_pre_bias,
+            mean_post_bias=mean_post_bias,
+            rmse_delta=rmse_delta,
+            var_delta_priv=float(var_priv),
+            var_delta_mc=float(var_mc),
+            variance_ratio=nan,
+            std_ratio=nan,
+            flattening_threshold=float(flattening_threshold),
+            flattening_detected=False,
+            eiv_attenuation_warning=False,
+            verdict="DEGENERATE_MC_ZERO_VAR",
+            n_transitions=n,
+            n_clusters=g,
+            n_bootstrap=n_boot,
+        )
+
+    if g < 2:
+        raise ValueError(f"Need at least 2 clusters for slope SE, got {g}")
+
     beta_flat = ss_pm / ss_m
     alpha_flat = mu_p - beta_flat * mu_m
     resid = dv_priv - (alpha_flat + beta_flat * dv_mc)
+
+    # Reverse calibration slope Cov(dv_mc, dv_priv) / Var(dv_priv) is free of MC EIV attenuation.
+    if var_priv > 1.0e-12:
+        beta_rev = ss_pm / ss_p
+        beta_implied = (1.0 / beta_rev) if beta_rev > 1.0e-9 else float("nan")
+    else:
+        beta_rev = float("nan")
+        beta_implied = float("nan")
+
+    beta_iv: float | None = None
+    mc_reliability: float | None = None
+    if vm_a is not None and vm_b is not None:
+        da = vm_a - float(np.mean(vm_a))
+        db = vm_b - float(np.mean(vm_b))
+        cov_ab = float(np.dot(da, db)) / float(n - 1)
+        mc_reliability = float(cov_ab / var_mc)
+        if cov_ab > 1.0e-12:
+            cov_p_ab = float(np.dot(dp, 0.5 * (da + db))) / float(n - 1)
+            beta_iv = float(cov_p_ab / cov_ab)
+        else:
+            beta_iv = float("nan")
 
     if ss_p > 1.0e-18:
         r_squared = float(np.clip(1.0 - float(np.dot(resid, resid)) / ss_p, 0.0, 1.0))
@@ -880,10 +1042,6 @@ def audit_critic_value_flattening(
         corr = 0.0
 
     # CR1 cluster-robust sandwich SE for OLS slope.
-    _, inv = np.unique(cid, return_inverse=True)
-    g = int(np.max(inv)) + 1
-    if g < 2:
-        raise ValueError(f"Need at least 2 clusters for slope SE, got {g}")
     score_c = np.bincount(inv, weights=dm * resid, minlength=g)
     dof_scale = (float(g) / float(g - 1)) * (float(n - 1) / float(n - 2))
     var_beta_cluster = dof_scale * float(np.sum(score_c * score_c)) / (ss_m * ss_m)
@@ -892,7 +1050,6 @@ def audit_critic_value_flattening(
     ci_cluster = (beta_flat - t_crit * se_cluster, beta_flat + t_crit * se_cluster)
 
     # Exact cluster bootstrap via additive cluster sufficient statistics (O(B * G)).
-    n_boot = max(20, int(n_bootstrap))
     c_n = np.bincount(inv, minlength=g).astype(np.float64)
     c_x = np.bincount(inv, weights=dv_mc, minlength=g)
     c_y = np.bincount(inv, weights=dv_priv, minlength=g)
@@ -919,28 +1076,48 @@ def audit_critic_value_flattening(
         ci_boot = ci_cluster
 
     vr = var_priv / var_mc
-    detected = bool(beta_flat < float(flattening_threshold))
-    verdict: FlatteningVerdict = "VALUE_FLATTENING_DETECTED" if detected else "CALIBRATED"
+    thresh = float(flattening_threshold)
+    inv_thresh = (1.0 / thresh) if thresh > 1.0e-12 else float("inf")
+    rev_no_flattening = math.isfinite(beta_rev) and (1.0e-9 < beta_rev <= inv_thresh)
+    if beta_iv is not None and math.isfinite(beta_iv):
+        attenuation_warning = bool((beta_flat < thresh) and (beta_iv >= thresh))
+    else:
+        attenuation_warning = bool((beta_flat < thresh) and rev_no_flattening)
+
+    # Gate VALUE_FLATTENING_DETECTED strictly on upper 95% cluster-CI bound without EIV attenuation.
+    detected = bool((ci_cluster[1] < thresh) and not attenuation_warning)
+    verdict: FlatteningVerdict
+    if detected:
+        verdict = "VALUE_FLATTENING_DETECTED"
+    elif attenuation_warning:
+        verdict = "EIV_ATTENUATION_WARNING"
+    else:
+        verdict = "CALIBRATED"
 
     return CriticFlatteningResult(
         beta_flat=float(beta_flat),
         alpha_flat=float(alpha_flat),
+        beta_rev=float(beta_rev),
+        beta_implied=float(beta_implied),
+        beta_iv=beta_iv,
+        mc_reliability=mc_reliability,
         beta_se_cluster=float(se_cluster),
         beta_se_bootstrap=float(se_boot),
         beta_ci95_cluster=ci_cluster,
         beta_ci95_bootstrap=ci_boot,
         r_squared=r_squared,
         corr=corr,
-        mean_delta_bias=float(np.mean(dv_priv - dv_mc)),
-        mean_pre_bias=float(np.mean(vp0 - vm0)),
-        mean_post_bias=float(np.mean(vp1 - vm1)),
-        rmse_delta=float(math.sqrt(float(np.mean((dv_priv - dv_mc) ** 2)))),
+        mean_delta_bias=mean_delta_bias,
+        mean_pre_bias=mean_pre_bias,
+        mean_post_bias=mean_post_bias,
+        rmse_delta=rmse_delta,
         var_delta_priv=float(var_priv),
         var_delta_mc=float(var_mc),
         variance_ratio=float(vr),
         std_ratio=float(math.sqrt(max(vr, 0.0))),
-        flattening_threshold=float(flattening_threshold),
+        flattening_threshold=thresh,
         flattening_detected=detected,
+        eiv_attenuation_warning=attenuation_warning,
         verdict=verdict,
         n_transitions=n,
         n_clusters=g,
@@ -1045,10 +1222,61 @@ def _marginal_ece_4rank(probs: np.ndarray, rank4: np.ndarray, ece_bins: int = 10
     return float(ece)
 
 
+def _utility_calibration_error(
+    u_pred: np.ndarray,
+    u_true: np.ndarray,
+    *,
+    rel_seat: np.ndarray | None = None,
+    ece_bins: int = 10,
+) -> float:
+    """Compute PL120 utility calibration error immune to 4-seat zero-sum cancellation."""
+    up = np.asarray(u_pred, dtype=np.float64).reshape(-1)
+    ut = np.asarray(u_true, dtype=np.float64).reshape(-1)
+    n = int(up.size)
+    if n == 0:
+        return float("nan")
+    diff = up - ut
+    if rel_seat is not None:
+        rs = np.asarray(rel_seat, dtype=np.int64).reshape(-1)
+        seat_errs = [abs(float(np.mean(diff[rs == s]))) for s in np.unique(rs)]
+        return float(max(seat_errs))
+    if n == 1 or float(np.std(up)) <= 1.0e-12:
+        return float(np.mean(np.abs(diff)))
+    uniq_u = np.unique(up)
+    n_bins = min(max(2, int(ece_bins)), max(2, n // 32))
+    if uniq_u.size <= n_bins:
+        return float(
+            sum(
+                (float(np.sum(up == v)) / float(n)) * abs(float(np.mean(diff[up == v])))
+                for v in uniq_u
+            )
+        )
+    edges = np.unique(np.quantile(up, np.linspace(0.0, 1.0, n_bins + 1)))
+    if edges.size < 3:
+        lo_edge = float(edges[0])
+        m_lo = up == lo_edge
+        if np.any(m_lo) and np.any(~m_lo):
+            n_lo = float(np.sum(m_lo))
+            return (n_lo / float(n)) * abs(float(np.mean(diff[m_lo]))) + (
+                (float(n) - n_lo) / float(n)
+            ) * abs(float(np.mean(diff[~m_lo])))
+        return float(np.mean(np.abs(diff)))
+    u_ece = 0.0
+    n_tot = float(n)
+    for bi in range(int(edges.size) - 1):
+        lo, hi = float(edges[bi]), float(edges[bi + 1])
+        in_bin = (up >= lo) & (up <= hi if bi == int(edges.size) - 2 else up < hi)
+        cnt = int(np.sum(in_bin))
+        if cnt > 0:
+            u_ece += (float(cnt) / n_tot) * abs(float(np.mean(diff[in_bin])))
+    return float(u_ece)
+
+
 def _extract_val_transition_pairs(
     val_indices: np.ndarray,
     hanchan_id: np.ndarray,
     *,
+    rank4: np.ndarray | None = None,
     seat_id: np.ndarray | None,
     kyoku_seq: np.ndarray | None,
 ) -> tuple[np.ndarray, np.ndarray]:
@@ -1060,15 +1288,32 @@ def _extract_val_transition_pairs(
         i = int(idx)
         key = (int(hanchan_id[i]), 0 if seat_id is None else int(seat_id[i]))
         groups.setdefault(key, []).append(i)
-    for idxs in groups.values():
+    for (hc, seat), idxs in groups.items():
         if len(idxs) < 2:
             continue
         if kyoku_seq is not None:
             idxs.sort(key=lambda row: int(kyoku_seq[row]))
+            seqs = [int(kyoku_seq[row]) for row in idxs]
+            if len(seqs) != len(set(seqs)):
+                raise ValueError(
+                    f"Duplicate kyoku_seq within (hanchan_id={hc}, seat_id={seat}) group "
+                    f"(likely seat mixing or duplicate kyoku records): {seqs[:12]}"
+                )
         for j in range(len(idxs) - 1):
             starts.append(idxs[j])
             ends.append(idxs[j + 1])
-    return np.asarray(starts, dtype=np.int64), np.asarray(ends, dtype=np.int64)
+    starts_arr = np.asarray(starts, dtype=np.int64)
+    ends_arr = np.asarray(ends, dtype=np.int64)
+    if (
+        rank4 is not None
+        and starts_arr.size > 0
+        and not bool(np.all(rank4[starts_arr] == rank4[ends_arr]))
+    ):
+        raise ValueError(
+            "Mixed terminal rank4 detected within a (hanchan_id, seat_id) transition group; "
+            "pass accurate seat_id so different players are never paired across kyoku boundaries"
+        )
+    return starts_arr, ends_arr
 
 
 def audit_sco_macro_continuation(
@@ -1114,6 +1359,14 @@ def audit_sco_macro_continuation(
     seat_arr = None if seat_id is None else np.asarray(seat_id, dtype=np.int64).reshape(-1)
     kseq_arr = None if kyoku_seq is None else np.asarray(kyoku_seq, dtype=np.int64).reshape(-1)
     rel_arr = None if rel_seat is None else np.asarray(rel_seat, dtype=np.int64).reshape(-1)
+    for opt_name, opt_arr in (
+        ("grand_kyoku", gk_arr),
+        ("seat_id", seat_arr),
+        ("kyoku_seq", kseq_arr),
+        ("rel_seat", rel_arr),
+    ):
+        if opt_arr is not None and opt_arr.size != m:
+            raise ValueError(f"{opt_name} length {opt_arr.size} != z_macro length {m}")
     z_end_arr = None if z_end_macro is None else np.asarray(z_end_macro, dtype=np.float64)
     if z_end_arr is not None and z_end_arr.shape != z_arr.shape:
         raise ValueError(f"z_end_macro shape {z_end_arr.shape} != z_macro shape {z_arr.shape}")
@@ -1205,22 +1458,19 @@ def audit_sco_macro_continuation(
 
     w4_cnt = int(np.sum(w4_va))
     if w4_cnt > 0:
-        if rel_arr is not None:
-            rel_w4 = rel_arr[va_mask][w4_va]
-            seat_errs = [
-                abs(float(np.mean(u_pred_va[w4_va][rel_w4 == s] - u_true_va[w4_va][rel_w4 == s])))
-                for s in range(4)
-                if np.any(rel_w4 == s)
-            ]
-            w4_err = (
-                float(max(seat_errs))
-                if seat_errs
-                else abs(float(np.mean(u_pred_va[w4_va] - u_true_va[w4_va])))
-            )
-        else:
-            w4_err = abs(float(np.mean(u_pred_va[w4_va] - u_true_va[w4_va])))
+        w4_err = _utility_calibration_error(
+            u_pred_va[w4_va],
+            u_true_va[w4_va],
+            rel_seat=None if rel_arr is None else rel_arr[va_mask][w4_va],
+            ece_bins=ece_bins,
+        )
     else:
-        w4_err = overall_u_bias
+        w4_err = _utility_calibration_error(
+            u_pred_va,
+            u_true_va,
+            rel_seat=None if rel_arr is None else rel_arr[va_mask],
+            ece_bins=ece_bins,
+        )
         w4_cnt = int(r_va.size)
         w4_src = "all_val_fallback"
 
@@ -1238,7 +1488,7 @@ def audit_sco_macro_continuation(
         u_term = u_true_va
     else:
         starts, ends = _extract_val_transition_pairs(
-            val_global_idx, h_arr, seat_id=seat_arr, kyoku_seq=kseq_arr
+            val_global_idx, h_arr, rank4=r_arr, seat_id=seat_arr, kyoku_seq=kseq_arr
         )
         local_pos = np.full((m,), -1, dtype=np.int64)
         local_pos[val_global_idx] = np.arange(val_global_idx.size, dtype=np.int64)
@@ -1273,8 +1523,16 @@ def audit_sco_macro_continuation(
         r2_end = 0.0
         boot_corr = 0.0
 
-    # Require non-trivial predictive skill so collapsed constant heads cannot fake infinite VR.
-    calibrated = (south13_ece < float(ece_threshold)) or (w4_err < float(w4_err_threshold))
+    # Require real West-4 validation rows, BOTH calibration gates (South 1-3 ECE and W4 error),
+    # and non-trivial predictive skill so collapsed or fallback heads cannot fake promotion.
+    has_real_w4 = w4_src != "all_val_fallback"
+    calibrated = (
+        has_real_w4
+        and math.isfinite(south13_ece)
+        and (south13_ece < float(ece_threshold))
+        and math.isfinite(w4_err)
+        and (w4_err < float(w4_err_threshold))
+    )
     has_skill = (ce_skill > 0.05) and (r2_end > 0.05)
     promote = bool(calibrated and has_skill and (vr_ratio >= float(vr_threshold)))
     verdict: ScoVerdict = "PROMOTE_SCO" if promote else "HOLD_SCO"
@@ -1459,16 +1717,66 @@ def _test_nested_probes() -> dict[str, Any]:
     if not (res_null.l6.utility.ci_lo > 0.0 and res_null.verdict == "NO_INCREMENTAL_SIGNAL"):
         raise AssertionError(f"Planted linear-only null probe failed: {res_null.to_summary_dict()}")
 
+    # Case E: overfitted R_6 rebound (L_6=0, N_6=+1.0, R_6=+0.2, R_8=+1.0) must NOT trigger WIRE8_FRESH_BC.
+    noise_e = rng.normal(0.0, 0.05, size=(n,))
+    jit_n6 = rng.normal(0.0, 0.02, size=(n,))
+    jit_n6 -= float(np.mean(jit_n6))
+    jit_r6 = rng.normal(0.0, 0.02, size=(n,))
+    jit_r6 -= float(np.mean(jit_r6))
+    jit_r8 = rng.normal(0.0, 0.02, size=(n,))
+    jit_r8 -= float(np.mean(jit_r8))
+    dec_r6_rebound = _decide_nested_probes_verdict(
+        u_l6=0.0 + noise_e,
+        u_n6=1.0 + noise_e + jit_n6,
+        u_r6=0.2 + noise_e + jit_r6,
+        u_r8=1.0 + noise_e + jit_r8,
+        quad_id=quad_id,
+    )
+    if not (
+        dec_r6_rebound.delta_wire.ci_lo > 0.0
+        and dec_r6_rebound.delta_r8_vs_n6.ci_lo <= 0.0
+        and "WIRE8_FRESH_BC" not in dec_r6_rebound.qualifying_pivots
+        and dec_r6_rebound.verdict == "READOUT_EXPRESSIVITY"
+    ):
+        raise AssertionError(f"Overfit R_6 rebound test failed: {dec_r6_rebound}")
+
+    # Case F: overfitted N_6 rebound (L_6=+1.0, N_6=+0.2, R_6=+1.0, R_8=+1.0) must NOT trigger TRUNK_CAPACITY_10M.
+    dec_n6_rebound = _decide_nested_probes_verdict(
+        u_l6=1.0 + noise_e,
+        u_n6=0.2 + noise_e + jit_n6,
+        u_r6=1.0 + noise_e + jit_r6,
+        u_r8=1.0 + noise_e + jit_r8,
+        quad_id=quad_id,
+    )
+    if not (
+        dec_n6_rebound.delta_trunk.ci_lo > 0.0
+        and dec_n6_rebound.delta_r6_vs_l6.ci_lo <= 0.0
+        and "TRUNK_CAPACITY_10M" not in dec_n6_rebound.qualifying_pivots
+        and dec_n6_rebound.verdict == "NO_INCREMENTAL_SIGNAL"
+    ):
+        raise AssertionError(f"Overfit N_6 rebound test failed: {dec_n6_rebound}")
+
     return {
         "nonlinear": res_nl.to_summary_dict(),
         "trunk_loss": res_tr.to_summary_dict(),
         "wire8_signal": res_w8.to_summary_dict(),
         "linear_only_null": res_null.to_summary_dict(),
+        "overfit_r6_rebound": {
+            "verdict": dec_r6_rebound.verdict,
+            "delta_wire": dec_r6_rebound.delta_wire.to_summary_dict(),
+            "delta_r8_vs_n6": dec_r6_rebound.delta_r8_vs_n6.to_summary_dict(),
+            "wire8_share": dec_r6_rebound.wire8_share,
+        },
+        "overfit_n6_rebound": {
+            "verdict": dec_n6_rebound.verdict,
+            "delta_trunk": dec_n6_rebound.delta_trunk.to_summary_dict(),
+            "delta_r6_vs_l6": dec_n6_rebound.delta_r6_vs_l6.to_summary_dict(),
+        },
     }
 
 
 def _test_critic_flattening() -> dict[str, Any]:
-    """Verify exact recovery of planted flattening slopes (0.50 -> DETECTED, 1.00 -> CALIBRATED)."""
+    """Verify flattening recovery, EIV attenuation detection, CI gating, and zero-var MC guard."""
     rng = np.random.default_rng(202)
     n_episodes = 250
     per_ep = 8
@@ -1476,46 +1784,134 @@ def _test_critic_flattening() -> dict[str, Any]:
     ep_id = np.repeat(np.arange(n_episodes, dtype=np.int64), per_ep)
 
     v_mc_pre = rng.normal(0.0, 30.0, size=(n,))
-    dv_mc = rng.normal(-16.0, 24.0, size=(n,)) + rng.normal(0.0, 4.0, size=(n_episodes,))[ep_id]
-    v_mc_post = v_mc_pre + dv_mc
+    dv_true = rng.normal(-16.0, 24.0, size=(n,)) + rng.normal(0.0, 4.0, size=(n_episodes,))[ep_id]
+    v_mc_post = v_mc_pre + dv_true
     v_pre = v_mc_pre + rng.normal(0.0, 2.0, size=(n,))
 
-    v_post_flat = v_pre + 0.50 * dv_mc + rng.normal(0.0, 2.5, size=(n,))
+    # 1. Genuine value flattening (beta_true = 0.50, upper 95% CI < 0.80, beta_rev ~ 2.0).
+    v_post_flat = v_pre + 0.50 * dv_true + rng.normal(0.0, 2.5, size=(n,))
     res_flat = audit_critic_value_flattening(
         v_pre, v_post_flat, v_mc_pre, v_mc_post, cluster_id=ep_id, n_bootstrap=400, seed=11
     )
     if not (
         abs(res_flat.beta_flat - 0.50) < 0.02
+        and res_flat.beta_ci95_cluster[1] < DEFAULT_FLATTENING_THRESHOLD
+        and res_flat.beta_rev > 1.0 / DEFAULT_FLATTENING_THRESHOLD
+        and abs(res_flat.beta_implied - 0.50) < 0.04
         and res_flat.flattening_detected
+        and not res_flat.eiv_attenuation_warning
         and res_flat.verdict == "VALUE_FLATTENING_DETECTED"
         and abs(res_flat.variance_ratio - 0.25) < 0.03
     ):
         raise AssertionError(f"Flattened critic test failed: {res_flat.to_summary_dict()}")
 
-    v_post_cal = v_pre + 1.00 * dv_mc + rng.normal(0.0, 2.5, size=(n,))
+    # 2. Calibrated critic with clean MC (beta_true = 1.00).
+    v_post_cal = v_pre + 1.00 * dv_true + rng.normal(0.0, 2.5, size=(n,))
     res_cal = audit_critic_value_flattening(
         v_pre, v_post_cal, v_mc_pre, v_mc_post, cluster_id=ep_id, n_bootstrap=400, seed=12
     )
     if not (
         abs(res_cal.beta_flat - 1.00) < 0.02
+        and abs(res_cal.beta_rev - 1.00) < 0.04
         and not res_cal.flattening_detected
+        and not res_cal.eiv_attenuation_warning
         and res_cal.verdict == "CALIBRATED"
         and abs(res_cal.variance_ratio - 1.00) < 0.05
     ):
         raise AssertionError(f"Calibrated critic test failed: {res_cal.to_summary_dict()}")
 
+    # 3. Noisy unbiased MC EIV attenuation: healthy beta_true=1.0 critic has beta_flat < 0.80
+    # purely from MC rollout noise, while beta_rev ~ 1.0 and split-half beta_iv ~ 1.0.
+    dv_mc_a = dv_true + rng.normal(0.0, 26.0, size=(n,))
+    dv_mc_b = dv_true + rng.normal(0.0, 26.0, size=(n,))
+    dv_mc_noisy = 0.5 * (dv_mc_a + dv_mc_b)
+    v_mc_post_noisy = v_mc_pre + dv_mc_noisy
+    res_eiv = audit_critic_value_flattening(
+        v_pre, v_post_cal, v_mc_pre, v_mc_post_noisy, cluster_id=ep_id, n_bootstrap=200, seed=13
+    )
+    if not (
+        res_eiv.beta_flat < DEFAULT_FLATTENING_THRESHOLD
+        and res_eiv.beta_ci95_cluster[1] < DEFAULT_FLATTENING_THRESHOLD
+        and abs(res_eiv.beta_rev - 1.00) < 0.08
+        and res_eiv.eiv_attenuation_warning
+        and not res_eiv.flattening_detected
+        and res_eiv.verdict == "EIV_ATTENUATION_WARNING"
+    ):
+        raise AssertionError(f"EIV noisy-MC test failed: {res_eiv.to_summary_dict()}")
+
+    res_eiv_iv = audit_critic_value_flattening(
+        v_pre,
+        v_post_cal,
+        v_mc_pre,
+        v_mc_post_noisy,
+        cluster_id=ep_id,
+        v_mc_a=dv_mc_a,
+        v_mc_b=dv_mc_b,
+        n_bootstrap=200,
+        seed=14,
+    )
+    if not (
+        res_eiv_iv.beta_iv is not None
+        and abs(res_eiv_iv.beta_iv - 1.00) < 0.08
+        and res_eiv_iv.mc_reliability is not None
+        and res_eiv_iv.mc_reliability < 0.75
+        and res_eiv_iv.eiv_attenuation_warning
+        and not res_eiv_iv.flattening_detected
+        and res_eiv_iv.verdict == "EIV_ATTENUATION_WARNING"
+    ):
+        raise AssertionError(f"EIV split-half IV test failed: {res_eiv_iv.to_summary_dict()}")
+
+    # 4. Borderline noisy point estimate (beta_flat < 0.80, beta_rev > 1.25, but CI crosses 0.80).
+    ep_small = np.repeat(np.arange(12, dtype=np.int64), 4)
+    n_sm = int(ep_small.size)
+    vm0_sm = np.zeros((n_sm,), dtype=np.float64)
+    dv_sm = rng.normal(0.0, 10.0, size=(n_sm,))
+    # Construct cluster-correlated slope perturbations around 0.71 so beta_flat < 0.80,
+    # beta_rev > 1.25 (not EIV), yet upper 95% cluster CI >= 0.80 -> CALIBRATED.
+    cl_slopes = np.array([0.42, 0.50, 0.56, 0.62, 0.66, 0.70, 0.74, 0.78, 0.82, 0.86, 0.90, 0.96])
+    vp1_sm = cl_slopes[ep_small] * dv_sm
+    res_ci = audit_critic_value_flattening(
+        vm0_sm, vp1_sm, vm0_sm, dv_sm, cluster_id=ep_small, n_bootstrap=100, seed=15
+    )
+    if not (
+        res_ci.beta_flat < DEFAULT_FLATTENING_THRESHOLD
+        and res_ci.beta_rev > 1.0 / DEFAULT_FLATTENING_THRESHOLD
+        and res_ci.beta_ci95_cluster[1] >= DEFAULT_FLATTENING_THRESHOLD
+        and not res_ci.eiv_attenuation_warning
+        and not res_ci.flattening_detected
+        and res_ci.verdict == "CALIBRATED"
+    ):
+        raise AssertionError(f"Cluster-CI upper-bound gate test failed: {res_ci.to_summary_dict()}")
+
+    # 5. Degenerate zero-variance MC guard returns structured verdict (no crash) + JSON null NaNs.
+    res_deg = audit_critic_value_flattening(
+        v_pre[:16], v_post_cal[:16], v_mc_pre[:16], v_mc_pre[:16], cluster_id=ep_id[:16], seed=16
+    )
+    deg_json = _sanitize_json(res_deg.to_summary_dict())
+    if not (
+        res_deg.verdict == "DEGENERATE_MC_ZERO_VAR"
+        and not res_deg.flattening_detected
+        and math.isnan(res_deg.beta_flat)
+        and deg_json["beta_flat"] is None
+    ):
+        raise AssertionError(f"Degenerate zero-var MC test failed: {deg_json}")
+
     return {
         "planted_0p50": res_flat.to_summary_dict(),
         "planted_1p00": res_cal.to_summary_dict(),
+        "eiv_noisy_mc": res_eiv.to_summary_dict(),
+        "eiv_noisy_mc_split_half": res_eiv_iv.to_summary_dict(),
+        "borderline_ci_gate": res_ci.to_summary_dict(),
+        "degenerate_zero_var_mc": deg_json,
     }
 
 
 def _test_sco_macro_continuation() -> dict[str, Any]:
-    """Verify SCO macro MLP achieves low held-out error and >= 2.0x VR on 4-seat hanchans."""
+    """Verify SCO AND calibration gate, real-W4 requirement, seat-mixing guard, and >= 2.0x VR."""
     rng = np.random.default_rng(303)
-    n_hanchans = 300
+    n_hanchans = 600
     n_kyoku = 8
-    # Simulate 4-seat zero-sum score trajectories across E1..S4 plus W4 when top score < 32k.
+    # Simulate 4-seat zero-sum score trajectories across E1..S4 plus W4 when top score < 35k.
     scores = np.full((n_hanchans, 4), 25.0, dtype=np.float64)
     z_rows: list[np.ndarray] = []
     gk_rows: list[np.ndarray] = []
@@ -1526,7 +1922,7 @@ def _test_sco_macro_continuation() -> dict[str, Any]:
     hc_ids = np.arange(n_hanchans, dtype=np.int64)
     for k in range(n_kyoku):
         sorted_s = np.sort(scores, axis=1)
-        is_w4_k = (k == n_kyoku - 1) & (sorted_s[:, 3] < 32.0)
+        is_w4_k = (k == n_kyoku - 1) & (sorted_s[:, 3] < 35.0)
         gk_vec = np.where(is_w4_k, 11, k).astype(np.int64)
         gk_norm = (gk_vec.astype(np.float64) / 11.0)[:, None]
         is_s13 = ((gk_vec >= 4) & (gk_vec <= 6)).astype(np.float64)[:, None]
@@ -1557,7 +1953,8 @@ def _test_sco_macro_continuation() -> dict[str, Any]:
             seat_rows.append(np.full((n_hanchans,), s, dtype=np.int64))
             kseq_rows.append(np.full((n_hanchans,), k, dtype=np.int64))
 
-        raw_swing = rng.normal(0.0, 3.6, size=(n_hanchans, 4))
+        swing_scale = 2.0 if k == n_kyoku - 1 else 3.6
+        raw_swing = rng.normal(0.0, swing_scale, size=(n_hanchans, 4))
         scores = scores + (raw_swing - np.mean(raw_swing, axis=1, keepdims=True))
 
     # Exact Riichi tie-break: higher score wins, initial wind seat index breaks ties (0 > 1 > 2 > 3).
@@ -1572,8 +1969,10 @@ def _test_sco_macro_continuation() -> dict[str, Any]:
     hc_all = np.concatenate(hc_rows, axis=0)
     seat_all = np.concatenate(seat_rows, axis=0)
     kseq_all = np.concatenate(kseq_rows, axis=0)
+    rel_all = (seat_all - (gk_all % 4)) & 3
     rank_all = np.concatenate([ranks_4[:, s] for _ in range(n_kyoku) for s in range(4)], axis=0)
 
+    # (a) Well-calibrated synthetic SCO with real W4 rows and explicit finite-sample thresholds passes AND gate.
     res_sco = audit_sco_macro_continuation(
         z_all,
         rank_all,
@@ -1581,22 +1980,107 @@ def _test_sco_macro_continuation() -> dict[str, Any]:
         grand_kyoku=gk_all,
         seat_id=seat_all,
         kyoku_seq=kseq_all,
+        rel_seat=rel_all,
         hidden_dim=64,
         weight_decay=3.0e-3,
+        ece_threshold=0.03,
+        w4_err_threshold=6.0,
         max_iter=35,
         seed=21,
     )
     if not (
         res_sco.promote_sco
         and res_sco.verdict == "PROMOTE_SCO"
+        and res_sco.w4_source == "west_4"
         and res_sco.vr_ratio >= 2.0
         and res_sco.south13_ece < 0.03
-        and res_sco.w4_err_pl120 < 1.5
+        and res_sco.w4_err_pl120 < 6.0
         and res_sco.ce_skill > 0.15
     ):
         raise AssertionError(f"SCO positive test failed: {res_sco.to_summary_dict()}")
 
-    # Negative control: shuffled rank labels across hanchans must be rejected as HOLD_SCO.
+    # Verify rel_seat=None W4 error catches 4-seat zero-sum-cancelled shrinkage bias cleanly.
+    u_true_demo = np.tile(U_PL120, 64)
+    u_shrunk_demo = 0.5 * u_true_demo
+    if abs(float(np.mean(u_shrunk_demo - u_true_demo))) > 1.0e-12:
+        raise AssertionError("Synthetic zero-sum setup failed")
+    w4_err_shrunk = _utility_calibration_error(u_shrunk_demo, u_true_demo, rel_seat=None)
+    if w4_err_shrunk < 20.0:
+        raise AssertionError(f"rel_seat=None W4 error missed 0.5x shrinkage: {w4_err_shrunk:.3f}")
+
+    # (b) Miscalibrated South 1-3 ECE (high ECE, low W4 err) MUST be rejected by AND gate.
+    tight_ece = max(1.0e-4, 0.5 * res_sco.south13_ece)
+    res_miscal_ece = audit_sco_macro_continuation(
+        z_all,
+        rank_all,
+        hc_all,
+        grand_kyoku=gk_all,
+        seat_id=seat_all,
+        kyoku_seq=kseq_all,
+        rel_seat=rel_all,
+        hidden_dim=64,
+        weight_decay=3.0e-3,
+        ece_threshold=tight_ece,
+        w4_err_threshold=6.0,
+        max_iter=35,
+        seed=21,
+    )
+    if not (
+        res_miscal_ece.south13_ece >= tight_ece
+        and res_miscal_ece.w4_err_pl120 < 6.0
+        and res_miscal_ece.w4_source == "west_4"
+        and res_miscal_ece.vr_ratio >= 2.0
+        and not res_miscal_ece.promote_sco
+        and res_miscal_ece.verdict == "HOLD_SCO"
+    ):
+        raise AssertionError(
+            f"SCO AND-gate miscalibrated-ECE rejection failed: {res_miscal_ece.to_summary_dict()}"
+        )
+
+    # (c) Missing real West-4 rows (all_val_fallback) MUST refuse PROMOTE_SCO even with loose gates.
+    res_fallback = audit_sco_macro_continuation(
+        z_all,
+        rank_all,
+        hc_all,
+        grand_kyoku=None,
+        seat_id=seat_all,
+        kyoku_seq=kseq_all,
+        rel_seat=rel_all,
+        hidden_dim=64,
+        weight_decay=3.0e-3,
+        ece_threshold=0.20,
+        w4_err_threshold=50.0,
+        max_iter=15,
+        seed=21,
+    )
+    if not (
+        res_fallback.w4_source == "all_val_fallback"
+        and not res_fallback.promote_sco
+        and res_fallback.verdict == "HOLD_SCO"
+    ):
+        raise AssertionError(
+            f"SCO all_val_fallback refusal failed: {res_fallback.to_summary_dict()}"
+        )
+
+    # (d) Seat-mixing & duplicate kyoku_seq guards must reject corrupted transition groupings.
+    sub_idx = np.flatnonzero(hc_all < 5)
+    try:
+        _extract_val_transition_pairs(
+            sub_idx, hc_all, rank4=rank_all, seat_id=None, kyoku_seq=kseq_all
+        )
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Duplicate kyoku_seq guard failed to reject seat_id=None")
+
+    try:
+        _extract_val_transition_pairs(sub_idx, hc_all, rank4=rank_all, seat_id=None, kyoku_seq=None)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Mixed terminal rank4 guard failed to reject seat_id=None")
+
+    # (e) Negative control: shuffled rank labels across hanchans must be rejected as HOLD_SCO.
     shuf_ranks = ranks_4[rng.permutation(n_hanchans)]
     shuf_all = np.concatenate([shuf_ranks[:, s] for _ in range(n_kyoku) for s in range(4)], axis=0)
     sub_mask = hc_all < 40
@@ -1607,6 +2091,7 @@ def _test_sco_macro_continuation() -> dict[str, Any]:
         grand_kyoku=gk_all[sub_mask],
         seat_id=seat_all[sub_mask],
         kyoku_seq=kseq_all[sub_mask],
+        rel_seat=rel_all[sub_mask],
         hidden_dim=64,
         weight_decay=5.0e-3,
         max_iter=15,
@@ -1617,14 +2102,30 @@ def _test_sco_macro_continuation() -> dict[str, Any]:
 
     return {
         "synthetic_multi_kyoku": res_sco.to_summary_dict(),
+        "miscalibrated_ece_rejected": res_miscal_ece.to_summary_dict(),
+        "w4_fallback_rejected": res_fallback.to_summary_dict(),
         "shuffled_negative_control": res_null.to_summary_dict(),
     }
 
 
+def _check_json_hygiene() -> dict[str, Any]:
+    """Verify _sanitize_json maps NaN/Inf to None (JSON null), never 0.0."""
+    sample = _sanitize_json(
+        {"nan": float("nan"), "pos_inf": float("inf"), "neg_inf": float("-inf"), "ok": 1.25}
+    )
+    if sample != {"nan": None, "pos_inf": None, "neg_inf": None, "ok": 1.25}:
+        raise AssertionError(f"_sanitize_json non-finite conversion failed: {sample}")
+    encoded = json.dumps(sample, allow_nan=False)
+    if '"nan": null' not in encoded:
+        raise AssertionError(f"Unexpected JSON serialization for NaN: {encoded}")
+    return sample
+
+
 def run_self_test(*, json_out: str = "") -> dict[str, Any]:
-    """Run all 3 pure-CPU diagnostics on deterministic planted synthetic datasets in < 2s."""
+    """Run all 3 pure-CPU diagnostics on deterministic planted synthetic datasets."""
     t0 = time.perf_counter()
     grad_rep = _check_analytical_gradients()
+    json_rep = _check_json_hygiene()
     probes_rep = _test_nested_probes()
     critic_rep = _test_critic_flattening()
     sco_rep = _test_sco_macro_continuation()
@@ -1635,6 +2136,7 @@ def run_self_test(*, json_out: str = "") -> dict[str, Any]:
             "status": "PASS",
             "elapsed_s": elapsed_s,
             "gradient_check": grad_rep,
+            "json_hygiene": json_rep,
             "nested_probes": probes_rep,
             "critic_flattening": critic_rep,
             "sco_macro_continuation": sco_rep,
@@ -1651,6 +2153,8 @@ def run_self_test(*, json_out: str = "") -> dict[str, Any]:
     w8_sh = 100.0 * probes_rep["wire8_signal"]["wire8_share"]
     b_fl = critic_rep["planted_0p50"]["beta_flat"]
     b_ca = critic_rep["planted_1p00"]["beta_flat"]
+    b_eiv = critic_rep["eiv_noisy_mc"]["beta_flat"]
+    b_eiv_rev = critic_rep["eiv_noisy_mc"]["beta_rev"]
     sco_m = sco_rep["synthetic_multi_kyoku"]
     print(
         f"[diag_nested_probes_and_critic] SELF-TEST PASS in {elapsed_s:.3f}s | "
@@ -1658,9 +2162,11 @@ def run_self_test(*, json_out: str = "") -> dict[str, Any]:
         f"probes: nl={nl_d:+.3f}({probes_rep['nonlinear']['verdict']}) "
         f"trunk={tr_d:+.3f}({probes_rep['trunk_loss']['verdict']}) "
         f"w8={w8_d:+.3f}/{w8_sh:.0f}%({probes_rep['wire8_signal']['verdict']}) "
+        f"r6_rebound={probes_rep['overfit_r6_rebound']['verdict']} "
         f"null={probes_rep['linear_only_null']['verdict']} | "
         f"critic: b_flat={b_fl:.3f}({critic_rep['planted_0p50']['verdict']}) "
-        f"b_cal={b_ca:.3f}({critic_rep['planted_1p00']['verdict']}) | "
+        f"b_cal={b_ca:.3f}({critic_rep['planted_1p00']['verdict']}) "
+        f"eiv={b_eiv:.3f}/rev={b_eiv_rev:.2f}({critic_rep['eiv_noisy_mc']['verdict']}) | "
         f"SCO: ce={sco_m['val_ce_4rank']:.3f} s13_ece={sco_m['south13_ece']:.4f} "
         f"w4_err={sco_m['w4_err_pl120']:.3f} VR={sco_m['vr_ratio']:.2f}x({sco_m['verdict']})",
         flush=True,
@@ -1672,56 +2178,58 @@ def _run_npz_modes(args: argparse.Namespace) -> dict[str, Any]:
     """Run any requested offline `.npz` audits and emit combined JSON report."""
     report: dict[str, Any] = {}
     if args.probes_npz:
-        d = np.load(args.probes_npz, allow_pickle=False)
-        res = run_nested_probes(
-            d["h_diff"],
-            d["raw_w6_diff"],
-            d["raw_w8_diff"],
-            d["y"],
-            d["quad_id"],
-            n_folds=int(args.n_folds),
-            hidden_dim=int(args.hidden_dim),
-            weight_decay=float(args.weight_decay),
-            bregman_eps=float(args.bregman_eps),
-            raw_w8_includes_w6=not bool(args.raw_w8_extra_only),
-            wire8_share_threshold=float(args.wire8_share_threshold),
-            seed=int(args.seed),
-        )
+        with np.load(args.probes_npz, allow_pickle=False) as d:
+            res = run_nested_probes(
+                d["h_diff"],
+                d["raw_w6_diff"],
+                d["raw_w8_diff"],
+                d["y"],
+                d["quad_id"],
+                n_folds=int(args.n_folds),
+                hidden_dim=int(args.hidden_dim),
+                weight_decay=float(args.weight_decay),
+                bregman_eps=float(args.bregman_eps),
+                raw_w8_includes_w6=not bool(args.raw_w8_extra_only),
+                wire8_share_threshold=float(args.wire8_share_threshold),
+                seed=int(args.seed),
+            )
         report["nested_probes"] = res.to_summary_dict()
 
     if args.critic_npz:
-        d = np.load(args.critic_npz, allow_pickle=False)
-        res_c = audit_critic_value_flattening(
-            d["v_pre"],
-            d["v_post"],
-            d["v_mc_pre"],
-            d["v_mc_post"],
-            cluster_id=d.get("cluster_id"),
-            flattening_threshold=float(args.flattening_threshold),
-            n_bootstrap=int(args.n_bootstrap),
-            seed=int(args.seed),
-        )
+        with np.load(args.critic_npz, allow_pickle=False) as d:
+            res_c = audit_critic_value_flattening(
+                d["v_pre"],
+                d["v_post"],
+                d["v_mc_pre"],
+                d["v_mc_post"],
+                cluster_id=d.get("cluster_id"),
+                v_mc_a=d.get("v_mc_a"),
+                v_mc_b=d.get("v_mc_b"),
+                flattening_threshold=float(args.flattening_threshold),
+                n_bootstrap=int(args.n_bootstrap),
+                seed=int(args.seed),
+            )
         report["critic_flattening"] = res_c.to_summary_dict()
 
     if args.sco_npz:
-        d = np.load(args.sco_npz, allow_pickle=False)
-        res_s = audit_sco_macro_continuation(
-            d["z_macro"],
-            d["rank4"],
-            d["hanchan_id"],
-            grand_kyoku=d.get("grand_kyoku"),
-            seat_id=d.get("seat_id"),
-            kyoku_seq=d.get("kyoku_seq"),
-            z_end_macro=d.get("z_end_macro"),
-            south13_mask=d.get("south13_mask"),
-            w4_mask=d.get("w4_mask"),
-            rel_seat=d.get("rel_seat"),
-            hidden_dim=int(args.hidden_dim),
-            ece_threshold=float(args.sco_ece_threshold),
-            w4_err_threshold=float(args.sco_w4_err_threshold),
-            vr_threshold=float(args.sco_vr_threshold),
-            seed=int(args.seed),
-        )
+        with np.load(args.sco_npz, allow_pickle=False) as d:
+            res_s = audit_sco_macro_continuation(
+                d["z_macro"],
+                d["rank4"],
+                d["hanchan_id"],
+                grand_kyoku=d.get("grand_kyoku"),
+                seat_id=d.get("seat_id"),
+                kyoku_seq=d.get("kyoku_seq"),
+                z_end_macro=d.get("z_end_macro"),
+                south13_mask=d.get("south13_mask"),
+                w4_mask=d.get("w4_mask"),
+                rel_seat=d.get("rel_seat"),
+                hidden_dim=int(args.hidden_dim),
+                ece_threshold=float(args.sco_ece_threshold),
+                w4_err_threshold=float(args.sco_w4_err_threshold),
+                vr_threshold=float(args.sco_vr_threshold),
+                seed=int(args.seed),
+            )
         report["sco_macro_continuation"] = res_s.to_summary_dict()
 
     out = _sanitize_json(report)
