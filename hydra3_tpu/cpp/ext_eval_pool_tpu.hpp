@@ -752,17 +752,20 @@ inline void pad_v72_tail(
     mahcu::i32* legal_counts,
     int wire_version = mahcu::kWireVersionV72,
     mahcu::u16* tok_ext = nullptr,
-    mahcu::u16* cand_feat = nullptr
+    mahcu::u16* cand_feat = nullptr,
+    int max_events_override = -1
 ) noexcept {
     if (b_pad <= n_active) {
         return;
     }
     const std::size_t off = static_cast<std::size_t>(std::max(0, n_active));
     const std::size_t tail = static_cast<std::size_t>(b_pad) - off;
-    const std::size_t evu =
-        static_cast<std::size_t>(hydra3::tpu_host::max_events_for_wire(wire_version));
+    const std::size_t evu = static_cast<std::size_t>(
+        (max_events_override > 0) ? max_events_override
+                                  : hydra3::tpu_host::max_events_for_wire(wire_version)
+    );
     std::memset(tok_pad128 + off * 39U * 128U, 0, tail * 39U * 128U * sizeof(mahcu::u16));
-    if (hydra3::tpu_host::wire_has_tok_ext(wire_version) && tok_ext != nullptr) {
+    if (tok_ext != nullptr) {
         std::memset(
             tok_ext + off * static_cast<std::size_t>(hydra3::tpu_host::kTpuTokExtFloatsV73),
             0,
@@ -770,7 +773,7 @@ inline void pad_v72_tail(
                 sizeof(mahcu::u16)
         );
     }
-    if (hydra3::tpu_host::wire_has_cand_feat(wire_version) && cand_feat != nullptr) {
+    if (cand_feat != nullptr) {
         std::memset(
             cand_feat + off * static_cast<std::size_t>(hydra3::tpu_host::kTpuCandFeatFloatsV73),
             0,
@@ -1089,8 +1092,11 @@ struct MortalEncodeTarget {
 struct HeroEncodeTarget {
     const int* lanes = nullptr;
     const int* dst_slots = nullptr;
+    const std::uint8_t* slot_policy = nullptr;
     int n_hero = 0;
     int wire_version = mahcu::kWireVersionV72;
+    int wire_version_b = mahcu::kWireVersionV72;
+    int max_events = mahcu::kMaxEventsV72;
     mahcu::u16* tok_pad128 = nullptr;
     mahcu::u16* tok_ext = nullptr;
     mahcu::u16* cand_feat = nullptr;
@@ -1849,6 +1855,8 @@ struct ExtCohort {
     std::vector<int> lane_quad;
     std::vector<int> lane_dir;
     std::vector<int> lane_seat;
+    std::vector<std::array<std::uint8_t, 4>> lane_seat_policy;
+    std::vector<std::int32_t> lane_step_count;
     std::vector<std::uint8_t> latched_done;
     std::vector<std::uint32_t> lane_hanchan_flags;
     std::vector<mahcu::AivatLaneState> aivat_states;
@@ -1865,10 +1873,13 @@ struct ExtCohort {
     std::vector<std::uint8_t> newly_done;
     std::vector<std::uint8_t> done_rank;
     std::vector<std::int32_t> done_score;
+    std::vector<std::array<std::uint8_t, 4>> done_rank4;
+    std::vector<std::array<std::int32_t, 4>> done_score4;
     std::vector<float> done_cv;
     std::vector<int> refill_lanes;
 
     std::vector<int> hero_nn_lanes;
+    std::vector<std::uint8_t> hero_slot_policy;
     std::vector<int> opp_active_lanes;
     std::vector<int> opp_nn_lanes;
     std::vector<int> opp_quick_actions;
@@ -1904,6 +1915,7 @@ struct ExtCohort {
     std::vector<int> p1_hero_slot_of_lane;
     std::vector<int> p1_opp_slot_of_lane;
     std::vector<int> p1_pre_hero_lanes;
+    std::vector<std::uint8_t> p1_pre_hero_policy;
     std::vector<int> p1_pre_opp_lanes;
     std::array<std::array<std::uint64_t, kExtCombatSlots>, 2> p1_combat{};
 
@@ -1912,9 +1924,11 @@ struct ExtCohort {
     // `step_and_prepare_mortal(cur)` with zero shared state and zero lock contention.
     std::unique_ptr<MortalThreadCache> p2_cache;
 
-    // Hero v7.2 / v7.3 slabs
+    // Hero v7.2 / v7.3 / v8 slabs
     int hero_cap = 0;
     int hero_wire_version = mahcu::kWireVersionV72;
+    int hero_b_wire_version = mahcu::kWireVersionV72;
+    bool mixed_mode = false;
     int hero_max_events = mahcu::kMaxEventsV72;
     hydra3::tpu_host::AlignedSlab<mahcu::u16> hero_tok_pad128;
     hydra3::tpu_host::AlignedSlab<mahcu::u16> hero_tok_ext;
@@ -1971,10 +1985,29 @@ struct ExtCohort {
     hydra3::tpu_host::AlignedSlab<mahcu::i32> opp_v72_legal_counts;
     std::vector<std::int32_t> opp_v72_cand_actions;
 
+    [[nodiscard]] bool hero_needs_tok_ext() const noexcept {
+        return hydra3::tpu_host::wire_has_tok_ext(hero_wire_version) ||
+            (mixed_mode && hydra3::tpu_host::wire_has_tok_ext(hero_b_wire_version));
+    }
+
+    [[nodiscard]] bool hero_needs_cand_feat() const noexcept {
+        return hydra3::tpu_host::wire_has_cand_feat(hero_wire_version) ||
+            (mixed_mode && hydra3::tpu_host::wire_has_cand_feat(hero_b_wire_version));
+    }
+
+    [[nodiscard]] int effective_hero_max_events() const noexcept {
+        const int ev_a = hydra3::tpu_host::max_events_for_wire(hero_wire_version);
+        const int ev_b =
+            mixed_mode ? hydra3::tpu_host::max_events_for_wire(hero_b_wire_version) : ev_a;
+        return std::max(ev_a, ev_b);
+    }
+
     void init(int b, int hero_wv = mahcu::kWireVersionV72, int opp_wv = mahcu::kWireVersionV72) {
         batch = b;
         hero_wire_version = hydra3::tpu_host::validate_wire_version(hero_wv);
-        hero_max_events = hydra3::tpu_host::max_events_for_wire(hero_wire_version);
+        hero_b_wire_version = hero_wire_version;
+        mixed_mode = false;
+        hero_max_events = effective_hero_max_events();
         opp_wire_version = hydra3::tpu_host::validate_wire_version(opp_wv);
         opp_max_events = hydra3::tpu_host::max_events_for_wire(opp_wire_version);
         hero_cap = 0;
@@ -1986,6 +2019,8 @@ struct ExtCohort {
         lane_quad.assign(bu, -1);
         lane_dir.assign(bu, 0);
         lane_seat.assign(bu, 0);
+        lane_seat_policy.assign(bu, std::array<std::uint8_t, 4>{0U, 1U, 1U, 1U});
+        lane_step_count.assign(bu, 0);
         latched_done.assign(bu, 1U);
         lane_hanchan_flags.assign(bu, 0U);
         aivat_states.resize(bu * 4U);
@@ -2000,10 +2035,13 @@ struct ExtCohort {
         newly_done.assign(bu, 0U);
         done_rank.assign(bu, 0U);
         done_score.assign(bu, 25000);
+        done_rank4.assign(bu, std::array<std::uint8_t, 4>{0U, 0U, 0U, 0U});
+        done_score4.assign(bu, std::array<std::int32_t, 4>{25000, 25000, 25000, 25000});
         done_cv.assign(bu * static_cast<std::size_t>(mahcu::kAivatChannels), 0.0F);
         refill_lanes.reserve(bu);
 
         hero_nn_lanes.reserve(bu);
+        hero_slot_policy.reserve(bu);
         opp_active_lanes.reserve(bu);
         opp_nn_lanes.assign(bu, 0);
         opp_quick_actions.assign(bu, -1);
@@ -2018,6 +2056,7 @@ struct ExtCohort {
         p1_hero_slot_of_lane.assign(bu, -1);
         p1_opp_slot_of_lane.assign(bu, -1);
         p1_pre_hero_lanes.reserve(bu);
+        p1_pre_hero_policy.reserve(bu);
         p1_pre_opp_lanes.reserve(bu);
 
         ensure_hero_cap(b);
@@ -2065,15 +2104,21 @@ struct ExtCohort {
 
     void ensure_hero_cap(int cap, int keep_n = 0) {
         const int need = std::max(batch, cap);
-        if (hero_cap >= need) {
+        const bool has_ext = hero_needs_tok_ext();
+        const bool has_cf = hero_needs_cand_feat();
+        const int want_ev = effective_hero_max_events();
+        const bool shape_mismatch = (has_ext != (hero_tok_ext.ptr != nullptr)) ||
+            (has_cf != (hero_cand_feat.ptr != nullptr)) || (hero_max_events != want_ev);
+        if (hero_cap >= need && !shape_mismatch) {
             return;
         }
-        const auto ku = static_cast<std::size_t>(std::clamp(keep_n, 0, std::max(0, hero_cap)));
+        const auto ku = shape_mismatch
+            ? std::size_t{0U}
+            : static_cast<std::size_t>(std::clamp(keep_n, 0, std::max(0, hero_cap)));
+        hero_max_events = want_ev;
         hero_cap = need;
         const std::size_t cu = static_cast<std::size_t>(need);
         const std::size_t evu = static_cast<std::size_t>(hero_max_events);
-        const bool has_ext = hydra3::tpu_host::wire_has_tok_ext(hero_wire_version);
-        const bool has_cf = hydra3::tpu_host::wire_has_cand_feat(hero_wire_version);
         if (ku > 0U) {
             grow_slab_preserve(hero_tok_pad128, cu * 39U * 128U, ku * 39U * 128U);
             if (has_ext) {
@@ -2315,8 +2360,46 @@ struct ExtHarvestResult {
     int games_timed_out = 0;
 };
 
+struct MixedGameRecord {
+    int quad = -1;
+    std::uint8_t seat_o = 0U;
+    std::array<std::uint8_t, 4> seat_policy{{0U, 1U, 1U, 1U}};
+    std::array<std::uint8_t, 4> rank4{{0U, 0U, 0U, 0U}};
+    std::array<std::int32_t, 4> score4{{25000, 25000, 25000, 25000}};
+    std::array<float, 20> cv_o{};
+};
+
+static_assert(mahcu::kAivatChannels == 20, "MixedGameRecord::cv_o expects 20 AIVAT channels");
+
+struct ExtHanchanSnap {
+    mahcu::State state{};
+    mahcu::u64 seed = 0;
+    mahcu::u32 deal = 0;
+    int quad = 0;
+    int dir = 0;
+    int seat = 0;
+    std::uint32_t hanchan_flags = 0;
+    std::array<std::uint8_t, 4> seat_policy{{0U, 1U, 1U, 1U}};
+    bool valid = false;
+};
+
+struct ExtCohortTerminalResults {
+    int batch = 0;
+    std::vector<std::uint8_t> terminated;
+    std::vector<std::uint8_t> rank4;
+    std::vector<std::int32_t> score4;
+    std::vector<std::int32_t> lane_quad;
+    std::vector<std::int32_t> lane_dir;
+    std::vector<std::int32_t> lane_seat;
+    std::vector<std::int32_t> lane_step_count;
+};
+
 class ExtEvalPool {
 public:
+    using MixedGameRecord = hydra3::tpu_ext::MixedGameRecord;
+    using ExtHanchanSnap = hydra3::tpu_ext::ExtHanchanSnap;
+    using ExtCohortTerminalResults = hydra3::tpu_ext::ExtCohortTerminalResults;
+
     ExtEvalPool(
         const std::string& tables_dir,
         int batch_per_cohort,
@@ -2335,6 +2418,7 @@ public:
                               : std::max(1, static_cast<int>(std::thread::hardware_concurrency()))
           ),
           hero_wire_version_(hydra3::tpu_host::validate_wire_version(hero_wire_version)),
+          hero_b_wire_version_(hero_wire_version_),
           opp_wire_version_(hydra3::tpu_host::validate_wire_version(opp_wire_version)),
           opp_kind_(parse_ext_opp_kind(opp_type)),
           packed_mortal_(packed_mortal),
@@ -2387,8 +2471,410 @@ public:
         return hero_wire_version_;
     }
 
+    [[nodiscard]] int hero_b_wire_version() const noexcept {
+        return hero_b_wire_version_;
+    }
+
+    [[nodiscard]] bool mixed_mode() const noexcept {
+        return mixed_mode_;
+    }
+
+    [[nodiscard]] bool disable_refill() const noexcept {
+        return disable_refill_;
+    }
+
+    [[nodiscard]] int hanchan_snap_count() const {
+        const std::lock_guard<std::mutex> exec_lock(exec_mu_);
+        return static_cast<int>(hanchan_snaps_.size());
+    }
+
     [[nodiscard]] int opp_wire_version() const noexcept {
         return opp_wire_version_;
+    }
+
+    void set_mixed_seat_patterns(
+        bool enabled,
+        const std::array<std::array<std::uint8_t, 4>, 3>& rel_patterns,
+        int hero_b_wire_version,
+        bool force_swap_seed = true
+    ) {
+        const int valid_b_wv = hydra3::tpu_host::validate_wire_version(hero_b_wire_version);
+        if (enabled) {
+            for (std::size_t p = 0U; p < 3U; ++p) {
+                if (rel_patterns[p][0] != 0U) {
+                    throw std::invalid_argument(
+                        "set_mixed_seat_patterns: rel_patterns[p][0] must be 0 (opponent O)"
+                    );
+                }
+                for (std::size_t r = 1U; r < 4U; ++r) {
+                    const std::uint8_t v = rel_patterns[p][r];
+                    if (v != 1U && v != 2U) {
+                        throw std::invalid_argument(
+                            "set_mixed_seat_patterns: rel_patterns[p][1..3] must be 1 (A) or 2 (B)"
+                        );
+                    }
+                }
+            }
+        }
+        const AllCohortsLock all_coh(cohort_mu_);
+        const AllCohortsLock all_p2(p2_encode_mu_);
+        const std::scoped_lock lock(exec_mu_, queue_mu_);
+        mixed_mode_ = enabled;
+        hero_b_wire_version_ = valid_b_wv;
+        force_swap_seed_ = enabled ? force_swap_seed : false;
+        if (enabled) {
+            mixed_rel_patterns_ = rel_patterns;
+        }
+        for (auto& coh : cohorts_) {
+            coh.mixed_mode = mixed_mode_;
+            coh.hero_b_wire_version = hero_b_wire_version_;
+            coh.ensure_hero_cap(batch_);
+        }
+    }
+
+    [[nodiscard]] std::vector<MixedGameRecord> get_mixed_game_records() const {
+        const std::lock_guard<std::mutex> lock(queue_mu_);
+        return mixed_game_records_;
+    }
+
+    void clear_hanchan_snaps() {
+        const std::lock_guard<std::mutex> exec_lock(exec_mu_);
+        hanchan_snaps_.clear();
+    }
+
+    void save_hanchan_snaps(
+        int cohort_idx,
+        const std::int32_t* lanes,
+        const std::int32_t* dst_slots,
+        int count
+    ) {
+        check_cohort(cohort_idx);
+        if (count < 0) {
+            throw std::invalid_argument("save_hanchan_snaps: count must be non-negative");
+        }
+        if (count == 0) {
+            return;
+        }
+        if (lanes == nullptr || dst_slots == nullptr) {
+            throw std::invalid_argument("save_hanchan_snaps: lanes and dst_slots must not be null");
+        }
+        const std::lock_guard<std::mutex> coh_lock(
+            cohort_mu_[static_cast<std::size_t>(cohort_idx)]
+        );
+        const std::lock_guard<std::mutex> exec_lock(exec_mu_);
+        const ExtCohort& coh = cohorts_[static_cast<std::size_t>(cohort_idx)];
+        int max_dst = -1;
+        for (int i = 0; i < count; ++i) {
+            if (lanes[i] < 0 || lanes[i] >= batch_) {
+                throw std::out_of_range("save_hanchan_snaps: lane index out of range");
+            }
+            if (dst_slots[i] < 0) {
+                throw std::out_of_range("save_hanchan_snaps: dst_slot must be non-negative");
+            }
+            if (dst_slots[i] > max_dst) {
+                max_dst = dst_slots[i];
+            }
+        }
+        const auto need_size = static_cast<std::size_t>(max_dst) + 1U;
+        if (hanchan_snaps_.size() < need_size) {
+            hanchan_snaps_.resize(need_size);
+        }
+        for (int i = 0; i < count; ++i) {
+            const auto gu = static_cast<std::size_t>(lanes[i]);
+            const auto su = static_cast<std::size_t>(dst_slots[i]);
+            ExtHanchanSnap& sn = hanchan_snaps_[su];
+            sn.state = coh.states[gu];
+            sn.seed = coh.seeds[gu];
+            sn.deal = coh.deals[gu];
+            sn.quad = coh.lane_quad[gu];
+            sn.dir = coh.lane_dir[gu];
+            sn.seat = coh.lane_seat[gu];
+            sn.hanchan_flags = coh.lane_hanchan_flags[gu];
+            sn.seat_policy = coh.lane_seat_policy[gu];
+            sn.valid = true;
+        }
+    }
+
+    void load_hanchan_snaps(
+        int cohort_idx,
+        const std::int32_t* snap_ids,
+        int count,
+        const std::int32_t* force_first_actions,
+        int n_force,
+        const std::vector<int>& b_hero_buckets,
+        const std::vector<int>& b_opp_buckets
+    ) {
+        check_cohort(cohort_idx);
+        if (count < 0 || count > batch_) {
+            throw std::invalid_argument(
+                "load_hanchan_snaps: count must be in [0, batch_per_cohort]"
+            );
+        }
+        if (count > 0 && snap_ids == nullptr) {
+            throw std::invalid_argument(
+                "load_hanchan_snaps: snap_ids must not be null when count > 0"
+            );
+        }
+        if (force_first_actions != nullptr && n_force != count) {
+            throw std::invalid_argument(
+                "load_hanchan_snaps: n_force must equal count when force_first_actions is provided"
+            );
+        }
+        const std::lock_guard<std::mutex> coh_lock(
+            cohort_mu_[static_cast<std::size_t>(cohort_idx)]
+        );
+        const std::lock_guard<std::mutex> p2_lock(
+            p2_encode_mu_[static_cast<std::size_t>(cohort_idx)]
+        );
+        const std::lock_guard<std::mutex> exec_lock(exec_mu_);
+
+        for (int i = 0; i < count; ++i) {
+            const int sid = snap_ids[i];
+            if (sid < 0 || static_cast<std::size_t>(sid) >= hanchan_snaps_.size() ||
+                !hanchan_snaps_[static_cast<std::size_t>(sid)].valid) {
+                throw std::out_of_range("load_hanchan_snaps: invalid or empty snap_id");
+            }
+        }
+
+        ecfg_.crn_round_wall_key = true;
+        ecfg_.per_seat_draw_queues = false;
+        disable_refill_ = true;
+
+        const ExtOppKind ok = opp_kind_.load(std::memory_order_acquire);
+        const bool pm_en = packed_mortal_.load(std::memory_order_acquire);
+        const bool eps_ra_en = epsilon_rel_attr_.load(std::memory_order_acquire);
+        if (ok == ExtOppKind::kMortal) {
+            ensure_mortal_caches_locked();
+        } else if (ok == ExtOppKind::kEpsilon) {
+            ensure_eps_scratch_locked();
+        }
+
+        ExtCohort& coh = cohorts_[static_cast<std::size_t>(cohort_idx)];
+        coh.mixed_mode = mixed_mode_;
+        coh.hero_b_wire_version = hero_b_wire_version_;
+        coh.ensure_hero_cap(batch_);
+        coh.ensure_opp_slabs(ok, batch_, pm_en, eps_ra_en);
+
+        coh.n_alive = 0;
+        coh.n_quick_bypass = 0;
+        coh.n_hero = 0;
+        coh.b_hero = 0;
+        coh.n_opp = 0;
+        coh.b_opp = 0;
+        coh.n_opp_main = 0;
+        coh.n_opp_strag = 0;
+        coh.b_opp_strag = 0;
+        coh.n_pass2 = 0;
+        coh.b_pass2 = 0;
+        coh.eps_active_bucket = 0;
+        coh.eps_strag_bucket = -1;
+        coh.mortal_p1_checked = false;
+        coh.mortal_p1_split_active = false;
+        coh.refill_lanes.clear();
+        coh.hero_nn_lanes.clear();
+        coh.hero_slot_policy.clear();
+        coh.p1_pre_hero_lanes.clear();
+        coh.p1_pre_hero_policy.clear();
+        coh.p1_pre_opp_lanes.clear();
+        coh.opp_active_lanes.clear();
+        coh.p2_lanes.clear();
+        coh.p2_is_kan.clear();
+        coh.p2_opp_slot.clear();
+        coh.clear_all_riichi_snaps();
+
+        for (int g = 0; g < count; ++g) {
+            const auto gu = static_cast<std::size_t>(g);
+            const ExtHanchanSnap& sn = hanchan_snaps_[static_cast<std::size_t>(snap_ids[g])];
+            coh.states[gu] = sn.state;
+            coh.seeds[gu] = sn.seed;
+            coh.deals[gu] = sn.deal;
+            coh.lane_quad[gu] = sn.quad;
+            coh.lane_dir[gu] = (sn.dir != 0) ? 1 : 0;
+            coh.lane_seat[gu] = sn.seat & 3;
+            coh.lane_hanchan_flags[gu] = sn.hanchan_flags;
+            coh.lane_seat_policy[gu] = sn.seat_policy;
+            coh.lane_action[gu] = -1;
+            coh.newly_done[gu] = 0U;
+            coh.lane_step_count[gu] = 0;
+            if (sn.state.terminated) {
+                coh.latched_done[gu] = 1U;
+                coh.lane_alive[gu] = 0U;
+                for (int p = 0; p < mahcu::kPlayers; ++p) {
+                    const auto pu = static_cast<std::size_t>(p);
+                    coh.done_rank4[gu][pu] = static_cast<std::uint8_t>(ext_pool_detail::eval_rank_4(
+                        sn.state.round.score,
+                        sn.state.round.init_wind,
+                        p
+                    ));
+                    coh.done_score4[gu][pu] = sn.state.round.score[p] * 100;
+                }
+                coh.done_rank[gu] = coh.done_rank4[gu][static_cast<std::size_t>(coh.lane_seat[gu])];
+                coh.done_score[gu] =
+                    coh.done_score4[gu][static_cast<std::size_t>(coh.lane_seat[gu])];
+            } else {
+                coh.latched_done[gu] = 0U;
+                coh.lane_alive[gu] = (sn.quad >= 0) ? 1U : 0U;
+                coh.done_rank[gu] = 0U;
+                coh.done_score[gu] = 25000;
+                coh.done_rank4[gu] = {0U, 0U, 0U, 0U};
+                coh.done_score4[gu] = {25000, 25000, 25000, 25000};
+                if (use_aivat_) {
+                    ext_pool_detail::reset_eval_aivat_lane(
+                        tables_,
+                        coh.states[gu],
+                        coh.deals[gu],
+                        coh.aivat_states.data() + gu * 4U
+                    );
+                }
+            }
+        }
+        for (int g = count; g < batch_; ++g) {
+            const auto gu = static_cast<std::size_t>(g);
+            coh.lane_quad[gu] = -1;
+            coh.lane_dir[gu] = 0;
+            coh.lane_seat[gu] = g & 3;
+            coh.seeds[gu] = 0ULL;
+            coh.deals[gu] = 0U;
+            coh.latched_done[gu] = 1U;
+            coh.lane_alive[gu] = 0U;
+            coh.newly_done[gu] = 0U;
+            coh.lane_hanchan_flags[gu] = 0U;
+            coh.lane_step_count[gu] = 0;
+            coh.lane_seat_policy[gu] = {0U, 1U, 1U, 1U};
+            coh.lane_action[gu] = -1;
+            coh.done_rank[gu] = 0U;
+            coh.done_score[gu] = 25000;
+            coh.done_rank4[gu] = {0U, 0U, 0U, 0U};
+            coh.done_score4[gu] = {25000, 25000, 25000, 25000};
+            coh.states[gu].terminated = true;
+        }
+
+        if (force_first_actions != nullptr && n_force == count && count > 0) {
+            std::array<std::array<std::uint64_t, kExtCombatSlots>, 2> comb_sum{};
+            bool any_forced = false;
+            if (count <= 8) {
+                for (int g = 0; g < count; ++g) {
+                    const auto gu = static_cast<std::size_t>(g);
+                    const int fa = force_first_actions[g];
+                    if (fa >= 0 && !coh.states[gu].terminated && coh.latched_done[gu] == 0U &&
+                        coh.lane_quad[gu] >= 0) {
+                        coh.lane_action[gu] = fa;
+                        coh.lane_alive[gu] = 1U;
+                        step_single_lane_locked(coh, g, comb_sum);
+                        any_forced = true;
+                    }
+                }
+            } else {
+                for (int g = 0; g < count; ++g) {
+                    const auto gu = static_cast<std::size_t>(g);
+                    const int fa = force_first_actions[g];
+                    if (fa >= 0 && !coh.states[gu].terminated && coh.latched_done[gu] == 0U &&
+                        coh.lane_quad[gu] >= 0) {
+                        coh.lane_action[gu] = fa;
+                        coh.lane_alive[gu] = 1U;
+                        any_forced = true;
+                    } else {
+                        coh.lane_action[gu] = -1;
+                    }
+                }
+                if (any_forced) {
+                    for (auto& wc : worker_cb_) {
+                        wc.cb[0].fill(0ULL);
+                        wc.cb[1].fill(0ULL);
+                    }
+                    pool_.parallel_for_indexed(count, 4, [&](int wid, int lo, int hi) {
+                        auto& loc_cb = worker_cb_[static_cast<std::size_t>(wid)].cb;
+                        for (int g = lo; g < hi; ++g) {
+                            const auto gu = static_cast<std::size_t>(g);
+                            if (coh.lane_action[gu] >= 0) {
+                                step_single_lane_locked(coh, g, loc_cb);
+                            }
+                        }
+                    });
+                    for (const auto& wc : worker_cb_) {
+                        for (std::size_t d = 0U; d < 2U; ++d) {
+                            for (int k = 0; k < kExtCombatSlots; ++k) {
+                                comb_sum[d][static_cast<std::size_t>(k)] +=
+                                    wc.cb[d][static_cast<std::size_t>(k)];
+                            }
+                        }
+                    }
+                }
+            }
+            if (any_forced) {
+                commit_done_and_refill_locked(coh, comb_sum);
+            }
+        }
+
+        prepare_cohort_loop_locked(coh, b_hero_buckets, b_opp_buckets);
+    }
+
+    void load_hanchan_snaps(
+        int cohort_idx,
+        const std::int32_t* snap_ids,
+        int count,
+        const std::int32_t* force_first_actions,
+        int n_force,
+        int b_hero_bucket,
+        int b_opp_bucket
+    ) {
+        std::vector<int> hb;
+        std::vector<int> ob;
+        if (b_hero_bucket > 0) {
+            hb.push_back(b_hero_bucket);
+        }
+        if (b_opp_bucket > 0) {
+            ob.push_back(b_opp_bucket);
+        }
+        load_hanchan_snaps(cohort_idx, snap_ids, count, force_first_actions, n_force, hb, ob);
+    }
+
+    [[nodiscard]] ExtCohortTerminalResults get_cohort_terminal_results(int cohort_idx) const {
+        check_cohort(cohort_idx);
+        const std::lock_guard<std::mutex> coh_lock(
+            cohort_mu_[static_cast<std::size_t>(cohort_idx)]
+        );
+        const ExtCohort& coh = cohorts_[static_cast<std::size_t>(cohort_idx)];
+        const int b = coh.batch;
+        const auto bu = static_cast<std::size_t>(b);
+        ExtCohortTerminalResults out{};
+        out.batch = b;
+        out.terminated.resize(bu, 0U);
+        out.rank4.resize(bu * 4U, 0U);
+        out.score4.resize(bu * 4U, 25000);
+        out.lane_quad.resize(bu, -1);
+        out.lane_dir.resize(bu, 0);
+        out.lane_seat.resize(bu, 0);
+        out.lane_step_count.resize(bu, 0);
+        for (int g = 0; g < b; ++g) {
+            const auto gu = static_cast<std::size_t>(g);
+            const bool inactive = (coh.lane_quad[gu] < 0);
+            const bool term = inactive || coh.states[gu].terminated || (coh.latched_done[gu] != 0U);
+            out.terminated[gu] = term ? 1U : 0U;
+            if (term) {
+                for (int p = 0; p < 4; ++p) {
+                    const auto pu = static_cast<std::size_t>(p);
+                    out.rank4[gu * 4U + pu] = coh.done_rank4[gu][pu];
+                    out.score4[gu * 4U + pu] = coh.done_score4[gu][pu];
+                }
+            } else {
+                for (int p = 0; p < 4; ++p) {
+                    const auto pu = static_cast<std::size_t>(p);
+                    out.rank4[gu * 4U + pu] =
+                        static_cast<std::uint8_t>(ext_pool_detail::eval_rank_4(
+                            coh.states[gu].round.score,
+                            coh.states[gu].round.init_wind,
+                            p
+                        ));
+                    out.score4[gu * 4U + pu] = coh.states[gu].round.score[p] * 100;
+                }
+            }
+            out.lane_quad[gu] = static_cast<std::int32_t>(coh.lane_quad[gu]);
+            out.lane_dir[gu] = static_cast<std::int32_t>(coh.lane_dir[gu]);
+            out.lane_seat[gu] = static_cast<std::int32_t>(coh.lane_seat[gu]);
+            out.lane_step_count[gu] = coh.lane_step_count[gu];
+        }
+        return out;
     }
 
     [[nodiscard]] ExtOppKind opp_kind() const noexcept {
@@ -2523,10 +3009,11 @@ public:
             const int hwv = hydra3::tpu_host::validate_wire_version(hero_wire_version_override);
             if (hwv != hero_wire_version_) {
                 hero_wire_version_ = hwv;
-                const int hmev = hydra3::tpu_host::max_events_for_wire(hwv);
                 for (auto& coh : cohorts_) {
                     coh.hero_wire_version = hwv;
-                    coh.hero_max_events = hmev;
+                    coh.mixed_mode = mixed_mode_;
+                    coh.hero_b_wire_version = hero_b_wire_version_;
+                    coh.hero_max_events = coh.effective_hero_max_events();
                     coh.hero_cap = 0;
                     coh.ensure_hero_cap(batch_);
                 }
@@ -2545,6 +3032,8 @@ public:
             }
         }
 
+        disable_refill_ = false;
+        mixed_game_records_.clear();
         opp_kind_.store(new_kind, std::memory_order_release);
         if (packed_mortal_override >= 0) {
             packed_mortal_.store(packed_mortal_override != 0, std::memory_order_release);
@@ -2585,6 +3074,9 @@ public:
 
         for (int c = 0; c < num_cohorts_; ++c) {
             ExtCohort& coh = cohorts_[static_cast<std::size_t>(c)];
+            coh.mixed_mode = mixed_mode_;
+            coh.hero_b_wire_version = hero_b_wire_version_;
+            coh.ensure_hero_cap(batch_);
             coh.ensure_opp_slabs(new_kind, batch_, pm_en, eps_ra_en);
             coh.n_alive = 0;
             coh.n_quick_bypass = 0;
@@ -2602,6 +3094,8 @@ public:
             coh.mortal_p1_checked = false;
             coh.mortal_p1_split_active = false;
             coh.refill_lanes.clear();
+            coh.hero_slot_policy.clear();
+            coh.p1_pre_hero_policy.clear();
             coh.clear_all_riichi_snaps();
 
             for (int g = 0; g < batch_; ++g) {
@@ -2610,23 +3104,34 @@ public:
                 int q = 0;
                 int s = 0;
                 if (pull_next_assignment_locked(g, d, q, s)) {
-                    const bool sw = (d != 0);
+                    const bool use_force_swap =
+                        (mixed_mode_ && force_swap_seed_ && !bidirectional_);
+                    const bool sw = use_force_swap ? true : (d != 0);
+                    const bool indep_dir = use_force_swap ? true : indep_dir_seeds_;
                     coh.lane_dir[gu] = d;
                     coh.lane_quad[gu] = q;
                     coh.lane_seat[gu] = s;
-                    coh.seeds[gu] = ext_eval_quad_seed(eval_seed_, q + 1, sw, indep_dir_seeds_);
+                    assign_lane_seat_policy_locked(coh, gu, q, d, s);
+                    coh.seeds[gu] = ext_eval_quad_seed(eval_seed_, q + 1, sw, indep_dir);
                     coh.deals[gu] = 0U;
                     coh.latched_done[gu] = 0U;
                     coh.lane_hanchan_flags[gu] = 0U;
+                    coh.lane_step_count[gu] = 0;
+                    coh.done_rank4[gu] = {0U, 0U, 0U, 0U};
+                    coh.done_score4[gu] = {25000, 25000, 25000, 25000};
                     coh.refill_lanes.push_back(g);
                 } else {
                     coh.lane_dir[gu] = 0;
                     coh.lane_quad[gu] = -1;
                     coh.lane_seat[gu] = g & 3;
+                    coh.lane_seat_policy[gu] = {0U, 1U, 1U, 1U};
                     coh.seeds[gu] = 0ULL;
                     coh.deals[gu] = 0U;
                     coh.latched_done[gu] = 1U;
                     coh.lane_hanchan_flags[gu] = 0U;
+                    coh.lane_step_count[gu] = 0;
+                    coh.done_rank4[gu] = {0U, 0U, 0U, 0U};
+                    coh.done_score4[gu] = {25000, 25000, 25000, 25000};
                     coh.states[gu].terminated = true;
                 }
             }
@@ -3046,11 +3551,18 @@ public:
                     continue;
                 }
                 const int cur = static_cast<int>(st.current_player) & 3;
-                const int hero_seat = coh.lane_seat[gu];
-                const bool sw = (coh.lane_dir[gu] != 0);
-                const bool is_hero_turn = ((cur == hero_seat) != sw);
+                bool is_hero_turn = false;
+                std::uint8_t hero_pol = 1U;
+                if (mixed_mode_) {
+                    hero_pol = coh.lane_seat_policy[gu][static_cast<std::size_t>(cur)];
+                    is_hero_turn = (hero_pol != 0U);
+                } else {
+                    const int hero_seat = coh.lane_seat[gu];
+                    const bool sw = (coh.lane_dir[gu] != 0);
+                    is_hero_turn = ((cur == hero_seat) != sw);
+                }
                 if (is_hero_turn) {
-                    coh.p1_lane_cls[gu] = 1U;
+                    coh.p1_lane_cls[gu] = (hero_pol == 2U) ? 3U : 1U;
                 } else {
                     const int mqa = mortal_try_quick_eval(st, true);
                     if (mqa >= 0) {
@@ -3074,13 +3586,17 @@ public:
 
         // Deterministic ascending-lane compaction from L1-hot 1-byte class tags (< 1 us).
         coh.p1_pre_hero_lanes.clear();
+        coh.p1_pre_hero_policy.clear();
         coh.p1_pre_opp_lanes.clear();
         for (int g = 0; g < b; ++g) {
             const auto gu = static_cast<std::size_t>(g);
             const std::uint8_t cls = coh.p1_lane_cls[gu];
-            if (cls == 1U) {
+            if (cls == 1U || cls == 3U) {
                 coh.p1_hero_slot_of_lane[gu] = static_cast<int>(coh.p1_pre_hero_lanes.size());
                 coh.p1_pre_hero_lanes.push_back(g);
+                if (mixed_mode_) {
+                    coh.p1_pre_hero_policy.push_back((cls == 3U) ? 2U : 1U);
+                }
             } else if (cls == 2U) {
                 coh.p1_opp_slot_of_lane[gu] = static_cast<int>(coh.p1_pre_opp_lanes.size());
                 coh.p1_pre_opp_lanes.push_back(g);
@@ -3107,8 +3623,11 @@ public:
 
         ext_pool_detail::HeroEncodeTarget ht{};
         ht.lanes = coh.p1_pre_hero_lanes.data();
+        ht.slot_policy = mixed_mode_ ? coh.p1_pre_hero_policy.data() : nullptr;
         ht.n_hero = n_pre_hero;
         ht.wire_version = coh.hero_wire_version;
+        ht.wire_version_b = hero_b_wire_version_;
+        ht.max_events = coh.hero_max_events;
         ht.tok_pad128 = coh.hero_tok_pad128.ptr;
         ht.tok_ext = coh.hero_tok_ext.ptr;
         ht.cand_feat = coh.hero_cand_feat.ptr;
@@ -3233,6 +3752,14 @@ public:
         const int n_pre_hero = static_cast<int>(coh.p1_pre_hero_lanes.size());
         const int n_pre_opp = static_cast<int>(coh.p1_pre_opp_lanes.size());
         coh.hero_nn_lanes.assign(coh.p1_pre_hero_lanes.begin(), coh.p1_pre_hero_lanes.end());
+        if (mixed_mode_) {
+            coh.hero_slot_policy.assign(
+                coh.p1_pre_hero_policy.begin(),
+                coh.p1_pre_hero_policy.end()
+            );
+        } else {
+            coh.hero_slot_policy.clear();
+        }
         for (int i = 0; i < n_pre_opp; ++i) {
             coh.opp_nn_lanes[static_cast<std::size_t>(i)] =
                 coh.p1_pre_opp_lanes[static_cast<std::size_t>(i)];
@@ -3284,12 +3811,22 @@ public:
                 continue;
             }
             const int cur = static_cast<int>(st.current_player) & 3;
-            const int hero_seat = coh.lane_seat[gu];
-            const bool sw = (coh.lane_dir[gu] != 0);
-            const bool is_hero_turn = ((cur == hero_seat) != sw);
+            bool is_hero_turn = false;
+            std::uint8_t hero_pol = 1U;
+            if (mixed_mode_) {
+                hero_pol = coh.lane_seat_policy[gu][static_cast<std::size_t>(cur)];
+                is_hero_turn = (hero_pol != 0U);
+            } else {
+                const int hero_seat = coh.lane_seat[gu];
+                const bool sw = (coh.lane_dir[gu] != 0);
+                is_hero_turn = ((cur == hero_seat) != sw);
+            }
             if (is_hero_turn) {
                 const int h_slot = static_cast<int>(coh.hero_nn_lanes.size());
                 coh.hero_nn_lanes.push_back(g);
+                if (mixed_mode_) {
+                    coh.hero_slot_policy.push_back(hero_pol);
+                }
                 p2_rem_hero_lanes_.push_back(g);
                 p2_rem_hero_dst_slots_.push_back(h_slot);
             } else {
@@ -3349,8 +3886,11 @@ public:
         ext_pool_detail::HeroEncodeTarget ht{};
         ht.lanes = p2_rem_hero_lanes_.data();
         ht.dst_slots = p2_rem_hero_dst_slots_.data();
+        ht.slot_policy = mixed_mode_ ? coh.hero_slot_policy.data() : nullptr;
         ht.n_hero = static_cast<int>(p2_rem_hero_lanes_.size());
         ht.wire_version = coh.hero_wire_version;
+        ht.wire_version_b = hero_b_wire_version_;
+        ht.max_events = coh.hero_max_events;
         ht.tok_pad128 = coh.hero_tok_pad128.ptr;
         ht.tok_ext = coh.hero_tok_ext.ptr;
         ht.cand_feat = coh.hero_cand_feat.ptr;
@@ -3373,7 +3913,8 @@ public:
                 coh.hero_legal_counts.ptr,
                 coh.hero_wire_version,
                 coh.hero_tok_ext.ptr,
-                coh.hero_cand_feat.ptr
+                coh.hero_cand_feat.ptr,
+                coh.hero_max_events
             );
         }
         if (n_nn > 0) {
@@ -3804,8 +4345,9 @@ private:
             }
         }
 
-        const int d = coh.lane_dir[gu];
-        const int hero_seat = coh.lane_seat[gu];
+        const int d = coh.lane_dir[gu] & 1;
+        const int hero_seat = coh.lane_seat[gu] & 3;
+        ++coh.lane_step_count[gu];
         ext_pool_detail::accumulate_combat_on_kyoku_end(
             pre,
             st,
@@ -3819,10 +4361,15 @@ private:
         if (st.terminated) {
             coh.latched_done[gu] = 1U;
             coh.newly_done[gu] = 1U;
-            coh.done_rank[gu] = static_cast<std::uint8_t>(
-                ext_pool_detail::eval_rank_4(st.round.score, st.round.init_wind, hero_seat)
-            );
-            coh.done_score[gu] = st.round.score[hero_seat] * 100;
+            for (int p = 0; p < mahcu::kPlayers; ++p) {
+                const auto pu = static_cast<std::size_t>(p);
+                coh.done_rank4[gu][pu] = static_cast<std::uint8_t>(
+                    ext_pool_detail::eval_rank_4(st.round.score, st.round.init_wind, p)
+                );
+                coh.done_score4[gu][pu] = st.round.score[p] * 100;
+            }
+            coh.done_rank[gu] = coh.done_rank4[gu][static_cast<std::size_t>(hero_seat)];
+            coh.done_score[gu] = coh.done_score4[gu][static_cast<std::size_t>(hero_seat)];
             if (use_aivat_) {
                 float* dst_cv =
                     coh.done_cv.data() + gu * static_cast<std::size_t>(mahcu::kAivatChannels);
@@ -3839,6 +4386,29 @@ private:
                 av4
             );
         }
+    }
+
+    void assign_lane_seat_policy_locked(
+        ExtCohort& coh,
+        std::size_t gu,
+        int quad,
+        int dir,
+        int seat
+    ) const noexcept {
+        std::array<std::uint8_t, 4> sp{};
+        if (mixed_mode_) {
+            const int pat_idx = (quad >= 0) ? (quad % 3) : 0;
+            const auto& pat = mixed_rel_patterns_[static_cast<std::size_t>(pat_idx)];
+            for (int rel = 0; rel < 4; ++rel) {
+                sp[static_cast<std::size_t>((seat + rel) & 3)] = pat[static_cast<std::size_t>(rel)];
+            }
+        } else {
+            const bool sw = (dir != 0);
+            for (int p = 0; p < 4; ++p) {
+                sp[static_cast<std::size_t>(p)] = ((p == (seat & 3)) != sw) ? 1U : 0U;
+            }
+        }
+        coh.lane_seat_policy[gu] = sp;
     }
 
     void commit_done_and_refill_locked(
@@ -3860,10 +4430,12 @@ private:
                 if (coh.newly_done[gu] == 0U) {
                     continue;
                 }
+                coh.newly_done[gu] = 0U;
                 const int d = coh.lane_dir[gu];
                 const int q = coh.lane_quad[gu];
-                const int s = coh.lane_seat[gu];
-                if (q >= 0 && d >= 0 && d < n_dirs_) {
+                const int s = coh.lane_seat[gu] & 3;
+                if (!disable_refill_ && q >= 0 && d >= 0 && d < n_dirs_ &&
+                    static_cast<std::size_t>(q) < qseats_[static_cast<std::size_t>(d)].size()) {
                     QuadSeatAccum& qs =
                         qseats_[static_cast<std::size_t>(d)][static_cast<std::size_t>(q)];
                     qs.rank[s] = std::min<std::uint8_t>(3U, coh.done_rank[gu]);
@@ -3880,20 +4452,49 @@ private:
                     );
                     ++games_finished_;
                 }
+                if (mixed_mode_) {
+                    MixedGameRecord rec{};
+                    rec.quad = q;
+                    rec.seat_o = static_cast<std::uint8_t>(s);
+                    rec.seat_policy = coh.lane_seat_policy[gu];
+                    rec.rank4 = coh.done_rank4[gu];
+                    rec.score4 = coh.done_score4[gu];
+                    if (use_aivat_) {
+                        const float* src_cv = coh.done_cv.data() +
+                            gu * static_cast<std::size_t>(mahcu::kAivatChannels);
+                        for (int c = 0; c < mahcu::kAivatChannels; ++c) {
+                            rec.cv_o[static_cast<std::size_t>(c)] = src_cv[c];
+                        }
+                    }
+                    mixed_game_records_.push_back(rec);
+                }
+
+                coh.clear_riichi_snaps_lane(gu);
+                if (disable_refill_) {
+                    coh.latched_done[gu] = 1U;
+                    coh.lane_alive[gu] = 0U;
+                    continue;
+                }
 
                 int nd = 0;
                 int nq = 0;
                 int ns = 0;
-                coh.clear_riichi_snaps_lane(gu);
                 if (pull_next_assignment_locked(g, nd, nq, ns)) {
-                    const bool nsw = (nd != 0);
+                    const bool use_force_swap =
+                        (mixed_mode_ && force_swap_seed_ && !bidirectional_);
+                    const bool nsw = use_force_swap ? true : (nd != 0);
+                    const bool indep_dir = use_force_swap ? true : indep_dir_seeds_;
                     coh.lane_dir[gu] = nd;
                     coh.lane_quad[gu] = nq;
                     coh.lane_seat[gu] = ns;
-                    coh.seeds[gu] = ext_eval_quad_seed(eval_seed_, nq + 1, nsw, indep_dir_seeds_);
+                    assign_lane_seat_policy_locked(coh, gu, nq, nd, ns);
+                    coh.seeds[gu] = ext_eval_quad_seed(eval_seed_, nq + 1, nsw, indep_dir);
                     coh.deals[gu] = 0U;
                     coh.latched_done[gu] = 0U;
                     coh.lane_hanchan_flags[gu] = 0U;
+                    coh.lane_step_count[gu] = 0;
+                    coh.done_rank4[gu] = {0U, 0U, 0U, 0U};
+                    coh.done_score4[gu] = {25000, 25000, 25000, 25000};
                     coh.refill_lanes.push_back(g);
                 } else {
                     coh.lane_quad[gu] = -1;
@@ -4277,35 +4878,67 @@ private:
                             (ht.dst_slots != nullptr) ? ht.dst_slots[h_idx] : h_idx;
                         const auto du = static_cast<std::size_t>(dst_slot);
                         const int g = ht.lanes[h_idx];
-                        const auto h_evu = static_cast<std::size_t>(
-                            hydra3::tpu_host::max_events_for_wire(ht.wire_version)
-                        );
+                        const std::uint8_t pol =
+                            (ht.slot_policy != nullptr) ? ht.slot_policy[du] : 1U;
+                        const int slot_wv = (pol == 2U) ? ht.wire_version_b : ht.wire_version;
+                        const auto h_evu = static_cast<std::size_t>(ht.max_events);
+                        mahcu::u16* const ext_slot_ptr = (ht.tok_ext != nullptr)
+                            ? (ht.tok_ext +
+                               du * static_cast<std::size_t>(hydra3::tpu_host::kTpuTokExtFloatsV73))
+                            : nullptr;
+                        mahcu::u16* const cf_slot_ptr = (ht.cand_feat != nullptr)
+                            ? (ht.cand_feat +
+                               du *
+                                   static_cast<std::size_t>(
+                                       hydra3::tpu_host::kTpuCandFeatFloatsV73
+                                   ))
+                            : nullptr;
+                        mahcu::u16* const pass_ext =
+                            hydra3::tpu_host::wire_has_tok_ext(slot_wv) ? ext_slot_ptr : nullptr;
+                        mahcu::u16* const pass_cf =
+                            hydra3::tpu_host::wire_has_cand_feat(slot_wv) ? cf_slot_ptr : nullptr;
+                        if (ext_slot_ptr != nullptr && pass_ext == nullptr) {
+                            std::memset(
+                                ext_slot_ptr,
+                                0,
+                                static_cast<std::size_t>(hydra3::tpu_host::kTpuTokExtFloatsV73) *
+                                    sizeof(mahcu::u16)
+                            );
+                        }
+                        if (cf_slot_ptr != nullptr && pass_cf == nullptr) {
+                            std::memset(
+                                cf_slot_ptr,
+                                0,
+                                static_cast<std::size_t>(hydra3::tpu_host::kTpuCandFeatFloatsV73) *
+                                    sizeof(mahcu::u16)
+                            );
+                        }
+                        mahcu::u32* const ev_slot_ptr = ht.events_u32 + du * h_evu;
                         ext_pool_detail::encode_v72_single_slot(
                             tables_,
                             coh.states[static_cast<std::size_t>(g)],
                             rules_,
                             meta_,
                             ht.tok_pad128 + du * 39U * 128U,
-                            ht.events_u32 + du * h_evu,
+                            ev_slot_ptr,
                             ht.event_lens + du,
                             ht.desc_bk + du * 32U * 16U,
                             ht.cand_actions + du * 32U,
                             ht.legal_counts + du,
-                            ht.wire_version,
-                            (ht.tok_ext != nullptr) ? (ht.tok_ext +
-                                                       du *
-                                                           static_cast<std::size_t>(
-                                                               hydra3::tpu_host::kTpuTokExtFloatsV73
-                                                           ))
-                                                    : nullptr,
-                            (ht.cand_feat != nullptr)
-                                ? (ht.cand_feat +
-                                   du *
-                                       static_cast<std::size_t>(
-                                           hydra3::tpu_host::kTpuCandFeatFloatsV73
-                                       ))
-                                : nullptr
+                            slot_wv,
+                            pass_ext,
+                            pass_cf
                         );
+                        const std::size_t slot_evu = static_cast<std::size_t>(
+                            hydra3::tpu_host::max_events_for_wire(slot_wv)
+                        );
+                        if (h_evu > slot_evu) {
+                            std::memset(
+                                ev_slot_ptr + slot_evu,
+                                0,
+                                (h_evu - slot_evu) * sizeof(mahcu::u32)
+                            );
+                        }
                     }
                 }
             });
@@ -4486,6 +5119,7 @@ private:
         const std::vector<int>& b_opp_buckets
     ) {
         coh.hero_nn_lanes.clear();
+        coh.hero_slot_policy.clear();
         coh.opp_active_lanes.clear();
         coh.n_alive = 0;
         coh.n_quick_bypass = 0;
@@ -4529,11 +5163,18 @@ private:
                         continue;
                     }
                     const int cur = static_cast<int>(st.current_player) & 3;
-                    const int hero_seat = coh.lane_seat[gu];
-                    const bool sw = (coh.lane_dir[gu] != 0);
-                    const bool is_hero_turn = ((cur == hero_seat) != sw);
+                    bool is_hero_turn = false;
+                    std::uint8_t hero_pol = 1U;
+                    if (mixed_mode_) {
+                        hero_pol = coh.lane_seat_policy[gu][static_cast<std::size_t>(cur)];
+                        is_hero_turn = (hero_pol != 0U);
+                    } else {
+                        const int hero_seat = coh.lane_seat[gu];
+                        const bool sw = (coh.lane_dir[gu] != 0);
+                        is_hero_turn = ((cur == hero_seat) != sw);
+                    }
                     if (is_hero_turn) {
-                        lane_cls_scratch_[gu] = 1U;
+                        lane_cls_scratch_[gu] = (hero_pol == 2U) ? 4U : 1U;
                     } else if (ok == ExtOppKind::kEpsilon) {
                         if (!has_any || st.legal_action_mask[mahcu::kActionDummy] != 0U) {
                             coh.lane_action[gu] = mahcu::kActionDummy;
@@ -4570,8 +5211,11 @@ private:
                     continue;
                 }
                 ++coh.n_alive;
-                if (cls == 1U) {
+                if (cls == 1U || cls == 4U) {
                     coh.hero_nn_lanes.push_back(g);
+                    if (mixed_mode_) {
+                        coh.hero_slot_policy.push_back((cls == 4U) ? 2U : 1U);
+                    }
                 } else if (cls == 2U) {
                     coh.opp_active_lanes.push_back(g);
                 } else {
@@ -4598,11 +5242,21 @@ private:
                 }
 
                 const int cur = static_cast<int>(st.current_player) & 3;
-                const int hero_seat = coh.lane_seat[gu];
-                const bool sw = (coh.lane_dir[gu] != 0);
-                const bool is_hero_turn = ((cur == hero_seat) != sw);
+                bool is_hero_turn = false;
+                std::uint8_t hero_pol = 1U;
+                if (mixed_mode_) {
+                    hero_pol = coh.lane_seat_policy[gu][static_cast<std::size_t>(cur)];
+                    is_hero_turn = (hero_pol != 0U);
+                } else {
+                    const int hero_seat = coh.lane_seat[gu];
+                    const bool sw = (coh.lane_dir[gu] != 0);
+                    is_hero_turn = ((cur == hero_seat) != sw);
+                }
                 if (is_hero_turn) {
                     coh.hero_nn_lanes.push_back(g);
+                    if (mixed_mode_) {
+                        coh.hero_slot_policy.push_back(hero_pol);
+                    }
                 } else {
                     coh.opp_active_lanes.push_back(g);
                 }
@@ -4628,27 +5282,58 @@ private:
             const auto su = static_cast<std::size_t>(slot);
             const auto h_evu = static_cast<std::size_t>(coh.hero_max_events);
             const int g = coh.hero_nn_lanes[su];
+            const std::uint8_t pol = mixed_mode_ ? coh.hero_slot_policy[su] : 1U;
+            const int slot_wv =
+                (mixed_mode_ && pol == 2U) ? hero_b_wire_version_ : coh.hero_wire_version;
+            mahcu::u16* const ext_slot_ptr = (coh.hero_tok_ext.ptr != nullptr)
+                ? (coh.hero_tok_ext.ptr +
+                   su * static_cast<std::size_t>(hydra3::tpu_host::kTpuTokExtFloatsV73))
+                : nullptr;
+            mahcu::u16* const cf_slot_ptr = (coh.hero_cand_feat.ptr != nullptr)
+                ? (coh.hero_cand_feat.ptr +
+                   su * static_cast<std::size_t>(hydra3::tpu_host::kTpuCandFeatFloatsV73))
+                : nullptr;
+            mahcu::u16* const pass_ext =
+                hydra3::tpu_host::wire_has_tok_ext(slot_wv) ? ext_slot_ptr : nullptr;
+            mahcu::u16* const pass_cf =
+                hydra3::tpu_host::wire_has_cand_feat(slot_wv) ? cf_slot_ptr : nullptr;
+            if (ext_slot_ptr != nullptr && pass_ext == nullptr) {
+                std::memset(
+                    ext_slot_ptr,
+                    0,
+                    static_cast<std::size_t>(hydra3::tpu_host::kTpuTokExtFloatsV73) *
+                        sizeof(mahcu::u16)
+                );
+            }
+            if (cf_slot_ptr != nullptr && pass_cf == nullptr) {
+                std::memset(
+                    cf_slot_ptr,
+                    0,
+                    static_cast<std::size_t>(hydra3::tpu_host::kTpuCandFeatFloatsV73) *
+                        sizeof(mahcu::u16)
+                );
+            }
+            mahcu::u32* const ev_slot_ptr = coh.hero_events_u32.ptr + su * h_evu;
             ext_pool_detail::encode_v72_single_slot(
                 tables_,
                 coh.states[static_cast<std::size_t>(g)],
                 rules_,
                 meta_,
                 coh.hero_tok_pad128.ptr + su * 39U * 128U,
-                coh.hero_events_u32.ptr + su * h_evu,
+                ev_slot_ptr,
                 coh.hero_event_lens.ptr + su,
                 coh.hero_desc_bk.ptr + su * 32U * 16U,
                 coh.hero_cand_actions.data() + su * 32U,
                 coh.hero_legal_counts.ptr + su,
-                coh.hero_wire_version,
-                (coh.hero_tok_ext.ptr != nullptr)
-                    ? (coh.hero_tok_ext.ptr +
-                       su * static_cast<std::size_t>(hydra3::tpu_host::kTpuTokExtFloatsV73))
-                    : nullptr,
-                (coh.hero_cand_feat.ptr != nullptr)
-                    ? (coh.hero_cand_feat.ptr +
-                       su * static_cast<std::size_t>(hydra3::tpu_host::kTpuCandFeatFloatsV73))
-                    : nullptr
+                slot_wv,
+                pass_ext,
+                pass_cf
             );
+            const std::size_t slot_evu =
+                static_cast<std::size_t>(hydra3::tpu_host::max_events_for_wire(slot_wv));
+            if (h_evu > slot_evu) {
+                std::memset(ev_slot_ptr + slot_evu, 0, (h_evu - slot_evu) * sizeof(mahcu::u32));
+            }
         };
 
         auto pad_hero_if_needed = [&]() noexcept {
@@ -4663,7 +5348,8 @@ private:
                     coh.hero_legal_counts.ptr,
                     coh.hero_wire_version,
                     coh.hero_tok_ext.ptr,
-                    coh.hero_cand_feat.ptr
+                    coh.hero_cand_feat.ptr,
+                    coh.hero_max_events
                 );
             }
         };
@@ -4709,8 +5395,11 @@ private:
 
             ext_pool_detail::HeroEncodeTarget ht{};
             ht.lanes = coh.hero_nn_lanes.data();
+            ht.slot_policy = mixed_mode_ ? coh.hero_slot_policy.data() : nullptr;
             ht.n_hero = n_hero;
             ht.wire_version = coh.hero_wire_version;
+            ht.wire_version_b = hero_b_wire_version_;
+            ht.max_events = coh.hero_max_events;
             ht.tok_pad128 = coh.hero_tok_pad128.ptr;
             ht.tok_ext = coh.hero_tok_ext.ptr;
             ht.cand_feat = coh.hero_cand_feat.ptr;
@@ -5325,12 +6014,22 @@ private:
     int num_cohorts_ = 2;
     int num_threads_ = 1;
     int hero_wire_version_ = mahcu::kWireVersionV72;
+    int hero_b_wire_version_ = mahcu::kWireVersionV72;
     int opp_wire_version_ = mahcu::kWireVersionV72;
     std::atomic<ExtOppKind> opp_kind_{ExtOppKind::kMortal};
     std::atomic<bool> enable_agari_guard_{true};
     std::atomic<bool> packed_mortal_{false};
     std::atomic<bool> epsilon_rel_attr_{false};
     std::atomic<bool> epsilon_2d_pack_{true};
+
+    bool mixed_mode_ = false;
+    bool force_swap_seed_ = false;
+    std::array<std::array<std::uint8_t, 4>, 3> mixed_rel_patterns_{
+        {{{0U, 1U, 1U, 1U}}, {{0U, 1U, 1U, 1U}}, {{0U, 1U, 1U, 1U}}}
+    };
+    std::vector<MixedGameRecord> mixed_game_records_;
+    std::vector<ExtHanchanSnap> hanchan_snaps_;
+    bool disable_refill_ = false;
 
     std::uint64_t eval_seed_ = 91000ULL;
     bool bidirectional_ = true;

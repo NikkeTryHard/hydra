@@ -37,6 +37,7 @@ from hydra3_v8._runtime import (
     build_ext_eval_config,
     build_shortlist_np,
     build_v8_summary_dict,
+    complete_deferred_rank_cube_stage1_np,
     create_belief_search_pool,
     detect_oorasu_4th_must_push_np,
     detect_pool_num_slots,
@@ -63,6 +64,8 @@ from hydra3_v8._runtime import (
     resolve_b2_logit_bias,
     resolve_vgrp_ckpt_path,
     sample_hard_worlds,
+    sample_raw_proposal_worlds,
+    score_worlds_infonce_batched,
     select_hard_turn_shortlists_np,
     validate_v8_config,
     warmup_loaded_tpu_models,
@@ -483,6 +486,8 @@ class V8SearchEngine:
     sb_actor_fn: Callable[..., dict[str, Any]] | None = None
     infonce_indexed_fn: Callable[..., Any] | None = None
     infonce_meta: Mapping[str, str] | None = None
+    merge_s4w_within_wave_cap: bool | None = None
+    batch_merged_cohort_prep: bool | None = None
     _cohort_call_seq: dict[int, int] = field(default_factory=dict)
     _bf16_dtype: np.dtype[Any] | None = None
     _h2d_exec: ThreadPoolExecutor | None = field(default=None, init=False)
@@ -494,6 +499,10 @@ class V8SearchEngine:
 
     def __post_init__(self) -> None:
         self.u4_payoff = np.asarray(self.u4_payoff, dtype=np.float32)
+        if self.merge_s4w_within_wave_cap is None:
+            self.merge_s4w_within_wave_cap = not bool(self.is_cpu)
+        if self.batch_merged_cohort_prep is None:
+            self.batch_merged_cohort_prep = not bool(self.is_cpu)
         self.num_slots = detect_pool_num_slots(self.sp, self.num_slots)
         buf_cap = max(1, int(self.wave_cap))
         self._acts_bufs = [np.zeros((buf_cap,), dtype=np.int32) for _ in range(self.num_slots)]
@@ -543,6 +552,11 @@ class V8SearchEngine:
         enc_indices: np.ndarray | None = None,
         rank_cube_stage2_ctx: dict[str, Any] | None = None,
         residual_cv_ctx: dict[str, Any] | None = None,
+        rank_cube_stage0_only: bool = False,
+        precomputed_proposal: tuple[dict[str, Any], np.ndarray, np.ndarray, np.ndarray | None]
+        | None = None,
+        precomputed_phys: np.ndarray | None = None,
+        precomputed_sc_ic: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         return sample_hard_worlds(
             cfg=self.cfg,
@@ -574,6 +588,10 @@ class V8SearchEngine:
             payoff=self.u4_payoff,
             infonce_meta=self.infonce_meta,
             residual_cv_ctx=residual_cv_ctx,
+            rank_cube_stage0_only=rank_cube_stage0_only,
+            precomputed_proposal=precomputed_proposal,
+            precomputed_phys=precomputed_phys,
+            precomputed_sc_ic=precomputed_sc_ic,
         )
 
     def _submit_flat(self, flat_np: np.ndarray, bucket: int, m_idx: int) -> Any:
@@ -843,6 +861,7 @@ class V8SearchEngine:
             self.wave_cap,
             self.rollout_buckets,
             is_s4w_hard=is_s4w_hard,
+            merge_within_wave_cap=bool(self.merge_s4w_within_wave_cap),
         )
         self._run_wave_scheduler(
             sb_list,
@@ -864,7 +883,7 @@ class V8SearchEngine:
         ) & _MASK64
         return seq_c, seed_c
 
-    def _prepare_cohort_hard_roots(
+    def _gate_cohort_hard_roots(
         self,
         cohort_idx: int,
         n_hero: int,
@@ -942,54 +961,106 @@ class V8SearchEngine:
         )
 
         seq_c, seed_c = self._next_cohort_seed(cohort_idx)
-        cand_mask = extract_top2_cand_tile_mask_np(desc_h[h_slots], h_cands)
+        desc_hard = desc_h[h_slots]
+        tok_hard = tok_h[h_slots]
+        cand_mask = extract_top2_cand_tile_mask_np(desc_hard, h_cands)
         sl_faces = extract_shortlist_tile_faces_np(
-            desc_h[h_slots], h_cands, max_m=max(4, int(self.cfg.shortlist_m))
+            desc_hard, h_cands, max_m=max(4, int(self.cfg.shortlist_m))
         )
         snaps_bytes, snap_mask = fetch_hero_riichi_snaps(
             self.eval_pool, cohort_idx, h_slots, self.cfg
         )
-        resamp_mode = resolve_resampler(
-            getattr(self.cfg, "resampler", ""), bool(getattr(self.cfg, "cube_compress", False))
-        )
-        want_s2_ctx = (resamp_mode == "rank_cube") and (not self.cfg.oracle_belief)
-        want_cv = bool(getattr(self.cfg, "use_residual_cv", False)) and (not self.cfg.oracle_belief)
-        s2_ctx: dict[str, Any] | None = {} if want_s2_ctx else None
-        cv_ctx: dict[str, Any] | None = {} if want_cv else None
-        shw_kw: dict[str, Any] = {
-            "cand_tile_mask": cand_mask,
-            "snaps_bytes": snaps_bytes,
-            "snap_mask": snap_mask,
-            "shortlist_tile_faces": sl_faces,
-            "enc_indices": enc_idx,
-        }
-        if want_s2_ctx:
-            shw_kw["rank_cube_stage2_ctx"] = s2_ctx
-        if want_cv:
-            shw_kw["residual_cv_ctx"] = cv_ctx
-        worlds, wv, weights = self._sample_hard_worlds(
-            sb_list,
-            tok_h[h_slots],
-            b1_h,
-            b2_h,
-            enc_all,
-            seed_c,
-            **shw_kw,
-        )
-        desc_hard = desc_h[h_slots]
-        cv_aligned = (
-            align_residual_cv_to_candidates_np(cv_ctx, desc_hard, h_cands) if want_cv else None
-        )
-        copy_ids = np.asarray(
-            [_make_root_copy_id(cohort_idx, int(si), seq_c) for si in h_slots_l], dtype=np.int32
-        )
-        is_s4w_hard = detect_s4w_roots_np(tok_h[h_slots])
         return chosen, {
+            "cohort_idx": int(cohort_idx),
+            "h_slots_l": h_slots_l,
             "h_slots": h_slots,
             "h_cands": h_cands,
             "h_lps": h_lps,
             "sb_list": sb_list,
             "aids": aids,
+            "tok_hard": tok_hard,
+            "desc_hard": desc_hard,
+            "b1_h": b1_h,
+            "b2_h": b2_h,
+            "enc_all": enc_all,
+            "enc_idx": enc_idx,
+            "seq_c": seq_c,
+            "seed_c": seed_c,
+            "cand_mask": cand_mask,
+            "sl_faces": sl_faces,
+            "snaps_bytes": snaps_bytes,
+            "snap_mask": snap_mask,
+        }
+
+    def _finalize_cohort_hard_roots(
+        self,
+        gated: dict[str, Any],
+        *,
+        precomputed_proposal: tuple[dict[str, Any], np.ndarray, np.ndarray, np.ndarray | None]
+        | None = None,
+        precomputed_phys: np.ndarray | None = None,
+        precomputed_sc_ic: np.ndarray | None = None,
+    ) -> dict[str, Any]:
+        resamp_mode = resolve_resampler(
+            getattr(self.cfg, "resampler", ""), bool(getattr(self.cfg, "cube_compress", False))
+        )
+        want_s2_ctx = (resamp_mode == "rank_cube") and (not self.cfg.oracle_belief)
+        want_cv = bool(getattr(self.cfg, "use_residual_cv", False)) and (not self.cfg.oracle_belief)
+        defer_rc_s1 = (
+            want_s2_ctx
+            and bool(self.cfg.seq_halving)
+            and (not bool(self.cfg.adaptive_k))
+            and int(self.cfg.k_worlds) >= 32
+            and (int(self.cfg.k_worlds) % 2) == 0
+        )
+        s2_ctx: dict[str, Any] | None = {} if want_s2_ctx else None
+        cv_ctx: dict[str, Any] | None = {} if want_cv else None
+        shw_kw: dict[str, Any] = {
+            "cand_tile_mask": gated["cand_mask"],
+            "snaps_bytes": gated["snaps_bytes"],
+            "snap_mask": gated["snap_mask"],
+            "shortlist_tile_faces": gated["sl_faces"],
+            "enc_indices": gated["enc_idx"],
+        }
+        if want_s2_ctx:
+            shw_kw["rank_cube_stage2_ctx"] = s2_ctx
+        if want_cv:
+            shw_kw["residual_cv_ctx"] = cv_ctx
+        if defer_rc_s1:
+            shw_kw["rank_cube_stage0_only"] = True
+        if precomputed_proposal is not None:
+            shw_kw["precomputed_proposal"] = precomputed_proposal
+        if precomputed_phys is not None:
+            shw_kw["precomputed_phys"] = precomputed_phys
+        if precomputed_sc_ic is not None:
+            shw_kw["precomputed_sc_ic"] = precomputed_sc_ic
+        worlds, wv, weights = self._sample_hard_worlds(
+            gated["sb_list"],
+            gated["tok_hard"],
+            gated["b1_h"],
+            gated["b2_h"],
+            gated["enc_all"],
+            gated["seed_c"],
+            **shw_kw,
+        )
+        desc_hard = gated["desc_hard"]
+        h_cands = gated["h_cands"]
+        cv_aligned = (
+            align_residual_cv_to_candidates_np(cv_ctx, desc_hard, h_cands) if want_cv else None
+        )
+        cohort_idx = int(gated["cohort_idx"])
+        seq_c = int(gated["seq_c"])
+        copy_ids = np.asarray(
+            [_make_root_copy_id(cohort_idx, int(si), seq_c) for si in gated["h_slots_l"]],
+            dtype=np.int32,
+        )
+        is_s4w_hard = detect_s4w_roots_np(gated["tok_hard"])
+        return {
+            "h_slots": gated["h_slots"],
+            "h_cands": h_cands,
+            "h_lps": gated["h_lps"],
+            "sb_list": gated["sb_list"],
+            "aids": gated["aids"],
             "worlds": worlds,
             "wv": wv,
             "weights": weights,
@@ -1000,6 +1071,38 @@ class V8SearchEngine:
             "cv_bank_mean": None if cv_aligned is None else cv_aligned[0],
             "cv_sel": None if cv_aligned is None else cv_aligned[1],
         }
+
+    def _prepare_cohort_hard_roots(
+        self,
+        cohort_idx: int,
+        n_hero: int,
+        tok_h: np.ndarray,
+        desc_h: np.ndarray,
+        lc: np.ndarray,
+        logits: np.ndarray,
+        b1_all: np.ndarray | None,
+        b2_wait_all: np.ndarray | None,
+        b2_danger_all: np.ndarray | None,
+        enc_all: Any | None,
+        *,
+        enc_row_offset: int = 0,
+    ) -> tuple[np.ndarray, dict[str, Any] | None]:
+        chosen, gated = self._gate_cohort_hard_roots(
+            cohort_idx,
+            n_hero,
+            tok_h,
+            desc_h,
+            lc,
+            logits,
+            b1_all,
+            b2_wait_all,
+            b2_danger_all,
+            enc_all,
+            enc_row_offset=enc_row_offset,
+        )
+        if gated is None:
+            return chosen, None
+        return chosen, self._finalize_cohort_hard_roots(gated)
 
     def _run_hard_roots_rollouts_and_select(
         self,
@@ -1032,6 +1135,22 @@ class V8SearchEngine:
             sh_st = plan_seq_halving_stages(max_m, k_tot, seq_halving=self.cfg.seq_halving)
             stages = tuple((ws, we) for ws, we, _ in sh_st)
 
+        # If Stage-1 compression was deferred for `rank_cube` + `seq_halving` but this batch
+        # has only 1 flat stage (`max_m < 4`), materialize Stage 1 before rollouts start.
+        if rank_cube_stage2_slices and (len(stages) == 1 or self.cfg.adaptive_k):
+            for s_off, s_end, s_ctx in rank_cube_stage2_slices:
+                if not bool(s_ctx.get("stage1_deferred", False)):
+                    continue
+                cd_flat_kw: dict[str, Any] = {
+                    "global_roots": list(range(s_off, s_end)),
+                    "local_roots": list(range(s_end - s_off)),
+                    "h_cands": h_cands,
+                    "desc_hard": desc_hard,
+                }
+                if cv_sel is not None:
+                    cd_flat_kw["cv_sel_list"] = cv_sel
+                complete_deferred_rank_cube_stage1_np(s_ctx, worlds, wv, weights, **cd_flat_kw)
+
         def _maybe_recompress_stage2(target_roots: Sequence[int], w_e: int, r_i: int) -> None:
             if (
                 (not rank_cube_stage2_slices)
@@ -1049,24 +1168,45 @@ class V8SearchEngine:
                 ):
                     continue
                 g_sel = [g for g in target_roots if s_off <= g < s_end and int(surv[g].size) == 2]
-                if not g_sel:
-                    continue
-                l_sel = [g - s_off for g in g_sel]
-                rc_kw: dict[str, Any] = {
-                    "global_roots": g_sel,
-                    "local_roots": l_sel,
-                    "surv": surv,
-                    "h_cands": h_cands,
-                    "desc_hard": desc_hard,
-                }
-                if cv_sel is not None:
-                    rc_kw["cv_sel_list"] = cv_sel
-                recompress_rank_cube_stage2_survivors_np(s_ctx, worlds, wv, weights, **rc_kw)
+                if g_sel:
+                    l_sel = [g - s_off for g in g_sel]
+                    rc_kw: dict[str, Any] = {
+                        "global_roots": g_sel,
+                        "local_roots": l_sel,
+                        "surv": surv,
+                        "h_cands": h_cands,
+                        "desc_hard": desc_hard,
+                    }
+                    if cv_sel is not None:
+                        rc_kw["cv_sel_list"] = cv_sel
+                    recompress_rank_cube_stage2_survivors_np(s_ctx, worlds, wv, weights, **rc_kw)
+                if bool(s_ctx.get("stage1_deferred", False)):
+                    g_def = [
+                        g for g in target_roots if s_off <= g < s_end and int(surv[g].size) != 2
+                    ]
+                    if g_def:
+                        l_def = [g - s_off for g in g_def]
+                        cd_kw: dict[str, Any] = {
+                            "global_roots": g_def,
+                            "local_roots": l_def,
+                            "h_cands": h_cands,
+                            "desc_hard": desc_hard,
+                        }
+                        if cv_sel is not None:
+                            cd_kw["cv_sel_list"] = cv_sel
+                        complete_deferred_rank_cube_stage1_np(s_ctx, worlds, wv, weights, **cd_kw)
 
         empty_i32 = np.zeros((0,), dtype=np.int32)
         has_e1 = bool(np.any(~is_s4w_hard))
         has_s4w = bool(np.any(is_s4w_hard))
         has_custom_stage_runner = "_run_stage_rollouts" in self.__dict__
+        merge_s4w_sh = False
+        if bool(self.merge_s4w_within_wave_cap) and len(stages) >= 2:
+            w_s0, w_e0 = stages[0]
+            p_cnt = max(1, len(self.portfolio_infer_params))
+            max_k_p0 = (int(w_e0) - int(w_s0) + p_cnt - 1) // p_cnt
+            tot_p0 = sum(int(c.size) for c in h_cands)
+            merge_s4w_sh = (tot_p0 * max_k_p0) <= int(self.wave_cap)
 
         if (
             self.cfg.seq_halving
@@ -1075,6 +1215,7 @@ class V8SearchEngine:
             and has_e1
             and has_s4w
             and (not has_custom_stage_runner)
+            and (not merge_s4w_sh)
         ):
             grp_roots = (
                 [g for g in range(n_hard) if not bool(is_s4w_hard[g])],
@@ -1161,7 +1302,9 @@ class V8SearchEngine:
             )
         else:
             stage_s4w = (
-                is_s4w_hard if (has_e1 and has_s4w and not has_custom_stage_runner) else None
+                is_s4w_hard
+                if (has_e1 and has_s4w and (not has_custom_stage_runner) and (not merge_s4w_sh))
+                else None
             )
             for r_i, (w_s, w_e) in enumerate(stages):
                 active_g = [
@@ -1514,10 +1657,11 @@ class V8SearchEngine:
         has_cv_all = False
         scatter_map: list[tuple[int, int]] = []
 
+        gated_entries: list[tuple[int, dict[str, Any]]] = []
         off = 0
         for out_idx, c_idx, _, n_h in active:
             end = off + n_h
-            chosen_c, bundle = self._prepare_cohort_hard_roots(
+            chosen_c, gated = self._gate_cohort_hard_roots(
                 c_idx,
                 n_h,
                 tok_m[off:end],
@@ -1531,36 +1675,152 @@ class V8SearchEngine:
                 enc_row_offset=off,
             )
             results[out_idx] = chosen_c
-            if bundle is not None:
-                s_off = len(sb_all)
-                sb_all.extend(bundle["sb_list"])
-                h_cands_all.extend(bundle["h_cands"])
-                h_lps_all.extend(bundle["h_lps"])
-                aids_parts.append(bundle["aids"])
-                worlds_parts.append(bundle["worlds"])
-                wv_parts.append(bundle["wv"])
-                weights_parts.append(bundle["weights"])
-                s4w_parts.append(bundle["is_s4w_hard"])
-                copy_parts.append(bundle["copy_ids"])
-                desc_parts.append(bundle["desc_hard"])
-                s2_c = bundle.get("rank_cube_stage2_ctx")
-                if s2_c is not None:
-                    s2_slices_m.append((s_off, len(sb_all), s2_c))
-                cvm_c = bundle.get("cv_bank_mean")
-                cvs_c = bundle.get("cv_sel")
-                if cvm_c is not None and cvs_c is not None:
-                    has_cv_all = True
-                    cv_mean_all.extend(cvm_c)
-                    cv_sel_all.extend(cvs_c)
-                elif has_cv_all:
-                    k_tot = int(self.cfg.k_worlds)
-                    for cs in bundle["h_cands"]:
-                        m_c = int(cs.size)
-                        cv_mean_all.append(np.zeros((m_c,), dtype=np.float64))
-                        cv_sel_all.append(np.zeros((m_c, k_tot), dtype=np.float64))
-                for si in bundle["h_slots"].tolist():
-                    scatter_map.append((out_idx, int(si)))
+            if gated is not None:
+                gated_entries.append((out_idx, gated))
             off = end
+
+        if not gated_entries:
+            return results
+
+        # Batch deterministic world physics + TPU InfoNCE scoring across merged cohorts into ONE
+        # dispatch while preserving 100% exact per-cohort proposal and resampling RNG seeds.
+        can_batch_prep = (
+            len(gated_entries) >= 2
+            and bool(self.batch_merged_cohort_prep)
+            and (not bool(self.cfg.oracle_belief))
+            and float(getattr(self.cfg, "safebayes_eta", 0.0)) <= 0.0
+        )
+        prepared_bundles: list[tuple[int, dict[str, Any]]] = []
+        if can_batch_prep:
+            use_ic = (
+                (self.infonce_score_fn is not None or self.infonce_indexed_fn is not None)
+                and self.infonce_params is not None
+                and enc_full is not None
+            )
+            resamp_mode = resolve_resampler(
+                getattr(self.cfg, "resampler", ""), bool(getattr(self.cfg, "cube_compress", False))
+            )
+            use_cube = resamp_mode in ("box_split_cube", "rank_cube")
+            use_sqmc_s0 = (not use_ic) and bool(getattr(self.cfg, "sqmc_stage0", False))
+            k_w = int(self.cfg.k_worlds)
+            k_sample = (
+                max(int(self.cfg.k_prop), k_w)
+                if use_cube
+                else (int(self.cfg.k_prop) if (use_ic or use_sqmc_s0) else k_w)
+            )
+            dep_g = parse_dep_phys_gamma(getattr(self.cfg, "dep_phys_gamma", ()))
+            has_dep_g = len(dep_g) == 6 and any(x != 0.0 for x in dep_g)
+            want_cv = bool(getattr(self.cfg, "use_residual_cv", False))
+            need_phys = bool(
+                (use_ic and self.infonce_use_physics) or has_dep_g or use_cube or want_cv
+            )
+
+            proposals = [
+                sample_raw_proposal_worlds(
+                    cfg=self.cfg,
+                    mext=self.mext,
+                    sp=self.sp,
+                    telemetry=self.telemetry,
+                    b2_logit_bias=self.b2_logit_bias,
+                    sb_list=g["sb_list"],
+                    tok_h=g["tok_hard"],
+                    b1_h=g["b1_h"],
+                    b2_h=g["b2_h"],
+                    seed_u64=g["seed_c"],
+                    use_ic=use_ic,
+                    k_sample=k_sample,
+                    cand_tile_mask=g["cand_mask"],
+                    shortlist_tile_faces=g["sl_faces"],
+                    root_actor_fn=self.root_actor_fn,
+                    infonce_meta=self.infonce_meta,
+                )
+                for _, g in gated_entries
+            ]
+            slices: list[tuple[int, int]] = []
+            g_off = 0
+            for _, g in gated_entries:
+                gn = len(g["sb_list"])
+                slices.append((g_off, g_off + gn))
+                g_off += gn
+
+            w_raw_batch: np.ndarray | None = None
+            phys_batch: np.ndarray | None = None
+            sc_ic_batch: np.ndarray | None = None
+            if need_phys or use_ic:
+                w_raw_batch = np.ascontiguousarray(
+                    np.concatenate([p[1] for p in proposals], axis=0), dtype=np.uint8
+                )
+            if need_phys:
+                assert w_raw_batch is not None
+                sb_batch: list[bytes] = []
+                for _, g in gated_entries:
+                    sb_batch.extend(g["sb_list"])
+                wv_raw_batch = np.ascontiguousarray(
+                    np.concatenate([p[2] for p in proposals], axis=0), dtype=np.uint8
+                )
+                phys_batch = np.ascontiguousarray(
+                    self.mext.compute_world_physics_batch(
+                        self.sp, sb_batch, w_raw_batch, wv_raw_batch, True
+                    ),
+                    dtype=np.uint32,
+                )
+            if use_ic:
+                assert w_raw_batch is not None
+                enc_idx_batch = np.concatenate(
+                    [np.asarray(g["enc_idx"], dtype=np.int32) for _, g in gated_entries], axis=0
+                )
+                sc_ic_batch = score_worlds_infonce_batched(
+                    self.infonce_score_fn,
+                    self.infonce_params,
+                    enc_full,
+                    w_raw_batch,
+                    phys_batch if self.infonce_use_physics else None,
+                    use_physics=self.infonce_use_physics,
+                    sharding=self.sharding,
+                    enc_indices=enc_idx_batch,
+                    infonce_indexed_fn=self.infonce_indexed_fn,
+                )
+            for (out_idx, g), prop, (s_a, s_b) in zip(gated_entries, proposals, slices):
+                bundle = self._finalize_cohort_hard_roots(
+                    g,
+                    precomputed_proposal=prop,
+                    precomputed_phys=None if phys_batch is None else phys_batch[s_a:s_b],
+                    precomputed_sc_ic=None if sc_ic_batch is None else sc_ic_batch[s_a:s_b],
+                )
+                prepared_bundles.append((out_idx, bundle))
+        else:
+            for out_idx, g in gated_entries:
+                prepared_bundles.append((out_idx, self._finalize_cohort_hard_roots(g)))
+
+        for out_idx, bundle in prepared_bundles:
+            s_off = len(sb_all)
+            sb_all.extend(bundle["sb_list"])
+            h_cands_all.extend(bundle["h_cands"])
+            h_lps_all.extend(bundle["h_lps"])
+            aids_parts.append(bundle["aids"])
+            worlds_parts.append(bundle["worlds"])
+            wv_parts.append(bundle["wv"])
+            weights_parts.append(bundle["weights"])
+            s4w_parts.append(bundle["is_s4w_hard"])
+            copy_parts.append(bundle["copy_ids"])
+            desc_parts.append(bundle["desc_hard"])
+            s2_c = bundle.get("rank_cube_stage2_ctx")
+            if s2_c is not None:
+                s2_slices_m.append((s_off, len(sb_all), s2_c))
+            cvm_c = bundle.get("cv_bank_mean")
+            cvs_c = bundle.get("cv_sel")
+            if cvm_c is not None and cvs_c is not None:
+                has_cv_all = True
+                cv_mean_all.extend(cvm_c)
+                cv_sel_all.extend(cvs_c)
+            elif has_cv_all:
+                k_tot = int(self.cfg.k_worlds)
+                for cs in bundle["h_cands"]:
+                    m_c = int(cs.size)
+                    cv_mean_all.append(np.zeros((m_c,), dtype=np.float64))
+                    cv_sel_all.append(np.zeros((m_c, k_tot), dtype=np.float64))
+            for si in bundle["h_slots"].tolist():
+                scatter_map.append((out_idx, int(si)))
 
         if not sb_all:
             return results

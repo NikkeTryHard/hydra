@@ -2301,13 +2301,26 @@ def _cand_direct_delta(
     return jnp.sum(all_deltas * oh, axis=-1)
 
 
-def _edit_scorer_mid_act(params: ParamsDict, a_c: jax.Array) -> jax.Array:
+def _fast_silu_bf16(x: jax.Array) -> jax.Array:
+    """Single-op vtanh SiLU matching `edit_scorer_vmem.py`'s `_fast_sigmoid_tanh`."""
+    x_f32 = _f32(x)
+    sig = jnp.float32(0.5) * jnp.tanh(jnp.float32(0.5) * x_f32) + jnp.float32(0.5)
+    return _bf16(x_f32 * sig)
+
+
+def _edit_scorer_mid_act(
+    params: ParamsDict,
+    a_c: jax.Array,
+    *,
+    use_fast_sigmoid_tanh: bool = False,
+) -> jax.Array:
     """Shared EditScorer Layer-1 SiLU -> Layer-2 pre-activation residual inside SiLU -> [..., W] bf16."""
-    sc_hact = _bf16(jax.nn.silu(a_c))  # [..., W] bf16
+    silu_bf16 = _fast_silu_bf16 if use_fast_sigmoid_tanh else (lambda x: _bf16(jax.nn.silu(x)))
+    sc_hact = silu_bf16(a_c)  # [..., W] bf16
     # Layer 2: CRITICAL pre-activation residual INSIDE SiLU (v72_model_fwd.cu:840-850)!
     mid_mm = _gemm_bf16(sc_hact, params["scorer.w_mid"])
     v_c = _f32(mid_mm) + _f32(_bf16(params["scorer.b_mid"])) + _f32(sc_hact)
-    return _bf16(jax.nn.silu(v_c))  # [..., W] bf16
+    return silu_bf16(v_c)  # [..., W] bf16
 
 
 @overload
@@ -2608,6 +2621,102 @@ def extract_chosen_sc_mid_act(
         desc_2d,
         chosen_cand_feat_bf16=cf_2d,
     )
+
+
+def extract_all_k_sc_mid_act(
+    params: ParamsDict,
+    cfg: V72ModelConfig,
+    enc_bf16: jax.Array,
+    desc_bk: jax.Array,
+    legal_counts: jax.Array | None = None,
+    *,
+    cand_feat_bf16: jax.Array | None = None,
+    use_fast_sigmoid_tanh: bool = True,
+) -> jax.Array:
+    """Extract all-candidate EditScorer hidden representation `[B, K, W]` BF16.
+
+    Accepts either unpacked `[B, 39, W]` or 3-game packed `enc_sb [n_sb, 128, W]` backbone
+    outputs, and either `[B, K, 16]` `int8` or `[B, K, 4]` `uint32` action descriptors.
+    When `use_fast_sigmoid_tanh=True` (default), uses `_fast_silu_bf16` so extracted features
+    match the deployed Tier-2 VMEM kernel bit-for-bit; when `False`, uses exact `jax.nn.silu`
+    matching `edit_scorer_forward`. Padded slots `k >= legal_counts` are zeroed cleanly.
+    """
+    del cfg
+    if desc_bk.dtype == jnp.uint32 and desc_bk.ndim == 3 and desc_bk.shape[-1] == 4:
+        r_bk = _unpack_desc_u32_to_bk(desc_bk).astype(jnp.int32)
+    else:
+        r_bk = desc_bk.astype(jnp.int32)
+    B, K = int(r_bk.shape[0]), int(r_bk.shape[1])
+    encoded = _ensure_enc_b39(enc_bf16, B)
+    W_dim = int(encoded.shape[-1])
+    tiles = encoded[:, 0:34, :]
+    seats = encoded[:, 34:38, :]
+    glob = encoded[:, 38, :]
+
+    w_tile_pe = jnp.concatenate(
+        [params["scorer.w_tile_prim"], params["scorer.w_tile_edit"]], axis=0
+    )
+    tile_pe = _gemm_bf16(tiles, w_tile_pe)
+    tile_prim = tile_pe[:, :, :W_dim]
+    tile_edit = tile_pe[:, :, W_dim:]
+    seat_proj = _gemm_bf16(seats, params["scorer.w_seat"])
+    glob_proj = _gemm_bf16(glob, params["scorer.w_glob"])
+    hero_proj = (
+        _gemm_bf16(encoded[:, 34, :], params["scorer.w_hero_seat"])
+        if "scorer.w_hero_seat" in params
+        else None
+    )
+
+    slot_k = jnp.arange(K, dtype=jnp.int32)[None, :]
+    if legal_counts is not None:
+        valid_bk = slot_k < jnp.clip(legal_counts.astype(jnp.int32), 0, K)[:, None]
+    else:
+        valid_bk = jnp.ones((B, K), dtype=jnp.bool_)
+
+    w_shared, pri_safe, pri_ok, src_safe, src_ok, rem_f_safe, is_first, _ = _decode_edit_desc(r_bk)
+    shared_tbl = _pack_shared_scorer_table(params)
+
+    vf_bf = valid_bk[..., None].astype(jnp.bfloat16)
+    vf_f32 = valid_bk.astype(jnp.float32)
+    m_pri = jax.nn.one_hot(pri_safe, 34, dtype=jnp.bfloat16) * (valid_bk & pri_ok)[
+        ..., None
+    ].astype(jnp.bfloat16)
+    m_ed = jnp.sum(
+        jax.nn.one_hot(rem_f_safe[:, :, :2], 34, dtype=jnp.bfloat16)
+        * (valid_bk[:, :, None] & is_first[:, :, :2])[..., None].astype(jnp.bfloat16),
+        axis=2,
+    )
+    m_src = jax.nn.one_hot(src_safe, 4, dtype=jnp.bfloat16) * (valid_bk & src_ok)[..., None].astype(
+        jnp.bfloat16
+    )
+
+    state_73 = jnp.concatenate([tile_prim, tile_edit, seat_proj, glob_proj[:, None, :]], axis=1)
+    M_all = jnp.concatenate([m_pri, m_ed, m_src, vf_bf], axis=-1)
+    s_state = lax.dot_general(
+        M_all, state_73, (((2,), (1,)), ((0,), (0,))), preferred_element_type=jnp.float32
+    )
+    s_shared = lax.dot_general(
+        _bf16(w_shared) * vf_bf,
+        shared_tbl,
+        (((2,), (0,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+    a_bk = s_state + s_shared
+    if hero_proj is not None:
+        a_bk = a_bk + _f32(hero_proj)[:, None, :] * vf_f32[..., None]
+    if "scorer.chi_geom_emb" in params:
+        chi_oh_bk = _decode_chi_geom_onehot(r_bk) * vf_f32[..., None]
+        a_bk = a_bk + _apply_chi_geom_emb(chi_oh_bk, params["scorer.chi_geom_emb"])
+    if cand_feat_bf16 is not None and ("scorer.w_cand_feat" in params):
+        cf_bk = (
+            lax.bitcast_convert_type(cand_feat_bf16, jnp.bfloat16)
+            if cand_feat_bf16.dtype == jnp.uint16
+            else _bf16(cand_feat_bf16)
+        )
+        a_bk = a_bk + _gemm_bf16_to_f32(cf_bk * vf_bf, params["scorer.w_cand_feat"])
+
+    sc_mid_act = _edit_scorer_mid_act(params, a_bk, use_fast_sigmoid_tanh=use_fast_sigmoid_tanh)
+    return jnp.where(valid_bk[..., None], sc_mid_act, jnp.bfloat16(0.0))
 
 
 def draw_cv37_forward(

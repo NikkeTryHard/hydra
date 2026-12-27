@@ -3232,35 +3232,20 @@ def _randomized_moment_compress_batch_prepared(
         done[g] = True
 
     if box_split and ret_m == 0 and k_in > k_tgt:
-        # 1. Quiet (`r_eff == 1`) roots: vectorized parallel pairwise pivotal sampling.
+        # 1. Quiet (`r_eff == 1`) roots: vectorized parallel pairwise pivotal sampling
+        #    handles both full-support (`n_act == k_in`) and partial-support (`n_act < k_in`)
+        #    roots without ever touching zero-probability / masked worlds.
         if d_eff == 0:
-            quiet_full = np.flatnonzero((~done) & (n_act == k_in))
-            if int(quiet_full.size) > 0:
-                q_idx, q_w = _pivotal_sample_batch_np(p_norm[quiet_full], k_tgt, gen)
-                out_idx[quiet_full] = q_idx
-                out_w[quiet_full] = q_w
-                done[quiet_full] = True
-            quiet_part = np.flatnonzero(~done)
-            if int(quiet_part.size) > 0:
-                M_one = np.ones((1, k_in), dtype=np.float64)
-                ar_k = np.arange(k_in, dtype=np.intp)
-                for g in quiet_part.tolist():
-                    act = np.flatnonzero(p_norm[g] > _ZERO_SNAP_EPS)
-                    s_loc, s_w = _compress_box_split_1d(
-                        M_one[:, : int(act.size)],
-                        ar_k[: int(act.size)],
-                        p_norm[g, act],
-                        k_tgt,
-                        gen,
-                        tol,
-                        rank_cap_mode=use_rank_cap,
-                    )
-                    pool = np.flatnonzero(vm[g]) if vm is not None else None
-                    oi, ow = _pad_and_sort_output(act[s_loc], s_w, k_in, k_tgt, valid_pool=pool)
-                    assert int(oi.size) <= k_tgt
-                    out_idx[g] = oi
-                    out_w[g] = ow
-                    done[g] = True
+            quiet_all = np.flatnonzero(~done)
+            if int(quiet_all.size) > 0:
+                p_q = p_norm[quiet_all]
+                if not bool(np.all(n_act[quiet_all] == k_in)):
+                    p_q = np.where(p_q > _ZERO_SNAP_EPS, p_q, 0.0)
+                    p_q /= np.maximum(np.sum(p_q, axis=1, keepdims=True), 1.0e-300)
+                q_idx, q_w = _pivotal_sample_batch_np(p_q, k_tgt, gen)
+                out_idx[quiet_all] = q_idx
+                out_w[quiet_all] = q_w
+                done[quiet_all] = True
         else:
             # 2. Full-support, full-rank fast paths.
             batch_g = np.flatnonzero((~done) & (n_act == k_in))
@@ -3412,6 +3397,60 @@ def _randomized_moment_compress_batch_prepared(
                             out_idx[g_f] = oi
                             out_w[g_f] = ow
                             done[g_f] = True
+
+            # 4. Partial-support (`n_act < k_in`) roots: batch quiet roots via pivotal sampling
+            #    and compact homogeneous `n_act > k_tgt` groups (>= 4) into full-support sub-batches.
+            part_g = np.flatnonzero((~done) & (n_act < k_in))
+            if int(part_g.size) > 0:
+                act_m = p_norm[part_g] > _ZERO_SNAP_EPS
+                phi_p = phi_eff[part_g]
+                am3 = act_m[:, :, None]
+                lo_p = np.where(am3, phi_p, np.inf).min(axis=1)
+                hi_p = np.where(am3, phi_p, -np.inf).max(axis=1)
+                quiet_p_m = np.all((hi_p - lo_p) <= _CONST_FEATURE_EPS, axis=1)
+                if bool(np.any(quiet_p_m)):
+                    qg = part_g[quiet_p_m]
+                    p_q = np.where(act_m[quiet_p_m], p_norm[qg], 0.0)
+                    p_q /= np.maximum(np.sum(p_q, axis=1, keepdims=True), 1.0e-300)
+                    q_idx, q_w = _pivotal_sample_batch_np(p_q, k_tgt, gen)
+                    out_idx[qg] = q_idx
+                    out_w[qg] = q_w
+                    done[qg] = True
+                nonq_g = part_g[(~quiet_p_m) & (n_act[part_g] > k_tgt)]
+                if int(nonq_g.size) >= 4:
+                    by_na: dict[int, list[int]] = {}
+                    for g in nonq_g.tolist():
+                        by_na.setdefault(int(n_act[g]), []).append(g)
+                    for n_a, g_list in by_na.items():
+                        if len(g_list) < 4:
+                            continue
+                        g_ids = np.asarray(g_list, dtype=np.intp)
+                        b_sub = int(g_ids.size)
+                        act_mat = np.empty((b_sub, n_a), dtype=np.intp)
+                        for bi, g in enumerate(g_list):
+                            act_mat[bi] = np.flatnonzero(p_norm[g] > _ZERO_SNAP_EPS)
+                        p_sub = np.take_along_axis(p_norm[g_ids], act_mat, axis=1)
+                        p_sub /= np.maximum(np.sum(p_sub, axis=1, keepdims=True), 1.0e-300)
+                        phi_sub = np.take_along_axis(phi_eff[g_ids], act_mat[:, :, None], axis=1)
+                        sub_idx, sub_w = _randomized_moment_compress_batch_prepared(
+                            p_sub,
+                            np.ones(b_sub, dtype=bool),
+                            np.full(b_sub, n_a, dtype=np.intp),
+                            phi_sub,
+                            k_tgt,
+                            gen,
+                            0,
+                            tol,
+                            None,
+                            True,
+                            rank_cap_mode=use_rank_cap,
+                        )
+                        if int(sub_idx.shape[1]) == k_tgt:
+                            out_idx[g_ids] = np.take_along_axis(act_mat, sub_idx, axis=1).astype(
+                                np.int32
+                            )
+                            out_w[g_ids] = sub_w
+                            done[g_ids] = True
     elif (not box_split) and ret_m == 0 and d_eff >= 1 and (d_eff + 1) <= k_tgt and k_in > k_tgt:
         # Legacy unbounded vectorized Hayakawa tree batch path.
         batch_g = np.flatnonzero((~done) & (n_act == k_in))
@@ -3984,6 +4023,7 @@ def compress_worlds_two_stage_np(
     box_split: bool = True,
     rank_cap_mode: bool = False,
     phi_stage1: np.ndarray | None = None,
+    stage0_only: bool = False,
 ) -> TwoStageCompressionResult:
     """Produce two independent randomized moment-preserving compressions (`Stage 0` + `Stage 1`).
 
@@ -3992,6 +4032,11 @@ def compress_worlds_two_stage_np(
     an independent moment-preserving draw `(idx_stage1, w_stage1)`, eliminating Stage-0
     winner's curse while preserving every feature moment in `phi` (and optionally a distinct
     `phi_stage1` for the 2-survivor stage) pathwise on both stages.
+
+    When `stage0_only=True`, skips the Stage-1 compression pass and populates Stage-1 outputs
+    as placeholders (copied from Stage 0 when `k_stage1 == k_stage0`, zeros otherwise); used
+    by `rank_cube` + `seq_halving` where Stage 1 is immediately overwritten by survivor-pair
+    recompression.
 
     Preserves arbitrary trailing payload shapes and dtypes on `worlds` and every array
     in `extra_arrays` (matching `infonce_systematic_resample_np`).
@@ -4086,10 +4131,14 @@ def compress_worlds_two_stage_np(
     p_norm = np.where(has_mass[:, None], p_eff / np.maximum(row_sums[:, None], 1.0e-300), 0.0)
     n_act = np.sum(p_norm > _ZERO_SNAP_EPS, axis=1)
     phi_eff0 = _prepare_batch_phi(phi_in, valid, tol)
-    if phi1_in is not None:
-        phi_eff1 = _prepare_batch_phi(phi1_in, valid, tol)
+    if stage0_only:
         het_cache0: dict[int, np.ndarray] | None = None
+        phi_eff1: np.ndarray | None = None
         het_cache1: dict[int, np.ndarray] | None = None
+    elif phi1_in is not None:
+        phi_eff1 = _prepare_batch_phi(phi1_in, valid, tol)
+        het_cache0 = None
+        het_cache1 = None
     else:
         phi_eff1 = phi_eff0
         het_cache0 = {}
@@ -4109,36 +4158,53 @@ def compress_worlds_two_stage_np(
         rank_cap_mode=rank_cap_mode,
         het_cache=het_cache0,
     )
-    idx1, w1 = _randomized_moment_compress_batch_prepared(
-        p_norm,
-        has_mass,
-        n_act,
-        phi_eff1,
-        k1,
-        rng1,
-        ret_m,
-        tol,
-        valid,
-        box_split,
-        rank_cap_mode=rank_cap_mode,
-        het_cache=het_cache1,
-    )
-
     g_ar = np.arange(g_sz, dtype=np.intp)[:, None]
     w_s0 = w_in[g_ar, idx0]
-    w_s1 = w_in[g_ar, idx1]
     wv_s0 = np.where(has_valid[:, None], wv_in[g_ar, idx0], np.uint8(0)).astype(np.uint8)
-    wv_s1 = np.where(has_valid[:, None], wv_in[g_ar, idx1], np.uint8(0)).astype(np.uint8)
     extra_s0 = tuple(a[g_ar, idx0] for a in extras)
-    extra_s1 = tuple(a[g_ar, idx1] for a in extras)
-
     if not bool(np.all(has_valid)):
         empty_g = np.flatnonzero(~has_valid)
         w_s0[empty_g] = 0
-        w_s1[empty_g] = 0
-        for a0, a1 in zip(extra_s0, extra_s1):
+        for a0 in extra_s0:
             a0[empty_g] = 0
-            a1[empty_g] = 0
+
+    if stage0_only:
+        if k1 == k0:
+            idx1 = idx0.copy()
+            w1 = w0.copy()
+            w_s1 = w_s0.copy()
+            wv_s1 = wv_s0.copy()
+            extra_s1 = tuple(a0.copy() for a0 in extra_s0)
+        else:
+            idx1 = np.zeros((g_sz, k1), dtype=np.int32)
+            w1 = np.zeros((g_sz, k1), dtype=np.float64)
+            w_s1 = np.zeros((g_sz, k1, *w_in.shape[2:]), dtype=w_in.dtype)
+            wv_s1 = np.zeros((g_sz, k1), dtype=np.uint8)
+            extra_s1 = tuple(np.zeros((g_sz, k1, *a.shape[2:]), dtype=a.dtype) for a in extras)
+    else:
+        assert phi_eff1 is not None
+        idx1, w1 = _randomized_moment_compress_batch_prepared(
+            p_norm,
+            has_mass,
+            n_act,
+            phi_eff1,
+            k1,
+            rng1,
+            ret_m,
+            tol,
+            valid,
+            box_split,
+            rank_cap_mode=rank_cap_mode,
+            het_cache=het_cache1,
+        )
+        w_s1 = w_in[g_ar, idx1]
+        wv_s1 = np.where(has_valid[:, None], wv_in[g_ar, idx1], np.uint8(0)).astype(np.uint8)
+        extra_s1 = tuple(a[g_ar, idx1] for a in extras)
+        if not bool(np.all(has_valid)):
+            empty_g = np.flatnonzero(~has_valid)
+            w_s1[empty_g] = 0
+            for a1 in extra_s1:
+                a1[empty_g] = 0
 
     return TwoStageCompressionResult(
         idx_stage0=idx0,

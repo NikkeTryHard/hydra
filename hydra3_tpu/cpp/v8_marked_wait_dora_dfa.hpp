@@ -349,6 +349,152 @@ struct TargetPairDag {
     }
 };
 
+// Root-level pre-built TargetPairDag cache shared across wait_ws0, dora_ws0, wait_ws1, and
+// dora_ws1. Because TargetPairDag depends solely on structural (supply, genbutsu_mask,
+// req_wait_mask, rc_o) and never on theta, building once on avail_clamped covers every
+// theta branch and every tropical/eff_cap restriction identically.
+struct SharedTargetPairDags {
+    int rc_o = 0;
+    u64 genbutsu_mask = 0ULL;
+    u64 req_eff_mask = 0ULL;
+    u64 gp_mask = 0ULL;
+    int n_target = 0;
+    int perm[4] = {0, 1, 2, 3};
+    std::array<u8, kTileFaces> avail_clamped{};
+    std::array<TargetPairDag, 4> dags{};
+    FlatPairMap pair_map{};
+    bool valid = false;
+
+    void build(
+        const MarkedGenbutsuAutomaton& aut,
+        int rc_o_in,
+        const u8 avail34[kTileFaces],
+        u64 g_mask_in,
+        u64 req_mask_in
+    ) {
+        valid = false;
+        rc_o = rc_o_in;
+        genbutsu_mask = g_mask_in & kMask34;
+        req_eff_mask = (req_mask_in & kMask34) & ~genbutsu_mask;
+        gp_mask = genbutsu_mask | req_eff_mask;
+        n_target = 0;
+        if (avail34 == nullptr || req_eff_mask == 0ULL ||
+            !hydra3::v8_dfa::detail::is_valid_rc_o(rc_o_in)) {
+            return;
+        }
+        for (int t = 0; t < kTileFaces; ++t) {
+            avail_clamped[static_cast<std::size_t>(t)] = (avail34[t] > 4U) ? 4U : avail34[t];
+        }
+        for (int g = 0; g < 4; ++g) {
+            if (group_mask(req_eff_mask, g) != 0U) {
+                perm[n_target++] = g;
+            }
+        }
+        int fill = n_target;
+        for (int g = 0; g < 4; ++g) {
+            if (group_mask(req_eff_mask, g) == 0U) {
+                perm[fill++] = g;
+            }
+        }
+        for (int pos = 0; pos < n_target; ++pos) {
+            const int g = perm[pos];
+            const int f_off = group_face_offset(g);
+            dags[static_cast<std::size_t>(pos)].build(
+                aut,
+                g,
+                avail_clamped.data() + f_off,
+                group_mask(genbutsu_mask, g),
+                group_mask(gp_mask, g),
+                rc_o,
+                pair_map
+            );
+        }
+        valid = true;
+    }
+};
+
+// Exact upper bound (capped at 3) on achievable total dora across all rc_o-tile hands drawn
+// from supply with d_meld exposed dora and eff_red_mask3 unseen red-5 flags.
+inline int max_possible_dora(
+    int rc_o,
+    const u8 supply[kTileFaces],
+    const std::array<u8, kTileFaces>& dora_mult34,
+    u8 d_meld,
+    u8 eff_red_mask3
+) noexcept {
+    if (d_meld >= 3U) {
+        return 3;
+    }
+    int cnt_ge3 = 0;
+    int cnt_2 = 0;
+    int cnt_1 = 0;
+    for (int f = 0; f < kTileFaces; ++f) {
+        const int c = (supply[f] > 4U) ? 4 : static_cast<int>(supply[f]);
+        if (c <= 0) {
+            continue;
+        }
+        const int dm = static_cast<int>(dora_mult34[static_cast<std::size_t>(f)]);
+        const int rsuit = red_suit_of_face(f);
+        const bool has_red =
+            (rsuit >= 0) && (((eff_red_mask3 >> static_cast<unsigned>(rsuit)) & 1U) != 0U);
+        const int n_plain = has_red ? (c - 1) : c;
+        if (n_plain > 0) {
+            if (dm >= 3) {
+                cnt_ge3 += n_plain;
+            } else if (dm == 2) {
+                cnt_2 += n_plain;
+            } else if (dm == 1) {
+                cnt_1 += n_plain;
+            }
+        }
+        if (has_red) {
+            const int dr = dm + 1;
+            if (dr >= 3) {
+                ++cnt_ge3;
+            } else if (dr == 2) {
+                ++cnt_2;
+            } else if (dr == 1) {
+                ++cnt_1;
+            }
+        }
+    }
+    int rem = rc_o;
+    int tot = static_cast<int>(d_meld);
+    if (cnt_ge3 > 0 && rem > 0) {
+        return 3;
+    }
+    const int take2 = (cnt_2 < rem) ? cnt_2 : rem;
+    tot += 2 * take2;
+    rem -= take2;
+    if (tot >= 3) {
+        return 3;
+    }
+    const int take1 = (cnt_1 < rem) ? cnt_1 : rem;
+    tot += take1;
+    return (tot >= 3) ? 3 : tot;
+}
+
+// Non-owning view of unrescaled 4-dora forward buffers exported by MarkedDoraWorkspace
+// (when delta_red == 0) so MarkedWaitPartitionWorkspace can recover exact scalar forward
+// buffers via d=0..3 marginalization with zero duplicate suit/Pair-DAG forward passes.
+struct DoraScalarForwardExport {
+    bool valid = false;
+    int rc_o = 0;
+    bool include_copy_mult = true;
+    u64 genbutsu_mask = 0ULL;
+    u64 req_eff_mask = 0ULL;
+    double log_scale_base = 0.0;
+    const TargetPairDag* external_dags = nullptr;
+    int n_target = 0;
+    bool nontarget_uses_fast[4] = {};
+    const u8* eff_cap = nullptr;
+    const double (*w0)[5] = nullptr;
+    const double (*w1)[5] = nullptr;
+    const std::array<double, kNumDoraStates>* nontarget_f[4] = {};
+    const std::array<double, kNumDoraStates>* target_z_pair[4] = {};
+    u32 target_n_terms[4] = {};
+};
+
 inline constexpr std::size_t kGroupDpStride =
     static_cast<std::size_t>(kMarkedNumLiveAgg) * static_cast<std::size_t>(kMaxConcealed + 1);
 
@@ -869,6 +1015,221 @@ inline void reverse_sample_dora_table(
     }
 }
 
+// 4-state saturating dora forward DP over the L1-resident UnifiedTenpaiAutomaton
+// LayeredDfaTable for non-target groups with zero genbutsu bits.
+template <int kLayers, u16 kStateCap, u16 kFwdCap, u16 kEdgeCap, u16 kTermCap>
+inline void forward_dora_fast_table(
+    const hydra3::v8_dfa::LayeredDfaTable<kLayers, kStateCap, kFwdCap, kEdgeCap, kTermCap>& tbl,
+    const u8* eff_cap,
+    const double (*w0)[5],
+    const double (*w1)[5],
+    const u8 (*d0)[5],
+    const u8 (*d1)[5],
+    int rc_o,
+    std::array<double, kNumDoraStates>* f_buf
+) noexcept {
+    f_buf[0] = {1.0, 0.0, 0.0, 0.0};
+    for (int r = 0; r < kLayers; ++r) {
+        const u16 prev_off = tbl.layer_off[r];
+        const u16 curr_off = tbl.layer_off[r + 1];
+        const u16 prev_end = tbl.layer_tot_end[r][rc_o];
+        const u16 curr_end = tbl.layer_tot_end[r + 1][rc_o];
+        auto* const curr = f_buf + curr_off;
+        std::memset(
+            curr,
+            0,
+            static_cast<std::size_t>(curr_end) * sizeof(std::array<double, kNumDoraStates>)
+        );
+        const auto* const prev = f_buf + prev_off;
+        const int cap = static_cast<int>(eff_cap[r]);
+        const double* const w0_r = w0[r];
+        const double* const w1_r = w1[r];
+        const u8* const d0_r = d0[r];
+        const u8* const d1_r = d1[r];
+
+        for (u16 u = 0U; u < prev_end; ++u) {
+            const double fu0 = prev[u][0];
+            const double fu1 = prev[u][1];
+            const double fu2 = prev[u][2];
+            const double fu3 = prev[u][3];
+            if (fu0 == 0.0 && fu1 == 0.0 && fu2 == 0.0 && fu3 == 0.0) {
+                continue;
+            }
+            const int rem = rc_o - static_cast<int>(tbl.state_tot[prev_off + u]);
+            const int cmax = (cap < rem) ? cap : rem;
+            const u8* const row = tbl.fwd[prev_off + u];
+            for (int c = 0; c <= cmax; ++c) {
+                const u8 v = row[c];
+                if (v == hydra3::v8_dfa::kDeadState) {
+                    continue;
+                }
+                auto& dst = curr[v];
+                const double wt0 = w0_r[c];
+                if (wt0 > 0.0) {
+                    const u8 del = d0_r[c];
+                    if (del == 0U) {
+                        dst[0] += fu0 * wt0;
+                        dst[1] += fu1 * wt0;
+                        dst[2] += fu2 * wt0;
+                        dst[3] += fu3 * wt0;
+                    } else if (del == 1U) {
+                        dst[1] += fu0 * wt0;
+                        dst[2] += fu1 * wt0;
+                        dst[3] += (fu2 + fu3) * wt0;
+                    } else if (del == 2U) {
+                        dst[2] += fu0 * wt0;
+                        dst[3] += (fu1 + fu2 + fu3) * wt0;
+                    } else {
+                        dst[3] += (fu0 + fu1 + fu2 + fu3) * wt0;
+                    }
+                }
+                const double wt1 = w1_r[c];
+                if (wt1 > 0.0) {
+                    const u8 del = d1_r[c];
+                    if (del == 1U) {
+                        dst[1] += fu0 * wt1;
+                        dst[2] += fu1 * wt1;
+                        dst[3] += (fu2 + fu3) * wt1;
+                    } else if (del == 2U) {
+                        dst[2] += fu0 * wt1;
+                        dst[3] += (fu1 + fu2 + fu3) * wt1;
+                    } else {
+                        dst[3] += (fu0 + fu1 + fu2 + fu3) * wt1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// 2-stage reverse sampling from a 4-state saturating dora forward buffer over the
+// L1-resident UnifiedTenpaiAutomaton LayeredDfaTable.
+template <int kLayers, u16 kStateCap, u16 kFwdCap, u16 kEdgeCap, u16 kTermCap>
+inline void reverse_sample_dora_fast_table(
+    const hydra3::v8_dfa::LayeredDfaTable<kLayers, kStateCap, kFwdCap, kEdgeCap, kTermCap>& tbl,
+    int group_id,
+    const u8* eff_cap,
+    const double (*w0)[5],
+    const double (*w1)[5],
+    const u8 (*d0)[5],
+    const u8 (*d1)[5],
+    const std::array<double, kNumDoraStates>* f_buf,
+    u8 term_id,
+    int init_grp_dora,
+    u64& rng,
+    u8* out_counts,
+    u8& out_red_mask3,
+    double* out_log_q_fb
+) noexcept {
+    u8 v = term_id;
+    int cur_dg = init_grp_dora;
+
+    for (int r = kLayers - 1; r >= 0; --r) {
+        const auto* const prev = f_buf + tbl.layer_off[r];
+        const u8 cap = eff_cap[r];
+        const double* const w0_r = w0[r];
+        const double* const w1_r = w1[r];
+        const u8* const d0_r = d0[r];
+        const u8* const d1_r = d1[r];
+        const u16 base = tbl.rev_layer_off[r];
+        const u16 e_beg = tbl.rev_offsets[base + v];
+        const u16 e_end = tbl.rev_offsets[base + v + 1U];
+
+        double edge_w[hydra3::v8_dfa::kMaxRevInDeg] = {};
+        int n_cand = 0;
+        double total_in = 0.0;
+        for (u16 ei = e_beg; ei < e_end; ++ei) {
+            const hydra3::v8_dfa::RevEdge e = tbl.rev_edges[ei];
+            if (e.count > cap) {
+                break;
+            }
+            const auto& fp = prev[e.prev];
+            double w_edge = 0.0;
+            const double wt0 = w0_r[e.count];
+            if (wt0 > 0.0) {
+                const int del = static_cast<int>(d0_r[e.count]);
+                double s0 = 0.0;
+                for (int dp = 0; dp < kNumDoraStates; ++dp) {
+                    if (sat3_add(dp, del) == cur_dg) {
+                        s0 += fp[static_cast<std::size_t>(dp)];
+                    }
+                }
+                w_edge += s0 * wt0;
+            }
+            const double wt1 = w1_r[e.count];
+            if (wt1 > 0.0) {
+                const int del = static_cast<int>(d1_r[e.count]);
+                double s1 = 0.0;
+                for (int dp = 0; dp < kNumDoraStates; ++dp) {
+                    if (sat3_add(dp, del) == cur_dg) {
+                        s1 += fp[static_cast<std::size_t>(dp)];
+                    }
+                }
+                w_edge += s1 * wt1;
+            }
+            edge_w[n_cand++] = w_edge;
+            total_in += w_edge;
+        }
+
+        const int ci = hydra3::v8_dfa::detail::sample_discrete(edge_w, n_cand, total_in, rng);
+        const hydra3::v8_dfa::RevEdge chosen = tbl.rev_edges[e_beg + static_cast<u16>(ci)];
+        const u8 ec = chosen.count;
+        const u8 ep = chosen.prev;
+        const auto& fp = prev[ep];
+
+        double sub_w[8] = {};
+        int sub_red[8] = {};
+        int sub_dp[8] = {};
+        int n_sub = 0;
+        double sub_tot = 0.0;
+        const double wt0 = w0_r[ec];
+        if (wt0 > 0.0) {
+            const int del = static_cast<int>(d0_r[ec]);
+            for (int dp = 0; dp < kNumDoraStates; ++dp) {
+                if (sat3_add(dp, del) == cur_dg) {
+                    const double fw = fp[static_cast<std::size_t>(dp)] * wt0;
+                    if (fw > 0.0) {
+                        sub_w[n_sub] = fw;
+                        sub_red[n_sub] = 0;
+                        sub_dp[n_sub] = dp;
+                        ++n_sub;
+                        sub_tot += fw;
+                    }
+                }
+            }
+        }
+        const double wt1 = w1_r[ec];
+        if (wt1 > 0.0) {
+            const int del = static_cast<int>(d1_r[ec]);
+            for (int dp = 0; dp < kNumDoraStates; ++dp) {
+                if (sat3_add(dp, del) == cur_dg) {
+                    const double fw = fp[static_cast<std::size_t>(dp)] * wt1;
+                    if (fw > 0.0) {
+                        sub_w[n_sub] = fw;
+                        sub_red[n_sub] = 1;
+                        sub_dp[n_sub] = dp;
+                        ++n_sub;
+                        sub_tot += fw;
+                    }
+                }
+            }
+        }
+
+        const int si = hydra3::v8_dfa::detail::sample_discrete(sub_w, n_sub, sub_tot, rng);
+        out_counts[r] = ec;
+        if (sub_red[si] != 0) {
+            assert(group_id < 3 && r == 4);
+            out_red_mask3 =
+                static_cast<u8>(out_red_mask3 | (1U << static_cast<unsigned>(group_id)));
+        }
+        if (out_log_q_fb != nullptr) {
+            *out_log_q_fb += std::log(sub_w[si]) - std::log(total_in);
+        }
+        v = ep;
+        cur_dg = sub_dp[si];
+    }
+}
+
 }  // namespace detail_v8_mwd
 
 struct TwoActionFourCellResult {
@@ -890,6 +1251,274 @@ struct TwoActionFourCellResult {
 
 class MarkedWaitPartitionWorkspace {
 public:
+    bool prepare_forced_wait_for_mis(
+        const MarkedGenbutsuAutomaton& aut,
+        const UnifiedTenpaiDfa& fast_dfa,
+        const detail_v8_mwd::SharedTargetPairDags& shared_dags,
+        const detail_v8_mwd::DoraScalarForwardExport* dora_export,
+        int rc_o,
+        const u8 avail34[kTileFaces],
+        const std::array<double, kTileFaces>& theta,
+        u64 genbutsu_mask,
+        u64 req_wait_mask,
+        bool allow_chii = true,
+        bool allow_koku = true,
+        bool include_copy_mult = true
+    ) {
+        reset_state();
+        if (avail34 == nullptr || !hydra3::v8_dfa::detail::is_valid_rc_o(rc_o)) {
+            return false;
+        }
+        if (!hydra3::v8_joint_dfa::detail::is_valid_theta_array(theta)) {
+            return false;
+        }
+        rc_o_ = rc_o;
+        allow_chii_ = (rc_o == 13) && allow_chii;
+        allow_koku_ = (rc_o == 13) && allow_koku;
+        include_copy_mult_ = include_copy_mult;
+        genbutsu_mask_ = genbutsu_mask & detail_v8_mwd::kMask34;
+        req_eff_mask_ = (req_wait_mask & detail_v8_mwd::kMask34) & ~genbutsu_mask_;
+        gp_mask_ = genbutsu_mask_ | req_eff_mask_;
+        fast_dfa_ = &fast_dfa;
+        forced_prepared_ = true;
+
+        if (req_eff_mask_ == 0ULL) {
+            has_forced_ = false;
+            log_z_forced_ = detail_v8_mwd::kNegInf;
+            prob_forced_ = 0.0;
+            return true;
+        }
+
+        double max_lb = detail_v8_mwd::kNegInf;
+        min_lb_ = detail_v8_mwd::kPosInf;
+        int usable_tiles = 0;
+        for (int t = 0; t < kTileFaces; ++t) {
+            const u8 cap = (avail34[t] > 4U) ? 4U : avail34[t];
+            avail_clamped_[t] = cap;
+            const double th = theta[static_cast<std::size_t>(t)];
+            if (cap > 0U && std::isfinite(th)) {
+                orig_cap_[t] = cap;
+                lb_[t] = th;
+                min_lb_ = (th < min_lb_) ? th : min_lb_;
+                max_lb = (th > max_lb) ? th : max_lb;
+                usable_tiles += static_cast<int>(cap);
+            } else {
+                orig_cap_[t] = 0U;
+                lb_[t] = detail_v8_mwd::kNegInf;
+            }
+        }
+        if (usable_tiles < rc_o_ || !std::isfinite(max_lb)) {
+            forced_prepared_ = false;
+            return false;
+        }
+
+        const bool dags_match = shared_dags.valid && shared_dags.rc_o == rc_o_ &&
+            shared_dags.genbutsu_mask == genbutsu_mask_ &&
+            shared_dags.req_eff_mask == req_eff_mask_;
+        if (dags_match) {
+            external_dags_ = shared_dags.dags.data();
+            n_target_ = shared_dags.n_target;
+            std::memcpy(perm_, shared_dags.perm, sizeof(perm_));
+        } else {
+            external_dags_ = nullptr;
+            n_target_ = 0;
+            for (int g = 0; g < 4; ++g) {
+                if (detail_v8_mwd::group_mask(req_eff_mask_, g) != 0U) {
+                    perm_[n_target_++] = g;
+                }
+            }
+            int fill = n_target_;
+            for (int g = 0; g < 4; ++g) {
+                if (detail_v8_mwd::group_mask(req_eff_mask_, g) == 0U) {
+                    perm_[fill++] = g;
+                }
+            }
+        }
+        assert(n_target_ >= 1);
+
+        nontarget_uses_fast_.fill(false);
+        for (int pos = n_target_; pos < 4; ++pos) {
+            const int g = perm_[pos];
+            nontarget_uses_fast_[static_cast<std::size_t>(g)] =
+                (detail_v8_mwd::group_mask(genbutsu_mask_, g) == 0U);
+        }
+
+        if (suit_f_base_.size() < static_cast<std::size_t>(3U * kMarkedSuitStateCap)) {
+            suit_f_base_.resize(static_cast<std::size_t>(3U * kMarkedSuitStateCap), 0.0);
+        }
+
+        same_lb_ = (min_lb_ == max_lb);
+        if (same_lb_) {
+            log_scale_base_ = max_lb;
+        } else {
+            const double half_span = 0.5 * (max_lb - min_lb_);
+            log_scale_base_ = max_lb - ((half_span < 48.0) ? half_span : 48.0);
+        }
+        log_scale_forced_ = log_scale_base_;
+        forced_rescaled_ = false;
+
+        const bool can_reuse_dora = (dora_export != nullptr) && dora_export->valid &&
+            dora_export->rc_o == rc_o_ && dora_export->include_copy_mult == include_copy_mult_ &&
+            dora_export->genbutsu_mask == genbutsu_mask_ &&
+            dora_export->req_eff_mask == req_eff_mask_ &&
+            dora_export->external_dags == external_dags_ && dora_export->n_target == n_target_ &&
+            dora_export->log_scale_base == log_scale_base_;
+
+        if (can_reuse_dora) {
+            for (int t = 0; t < kTileFaces; ++t) {
+                eff_cap_forced_[t] = dora_export->eff_cap[t];
+                for (int c = 0; c <= 4; ++c) {
+                    b_pow_forced_[t][c] = dora_export->w0[t][c] + dora_export->w1[t][c];
+                }
+            }
+            for (int pos = n_target_; pos < 4; ++pos) {
+                const int g = perm_[pos];
+                const bool is_fast = dora_export->nontarget_uses_fast[static_cast<std::size_t>(g)];
+                nontarget_uses_fast_[static_cast<std::size_t>(g)] = is_fast;
+                const auto* const src = dora_export->nontarget_f[static_cast<std::size_t>(g)];
+                double* const dst = (g < 3) ? suit_f_base_ptr(g) : hon_f_base_;
+                const int n_layers = (g < 3) ? kSuitRanks : kHonorFaces;
+                for (int r = 0; r <= n_layers; ++r) {
+                    const u16 off = is_fast
+                        ? ((g < 3) ? fast_dfa_->suit().layer_off[r]
+                                   : fast_dfa_->honor().layer_off[r])
+                        : ((g < 3) ? aut.suit().layer_off[r] : aut.honor().layer_off[r]);
+                    const u16 end = is_fast ? ((g < 3) ? fast_dfa_->suit().layer_tot_end[r][rc_o_]
+                                                       : fast_dfa_->honor().layer_tot_end[r][rc_o_])
+                                            : ((g < 3) ? aut.suit().layer_tot_end[r][rc_o_]
+                                                       : aut.honor().layer_tot_end[r][rc_o_]);
+                    for (u16 u = 0U; u < end; ++u) {
+                        const auto& v = src[off + u];
+                        dst[off + u] = v[0] + v[1] + v[2] + v[3];
+                    }
+                }
+            }
+            for (int pos = 0; pos < n_target_; ++pos) {
+                const auto& dag = active_dag(pos);
+                auto& fw = target_fwd_w_[static_cast<std::size_t>(pos)];
+                if (fw.size() < dag.term_end()) {
+                    fw.resize(dag.term_end(), 0.0);
+                }
+                const auto* const zp = dora_export->target_z_pair[static_cast<std::size_t>(pos)];
+                const u32 t_beg = dag.term_begin();
+                const u32 n_t = dora_export->target_n_terms[static_cast<std::size_t>(pos)];
+                for (u32 li = 0U; li < n_t; ++li) {
+                    fw[t_beg + li] = zp[li][0] + zp[li][1] + zp[li][2] + zp[li][3];
+                }
+            }
+            run_forced_bwd_from_forward(aut, false);
+        } else {
+            const bool weights_ok = build_scaled_weights(
+                orig_cap_,
+                log_scale_base_,
+                same_lb_,
+                eff_cap_forced_,
+                b_pow_forced_
+            );
+            if (weights_ok) {
+                for (int pos = n_target_; pos < 4; ++pos) {
+                    const int g = perm_[pos];
+                    const int f_off = detail_v8_mwd::group_face_offset(g);
+                    if (nontarget_uses_fast_[static_cast<std::size_t>(g)]) {
+                        if (g < 3) {
+                            fast_dfa_->suit().forward_dp(
+                                eff_cap_forced_ + f_off,
+                                b_pow_forced_ + f_off,
+                                rc_o_,
+                                suit_f_base_ptr(g)
+                            );
+                        } else {
+                            fast_dfa_->honor().forward_dp(
+                                eff_cap_forced_ + f_off,
+                                b_pow_forced_ + f_off,
+                                rc_o_,
+                                hon_f_base_
+                            );
+                        }
+                    } else {
+                        const u16 gm = detail_v8_mwd::group_mask(genbutsu_mask_, g);
+                        if (g < 3) {
+                            aut.suit().forward_dp(
+                                eff_cap_forced_ + f_off,
+                                b_pow_forced_ + f_off,
+                                gm,
+                                rc_o_,
+                                suit_f_base_ptr(g)
+                            );
+                        } else {
+                            aut.honor().forward_dp(
+                                eff_cap_forced_ + f_off,
+                                b_pow_forced_ + f_off,
+                                gm,
+                                rc_o_,
+                                hon_f_base_
+                            );
+                        }
+                    }
+                }
+                run_forced_forward_and_bwd(aut, false);
+            } else {
+                z_forced_hat_ = detail_v8_mwd::kPosInf;
+            }
+        }
+
+        const bool provably_empty =
+            (z_forced_hat_ == 0.0) && (same_lb_ || (min_lb_ - log_scale_base_ >= -20.0));
+        const bool needs_forced_tropical = !provably_empty &&
+            (!std::isfinite(z_forced_hat_) || z_forced_hat_ < 1.0e-100 || z_forced_hat_ > 1.0e+100);
+        if (needs_forced_tropical) {
+            u8 usable_cap_f[kTileFaces] = {};
+            double max_log_w_f = detail_v8_mwd::kNegInf;
+            if (!run_forced_tropical_max_dp(aut, usable_cap_f, max_log_w_f)) {
+                has_forced_ = false;
+                z_sc_forced_hat_ = 0.0;
+                z_koku_forced_hat_ = 0.0;
+                z_forced_hat_ = 0.0;
+                log_z_forced_ = detail_v8_mwd::kNegInf;
+                prob_forced_ = 0.0;
+                return true;
+            }
+            log_scale_forced_ = max_log_w_f / static_cast<double>(rc_o_);
+            if (!build_scaled_weights(
+                    usable_cap_f,
+                    log_scale_forced_,
+                    false,
+                    eff_cap_forced_,
+                    b_pow_forced_
+                )) {
+                has_forced_ = false;
+                z_sc_forced_hat_ = 0.0;
+                z_koku_forced_hat_ = 0.0;
+                z_forced_hat_ = 0.0;
+                log_z_forced_ = detail_v8_mwd::kNegInf;
+                prob_forced_ = 0.0;
+                return true;
+            }
+            forced_rescaled_ = true;
+            run_forced_forward_and_bwd(aut, true);
+        }
+
+        if (z_forced_hat_ > 0.0 && std::isfinite(z_forced_hat_)) {
+            const double lzf_hat = std::log(z_forced_hat_);
+            const double lzf = lzf_hat + static_cast<double>(rc_o_) * log_scale_forced_;
+            if (std::isfinite(lzf)) {
+                log_z_forced_hat_ = lzf_hat;
+                log_z_forced_ = lzf;
+                prob_forced_ = 0.0;
+                has_forced_ = true;
+                return true;
+            }
+        }
+
+        has_forced_ = false;
+        z_sc_forced_hat_ = 0.0;
+        z_koku_forced_hat_ = 0.0;
+        z_forced_hat_ = 0.0;
+        log_z_forced_ = detail_v8_mwd::kNegInf;
+        prob_forced_ = 0.0;
+        return true;
+    }
+
     bool prepare_forced_wait(
         const MarkedGenbutsuAutomaton& aut,
         int rc_o,
@@ -1262,7 +1891,7 @@ public:
             const u8 agg_gp = detail_v8_mwd::kAggFlip.agg_gp[cur_idx];
 
             if (pos < n_target_) {
-                const auto& dag = target_dags_[static_cast<std::size_t>(pos)];
+                const auto& dag = active_dag(pos);
                 const double* bwd_ptr = nullptr;
                 if (pos == 0) {
                     bwd_ptr = pair_bwd_0_.data();
@@ -1314,11 +1943,11 @@ public:
                 cur_idx = detail_v8_mwd::lookup_agg_flip_idx(na_g, na_gp);
                 cur_t += static_cast<int>(ti_g.tot);
             } else {
+                const bool is_fast = nontarget_uses_fast_[static_cast<std::size_t>(g)];
                 const double* const f_grp = forced_nontarget_f_ptr(g);
-                const double* const z_g = (g < 3) ? (f_grp + aut.suit().layer_off[kSuitRanks])
-                                                  : (f_grp + aut.honor().layer_off[kHonorFaces]);
-                const u16 q_end = (g < 3) ? aut.suit().layer_tot_end[kSuitRanks][rc_o_ - cur_t]
-                                          : aut.honor().layer_tot_end[kHonorFaces][rc_o_ - cur_t];
+                const double* const z_g = f_grp + nontarget_term_off(aut, g);
+                const hydra3::v8_dfa::TermInfo* const nt_terms = nontarget_terms(aut, g);
+                const u16 q_end = nontarget_term_end(aut, g, rc_o_ - cur_t);
 
                 u8 cand_q[kMarkedSuitTermCap] = {};
                 u8 cand_nidx[kMarkedSuitTermCap] = {};
@@ -1330,12 +1959,18 @@ public:
                     if (zq == 0.0) {
                         continue;
                     }
-                    const hydra3::v8_dfa::TermInfo ti = terms[q];
-                    const u8 na_g = aut.fwd_agg(cmode, agg_g, ti.std_cls, ti.chii_cls);
+                    const hydra3::v8_dfa::TermInfo ti = nt_terms[q];
+                    const u8 scls = is_fast
+                        ? hydra3::v8_joint_dfa::detail::kFastToMarkedStdCls[ti.std_cls]
+                        : ti.std_cls;
+                    const u8 ccls = is_fast
+                        ? hydra3::v8_joint_dfa::detail::kFastToMarkedChiiCls[ti.chii_cls]
+                        : ti.chii_cls;
+                    const u8 na_g = aut.fwd_agg(cmode, agg_g, scls, ccls);
                     if (na_g == kMarkedAggBothDead) {
                         continue;
                     }
-                    const u8 na_gp = aut.fwd_agg(cmode, agg_gp, ti.std_cls, ti.chii_cls);
+                    const u8 na_gp = aut.fwd_agg(cmode, agg_gp, scls, ccls);
                     const u8 nidx = detail_v8_mwd::lookup_agg_flip_idx(na_g, na_gp);
                     const double d_nxt = d_grp_at(pos + 1, nidx, cur_t + static_cast<int>(ti.tot));
                     if (d_nxt > 0.0) {
@@ -1352,32 +1987,56 @@ public:
                 if (out_log_q_fb != nullptr) {
                     log_q += std::log(cand_w[ci]) - std::log(sum_w);
                 }
-                const u16 gm = detail_v8_mwd::group_mask(genbutsu_mask_, g);
-                if (g < 3) {
-                    aut.suit().reverse_sample(
-                        eff_cap_forced_ + f_off,
-                        b_pow_forced_ + f_off,
-                        f_grp,
-                        gm,
-                        q,
-                        rng,
-                        out_h34 + f_off,
-                        lq_ptr
-                    );
+                if (is_fast) {
+                    if (g < 3) {
+                        fast_dfa_->suit().reverse_sample(
+                            eff_cap_forced_ + f_off,
+                            b_pow_forced_ + f_off,
+                            f_grp,
+                            q,
+                            rng,
+                            out_h34 + f_off,
+                            lq_ptr
+                        );
+                    } else {
+                        fast_dfa_->honor().reverse_sample(
+                            eff_cap_forced_ + f_off,
+                            b_pow_forced_ + f_off,
+                            f_grp,
+                            q,
+                            rng,
+                            out_h34 + f_off,
+                            lq_ptr
+                        );
+                    }
                 } else {
-                    aut.honor().reverse_sample(
-                        eff_cap_forced_ + f_off,
-                        b_pow_forced_ + f_off,
-                        f_grp,
-                        gm,
-                        q,
-                        rng,
-                        out_h34 + f_off,
-                        lq_ptr
-                    );
+                    const u16 gm = detail_v8_mwd::group_mask(genbutsu_mask_, g);
+                    if (g < 3) {
+                        aut.suit().reverse_sample(
+                            eff_cap_forced_ + f_off,
+                            b_pow_forced_ + f_off,
+                            f_grp,
+                            gm,
+                            q,
+                            rng,
+                            out_h34 + f_off,
+                            lq_ptr
+                        );
+                    } else {
+                        aut.honor().reverse_sample(
+                            eff_cap_forced_ + f_off,
+                            b_pow_forced_ + f_off,
+                            f_grp,
+                            gm,
+                            q,
+                            rng,
+                            out_h34 + f_off,
+                            lq_ptr
+                        );
+                    }
                 }
                 cur_idx = cand_nidx[ci];
-                cur_t += static_cast<int>(terms[q].tot);
+                cur_t += static_cast<int>(nt_terms[q].tot);
             }
         }
 
@@ -1475,6 +2134,9 @@ private:
 
     int n_target_ = 0;
     int perm_[4] = {0, 1, 2, 3};
+    const UnifiedTenpaiDfa* fast_dfa_ = nullptr;
+    const detail_v8_mwd::TargetPairDag* external_dags_ = nullptr;
+    std::array<bool, 4> nontarget_uses_fast_{};
 
     u8 avail_clamped_[kTileFaces] = {};
     u8 orig_cap_[kTileFaces] = {};
@@ -1505,6 +2167,38 @@ private:
         static_cast<std::size_t>(detail_v8_mwd::kNumAggFlip) *
         static_cast<std::size_t>(kMaxConcealed + 1);
 
+    const detail_v8_mwd::TargetPairDag& active_dag(int pos) const noexcept {
+        return (external_dags_ != nullptr) ? external_dags_[static_cast<std::size_t>(pos)]
+                                           : target_dags_[static_cast<std::size_t>(pos)];
+    }
+
+    u16 nontarget_term_off(const MarkedGenbutsuAutomaton& aut, int g) const noexcept {
+        if (nontarget_uses_fast_[static_cast<std::size_t>(g)]) {
+            return (g < 3) ? fast_dfa_->suit().layer_off[kSuitRanks]
+                           : fast_dfa_->honor().layer_off[kHonorFaces];
+        }
+        return (g < 3) ? aut.suit().layer_off[kSuitRanks] : aut.honor().layer_off[kHonorFaces];
+    }
+
+    const hydra3::v8_dfa::TermInfo* nontarget_terms(
+        const MarkedGenbutsuAutomaton& aut,
+        int g
+    ) const noexcept {
+        if (nontarget_uses_fast_[static_cast<std::size_t>(g)]) {
+            return (g < 3) ? fast_dfa_->suit().terms : fast_dfa_->honor().terms;
+        }
+        return (g < 3) ? aut.suit().terms : aut.honor().terms;
+    }
+
+    u16 nontarget_term_end(const MarkedGenbutsuAutomaton& aut, int g, int max_tot) const noexcept {
+        if (nontarget_uses_fast_[static_cast<std::size_t>(g)]) {
+            return (g < 3) ? fast_dfa_->suit().layer_tot_end[kSuitRanks][max_tot]
+                           : fast_dfa_->honor().layer_tot_end[kHonorFaces][max_tot];
+        }
+        return (g < 3) ? aut.suit().layer_tot_end[kSuitRanks][max_tot]
+                       : aut.honor().layer_tot_end[kHonorFaces][max_tot];
+    }
+
     void reset_state() noexcept {
         base_prepared_ = false;
         forced_prepared_ = false;
@@ -1532,6 +2226,9 @@ private:
         log_z_forced_ = detail_v8_mwd::kNegInf;
         prob_forced_ = 0.0;
         n_target_ = 0;
+        fast_dfa_ = nullptr;
+        external_dags_ = nullptr;
+        nontarget_uses_fast_.fill(false);
     }
 
     double* suit_f_base_ptr(int m) noexcept {
@@ -2060,7 +2757,7 @@ private:
     }
 
     void run_pair_dag_forward_scalar(int pos) {
-        const auto& dag = target_dags_[static_cast<std::size_t>(pos)];
+        const auto& dag = active_dag(pos);
         auto& fw = target_fwd_w_[static_cast<std::size_t>(pos)];
         fw.assign(dag.num_states(), 0.0);
         fw[0] = 1.0;
@@ -2145,50 +2842,10 @@ private:
         }
     }
 
-    void run_forced_forward_and_bwd(const MarkedGenbutsuAutomaton& aut, bool rescaled) {
-        if (rescaled) {
-            if (suit_f_forced_.size() < static_cast<std::size_t>(3U * kMarkedSuitStateCap)) {
-                suit_f_forced_.resize(static_cast<std::size_t>(3U * kMarkedSuitStateCap), 0.0);
-            }
-            for (int pos = n_target_; pos < 4; ++pos) {
-                const int g = perm_[pos];
-                const int f_off = detail_v8_mwd::group_face_offset(g);
-                const u16 gm = detail_v8_mwd::group_mask(genbutsu_mask_, g);
-                if (g < 3) {
-                    aut.suit().forward_dp(
-                        eff_cap_forced_ + f_off,
-                        b_pow_forced_ + f_off,
-                        gm,
-                        rc_o_,
-                        suit_f_forced_.data() + static_cast<std::size_t>(g) * kMarkedSuitStateCap
-                    );
-                } else {
-                    aut.honor().forward_dp(
-                        eff_cap_forced_ + f_off,
-                        b_pow_forced_ + f_off,
-                        gm,
-                        rc_o_,
-                        hon_f_forced_
-                    );
-                }
-            }
-        }
-
+    void run_forced_bwd_from_forward(const MarkedGenbutsuAutomaton& aut, bool rescaled) {
         u32 max_dag_states = 0U;
         for (int pos = 0; pos < n_target_; ++pos) {
-            const int g = perm_[pos];
-            const int f_off = detail_v8_mwd::group_face_offset(g);
-            target_dags_[static_cast<std::size_t>(pos)].build(
-                aut,
-                g,
-                eff_cap_forced_ + f_off,
-                detail_v8_mwd::group_mask(genbutsu_mask_, g),
-                detail_v8_mwd::group_mask(gp_mask_, g),
-                rc_o_,
-                pair_map_
-            );
-            run_pair_dag_forward_scalar(pos);
-            const u32 ns = target_dags_[static_cast<std::size_t>(pos)].num_states();
+            const u32 ns = active_dag(pos).num_states();
             if (ns > max_dag_states) {
                 max_dag_states = ns;
             }
@@ -2218,17 +2875,29 @@ private:
                 (g < 3) ? aut.suit().terms : aut.honor().terms;
 
             if (pos >= n_target_) {
+                const bool is_fast = nontarget_uses_fast_[static_cast<std::size_t>(g)];
                 const double* const f_grp = forced_nontarget_f_ptr(g);
-                const double* const z_g = (g < 3) ? (f_grp + aut.suit().layer_off[kSuitRanks])
-                                                  : (f_grp + aut.honor().layer_off[kHonorFaces]);
-                const u16 q_end = (g < 3) ? aut.suit().layer_tot_end[kSuitRanks][rc_o_]
-                                          : aut.honor().layer_tot_end[kHonorFaces][rc_o_];
+                const double* const z_g = f_grp + nontarget_term_off(aut, g);
+                const hydra3::v8_dfa::TermInfo* const nt_terms = nontarget_terms(aut, g);
+                const u16 q_end = nontarget_term_end(aut, g, rc_o_);
 
-                u8 active_q[kMarkedSuitTermCap] = {};
+                u8 active_scls[kMarkedSuitTermCap] = {};
+                u8 active_ccls[kMarkedSuitTermCap] = {};
+                u8 active_tot[kMarkedSuitTermCap] = {};
+                double active_z[kMarkedSuitTermCap] = {};
                 u16 n_active = 0U;
                 for (u16 q = 0U; q < q_end; ++q) {
                     if (z_g[q] > 0.0) {
-                        active_q[n_active++] = static_cast<u8>(q);
+                        const hydra3::v8_dfa::TermInfo ti = nt_terms[q];
+                        active_scls[n_active] = is_fast
+                            ? hydra3::v8_joint_dfa::detail::kFastToMarkedStdCls[ti.std_cls]
+                            : ti.std_cls;
+                        active_ccls[n_active] = is_fast
+                            ? hydra3::v8_joint_dfa::detail::kFastToMarkedChiiCls[ti.chii_cls]
+                            : ti.chii_cls;
+                        active_tot[n_active] = ti.tot;
+                        active_z[n_active] = z_g[q];
+                        ++n_active;
                     }
                 }
                 if (n_active == 0U) {
@@ -2246,27 +2915,27 @@ private:
                     for (int t = 0; t <= rc_o_; ++t) {
                         double acc = 0.0;
                         for (u16 ai = 0U; ai < n_active; ++ai) {
-                            const u8 q = active_q[ai];
-                            const hydra3::v8_dfa::TermInfo ti = terms[q];
-                            const int nt = t + static_cast<int>(ti.tot);
+                            const int nt = t + static_cast<int>(active_tot[ai]);
                             if (nt > rc_o_) {
                                 break;
                             }
-                            const u8 na_g = aut.fwd_agg(cmode, agg_g, ti.std_cls, ti.chii_cls);
+                            const u8 na_g =
+                                aut.fwd_agg(cmode, agg_g, active_scls[ai], active_ccls[ai]);
                             if (na_g == kMarkedAggBothDead) {
                                 continue;
                             }
-                            const u8 na_gp = aut.fwd_agg(cmode, agg_gp, ti.std_cls, ti.chii_cls);
+                            const u8 na_gp =
+                                aut.fwd_agg(cmode, agg_gp, active_scls[ai], active_ccls[ai]);
                             const u8 nidx = detail_v8_mwd::lookup_agg_flip_idx(na_g, na_gp);
                             if (detail_v8_mwd::kAggFlip.flipped[nidx] != 0U) {
-                                acc += z_g[q] * d_grp_at(pos + 1, nidx, nt);
+                                acc += active_z[ai] * d_grp_at(pos + 1, nidx, nt);
                             }
                         }
                         d_grp_at(pos, idx, t) = acc;
                     }
                 }
             } else {
-                const auto& dag = target_dags_[static_cast<std::size_t>(pos)];
+                const auto& dag = active_dag(pos);
                 const auto& fw = target_fwd_w_[static_cast<std::size_t>(pos)];
                 const u32 t_beg = dag.term_begin();
                 const u32 t_end = dag.term_end();
@@ -2309,7 +2978,7 @@ private:
         z_sc_forced_hat_ = d_grp_at(0, init_idx, 0);
 
         if (z_sc_forced_hat_ > 0.0 && std::isfinite(z_sc_forced_hat_)) {
-            const auto& dag0 = target_dags_[0];
+            const auto& dag0 = active_dag(0);
             pair_bwd_0_.resize(dag0.num_states());
             compute_pair_bwd_scalar(aut, dag0, 0, init_agg, init_agg, 0, pair_bwd_0_.data());
         }
@@ -2319,7 +2988,7 @@ private:
         if (allow_koku_) {
             double tmp_kw[kKokushiShapes];
             const double* kw_src = koku_w_base_;
-            if (rescaled) {
+            if (rescaled || !base_prepared_) {
                 detail_v8_mwd::compute_kokushi_weights_base(
                     eff_cap_forced_,
                     b_pow_forced_,
@@ -2349,6 +3018,75 @@ private:
         z_forced_hat_ = z_sc_forced_hat_ + z_koku_forced_hat_;
     }
 
+    void run_forced_forward_and_bwd(const MarkedGenbutsuAutomaton& aut, bool rescaled) {
+        if (rescaled) {
+            if (suit_f_forced_.size() < static_cast<std::size_t>(3U * kMarkedSuitStateCap)) {
+                suit_f_forced_.resize(static_cast<std::size_t>(3U * kMarkedSuitStateCap), 0.0);
+            }
+            for (int pos = n_target_; pos < 4; ++pos) {
+                const int g = perm_[pos];
+                const int f_off = detail_v8_mwd::group_face_offset(g);
+                if (nontarget_uses_fast_[static_cast<std::size_t>(g)]) {
+                    if (g < 3) {
+                        fast_dfa_->suit().forward_dp(
+                            eff_cap_forced_ + f_off,
+                            b_pow_forced_ + f_off,
+                            rc_o_,
+                            suit_f_forced_.data() +
+                                static_cast<std::size_t>(g) * kMarkedSuitStateCap
+                        );
+                    } else {
+                        fast_dfa_->honor().forward_dp(
+                            eff_cap_forced_ + f_off,
+                            b_pow_forced_ + f_off,
+                            rc_o_,
+                            hon_f_forced_
+                        );
+                    }
+                } else {
+                    const u16 gm = detail_v8_mwd::group_mask(genbutsu_mask_, g);
+                    if (g < 3) {
+                        aut.suit().forward_dp(
+                            eff_cap_forced_ + f_off,
+                            b_pow_forced_ + f_off,
+                            gm,
+                            rc_o_,
+                            suit_f_forced_.data() +
+                                static_cast<std::size_t>(g) * kMarkedSuitStateCap
+                        );
+                    } else {
+                        aut.honor().forward_dp(
+                            eff_cap_forced_ + f_off,
+                            b_pow_forced_ + f_off,
+                            gm,
+                            rc_o_,
+                            hon_f_forced_
+                        );
+                    }
+                }
+            }
+        }
+
+        for (int pos = 0; pos < n_target_; ++pos) {
+            const int g = perm_[pos];
+            const int f_off = detail_v8_mwd::group_face_offset(g);
+            if (external_dags_ == nullptr) {
+                target_dags_[static_cast<std::size_t>(pos)].build(
+                    aut,
+                    g,
+                    eff_cap_forced_ + f_off,
+                    detail_v8_mwd::group_mask(genbutsu_mask_, g),
+                    detail_v8_mwd::group_mask(gp_mask_, g),
+                    rc_o_,
+                    pair_map_
+                );
+            }
+            run_pair_dag_forward_scalar(pos);
+        }
+
+        run_forced_bwd_from_forward(aut, rescaled);
+    }
+
     bool run_forced_tropical_max_dp(
         const MarkedGenbutsuAutomaton& aut,
         u8 out_usable_cap[kTileFaces],
@@ -2375,39 +3113,59 @@ private:
         for (int pos = n_target_; pos < 4; ++pos) {
             const int g = perm_[pos];
             const int f_off = detail_v8_mwd::group_face_offset(g);
-            const u16 gm = detail_v8_mwd::group_mask(genbutsu_mask_, g);
-            if (g < 3) {
-                aut.suit().forward_tropical_max(
-                    orig_cap_ + f_off,
-                    log_w + f_off,
-                    gm,
-                    rc_o_,
-                    suit_f_forced_.data() + static_cast<std::size_t>(g) * kMarkedSuitStateCap
-                );
+            if (nontarget_uses_fast_[static_cast<std::size_t>(g)]) {
+                if (g < 3) {
+                    fast_dfa_->suit().forward_tropical_max(
+                        orig_cap_ + f_off,
+                        log_w + f_off,
+                        rc_o_,
+                        suit_f_forced_.data() + static_cast<std::size_t>(g) * kMarkedSuitStateCap
+                    );
+                } else {
+                    fast_dfa_->honor().forward_tropical_max(
+                        orig_cap_ + f_off,
+                        log_w + f_off,
+                        rc_o_,
+                        hon_f_forced_
+                    );
+                }
             } else {
-                aut.honor().forward_tropical_max(
-                    orig_cap_ + f_off,
-                    log_w + f_off,
-                    gm,
-                    rc_o_,
-                    hon_f_forced_
-                );
+                const u16 gm = detail_v8_mwd::group_mask(genbutsu_mask_, g);
+                if (g < 3) {
+                    aut.suit().forward_tropical_max(
+                        orig_cap_ + f_off,
+                        log_w + f_off,
+                        gm,
+                        rc_o_,
+                        suit_f_forced_.data() + static_cast<std::size_t>(g) * kMarkedSuitStateCap
+                    );
+                } else {
+                    aut.honor().forward_tropical_max(
+                        orig_cap_ + f_off,
+                        log_w + f_off,
+                        gm,
+                        rc_o_,
+                        hon_f_forced_
+                    );
+                }
             }
         }
 
         for (int pos = 0; pos < n_target_; ++pos) {
             const int g = perm_[pos];
             const int f_off = detail_v8_mwd::group_face_offset(g);
-            auto& dag = target_dags_[static_cast<std::size_t>(pos)];
-            dag.build(
-                aut,
-                g,
-                orig_cap_ + f_off,
-                detail_v8_mwd::group_mask(genbutsu_mask_, g),
-                detail_v8_mwd::group_mask(gp_mask_, g),
-                rc_o_,
-                pair_map_
-            );
+            if (external_dags_ == nullptr) {
+                target_dags_[static_cast<std::size_t>(pos)].build(
+                    aut,
+                    g,
+                    orig_cap_ + f_off,
+                    detail_v8_mwd::group_mask(genbutsu_mask_, g),
+                    detail_v8_mwd::group_mask(gp_mask_, g),
+                    rc_o_,
+                    pair_map_
+                );
+            }
+            const auto& dag = active_dag(pos);
             auto& fm = target_fwd_w_[static_cast<std::size_t>(pos)];
             fm.assign(dag.num_states(), detail_v8_mwd::kNegInf);
             fm[0] = 0.0;
@@ -2453,7 +3211,7 @@ private:
             const hydra3::v8_dfa::TermInfo* const terms =
                 (g < 3) ? aut.suit().terms : aut.honor().terms;
             if (pos < n_target_) {
-                const auto& dag = target_dags_[static_cast<std::size_t>(pos)];
+                const auto& dag = active_dag(pos);
                 const auto& fm = target_fwd_w_[static_cast<std::size_t>(pos)];
                 const u32 t_beg = dag.term_begin();
                 const u32 t_end = dag.term_end();
@@ -2497,13 +3255,13 @@ private:
                     }
                 }
             } else {
+                const bool is_fast = nontarget_uses_fast_[static_cast<std::size_t>(g)];
                 const double* const f_grp = (g < 3)
                     ? (suit_f_forced_.data() + static_cast<std::size_t>(g) * kMarkedSuitStateCap)
                     : hon_f_forced_;
-                const double* const z_g = (g < 3) ? (f_grp + aut.suit().layer_off[kSuitRanks])
-                                                  : (f_grp + aut.honor().layer_off[kHonorFaces]);
-                const u16 q_end = (g < 3) ? aut.suit().layer_tot_end[kSuitRanks][rc_o_]
-                                          : aut.honor().layer_tot_end[kHonorFaces][rc_o_];
+                const double* const z_g = f_grp + nontarget_term_off(aut, g);
+                const hydra3::v8_dfa::TermInfo* const nt_terms = nontarget_terms(aut, g);
+                const u16 q_end = nontarget_term_end(aut, g, rc_o_);
                 for (int idx = 0; idx < detail_v8_mwd::kNumAggFlip; ++idx) {
                     if (detail_v8_mwd::kAggFlip.flipped[static_cast<std::size_t>(idx)] == 0U) {
                         continue;
@@ -2522,16 +3280,22 @@ private:
                             if (z_g[q] == detail_v8_mwd::kNegInf) {
                                 continue;
                             }
-                            const hydra3::v8_dfa::TermInfo ti = terms[q];
+                            const hydra3::v8_dfa::TermInfo ti = nt_terms[q];
                             const int nt = t + static_cast<int>(ti.tot);
                             if (nt > rc_o_) {
                                 break;
                             }
-                            const u8 na_g = aut.fwd_agg(cmode, agg_g, ti.std_cls, ti.chii_cls);
+                            const u8 scls = is_fast
+                                ? hydra3::v8_joint_dfa::detail::kFastToMarkedStdCls[ti.std_cls]
+                                : ti.std_cls;
+                            const u8 ccls = is_fast
+                                ? hydra3::v8_joint_dfa::detail::kFastToMarkedChiiCls[ti.chii_cls]
+                                : ti.chii_cls;
+                            const u8 na_g = aut.fwd_agg(cmode, agg_g, scls, ccls);
                             if (na_g == kMarkedAggBothDead) {
                                 continue;
                             }
-                            const u8 na_gp = aut.fwd_agg(cmode, agg_gp, ti.std_cls, ti.chii_cls);
+                            const u8 na_gp = aut.fwd_agg(cmode, agg_gp, scls, ccls);
                             const u8 nidx = detail_v8_mwd::lookup_agg_flip_idx(na_g, na_gp);
                             if (detail_v8_mwd::kAggFlip.flipped[nidx] != 0U) {
                                 const double cand = base + z_g[q];
@@ -2642,15 +3406,14 @@ private:
                 const hydra3::v8_dfa::TermInfo* const terms =
                     (g < 3) ? aut.suit().terms : aut.honor().terms;
                 if (pos >= n_target_) {
+                    const bool is_fast = nontarget_uses_fast_[static_cast<std::size_t>(g)];
                     const double* const f_grp = (g < 3)
                         ? (suit_f_forced_.data() +
                            static_cast<std::size_t>(g) * kMarkedSuitStateCap)
                         : hon_f_forced_;
-                    const double* const z_g = (g < 3)
-                        ? (f_grp + aut.suit().layer_off[kSuitRanks])
-                        : (f_grp + aut.honor().layer_off[kHonorFaces]);
-                    const u16 q_end = (g < 3) ? aut.suit().layer_tot_end[kSuitRanks][rc_o_]
-                                              : aut.honor().layer_tot_end[kHonorFaces][rc_o_];
+                    const double* const z_g = f_grp + nontarget_term_off(aut, g);
+                    const hydra3::v8_dfa::TermInfo* const nt_terms = nontarget_terms(aut, g);
+                    const u16 q_end = nontarget_term_end(aut, g, rc_o_);
                     bool term_live[kMarkedSuitTermCap] = {};
                     for (int idx = 0; idx < detail_v8_mwd::kNumAggFlip; ++idx) {
                         if (detail_v8_mwd::kAggFlip.flipped[static_cast<std::size_t>(idx)] == 0U) {
@@ -2671,17 +3434,22 @@ private:
                                 if (z_g[q] == detail_v8_mwd::kNegInf) {
                                     continue;
                                 }
-                                const hydra3::v8_dfa::TermInfo ti = terms[q];
+                                const hydra3::v8_dfa::TermInfo ti = nt_terms[q];
                                 const int nt = t + static_cast<int>(ti.tot);
                                 if (nt > rc_o_) {
                                     break;
                                 }
-                                const u8 na_g = aut.fwd_agg(cmode, agg_g, ti.std_cls, ti.chii_cls);
+                                const u8 scls = is_fast
+                                    ? hydra3::v8_joint_dfa::detail::kFastToMarkedStdCls[ti.std_cls]
+                                    : ti.std_cls;
+                                const u8 ccls = is_fast ? hydra3::v8_joint_dfa::detail::
+                                                              kFastToMarkedChiiCls[ti.chii_cls]
+                                                        : ti.chii_cls;
+                                const u8 na_g = aut.fwd_agg(cmode, agg_g, scls, ccls);
                                 if (na_g == kMarkedAggBothDead) {
                                     continue;
                                 }
-                                const u8 na_gp =
-                                    aut.fwd_agg(cmode, agg_gp, ti.std_cls, ti.chii_cls);
+                                const u8 na_gp = aut.fwd_agg(cmode, agg_gp, scls, ccls);
                                 const u8 nidx = detail_v8_mwd::lookup_agg_flip_idx(na_g, na_gp);
                                 if (gl_at(pos + 1, nidx, nt) != 0U) {
                                     gl_at(pos, idx, t) = 1U;
@@ -2690,28 +3458,48 @@ private:
                             }
                         }
                     }
-                    const u16 gm = detail_v8_mwd::group_mask(genbutsu_mask_, g);
-                    if (g < 3) {
-                        aut.suit().backward_usable_caps(
-                            orig_cap_ + f_off,
-                            f_grp,
-                            term_live,
-                            gm,
-                            rc_o_,
-                            out_usable_cap + f_off
-                        );
+                    if (is_fast) {
+                        if (g < 3) {
+                            fast_dfa_->suit().backward_usable_caps(
+                                orig_cap_ + f_off,
+                                f_grp,
+                                term_live,
+                                rc_o_,
+                                out_usable_cap + f_off
+                            );
+                        } else {
+                            fast_dfa_->honor().backward_usable_caps(
+                                orig_cap_ + f_off,
+                                f_grp,
+                                term_live,
+                                rc_o_,
+                                out_usable_cap + f_off
+                            );
+                        }
                     } else {
-                        aut.honor().backward_usable_caps(
-                            orig_cap_ + f_off,
-                            f_grp,
-                            term_live,
-                            gm,
-                            rc_o_,
-                            out_usable_cap + f_off
-                        );
+                        const u16 gm = detail_v8_mwd::group_mask(genbutsu_mask_, g);
+                        if (g < 3) {
+                            aut.suit().backward_usable_caps(
+                                orig_cap_ + f_off,
+                                f_grp,
+                                term_live,
+                                gm,
+                                rc_o_,
+                                out_usable_cap + f_off
+                            );
+                        } else {
+                            aut.honor().backward_usable_caps(
+                                orig_cap_ + f_off,
+                                f_grp,
+                                term_live,
+                                gm,
+                                rc_o_,
+                                out_usable_cap + f_off
+                            );
+                        }
                     }
                 } else {
-                    const auto& dag = target_dags_[static_cast<std::size_t>(pos)];
+                    const auto& dag = active_dag(pos);
                     const auto& fm = target_fwd_w_[static_cast<std::size_t>(pos)];
                     std::vector<u8> state_live(dag.num_states(), 0U);
                     const u32 t_beg = dag.term_begin();
@@ -2931,7 +3719,7 @@ private:
                     (g < 3) ? aut.suit().terms : aut.honor().terms;
 
                 if (pos < n_target_) {
-                    const auto& dag = target_dags_[static_cast<std::size_t>(pos)];
+                    const auto& dag = active_dag(pos);
                     const auto& fw = target_fwd_w_[static_cast<std::size_t>(pos)];
                     const u32 t_beg = dag.term_begin();
                     const u32 t_end = dag.term_end();
@@ -3106,6 +3894,233 @@ private:
 
 class MarkedDoraWorkspace {
 public:
+    bool prepare_forced_wait_hv_for_mis(
+        const MarkedGenbutsuAutomaton& aut,
+        const UnifiedTenpaiDfa& fast_dfa,
+        const detail_v8_mwd::SharedTargetPairDags& shared_dags,
+        int rc_o,
+        const u8 avail34[kTileFaces],
+        const std::array<double, kTileFaces>& theta,
+        u64 genbutsu_mask,
+        u64 req_wait_mask,
+        const u8 dora_mult34[kTileFaces],
+        u8 d_meld,
+        u8 red_unseen_mask3,
+        bool allow_chii = true,
+        bool allow_koku = true,
+        bool include_copy_mult = true,
+        double delta_red = 0.0
+    ) {
+        reset_state();
+        if (avail34 == nullptr || dora_mult34 == nullptr ||
+            !hydra3::v8_dfa::detail::is_valid_rc_o(rc_o)) {
+            return false;
+        }
+        if (!hydra3::v8_joint_dfa::detail::is_valid_theta_array(theta)) {
+            return false;
+        }
+        if (std::isnan(delta_red) || (std::isinf(delta_red) && delta_red > 0.0)) {
+            return false;
+        }
+
+        rc_o_ = rc_o;
+        allow_chii_ = (rc_o == 13) && allow_chii;
+        allow_koku_ = (rc_o == 13) && allow_koku;
+        include_copy_mult_ = include_copy_mult;
+        genbutsu_mask_ = genbutsu_mask & detail_v8_mwd::kMask34;
+        req_eff_mask_ = (req_wait_mask & detail_v8_mwd::kMask34) & ~genbutsu_mask_;
+        gp_mask_ = genbutsu_mask_ | req_eff_mask_;
+        d_meld_ = d_meld;
+        d_init_ = (static_cast<int>(d_meld) >= 3) ? 3 : static_cast<int>(d_meld);
+        delta_red_ = delta_red;
+        fast_dfa_ = &fast_dfa;
+        std::memcpy(dora_mult34_, dora_mult34, kTileFaces);
+
+        double max_lb = detail_v8_mwd::kNegInf;
+        min_lb_ = detail_v8_mwd::kPosInf;
+        int usable_tiles = 0;
+        for (int t = 0; t < kTileFaces; ++t) {
+            const u8 cap = (avail34[t] > 4U) ? 4U : avail34[t];
+            avail_clamped_[t] = cap;
+            const double th = theta[static_cast<std::size_t>(t)];
+            if (cap > 0U && std::isfinite(th)) {
+                orig_cap_[t] = cap;
+                lb_[t] = th;
+                min_lb_ = (th < min_lb_) ? th : min_lb_;
+                max_lb = (th > max_lb) ? th : max_lb;
+                usable_tiles += static_cast<int>(cap);
+            } else {
+                orig_cap_[t] = 0U;
+                lb_[t] = detail_v8_mwd::kNegInf;
+            }
+        }
+        if (usable_tiles < rc_o_ || !std::isfinite(max_lb)) {
+            return false;
+        }
+
+        eff_red_mask3_ = 0U;
+        for (int m = 0; m < 3; ++m) {
+            if (((red_unseen_mask3 >> static_cast<unsigned>(m)) & 1U) != 0U &&
+                orig_cap_[detail_v8_mwd::kRedFaces[m]] > 0U) {
+                eff_red_mask3_ = static_cast<u8>(eff_red_mask3_ | (1U << static_cast<unsigned>(m)));
+            }
+        }
+
+        if (req_eff_mask_ == 0ULL) {
+            prepared_ = true;
+            has_forced_hv_ = false;
+            log_z_forced_hv_ = detail_v8_mwd::kNegInf;
+            prob_forced_hv_ = 0.0;
+            return true;
+        }
+
+        const bool dags_match = shared_dags.valid && shared_dags.rc_o == rc_o_ &&
+            shared_dags.genbutsu_mask == genbutsu_mask_ &&
+            shared_dags.req_eff_mask == req_eff_mask_;
+        if (dags_match) {
+            external_dags_ = shared_dags.dags.data();
+            n_target_ = shared_dags.n_target;
+            std::memcpy(perm_, shared_dags.perm, sizeof(perm_));
+        } else {
+            external_dags_ = nullptr;
+            n_target_ = 0;
+            for (int g = 0; g < 4; ++g) {
+                if (detail_v8_mwd::group_mask(req_eff_mask_, g) != 0U) {
+                    perm_[n_target_++] = g;
+                }
+            }
+            int fill = n_target_;
+            for (int g = 0; g < 4; ++g) {
+                if (detail_v8_mwd::group_mask(req_eff_mask_, g) == 0U) {
+                    perm_[fill++] = g;
+                }
+            }
+        }
+        n_nontarget_suits_ = 0;
+        suit_slot_.fill(-1);
+        nontarget_uses_fast_.fill(false);
+        for (int pos = n_target_; pos < 4; ++pos) {
+            const int g = perm_[pos];
+            if (g < 3) {
+                suit_slot_[static_cast<std::size_t>(g)] = n_nontarget_suits_++;
+            }
+            nontarget_uses_fast_[static_cast<std::size_t>(g)] =
+                (detail_v8_mwd::group_mask(genbutsu_mask_, g) == 0U);
+        }
+
+        const std::size_t need_suit_buf =
+            static_cast<std::size_t>(n_nontarget_suits_) * kMarkedSuitStateCap;
+        if (suit_f_dora_buf_.size() < need_suit_buf) {
+            suit_f_dora_buf_.resize(need_suit_buf);
+        }
+
+        same_lb_ = (min_lb_ == max_lb) && (delta_red_ == 0.0);
+        if (same_lb_) {
+            log_scale_base_ = max_lb;
+        } else {
+            const double half_span = 0.5 * (max_lb - min_lb_);
+            log_scale_base_ = max_lb - ((half_span < 48.0) ? half_span : 48.0);
+        }
+        log_scale_forced_ = log_scale_base_;
+        forced_rescaled_ = false;
+
+        weights_ok_base_ = build_dora_weights(orig_cap_, log_scale_base_, same_lb_);
+        if (weights_ok_base_) {
+            run_dora_forward_all(aut, false);
+            run_forced_hv_bwd(aut);
+        } else {
+            z_forced_hv_hat_ = detail_v8_mwd::kPosInf;
+        }
+
+        const bool forced_provably_empty = weights_ok_base_ && (z_forced_hv_hat_ == 0.0) &&
+            (same_lb_ || (min_lb_ - log_scale_base_ >= -20.0 && delta_red_ >= -20.0));
+        const bool needs_forced_tropical = !forced_provably_empty &&
+            (!weights_ok_base_ || !std::isfinite(z_forced_hv_hat_) || z_forced_hv_hat_ < 1.0e-100 ||
+             z_forced_hv_hat_ > 1.0e+100);
+        if (needs_forced_tropical) {
+            weights_ok_base_ = false;
+            u8 usable_cap_hv[kTileFaces] = {};
+            double max_log_w_hv = detail_v8_mwd::kNegInf;
+            if (!run_forced_hv_tropical_max_dp(aut, usable_cap_hv, max_log_w_hv)) {
+                prepared_ = true;
+                has_forced_hv_ = false;
+                z_sc_forced_hv_hat_ = 0.0;
+                z_koku_forced_hv_hat_ = 0.0;
+                z_forced_hv_hat_ = 0.0;
+                log_z_forced_hv_ = detail_v8_mwd::kNegInf;
+                prob_forced_hv_ = 0.0;
+                return true;
+            }
+            log_scale_forced_ = max_log_w_hv / static_cast<double>(rc_o_);
+            if (!build_dora_weights(usable_cap_hv, log_scale_forced_, false)) {
+                prepared_ = true;
+                has_forced_hv_ = false;
+                z_sc_forced_hv_hat_ = 0.0;
+                z_koku_forced_hv_hat_ = 0.0;
+                z_forced_hv_hat_ = 0.0;
+                log_z_forced_hv_ = detail_v8_mwd::kNegInf;
+                prob_forced_hv_ = 0.0;
+                return true;
+            }
+            forced_rescaled_ = true;
+            run_dora_forward_all(aut, false);
+            run_forced_hv_bwd(aut);
+        }
+
+        prepared_ = true;
+        if (z_forced_hv_hat_ > 0.0 && std::isfinite(z_forced_hv_hat_)) {
+            const double lzf_hat = std::log(z_forced_hv_hat_);
+            const double lzf = lzf_hat + static_cast<double>(rc_o_) * log_scale_forced_;
+            if (std::isfinite(lzf)) {
+                log_z_forced_hv_hat_ = lzf_hat;
+                log_z_forced_hv_ = lzf;
+                prob_forced_hv_ = 0.0;
+                has_forced_hv_ = true;
+                return true;
+            }
+        }
+
+        has_forced_hv_ = false;
+        z_sc_forced_hv_hat_ = 0.0;
+        z_koku_forced_hv_hat_ = 0.0;
+        z_forced_hv_hat_ = 0.0;
+        log_z_forced_hv_ = detail_v8_mwd::kNegInf;
+        prob_forced_hv_ = 0.0;
+        return true;
+    }
+
+    detail_v8_mwd::DoraScalarForwardExport export_scalar_forward() const noexcept {
+        detail_v8_mwd::DoraScalarForwardExport out{};
+        if (!prepared_ || !weights_ok_base_ || forced_rescaled_ || delta_red_ != 0.0 ||
+            req_eff_mask_ == 0ULL) {
+            return out;
+        }
+        out.valid = true;
+        out.rc_o = rc_o_;
+        out.include_copy_mult = include_copy_mult_;
+        out.genbutsu_mask = genbutsu_mask_;
+        out.req_eff_mask = req_eff_mask_;
+        out.log_scale_base = log_scale_base_;
+        out.external_dags = external_dags_;
+        out.n_target = n_target_;
+        for (int g = 0; g < 4; ++g) {
+            out.nontarget_uses_fast[g] = nontarget_uses_fast_[static_cast<std::size_t>(g)];
+        }
+        out.eff_cap = eff_cap_;
+        out.w0 = w0_;
+        out.w1 = w1_;
+        for (int pos = n_target_; pos < 4; ++pos) {
+            const int g = perm_[pos];
+            out.nontarget_f[g] = nontarget_f_dora_ptr(g);
+        }
+        for (int pos = 0; pos < n_target_; ++pos) {
+            const auto& zp = target_z_pair_[static_cast<std::size_t>(pos)];
+            out.target_z_pair[pos] = zp.data();
+            out.target_n_terms[pos] = static_cast<u32>(zp.size());
+        }
+        return out;
+    }
+
     bool prepare_forced_wait_hv(
         const MarkedGenbutsuAutomaton& aut,
         int rc_o,
@@ -3143,6 +4158,7 @@ public:
         d_meld_ = d_meld;
         d_init_ = (static_cast<int>(d_meld) >= 3) ? 3 : static_cast<int>(d_meld);
         delta_red_ = delta_red;
+        fast_dfa_ = &UnifiedTenpaiDfa::global();
         std::memcpy(dora_mult34_, dora_mult34, kTileFaces);
 
         double max_lb = detail_v8_mwd::kNegInf;
@@ -3189,11 +4205,14 @@ public:
         }
         n_nontarget_suits_ = 0;
         suit_slot_.fill(-1);
+        nontarget_uses_fast_.fill(false);
         for (int pos = n_target_; pos < 4; ++pos) {
             const int g = perm_[pos];
             if (g < 3) {
                 suit_slot_[static_cast<std::size_t>(g)] = n_nontarget_suits_++;
             }
+            nontarget_uses_fast_[static_cast<std::size_t>(g)] =
+                (fast_dfa_ != nullptr && detail_v8_mwd::group_mask(genbutsu_mask_, g) == 0U);
         }
 
         const std::size_t need_suit_buf =
@@ -3211,6 +4230,7 @@ public:
         }
 
         bool weights_ok = build_dora_weights(orig_cap_, log_scale_base_, same_lb_);
+        weights_ok_base_ = weights_ok;
         if (weights_ok) {
             run_dora_forward_all(aut, true);
         }
@@ -3221,6 +4241,7 @@ public:
             (!weights_ok || !std::isfinite(z_base_total_hat_) || z_base_total_hat_ < 1.0e-100 ||
              z_base_total_hat_ > 1.0e+100);
         if (needs_base_tropical) {
+            weights_ok_base_ = false;
             u8 usable_cap_base[kTileFaces] = {};
             double max_log_w_base = detail_v8_mwd::kNegInf;
             if (!run_base_tropical_max_dp(aut, usable_cap_base, max_log_w_base)) {
@@ -3261,6 +4282,7 @@ public:
             (!std::isfinite(z_forced_hv_hat_) || z_forced_hv_hat_ < 1.0e-100 ||
              z_forced_hv_hat_ > 1.0e+100);
         if (needs_forced_tropical) {
+            weights_ok_base_ = false;
             u8 usable_cap_hv[kTileFaces] = {};
             double max_log_w_hv = detail_v8_mwd::kNegInf;
             if (!run_forced_hv_tropical_max_dp(aut, usable_cap_hv, max_log_w_hv)) {
@@ -3433,7 +4455,7 @@ public:
             const u8 agg_gp = detail_v8_mwd::kAggFlip.agg_gp[cur_idx];
 
             if (pos < n_target_) {
-                const auto& dag = target_dags_[static_cast<std::size_t>(pos)];
+                const auto& dag = active_dag(pos);
                 const std::array<double, detail_v8_mwd::kNumDoraStates>* bwd_ptr = nullptr;
                 if (pos == 0) {
                     bwd_ptr = pair_bwd_dora_0_.data();
@@ -3523,11 +4545,11 @@ public:
                 cur_t += static_cast<int>(ti_g.tot);
                 cur_d = d_cur;
             } else {
+                const bool is_fast = nontarget_uses_fast_[static_cast<std::size_t>(g)];
                 const auto* const f_grp = nontarget_f_dora_ptr(g);
-                const auto* const z_g = (g < 3) ? (f_grp + aut.suit().layer_off[kSuitRanks])
-                                                : (f_grp + aut.honor().layer_off[kHonorFaces]);
-                const u16 q_end = (g < 3) ? aut.suit().layer_tot_end[kSuitRanks][rc_o_ - cur_t]
-                                          : aut.honor().layer_tot_end[kHonorFaces][rc_o_ - cur_t];
+                const auto* const z_g = f_grp + nontarget_term_off(aut, g);
+                const hydra3::v8_dfa::TermInfo* const nt_terms = nontarget_terms(aut, g);
+                const u16 q_end = nontarget_term_end(aut, g, rc_o_ - cur_t);
 
                 constexpr int kMaxDoraTermCands =
                     static_cast<int>(kMarkedSuitTermCap) * detail_v8_mwd::kNumDoraStates;
@@ -3543,12 +4565,18 @@ public:
                     if (zq[0] == 0.0 && zq[1] == 0.0 && zq[2] == 0.0 && zq[3] == 0.0) {
                         continue;
                     }
-                    const hydra3::v8_dfa::TermInfo ti = terms[q];
-                    const u8 na_g = aut.fwd_agg(cmode, agg_g, ti.std_cls, ti.chii_cls);
+                    const hydra3::v8_dfa::TermInfo ti = nt_terms[q];
+                    const u8 scls = is_fast
+                        ? hydra3::v8_joint_dfa::detail::kFastToMarkedStdCls[ti.std_cls]
+                        : ti.std_cls;
+                    const u8 ccls = is_fast
+                        ? hydra3::v8_joint_dfa::detail::kFastToMarkedChiiCls[ti.chii_cls]
+                        : ti.chii_cls;
+                    const u8 na_g = aut.fwd_agg(cmode, agg_g, scls, ccls);
                     if (na_g == kMarkedAggBothDead) {
                         continue;
                     }
-                    const u8 na_gp = aut.fwd_agg(cmode, agg_gp, ti.std_cls, ti.chii_cls);
+                    const u8 na_gp = aut.fwd_agg(cmode, agg_gp, scls, ccls);
                     const u8 nidx = detail_v8_mwd::lookup_agg_flip_idx(na_g, na_gp);
                     const int nt = cur_t + static_cast<int>(ti.tot);
                     const auto& dn = d_grp_dora_at(pos + 1, nidx, nt);
@@ -3578,46 +4606,84 @@ public:
                     log_q += std::log(cand_w[ci]) - std::log(sum_w);
                 }
 
-                const u16 gm = detail_v8_mwd::group_mask(genbutsu_mask_, g);
-                if (g < 3) {
-                    detail_v8_mwd::reverse_sample_dora_table(
-                        aut.suit(),
-                        g,
-                        eff_cap_ + f_off,
-                        w0_ + f_off,
-                        w1_ + f_off,
-                        d0_ + f_off,
-                        d1_ + f_off,
-                        f_grp,
-                        gm,
-                        q,
-                        dg,
-                        rng,
-                        out_h34 + f_off,
-                        out_red_mask3,
-                        lq_ptr
-                    );
+                if (is_fast) {
+                    if (g < 3) {
+                        detail_v8_mwd::reverse_sample_dora_fast_table(
+                            fast_dfa_->suit(),
+                            g,
+                            eff_cap_ + f_off,
+                            w0_ + f_off,
+                            w1_ + f_off,
+                            d0_ + f_off,
+                            d1_ + f_off,
+                            f_grp,
+                            q,
+                            dg,
+                            rng,
+                            out_h34 + f_off,
+                            out_red_mask3,
+                            lq_ptr
+                        );
+                    } else {
+                        detail_v8_mwd::reverse_sample_dora_fast_table(
+                            fast_dfa_->honor(),
+                            g,
+                            eff_cap_ + f_off,
+                            w0_ + f_off,
+                            w1_ + f_off,
+                            d0_ + f_off,
+                            d1_ + f_off,
+                            f_grp,
+                            q,
+                            dg,
+                            rng,
+                            out_h34 + f_off,
+                            out_red_mask3,
+                            lq_ptr
+                        );
+                    }
                 } else {
-                    detail_v8_mwd::reverse_sample_dora_table(
-                        aut.honor(),
-                        g,
-                        eff_cap_ + f_off,
-                        w0_ + f_off,
-                        w1_ + f_off,
-                        d0_ + f_off,
-                        d1_ + f_off,
-                        f_grp,
-                        gm,
-                        q,
-                        dg,
-                        rng,
-                        out_h34 + f_off,
-                        out_red_mask3,
-                        lq_ptr
-                    );
+                    const u16 gm = detail_v8_mwd::group_mask(genbutsu_mask_, g);
+                    if (g < 3) {
+                        detail_v8_mwd::reverse_sample_dora_table(
+                            aut.suit(),
+                            g,
+                            eff_cap_ + f_off,
+                            w0_ + f_off,
+                            w1_ + f_off,
+                            d0_ + f_off,
+                            d1_ + f_off,
+                            f_grp,
+                            gm,
+                            q,
+                            dg,
+                            rng,
+                            out_h34 + f_off,
+                            out_red_mask3,
+                            lq_ptr
+                        );
+                    } else {
+                        detail_v8_mwd::reverse_sample_dora_table(
+                            aut.honor(),
+                            g,
+                            eff_cap_ + f_off,
+                            w0_ + f_off,
+                            w1_ + f_off,
+                            d0_ + f_off,
+                            d1_ + f_off,
+                            f_grp,
+                            gm,
+                            q,
+                            dg,
+                            rng,
+                            out_h34 + f_off,
+                            out_red_mask3,
+                            lq_ptr
+                        );
+                    }
                 }
                 cur_idx = cand_nidx[ci];
-                cur_t += static_cast<int>(terms[q].tot);
+                cur_t += static_cast<int>(nt_terms[q].tot);
                 cur_d = detail_v8_mwd::sat3_add(cur_d, dg);
             }
         }
@@ -3750,6 +4816,10 @@ private:
     int n_nontarget_suits_ = 0;
     int perm_[4] = {0, 1, 2, 3};
     std::array<int, 3> suit_slot_ = {-1, -1, -1};
+    const UnifiedTenpaiDfa* fast_dfa_ = nullptr;
+    const detail_v8_mwd::TargetPairDag* external_dags_ = nullptr;
+    std::array<bool, 4> nontarget_uses_fast_{};
+    bool weights_ok_base_ = false;
 
     u8 avail_clamped_[kTileFaces] = {};
     u8 orig_cap_[kTileFaces] = {};
@@ -3776,6 +4846,38 @@ private:
     static constexpr std::size_t kDGrpPosStride =
         static_cast<std::size_t>(detail_v8_mwd::kNumAggFlip) *
         static_cast<std::size_t>(kMaxConcealed + 1);
+
+    const detail_v8_mwd::TargetPairDag& active_dag(int pos) const noexcept {
+        return (external_dags_ != nullptr) ? external_dags_[static_cast<std::size_t>(pos)]
+                                           : target_dags_[static_cast<std::size_t>(pos)];
+    }
+
+    u16 nontarget_term_off(const MarkedGenbutsuAutomaton& aut, int g) const noexcept {
+        if (nontarget_uses_fast_[static_cast<std::size_t>(g)]) {
+            return (g < 3) ? fast_dfa_->suit().layer_off[kSuitRanks]
+                           : fast_dfa_->honor().layer_off[kHonorFaces];
+        }
+        return (g < 3) ? aut.suit().layer_off[kSuitRanks] : aut.honor().layer_off[kHonorFaces];
+    }
+
+    const hydra3::v8_dfa::TermInfo* nontarget_terms(
+        const MarkedGenbutsuAutomaton& aut,
+        int g
+    ) const noexcept {
+        if (nontarget_uses_fast_[static_cast<std::size_t>(g)]) {
+            return (g < 3) ? fast_dfa_->suit().terms : fast_dfa_->honor().terms;
+        }
+        return (g < 3) ? aut.suit().terms : aut.honor().terms;
+    }
+
+    u16 nontarget_term_end(const MarkedGenbutsuAutomaton& aut, int g, int max_tot) const noexcept {
+        if (nontarget_uses_fast_[static_cast<std::size_t>(g)]) {
+            return (g < 3) ? fast_dfa_->suit().layer_tot_end[kSuitRanks][max_tot]
+                           : fast_dfa_->honor().layer_tot_end[kHonorFaces][max_tot];
+        }
+        return (g < 3) ? aut.suit().layer_tot_end[kSuitRanks][max_tot]
+                       : aut.honor().layer_tot_end[kHonorFaces][max_tot];
+    }
 
     void reset_state() noexcept {
         prepared_ = false;
@@ -3808,6 +4910,10 @@ private:
         n_target_ = 0;
         n_nontarget_suits_ = 0;
         suit_slot_.fill(-1);
+        fast_dfa_ = nullptr;
+        external_dags_ = nullptr;
+        nontarget_uses_fast_.fill(false);
+        weights_ok_base_ = false;
     }
 
     DoraVec* nontarget_f_dora_ptr(int g) noexcept {
@@ -3964,7 +5070,7 @@ private:
     }
 
     void run_pair_dag_forward_dora(int pos) {
-        const auto& dag = target_dags_[static_cast<std::size_t>(pos)];
+        const auto& dag = active_dag(pos);
         const int f_off = detail_v8_mwd::group_face_offset(dag.group_id);
 
         pair_ping_.assign(1U, DoraVec{1.0, 0.0, 0.0, 0.0});
@@ -4045,31 +5151,57 @@ private:
         for (int pos = n_target_; pos < 4; ++pos) {
             const int g = perm_[pos];
             const int f_off = detail_v8_mwd::group_face_offset(g);
-            const u16 gm = detail_v8_mwd::group_mask(genbutsu_mask_, g);
-            if (g < 3) {
-                detail_v8_mwd::forward_dora_table(
-                    aut.suit(),
-                    eff_cap_ + f_off,
-                    w0_ + f_off,
-                    w1_ + f_off,
-                    d0_ + f_off,
-                    d1_ + f_off,
-                    gm,
-                    rc_o_,
-                    nontarget_f_dora_ptr(g)
-                );
+            if (nontarget_uses_fast_[static_cast<std::size_t>(g)]) {
+                if (g < 3) {
+                    detail_v8_mwd::forward_dora_fast_table(
+                        fast_dfa_->suit(),
+                        eff_cap_ + f_off,
+                        w0_ + f_off,
+                        w1_ + f_off,
+                        d0_ + f_off,
+                        d1_ + f_off,
+                        rc_o_,
+                        nontarget_f_dora_ptr(g)
+                    );
+                } else {
+                    detail_v8_mwd::forward_dora_fast_table(
+                        fast_dfa_->honor(),
+                        eff_cap_ + f_off,
+                        w0_ + f_off,
+                        w1_ + f_off,
+                        d0_ + f_off,
+                        d1_ + f_off,
+                        rc_o_,
+                        hon_f_dora_buf_.data()
+                    );
+                }
             } else {
-                detail_v8_mwd::forward_dora_table(
-                    aut.honor(),
-                    eff_cap_ + f_off,
-                    w0_ + f_off,
-                    w1_ + f_off,
-                    d0_ + f_off,
-                    d1_ + f_off,
-                    gm,
-                    rc_o_,
-                    hon_f_dora_buf_.data()
-                );
+                const u16 gm = detail_v8_mwd::group_mask(genbutsu_mask_, g);
+                if (g < 3) {
+                    detail_v8_mwd::forward_dora_table(
+                        aut.suit(),
+                        eff_cap_ + f_off,
+                        w0_ + f_off,
+                        w1_ + f_off,
+                        d0_ + f_off,
+                        d1_ + f_off,
+                        gm,
+                        rc_o_,
+                        nontarget_f_dora_ptr(g)
+                    );
+                } else {
+                    detail_v8_mwd::forward_dora_table(
+                        aut.honor(),
+                        eff_cap_ + f_off,
+                        w0_ + f_off,
+                        w1_ + f_off,
+                        d0_ + f_off,
+                        d1_ + f_off,
+                        gm,
+                        rc_o_,
+                        hon_f_dora_buf_.data()
+                    );
+                }
             }
         }
 
@@ -4077,18 +5209,20 @@ private:
         for (int pos = 0; pos < n_target_; ++pos) {
             const int g = perm_[pos];
             const int f_off = detail_v8_mwd::group_face_offset(g);
-            target_dags_[static_cast<std::size_t>(pos)].build(
-                aut,
-                g,
-                eff_cap_ + f_off,
-                detail_v8_mwd::group_mask(genbutsu_mask_, g),
-                detail_v8_mwd::group_mask(gp_mask_, g),
-                rc_o_,
-                pair_map_
-            );
+            if (external_dags_ == nullptr) {
+                target_dags_[static_cast<std::size_t>(pos)].build(
+                    aut,
+                    g,
+                    eff_cap_ + f_off,
+                    detail_v8_mwd::group_mask(genbutsu_mask_, g),
+                    detail_v8_mwd::group_mask(gp_mask_, g),
+                    rc_o_,
+                    pair_map_
+                );
+            }
             run_pair_dag_forward_dora(pos);
             if (pos > 0) {
-                const u32 ns = target_dags_[static_cast<std::size_t>(pos)].num_states();
+                const u32 ns = active_dag(pos).num_states();
                 if (ns > max_sub_dag_states) {
                     max_sub_dag_states = ns;
                 }
@@ -4103,20 +5237,20 @@ private:
         }
 
         DoraVec z_term_base[4][kMarkedSuitTermCap] = {};
+        bool grp_base_is_fast[4] = {};
         for (int pos = n_target_; pos < 4; ++pos) {
             const int g = perm_[pos];
+            grp_base_is_fast[g] = nontarget_uses_fast_[static_cast<std::size_t>(g)];
             const auto* const f_grp = nontarget_f_dora_ptr(g);
-            const u16 off =
-                (g < 3) ? aut.suit().layer_off[kSuitRanks] : aut.honor().layer_off[kHonorFaces];
-            const u16 q_end = (g < 3) ? aut.suit().layer_tot_end[kSuitRanks][rc_o_]
-                                      : aut.honor().layer_tot_end[kHonorFaces][rc_o_];
+            const u16 off = nontarget_term_off(aut, g);
+            const u16 q_end = nontarget_term_end(aut, g, rc_o_);
             for (u16 q = 0U; q < q_end; ++q) {
                 z_term_base[g][q] = f_grp[off + q];
             }
         }
         for (int pos = 0; pos < n_target_; ++pos) {
             const int g = perm_[pos];
-            const auto& dag = target_dags_[static_cast<std::size_t>(pos)];
+            const auto& dag = active_dag(pos);
             const auto& zp = target_z_pair_[static_cast<std::size_t>(pos)];
             const u32 t_beg = dag.term_begin();
             const u32 n_t = dag.num_terms();
@@ -4138,17 +5272,34 @@ private:
             const auto cur = static_cast<std::size_t>(g & 1);
             const auto nxt = static_cast<std::size_t>((g + 1) & 1);
             std::memset(dp[nxt], 0, sizeof(dp[nxt]));
-            const hydra3::v8_dfa::TermInfo* const terms =
-                (g < 3) ? aut.suit().terms : aut.honor().terms;
-            const u16 q_end = (g < 3) ? aut.suit().layer_tot_end[kSuitRanks][rc_o_]
-                                      : aut.honor().layer_tot_end[kHonorFaces][rc_o_];
+            const bool is_fast = grp_base_is_fast[g];
+            const hydra3::v8_dfa::TermInfo* const terms = is_fast
+                ? ((g < 3) ? fast_dfa_->suit().terms : fast_dfa_->honor().terms)
+                : ((g < 3) ? aut.suit().terms : aut.honor().terms);
+            const u16 q_end = is_fast
+                ? ((g < 3) ? fast_dfa_->suit().layer_tot_end[kSuitRanks][rc_o_]
+                           : fast_dfa_->honor().layer_tot_end[kHonorFaces][rc_o_])
+                : ((g < 3) ? aut.suit().layer_tot_end[kSuitRanks][rc_o_]
+                           : aut.honor().layer_tot_end[kHonorFaces][rc_o_]);
 
             u8 active_q[kMarkedSuitTermCap] = {};
+            u8 active_scls[kMarkedSuitTermCap] = {};
+            u8 active_ccls[kMarkedSuitTermCap] = {};
+            u8 active_tot[kMarkedSuitTermCap] = {};
             u16 n_active = 0U;
             for (u16 q = 0U; q < q_end; ++q) {
                 const auto& zq = z_term_base[g][q];
                 if (zq[0] > 0.0 || zq[1] > 0.0 || zq[2] > 0.0 || zq[3] > 0.0) {
-                    active_q[n_active++] = static_cast<u8>(q);
+                    const hydra3::v8_dfa::TermInfo ti = terms[q];
+                    active_q[n_active] = static_cast<u8>(q);
+                    active_scls[n_active] = is_fast
+                        ? hydra3::v8_joint_dfa::detail::kFastToMarkedStdCls[ti.std_cls]
+                        : ti.std_cls;
+                    active_ccls[n_active] = is_fast
+                        ? hydra3::v8_joint_dfa::detail::kFastToMarkedChiiCls[ti.chii_cls]
+                        : ti.chii_cls;
+                    active_tot[n_active] = ti.tot;
+                    ++n_active;
                 }
             }
             if (n_active == 0U) {
@@ -4165,17 +5316,15 @@ private:
                         continue;
                     }
                     for (u16 ai = 0U; ai < n_active; ++ai) {
-                        const u8 q = active_q[ai];
-                        const hydra3::v8_dfa::TermInfo ti = terms[q];
-                        const int nt = t + static_cast<int>(ti.tot);
+                        const int nt = t + static_cast<int>(active_tot[ai]);
                         if (nt > rc_o_) {
                             break;
                         }
-                        const u8 nagg = aut.fwd_agg(cmode, agg, ti.std_cls, ti.chii_cls);
+                        const u8 nagg = aut.fwd_agg(cmode, agg, active_scls[ai], active_ccls[ai]);
                         if (nagg == kMarkedAggBothDead) {
                             continue;
                         }
-                        const auto& b = z_term_base[g][q];
+                        const auto& b = z_term_base[g][active_q[ai]];
                         auto& dst = dp[nxt][nagg][nt];
                         dst[0] += a[0] * b[0];
                         dst[1] += a[0] * b[1] + a[1] * b[0];
@@ -4333,18 +5482,30 @@ private:
                 (g < 3) ? aut.suit().terms : aut.honor().terms;
 
             if (pos >= n_target_) {
+                const bool is_fast = nontarget_uses_fast_[static_cast<std::size_t>(g)];
                 const auto* const f_grp = nontarget_f_dora_ptr(g);
-                const auto* const z_g = (g < 3) ? (f_grp + aut.suit().layer_off[kSuitRanks])
-                                                : (f_grp + aut.honor().layer_off[kHonorFaces]);
-                const u16 q_end = (g < 3) ? aut.suit().layer_tot_end[kSuitRanks][rc_o_]
-                                          : aut.honor().layer_tot_end[kHonorFaces][rc_o_];
+                const auto* const z_g = f_grp + nontarget_term_off(aut, g);
+                const hydra3::v8_dfa::TermInfo* const nt_terms = nontarget_terms(aut, g);
+                const u16 q_end = nontarget_term_end(aut, g, rc_o_);
 
                 u8 active_q[kMarkedSuitTermCap] = {};
+                u8 active_scls[kMarkedSuitTermCap] = {};
+                u8 active_ccls[kMarkedSuitTermCap] = {};
+                u8 active_tot[kMarkedSuitTermCap] = {};
                 u16 n_active = 0U;
                 for (u16 q = 0U; q < q_end; ++q) {
                     const auto& zq = z_g[q];
                     if (zq[0] > 0.0 || zq[1] > 0.0 || zq[2] > 0.0 || zq[3] > 0.0) {
-                        active_q[n_active++] = static_cast<u8>(q);
+                        const hydra3::v8_dfa::TermInfo ti = nt_terms[q];
+                        active_q[n_active] = static_cast<u8>(q);
+                        active_scls[n_active] = is_fast
+                            ? hydra3::v8_joint_dfa::detail::kFastToMarkedStdCls[ti.std_cls]
+                            : ti.std_cls;
+                        active_ccls[n_active] = is_fast
+                            ? hydra3::v8_joint_dfa::detail::kFastToMarkedChiiCls[ti.chii_cls]
+                            : ti.chii_cls;
+                        active_tot[n_active] = ti.tot;
+                        ++n_active;
                     }
                 }
                 if (n_active == 0U) {
@@ -4360,19 +5521,18 @@ private:
                     }
                     const u8 agg_gp = detail_v8_mwd::kAggFlip.agg_gp[static_cast<std::size_t>(idx)];
                     for (u16 ai = 0U; ai < n_active; ++ai) {
-                        const u8 q = active_q[ai];
-                        const hydra3::v8_dfa::TermInfo ti = terms[q];
-                        const u8 na_g = aut.fwd_agg(cmode, agg_g, ti.std_cls, ti.chii_cls);
+                        const u8 na_g = aut.fwd_agg(cmode, agg_g, active_scls[ai], active_ccls[ai]);
                         if (na_g == kMarkedAggBothDead) {
                             continue;
                         }
-                        const u8 na_gp = aut.fwd_agg(cmode, agg_gp, ti.std_cls, ti.chii_cls);
+                        const u8 na_gp =
+                            aut.fwd_agg(cmode, agg_gp, active_scls[ai], active_ccls[ai]);
                         const u8 nidx = detail_v8_mwd::lookup_agg_flip_idx(na_g, na_gp);
                         if (detail_v8_mwd::kAggFlip.flipped[nidx] == 0U) {
                             continue;
                         }
-                        const auto& zq = z_g[q];
-                        const int dt = static_cast<int>(ti.tot);
+                        const auto& zq = z_g[active_q[ai]];
+                        const int dt = static_cast<int>(active_tot[ai]);
                         for (int t = 0; t + dt <= rc_o_; ++t) {
                             const auto& dn = d_grp_dora_at(pos + 1, nidx, t + dt);
                             if (dn[0] == 0.0 && dn[1] == 0.0 && dn[2] == 0.0 && dn[3] == 0.0) {
@@ -4387,7 +5547,7 @@ private:
                     }
                 }
             } else {
-                const auto& dag = target_dags_[static_cast<std::size_t>(pos)];
+                const auto& dag = active_dag(pos);
                 const auto& zp = target_z_pair_[static_cast<std::size_t>(pos)];
                 const u32 t_beg = dag.term_begin();
                 const u32 n_t = dag.num_terms();
@@ -4434,7 +5594,7 @@ private:
         z_sc_forced_hv_hat_ = d_grp_dora_at(0, init_idx, 0)[static_cast<std::size_t>(d_init_)];
 
         if (z_sc_forced_hv_hat_ > 0.0 && std::isfinite(z_sc_forced_hv_hat_)) {
-            const auto& dag0 = target_dags_[0];
+            const auto& dag0 = active_dag(0);
             pair_bwd_dora_0_.resize(dag0.num_states());
             compute_pair_bwd_dora(aut, dag0, 0, init_agg, init_agg, 0, pair_bwd_dora_0_.data());
         }
@@ -4858,6 +6018,78 @@ private:
         }
     }
 
+    template <int kLayers, u16 kStateCap, u16 kFwdCap, u16 kEdgeCap, u16 kTermCap>
+    static void forward_tropical_dora_fast_table(
+        const hydra3::v8_dfa::LayeredDfaTable<kLayers, kStateCap, kFwdCap, kEdgeCap, kTermCap>& tbl,
+        const u8* cap_grp,
+        const double (*lw0)[5],
+        const double (*lw1)[5],
+        const u8 (*d0_u)[5],
+        const u8 (*d1_u)[5],
+        int rc_o,
+        DoraVec* f_buf
+    ) noexcept {
+        constexpr DoraVec kNegVec = {
+            detail_v8_mwd::kNegInf,
+            detail_v8_mwd::kNegInf,
+            detail_v8_mwd::kNegInf,
+            detail_v8_mwd::kNegInf,
+        };
+        f_buf[0] = {0.0, detail_v8_mwd::kNegInf, detail_v8_mwd::kNegInf, detail_v8_mwd::kNegInf};
+        for (int r = 0; r < kLayers; ++r) {
+            const u16 prev_off = tbl.layer_off[r];
+            const u16 curr_off = tbl.layer_off[r + 1];
+            const u16 prev_end = tbl.layer_tot_end[r][rc_o];
+            const u16 curr_end = tbl.layer_tot_end[r + 1][rc_o];
+            DoraVec* const curr = f_buf + curr_off;
+            for (u16 v = 0U; v < curr_end; ++v) {
+                curr[v] = kNegVec;
+            }
+            const DoraVec* const prev = f_buf + prev_off;
+            const int cap = static_cast<int>(cap_grp[r]);
+            for (u16 u = 0U; u < prev_end; ++u) {
+                const auto& fu = prev[u];
+                if (fu[0] == detail_v8_mwd::kNegInf && fu[1] == detail_v8_mwd::kNegInf &&
+                    fu[2] == detail_v8_mwd::kNegInf && fu[3] == detail_v8_mwd::kNegInf) {
+                    continue;
+                }
+                const int rem = rc_o - static_cast<int>(tbl.state_tot[prev_off + u]);
+                const int cmax = (cap < rem) ? cap : rem;
+                const u8* const row = tbl.fwd[prev_off + u];
+                for (int c = 0; c <= cmax; ++c) {
+                    const u8 v = row[c];
+                    if (v == hydra3::v8_dfa::kDeadState) {
+                        continue;
+                    }
+                    if (lw0[r][c] > detail_v8_mwd::kNegInf) {
+                        const int del = static_cast<int>(d0_u[r][c]);
+                        for (int d = 0; d < detail_v8_mwd::kNumDoraStates; ++d) {
+                            if (fu[static_cast<std::size_t>(d)] > detail_v8_mwd::kNegInf) {
+                                const int nd = detail_v8_mwd::sat3_add(d, del);
+                                const double cand = fu[static_cast<std::size_t>(d)] + lw0[r][c];
+                                if (cand > curr[v][static_cast<std::size_t>(nd)]) {
+                                    curr[v][static_cast<std::size_t>(nd)] = cand;
+                                }
+                            }
+                        }
+                    }
+                    if (lw1[r][c] > detail_v8_mwd::kNegInf) {
+                        const int del = static_cast<int>(d1_u[r][c]);
+                        for (int d = 0; d < detail_v8_mwd::kNumDoraStates; ++d) {
+                            if (fu[static_cast<std::size_t>(d)] > detail_v8_mwd::kNegInf) {
+                                const int nd = detail_v8_mwd::sat3_add(d, del);
+                                const double cand = fu[static_cast<std::size_t>(d)] + lw1[r][c];
+                                if (cand > curr[v][static_cast<std::size_t>(nd)]) {
+                                    curr[v][static_cast<std::size_t>(nd)] = cand;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     bool run_forced_hv_tropical_max_dp(
         const MarkedGenbutsuAutomaton& aut,
         u8 out_usable_cap[kTileFaces],
@@ -4887,34 +6119,64 @@ private:
             eff_orig[t] = mc;
         }
 
+        if (hon_f_dora_buf_.size() < kMarkedHonorStateCap) {
+            hon_f_dora_buf_.resize(kMarkedHonorStateCap);
+        }
+
         for (int pos = n_target_; pos < 4; ++pos) {
             const int g = perm_[pos];
             const int f_off = detail_v8_mwd::group_face_offset(g);
-            const u16 gm = detail_v8_mwd::group_mask(genbutsu_mask_, g);
-            if (g < 3) {
-                forward_tropical_dora_table(
-                    aut.suit(),
-                    eff_orig + f_off,
-                    log_w0 + f_off,
-                    log_w1 + f_off,
-                    d0_u + f_off,
-                    d1_u + f_off,
-                    gm,
-                    rc_o_,
-                    nontarget_f_dora_ptr(g)
-                );
+            if (nontarget_uses_fast_[static_cast<std::size_t>(g)]) {
+                if (g < 3) {
+                    forward_tropical_dora_fast_table(
+                        fast_dfa_->suit(),
+                        eff_orig + f_off,
+                        log_w0 + f_off,
+                        log_w1 + f_off,
+                        d0_u + f_off,
+                        d1_u + f_off,
+                        rc_o_,
+                        nontarget_f_dora_ptr(g)
+                    );
+                } else {
+                    forward_tropical_dora_fast_table(
+                        fast_dfa_->honor(),
+                        eff_orig + f_off,
+                        log_w0 + f_off,
+                        log_w1 + f_off,
+                        d0_u + f_off,
+                        d1_u + f_off,
+                        rc_o_,
+                        hon_f_dora_buf_.data()
+                    );
+                }
             } else {
-                forward_tropical_dora_table(
-                    aut.honor(),
-                    eff_orig + f_off,
-                    log_w0 + f_off,
-                    log_w1 + f_off,
-                    d0_u + f_off,
-                    d1_u + f_off,
-                    gm,
-                    rc_o_,
-                    hon_f_dora_buf_.data()
-                );
+                const u16 gm = detail_v8_mwd::group_mask(genbutsu_mask_, g);
+                if (g < 3) {
+                    forward_tropical_dora_table(
+                        aut.suit(),
+                        eff_orig + f_off,
+                        log_w0 + f_off,
+                        log_w1 + f_off,
+                        d0_u + f_off,
+                        d1_u + f_off,
+                        gm,
+                        rc_o_,
+                        nontarget_f_dora_ptr(g)
+                    );
+                } else {
+                    forward_tropical_dora_table(
+                        aut.honor(),
+                        eff_orig + f_off,
+                        log_w0 + f_off,
+                        log_w1 + f_off,
+                        d0_u + f_off,
+                        d1_u + f_off,
+                        gm,
+                        rc_o_,
+                        hon_f_dora_buf_.data()
+                    );
+                }
             }
         }
 
@@ -4922,16 +6184,18 @@ private:
         for (int pos = 0; pos < n_target_; ++pos) {
             const int g = perm_[pos];
             const int f_off = detail_v8_mwd::group_face_offset(g);
-            auto& dag = target_dags_[static_cast<std::size_t>(pos)];
-            dag.build(
-                aut,
-                g,
-                eff_orig + f_off,
-                detail_v8_mwd::group_mask(genbutsu_mask_, g),
-                detail_v8_mwd::group_mask(gp_mask_, g),
-                rc_o_,
-                pair_map_
-            );
+            if (external_dags_ == nullptr) {
+                target_dags_[static_cast<std::size_t>(pos)].build(
+                    aut,
+                    g,
+                    eff_orig + f_off,
+                    detail_v8_mwd::group_mask(genbutsu_mask_, g),
+                    detail_v8_mwd::group_mask(gp_mask_, g),
+                    rc_o_,
+                    pair_map_
+                );
+            }
+            const auto& dag = active_dag(pos);
             auto& fm = dag_trop[static_cast<std::size_t>(pos)];
             fm.assign(dag.num_states(), kNegVec);
             fm[0] = {0.0, detail_v8_mwd::kNegInf, detail_v8_mwd::kNegInf, detail_v8_mwd::kNegInf};
@@ -5000,7 +6264,7 @@ private:
             const hydra3::v8_dfa::TermInfo* const terms =
                 (g < 3) ? aut.suit().terms : aut.honor().terms;
             if (pos < n_target_) {
-                const auto& dag = target_dags_[static_cast<std::size_t>(pos)];
+                const auto& dag = active_dag(pos);
                 const auto& fm = dag_trop[static_cast<std::size_t>(pos)];
                 const u32 t_beg = dag.term_begin();
                 const u32 t_end = dag.term_end();
@@ -5058,11 +6322,11 @@ private:
                     }
                 }
             } else {
+                const bool is_fast = nontarget_uses_fast_[static_cast<std::size_t>(g)];
                 const auto* const f_grp = nontarget_f_dora_ptr(g);
-                const auto* const z_g = (g < 3) ? (f_grp + aut.suit().layer_off[kSuitRanks])
-                                                : (f_grp + aut.honor().layer_off[kHonorFaces]);
-                const u16 q_end = (g < 3) ? aut.suit().layer_tot_end[kSuitRanks][rc_o_]
-                                          : aut.honor().layer_tot_end[kHonorFaces][rc_o_];
+                const auto* const z_g = f_grp + nontarget_term_off(aut, g);
+                const hydra3::v8_dfa::TermInfo* const nt_terms = nontarget_terms(aut, g);
+                const u16 q_end = nontarget_term_end(aut, g, rc_o_);
                 for (int idx = 0; idx < detail_v8_mwd::kNumAggFlip; ++idx) {
                     if (detail_v8_mwd::kAggFlip.flipped[static_cast<std::size_t>(idx)] == 0U) {
                         continue;
@@ -5082,16 +6346,22 @@ private:
                         }
                         for (u16 q = 0U; q < q_end; ++q) {
                             const auto& zv = z_g[q];
-                            const hydra3::v8_dfa::TermInfo ti = terms[q];
+                            const hydra3::v8_dfa::TermInfo ti = nt_terms[q];
                             const int nt = t + static_cast<int>(ti.tot);
                             if (nt > rc_o_) {
                                 break;
                             }
-                            const u8 na_g = aut.fwd_agg(cmode, agg_g, ti.std_cls, ti.chii_cls);
+                            const u8 scls = is_fast
+                                ? hydra3::v8_joint_dfa::detail::kFastToMarkedStdCls[ti.std_cls]
+                                : ti.std_cls;
+                            const u8 ccls = is_fast
+                                ? hydra3::v8_joint_dfa::detail::kFastToMarkedChiiCls[ti.chii_cls]
+                                : ti.chii_cls;
+                            const u8 na_g = aut.fwd_agg(cmode, agg_g, scls, ccls);
                             if (na_g == kMarkedAggBothDead) {
                                 continue;
                             }
-                            const u8 na_gp = aut.fwd_agg(cmode, agg_gp, ti.std_cls, ti.chii_cls);
+                            const u8 na_gp = aut.fwd_agg(cmode, agg_gp, scls, ccls);
                             const u8 nidx = detail_v8_mwd::lookup_agg_flip_idx(na_g, na_gp);
                             if (detail_v8_mwd::kAggFlip.flipped[nidx] == 0U) {
                                 continue;
@@ -5228,11 +6498,11 @@ private:
                 const hydra3::v8_dfa::TermInfo* const terms =
                     (g < 3) ? aut.suit().terms : aut.honor().terms;
                 if (pos >= n_target_) {
+                    const bool is_fast = nontarget_uses_fast_[static_cast<std::size_t>(g)];
                     const auto* const f_grp = nontarget_f_dora_ptr(g);
-                    const auto* const z_g = (g < 3) ? (f_grp + aut.suit().layer_off[kSuitRanks])
-                                                    : (f_grp + aut.honor().layer_off[kHonorFaces]);
-                    const u16 q_end = (g < 3) ? aut.suit().layer_tot_end[kSuitRanks][rc_o_]
-                                              : aut.honor().layer_tot_end[kHonorFaces][rc_o_];
+                    const auto* const z_g = f_grp + nontarget_term_off(aut, g);
+                    const hydra3::v8_dfa::TermInfo* const nt_terms = nontarget_terms(aut, g);
+                    const u16 q_end = nontarget_term_end(aut, g, rc_o_);
                     u8 term_dmask[kMarkedSuitTermCap] = {};
                     for (int idx = 0; idx < detail_v8_mwd::kNumAggFlip; ++idx) {
                         if (detail_v8_mwd::kAggFlip.flipped[static_cast<std::size_t>(idx)] == 0U) {
@@ -5248,17 +6518,22 @@ private:
                         for (int t = 0; t <= rc_o_; ++t) {
                             const auto& base = ft_at(pos, idx, t);
                             for (u16 q = 0U; q < q_end; ++q) {
-                                const hydra3::v8_dfa::TermInfo ti = terms[q];
+                                const hydra3::v8_dfa::TermInfo ti = nt_terms[q];
                                 const int nt = t + static_cast<int>(ti.tot);
                                 if (nt > rc_o_) {
                                     break;
                                 }
-                                const u8 na_g = aut.fwd_agg(cmode, agg_g, ti.std_cls, ti.chii_cls);
+                                const u8 scls = is_fast
+                                    ? hydra3::v8_joint_dfa::detail::kFastToMarkedStdCls[ti.std_cls]
+                                    : ti.std_cls;
+                                const u8 ccls = is_fast ? hydra3::v8_joint_dfa::detail::
+                                                              kFastToMarkedChiiCls[ti.chii_cls]
+                                                        : ti.chii_cls;
+                                const u8 na_g = aut.fwd_agg(cmode, agg_g, scls, ccls);
                                 if (na_g == kMarkedAggBothDead) {
                                     continue;
                                 }
-                                const u8 na_gp =
-                                    aut.fwd_agg(cmode, agg_gp, ti.std_cls, ti.chii_cls);
+                                const u8 na_gp = aut.fwd_agg(cmode, agg_gp, scls, ccls);
                                 const u8 nidx = detail_v8_mwd::lookup_agg_flip_idx(na_g, na_gp);
                                 const u8 nxt_dm = gl_at(pos + 1, nidx, nt);
                                 if (nxt_dm == 0U) {
@@ -5304,7 +6579,7 @@ private:
                         out_usable_cap + f_off
                     );
                 } else {
-                    const auto& dag = target_dags_[static_cast<std::size_t>(pos)];
+                    const auto& dag = active_dag(pos);
                     const auto& fm = dag_trop[static_cast<std::size_t>(pos)];
                     std::vector<u8> state_dmask(dag.num_states(), 0U);
                     const u32 t_beg = dag.term_begin();
@@ -5537,6 +6812,83 @@ private:
         }
     }
 
+    template <int kLayers, u16 kStateCap, u16 kFwdCap, u16 kEdgeCap, u16 kTermCap>
+    void backward_usable_caps_dora_fast_impl(
+        const hydra3::v8_dfa::LayeredDfaTable<kLayers, kStateCap, kFwdCap, kEdgeCap, kTermCap>& tbl,
+        const u8* cap_grp,
+        const double (*lw0)[5],
+        const double (*lw1)[5],
+        const u8 (*d0_u)[5],
+        const u8 (*d1_u)[5],
+        const DoraVec* f_buf,
+        const u8* term_dmask,
+        u8* out_usable_cap
+    ) const noexcept {
+        u8 live[2][256] = {};
+        const u16 term_end = tbl.layer_tot_end[kLayers][rc_o_];
+        bool any_live = false;
+        for (u16 q = 0U; q < term_end; ++q) {
+            live[kLayers & 1][q] = term_dmask[q];
+            if (term_dmask[q] != 0U) {
+                any_live = true;
+            }
+        }
+        if (!any_live) {
+            return;
+        }
+        for (int r = kLayers - 1; r >= 0; --r) {
+            const u16 prev_off = tbl.layer_off[r];
+            const u16 prev_end = tbl.layer_tot_end[r][rc_o_];
+            const u8* const curr_lv = live[(r + 1) & 1];
+            u8* const prev_lv = live[r & 1];
+            const DoraVec* const f_prev = f_buf + prev_off;
+            const int cap = static_cast<int>(cap_grp[r]);
+            u8 max_c = out_usable_cap[r];
+            for (u16 u = 0U; u < prev_end; ++u) {
+                const auto& fu = f_prev[u];
+                const int rem = rc_o_ - static_cast<int>(tbl.state_tot[prev_off + u]);
+                const int cmax = (cap < rem) ? cap : rem;
+                const u8* const row = tbl.fwd[prev_off + u];
+                u8 u_dm = 0U;
+                for (int c = 0; c <= cmax; ++c) {
+                    const u8 v = row[c];
+                    if (v == hydra3::v8_dfa::kDeadState || curr_lv[v] == 0U) {
+                        continue;
+                    }
+                    const u8 ndm = curr_lv[v];
+                    bool edge_live = false;
+                    if (lw0[r][c] > detail_v8_mwd::kNegInf) {
+                        const int del = static_cast<int>(d0_u[r][c]);
+                        for (int d = 0; d < detail_v8_mwd::kNumDoraStates; ++d) {
+                            if (fu[static_cast<std::size_t>(d)] > detail_v8_mwd::kNegInf &&
+                                ((ndm >> static_cast<unsigned>(detail_v8_mwd::sat3_add(d, del))) &
+                                 1U) != 0U) {
+                                u_dm = static_cast<u8>(u_dm | (1U << static_cast<unsigned>(d)));
+                                edge_live = true;
+                            }
+                        }
+                    }
+                    if (lw1[r][c] > detail_v8_mwd::kNegInf) {
+                        const int del = static_cast<int>(d1_u[r][c]);
+                        for (int d = 0; d < detail_v8_mwd::kNumDoraStates; ++d) {
+                            if (fu[static_cast<std::size_t>(d)] > detail_v8_mwd::kNegInf &&
+                                ((ndm >> static_cast<unsigned>(detail_v8_mwd::sat3_add(d, del))) &
+                                 1U) != 0U) {
+                                u_dm = static_cast<u8>(u_dm | (1U << static_cast<unsigned>(d)));
+                                edge_live = true;
+                            }
+                        }
+                    }
+                    if (edge_live && static_cast<u8>(c) > max_c) {
+                        max_c = static_cast<u8>(c);
+                    }
+                }
+                prev_lv[u] = u_dm;
+            }
+            out_usable_cap[r] = max_c;
+        }
+    }
+
     void backward_usable_caps_dora_table(
         const MarkedGenbutsuAutomaton& aut,
         int grp_id,
@@ -5550,6 +6902,34 @@ private:
         u16 gm,
         u8* out_usable_cap
     ) const noexcept {
+        if (nontarget_uses_fast_[static_cast<std::size_t>(grp_id)]) {
+            if (grp_id < 3) {
+                backward_usable_caps_dora_fast_impl(
+                    fast_dfa_->suit(),
+                    cap_grp,
+                    lw0,
+                    lw1,
+                    d0_u,
+                    d1_u,
+                    f_buf,
+                    term_dmask,
+                    out_usable_cap
+                );
+            } else {
+                backward_usable_caps_dora_fast_impl(
+                    fast_dfa_->honor(),
+                    cap_grp,
+                    lw0,
+                    lw1,
+                    d0_u,
+                    d1_u,
+                    f_buf,
+                    term_dmask,
+                    out_usable_cap
+                );
+            }
+            return;
+        }
         if (grp_id < 3) {
             backward_usable_caps_dora_impl(
                 aut.suit(),

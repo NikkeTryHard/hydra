@@ -45,10 +45,12 @@ using hydra3::tpu_ext::EpsFlatSlice;
 using hydra3::tpu_ext::EpsilonBatchBuffers;
 using hydra3::tpu_ext::EpsilonSingleRow;
 using hydra3::tpu_ext::ExtCohort;
+using hydra3::tpu_ext::ExtCohortTerminalResults;
 using hydra3::tpu_ext::ExtEvalPool;
 using hydra3::tpu_ext::ExtHarvestResult;
 using hydra3::tpu_ext::ExtOppKind;
 using hydra3::tpu_ext::ExtParityHelper;
+using hydra3::tpu_ext::MixedGameRecord;
 using hydra3::tpu_host::BeliefSearchPool;
 #ifdef HYDRA3_HAS_BC_RUST
 using hydra3::tpu_host::BcTpuManifestSummary;
@@ -1663,6 +1665,79 @@ std::vector<int> parse_bucket_seq(const nb::object& obj, const char* name) {
     return out;
 }
 
+std::vector<int> parse_bucket_int_or_seq(const nb::object& obj, const char* name) {
+    if (obj.is_none()) {
+        return {};
+    }
+    if (nb::isinstance<nb::int_>(obj) && !nb::isinstance<nb::bool_>(obj)) {
+        const int v = nb::cast<int>(obj);
+        return (v > 0) ? std::vector<int>{v} : std::vector<int>{};
+    }
+    return parse_bucket_seq(obj, name);
+}
+
+std::array<std::array<std::uint8_t, 4>, 3> parse_mixed_rel_patterns(const nb::object& obj) {
+    std::array<std::array<std::uint8_t, 4>, 3> pats{};
+    if (nb::isinstance<nb::list>(obj) || nb::isinstance<nb::tuple>(obj)) {
+        std::size_t r = 0U;
+        for (nb::handle row : obj) {
+            if (r >= 3U) {
+                throw std::invalid_argument("rel_patterns must have shape (3, 4)");
+            }
+            std::size_t c = 0U;
+            for (nb::handle val : row) {
+                if (c >= 4U) {
+                    throw std::invalid_argument("rel_patterns must have shape (3, 4)");
+                }
+                const int iv = nb::cast<int>(val);
+                if (iv < 0 || iv > 255) {
+                    throw std::invalid_argument("rel_patterns entries must be in [0, 255]");
+                }
+                pats[r][c] = static_cast<std::uint8_t>(iv);
+                ++c;
+            }
+            if (c != 4U) {
+                throw std::invalid_argument("rel_patterns must have shape (3, 4)");
+            }
+            ++r;
+        }
+        if (r != 3U) {
+            throw std::invalid_argument("rel_patterns must have shape (3, 4)");
+        }
+        return pats;
+    }
+    auto arr = nb::cast<nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>>(obj);
+    if (arr.ndim() != 2U || arr.shape(0) != 3U || arr.shape(1) != 4U) {
+        throw std::invalid_argument("rel_patterns ndarray must have shape (3, 4)");
+    }
+    const auto dt = arr.dtype();
+    auto read_elem = [&](std::size_t idx) -> int {
+        if (dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::UInt) && dt.bits == 8U) {
+            return static_cast<int>(static_cast<const std::uint8_t*>(arr.data())[idx]);
+        }
+        if (dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int) && dt.bits == 8U) {
+            return static_cast<int>(static_cast<const std::int8_t*>(arr.data())[idx]);
+        }
+        if (dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int) && dt.bits == 32U) {
+            return static_cast<int>(static_cast<const std::int32_t*>(arr.data())[idx]);
+        }
+        if (dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int) && dt.bits == 64U) {
+            return static_cast<int>(static_cast<const std::int64_t*>(arr.data())[idx]);
+        }
+        throw std::invalid_argument("rel_patterns ndarray must have uint8/int8/int32/int64 dtype");
+    };
+    for (std::size_t r = 0U; r < 3U; ++r) {
+        for (std::size_t c = 0U; c < 4U; ++c) {
+            const int iv = read_elem(r * 4U + c);
+            if (iv < 0 || iv > 255) {
+                throw std::invalid_argument("rel_patterns entries must be in [0, 255]");
+            }
+            pats[r][c] = static_cast<std::uint8_t>(iv);
+        }
+    }
+    return pats;
+}
+
 struct OptionalInt32Arg {
     nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> hold;
     std::vector<std::int32_t> owned;
@@ -1702,6 +1777,26 @@ struct OptionalInt32Arg {
         ptr = owned.data();
     }
 };
+
+void parse_int32_1d_or_seq(const nb::object& obj, const char* name, OptionalInt32Arg& out) {
+    if (obj.is_none()) {
+        return;
+    }
+    if (nb::isinstance<nb::list>(obj) || nb::isinstance<nb::tuple>(obj)) {
+        out.owned.clear();
+        try {
+            for (nb::handle item : obj) {
+                out.owned.push_back(nb::cast<std::int32_t>(item));
+            }
+        } catch (const nb::cast_error&) {
+            throw std::invalid_argument(std::string(name) + " must be a sequence of ints");
+        }
+        out.len = static_cast<int>(out.owned.size());
+        out.ptr = out.owned.empty() ? nullptr : out.owned.data();
+        return;
+    }
+    out.parse(obj, name);
+}
 
 struct OptionalMortalArg {
     nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> hold;
@@ -1856,13 +1951,13 @@ nb::dict ext_cohort_prep_to_dict(const ExtEvalPool& pool, int cohort_idx) {
     if (coh.n_hero > 0 && coh.b_hero > 0) {
         const auto bh = static_cast<std::size_t>(coh.b_hero);
         d["hero_tok_pad128_u16"] = view_nd(coh.hero_tok_pad128, {bh, 39U, 128U});
-        if (hydra3::tpu_host::wire_has_tok_ext(coh.hero_wire_version)) {
+        if (coh.hero_needs_tok_ext() && coh.hero_tok_ext.ptr != nullptr) {
             d["hero_tok_ext_u16"] = view_nd(
                 coh.hero_tok_ext,
                 {bh, 39U, static_cast<std::size_t>(mahcu::kTokExtColsV73)}
             );
         }
-        if (hydra3::tpu_host::wire_has_cand_feat(coh.hero_wire_version)) {
+        if (coh.hero_needs_cand_feat() && coh.hero_cand_feat.ptr != nullptr) {
             d["hero_cand_feat_u16"] = view_nd(
                 coh.hero_cand_feat,
                 {bh, 32U, static_cast<std::size_t>(mahcu::kCandFeatColsV73)}
@@ -1873,6 +1968,10 @@ nb::dict ext_cohort_prep_to_dict(const ExtEvalPool& pool, int cohort_idx) {
         d["hero_event_lens"] = view_nd(coh.hero_event_lens, {bh});
         d["hero_desc_bk"] = view_nd(coh.hero_desc_bk, {bh, 32U, 16U});
         d["hero_legal_counts"] = view_nd(coh.hero_legal_counts, {bh});
+    }
+    if (pool.mixed_mode()) {
+        const std::size_t nh = coh.hero_slot_policy.size();
+        d["hero_slot_policy"] = copy_ptr_nd(coh.hero_slot_policy.data(), nh, {nh});
     }
 
     if (coh.n_opp > 0 && coh.b_opp > 0) {
@@ -2041,6 +2140,49 @@ nb::dict ext_harvest_to_dict(const ExtHarvestResult& h) {
     d["combat_3v1"] = copy_ptr_nd(cb3, cs, {cs});
     d["games_finished"] = nb::int_(h.games_finished);
     d["games_timed_out"] = nb::int_(h.games_timed_out);
+    return d;
+}
+
+nb::dict ext_mixed_records_to_dict(const std::vector<MixedGameRecord>& recs) {
+    const std::size_t n = recs.size();
+    constexpr std::size_t kC20 = 20U;
+    std::vector<std::int32_t> quad(n);
+    std::vector<std::uint8_t> seat_o(n);
+    std::vector<std::uint8_t> seat_policy(n * 4U);
+    std::vector<std::uint8_t> rank4(n * 4U);
+    std::vector<std::int32_t> score4(n * 4U);
+    std::vector<float> cv_o(n * kC20);
+    for (std::size_t i = 0U; i < n; ++i) {
+        const MixedGameRecord& r = recs[i];
+        quad[i] = static_cast<std::int32_t>(r.quad);
+        seat_o[i] = r.seat_o;
+        for (std::size_t p = 0U; p < 4U; ++p) {
+            seat_policy[i * 4U + p] = r.seat_policy[p];
+            rank4[i * 4U + p] = r.rank4[p];
+            score4[i * 4U + p] = r.score4[p];
+        }
+        std::memcpy(cv_o.data() + i * kC20, r.cv_o.data(), kC20 * sizeof(float));
+    }
+    nb::dict d;
+    d["quad"] = copy_ptr_nd(quad.data(), n, {n});
+    d["seat_o"] = copy_ptr_nd(seat_o.data(), n, {n});
+    d["seat_policy"] = copy_ptr_nd(seat_policy.data(), n * 4U, {n, 4U});
+    d["rank4"] = copy_ptr_nd(rank4.data(), n * 4U, {n, 4U});
+    d["score4"] = copy_ptr_nd(score4.data(), n * 4U, {n, 4U});
+    d["cv_o"] = copy_ptr_nd(cv_o.data(), n * kC20, {n, kC20});
+    return d;
+}
+
+nb::dict ext_cohort_terminal_results_to_dict(const ExtCohortTerminalResults& r) {
+    const auto bu = static_cast<std::size_t>(std::max(0, r.batch));
+    nb::dict d;
+    d["terminated"] = copy_ptr_nd(r.terminated.data(), bu, {bu});
+    d["rank4"] = copy_ptr_nd(r.rank4.data(), bu * 4U, {bu, 4U});
+    d["score4"] = copy_ptr_nd(r.score4.data(), bu * 4U, {bu, 4U});
+    d["lane_quad"] = copy_ptr_nd(r.lane_quad.data(), bu, {bu});
+    d["lane_dir"] = copy_ptr_nd(r.lane_dir.data(), bu, {bu});
+    d["lane_seat"] = copy_ptr_nd(r.lane_seat.data(), bu, {bu});
+    d["lane_step_count"] = copy_ptr_nd(r.lane_step_count.data(), bu, {bu});
     return d;
 }
 
@@ -7759,10 +7901,159 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("cohort_idx"),
             nb::arg("hero_slots")
         )
+        .def(
+            "set_mixed_seat_patterns",
+            [](ExtEvalPool& self,
+               bool enabled,
+               const nb::object& rel_patterns,
+               int hero_b_wire_version,
+               bool force_swap_seed) {
+                std::array<std::array<std::uint8_t, 4>, 3> pats{};
+                if (!rel_patterns.is_none()) {
+                    pats = parse_mixed_rel_patterns(rel_patterns);
+                } else if (enabled) {
+                    throw std::invalid_argument(
+                        "set_mixed_seat_patterns: rel_patterns must not be None when enabled=True"
+                    );
+                }
+                nb::gil_scoped_release release;
+                self.set_mixed_seat_patterns(enabled, pats, hero_b_wire_version, force_swap_seed);
+            },
+            nb::arg("enabled"),
+            nb::arg("rel_patterns") = nb::none(),
+            nb::arg("hero_b_wire_version") = mahcu::kWireVersionV72,
+            nb::arg("force_swap_seed") = true
+        )
+        .def(
+            "get_mixed_game_records",
+            [](const ExtEvalPool& self) {
+                std::vector<MixedGameRecord> recs;
+                {
+                    nb::gil_scoped_release release;
+                    recs = self.get_mixed_game_records();
+                }
+                return ext_mixed_records_to_dict(recs);
+            }
+        )
+        .def(
+            "clear_hanchan_snaps",
+            [](ExtEvalPool& self) {
+                nb::gil_scoped_release release;
+                self.clear_hanchan_snaps();
+            }
+        )
+        .def(
+            "save_hanchan_snaps",
+            [](ExtEvalPool& self,
+               int cohort,
+               const nb::object& lanes,
+               const nb::object& dst_slots) {
+                if (lanes.is_none() || dst_slots.is_none()) {
+                    throw std::invalid_argument(
+                        "save_hanchan_snaps: lanes and dst_slots must not be None"
+                    );
+                }
+                OptionalInt32Arg lanes_arg;
+                parse_int32_1d_or_seq(lanes, "lanes", lanes_arg);
+                OptionalInt32Arg dst_arg;
+                parse_int32_1d_or_seq(dst_slots, "dst_slots", dst_arg);
+                if (lanes_arg.len != dst_arg.len) {
+                    throw std::invalid_argument(
+                        "save_hanchan_snaps: lanes and dst_slots must have identical length"
+                    );
+                }
+                nb::gil_scoped_release release;
+                self.save_hanchan_snaps(cohort, lanes_arg.ptr, dst_arg.ptr, lanes_arg.len);
+            },
+            nb::arg("cohort"),
+            nb::arg("lanes"),
+            nb::arg("dst_slots")
+        )
+        .def(
+            "load_hanchan_snaps",
+            [](ExtEvalPool& self,
+               int cohort,
+               const nb::object& snap_ids,
+               const nb::object& force_first_actions,
+               const nb::object& b_hero_bucket,
+               const nb::object& b_opp_bucket,
+               const nb::kwargs& kw) {
+                nb::object hb_obj = b_hero_bucket;
+                nb::object ob_obj = b_opp_bucket;
+                for (auto [k, v] : kw) {
+                    const std::string key = nb::cast<std::string>(k);
+                    if (key == "b_hero_buckets") {
+                        if (!hb_obj.is_none()) {
+                            throw std::invalid_argument(
+                                "load_hanchan_snaps: pass only one of b_hero_bucket or "
+                                "b_hero_buckets"
+                            );
+                        }
+                        hb_obj = nb::borrow<nb::object>(v);
+                    } else if (key == "b_opp_buckets") {
+                        if (!ob_obj.is_none()) {
+                            throw std::invalid_argument(
+                                "load_hanchan_snaps: pass only one of b_opp_bucket or "
+                                "b_opp_buckets"
+                            );
+                        }
+                        ob_obj = nb::borrow<nb::object>(v);
+                    } else {
+                        throw std::invalid_argument(
+                            "load_hanchan_snaps: unexpected keyword argument '" + key + "'"
+                        );
+                    }
+                }
+                if (snap_ids.is_none()) {
+                    throw std::invalid_argument("load_hanchan_snaps: snap_ids must not be None");
+                }
+                OptionalInt32Arg sid_arg;
+                parse_int32_1d_or_seq(snap_ids, "snap_ids", sid_arg);
+                OptionalInt32Arg fa_arg;
+                parse_int32_1d_or_seq(force_first_actions, "force_first_actions", fa_arg);
+                const std::vector<int> hb = parse_bucket_int_or_seq(hb_obj, "b_hero_bucket");
+                const std::vector<int> ob = parse_bucket_int_or_seq(ob_obj, "b_opp_bucket");
+                {
+                    nb::gil_scoped_release release;
+                    self.load_hanchan_snaps(
+                        cohort,
+                        sid_arg.ptr,
+                        sid_arg.len,
+                        fa_arg.ptr,
+                        fa_arg.len,
+                        hb,
+                        ob
+                    );
+                }
+                return ext_cohort_prep_to_dict(self, cohort);
+            },
+            nb::arg("cohort"),
+            nb::arg("snap_ids"),
+            nb::arg("force_first_actions") = nb::none(),
+            nb::arg("b_hero_bucket") = nb::none(),
+            nb::arg("b_opp_bucket") = nb::none(),
+            nb::arg("kwargs")
+        )
+        .def(
+            "get_cohort_terminal_results",
+            [](const ExtEvalPool& self, int cohort) {
+                ExtCohortTerminalResults res;
+                {
+                    nb::gil_scoped_release release;
+                    res = self.get_cohort_terminal_results(cohort);
+                }
+                return ext_cohort_terminal_results_to_dict(res);
+            },
+            nb::arg("cohort")
+        )
         .def_prop_ro("batch_per_cohort", &ExtEvalPool::batch_per_cohort)
         .def_prop_ro("num_cohorts", &ExtEvalPool::num_cohorts)
         .def_prop_ro("num_threads", &ExtEvalPool::num_threads)
         .def_prop_ro("hero_wire_version", &ExtEvalPool::hero_wire_version)
+        .def_prop_ro("hero_b_wire_version", &ExtEvalPool::hero_b_wire_version)
+        .def_prop_ro("mixed_mode", &ExtEvalPool::mixed_mode)
+        .def_prop_ro("disable_refill", &ExtEvalPool::disable_refill)
+        .def_prop_ro("hanchan_snap_count", &ExtEvalPool::hanchan_snap_count)
         .def_prop_ro("opp_wire_version", &ExtEvalPool::opp_wire_version)
         .def_prop_ro("opp_type", &ExtEvalPool::opp_type)
         .def_prop_rw(

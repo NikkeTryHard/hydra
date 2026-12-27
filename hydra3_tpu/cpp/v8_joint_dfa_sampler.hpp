@@ -637,6 +637,205 @@ inline i32 intern_marked_terminal(
     return tid;
 }
 
+// Exact bijection mapping UnifiedTenpaiAutomaton (zero-genbutsu) terminal classes onto
+// MarkedGenbutsuAutomaton terminal classes (forb_comp == 0 identically). Both arrays are
+// strictly increasing, preserving the exact terminal sort order of both tables.
+inline constexpr u8 kFastToMarkedStdCls[hydra3::v8_dfa::kNumStdCls] = {
+    kMStdDead,
+    kMStdC0,
+    kMStdWpOk,
+    kMStdCpOnly,
+    kMStdW0Ok,
+    kMStdCpW0Ok,
+};
+
+inline constexpr u8 kFastToMarkedChiiCls[hydra3::v8_dfa::kNumChiiCls] = {
+    kMChiiAllPairs,
+    kMChiiOneOk,
+    kMChiiDead,
+};
+
+// Prefix-memoized forward DP on the L1-resident UnifiedTenpaiAutomaton LayeredDfaTable.
+// Layers 0..prefix_len are reused directly from root_f without copying; layers
+// prefix_len+1..kLayers are computed into local_f. When prefix_len == 0, root_f is unused.
+template <int kLayers, u16 kStateCap, u16 kFwdCap, u16 kEdgeCap, u16 kTermCap>
+inline void fast_table_forward_dp_prefix(
+    const hydra3::v8_dfa::LayeredDfaTable<kLayers, kStateCap, kFwdCap, kEdgeCap, kTermCap>& tbl,
+    const u8* eff_cap,
+    const double (*b_pow)[5],
+    int rc_o,
+    const double* root_f,
+    int prefix_len,
+    double* local_f
+) noexcept {
+    assert(rc_o >= 0 && rc_o <= kMaxConcealed);
+    if (rc_o < 0 || rc_o > kMaxConcealed || prefix_len >= kLayers) {
+        return;
+    }
+    if (prefix_len <= 0) {
+        local_f[0] = 1.0;
+    }
+    const int r_start = (prefix_len > 0) ? prefix_len : 0;
+    for (int r = r_start; r < kLayers; ++r) {
+        const u16 prev_off = tbl.layer_off[r];
+        const u16 curr_off = tbl.layer_off[r + 1];
+        const u16 prev_end = tbl.layer_tot_end[r][rc_o];
+        const u16 curr_end = tbl.layer_tot_end[r + 1][rc_o];
+        double* const curr = local_f + curr_off;
+        std::memset(curr, 0, static_cast<std::size_t>(curr_end) * sizeof(double));
+        const double* const prev = (root_f != nullptr && prefix_len > 0 && r == prefix_len)
+            ? (root_f + prev_off)
+            : (local_f + prev_off);
+        const int cap = static_cast<int>(eff_cap[r]);
+        const double* const wp = b_pow[r];
+        for (u16 u = 0U; u < prev_end; ++u) {
+            const double fu = prev[u];
+            if (fu == 0.0) {
+                continue;
+            }
+            const int rem = rc_o - static_cast<int>(tbl.state_tot[prev_off + u]);
+            const int cmax = (cap < rem) ? cap : rem;
+            const u8* const row = tbl.fwd[prev_off + u];
+            for (int c = 0; c <= cmax; ++c) {
+                const u8 v = row[c];
+                if (v != hydra3::v8_dfa::kDeadState) {
+                    curr[v] += fu * wp[c];
+                }
+            }
+        }
+    }
+}
+
+// Split-buffer backward marginals for UnifiedTenpaiAutomaton LayeredDfaTable matching
+// fast_table_forward_dp_prefix (layers <= prefix_len read from root_f, > prefix_len from local_f).
+template <int kLayers, u16 kStateCap, u16 kFwdCap, u16 kEdgeCap, u16 kTermCap>
+inline void fast_table_backward_marginals_split(
+    const hydra3::v8_dfa::LayeredDfaTable<kLayers, kStateCap, kFwdCap, kEdgeCap, kTermCap>& tbl,
+    const u8* eff_cap,
+    const double (*b_pow)[5],
+    const double* root_f,
+    int prefix_len,
+    const double* local_f,
+    const double* b_term,
+    int rc_o,
+    double* out_e_cnt
+) noexcept {
+    assert(rc_o >= 0 && rc_o <= kMaxConcealed);
+    if (rc_o < 0 || rc_o > kMaxConcealed) {
+        return;
+    }
+    double b_layer[2][256];
+    const u16 term_off = tbl.layer_off[kLayers];
+    const u16 term_end = tbl.layer_tot_end[kLayers][rc_o];
+    const double* const f_term =
+        ((root_f != nullptr && prefix_len >= kLayers) ? root_f : local_f) + term_off;
+    double* const b_term_dst = b_layer[kLayers & 1];
+    bool any_live = false;
+    for (u16 q = 0U; q < term_end; ++q) {
+        const double bt = (f_term[q] > 0.0) ? b_term[q] : 0.0;
+        b_term_dst[q] = bt;
+        if (bt > 0.0) {
+            any_live = true;
+        }
+    }
+    if (!any_live) {
+        for (int r = 0; r < kLayers; ++r) {
+            out_e_cnt[r] = 0.0;
+        }
+        return;
+    }
+    for (int r = kLayers - 1; r >= 0; --r) {
+        const u16 prev_off = tbl.layer_off[r];
+        const u16 prev_end = tbl.layer_tot_end[r][rc_o];
+        const double* const b_curr = b_layer[(r + 1) & 1];
+        double* const b_prev = b_layer[r & 1];
+        const double* const f_prev =
+            ((root_f != nullptr && prefix_len > 0 && r <= prefix_len) ? root_f : local_f) +
+            prev_off;
+        const int cap = static_cast<int>(eff_cap[r]);
+        const double* const wp = b_pow[r];
+        double e_face = 0.0;
+        for (u16 u = 0U; u < prev_end; ++u) {
+            const double fu = f_prev[u];
+            if (fu == 0.0) {
+                if (r > 0) {
+                    b_prev[u] = 0.0;
+                }
+                continue;
+            }
+            const int rem = rc_o - static_cast<int>(tbl.state_tot[prev_off + u]);
+            const int cmax = (cap < rem) ? cap : rem;
+            const u8* const row = tbl.fwd[prev_off + u];
+            const u8 v0 = row[0];
+            double bu = (v0 != hydra3::v8_dfa::kDeadState) ? b_curr[v0] : 0.0;
+            double fu_e = 0.0;
+            for (int c = 1; c <= cmax; ++c) {
+                const u8 v = row[c];
+                if (v != hydra3::v8_dfa::kDeadState) {
+                    const double wb = wp[c] * b_curr[v];
+                    bu += wb;
+                    fu_e += static_cast<double>(c) * wb;
+                }
+            }
+            if (fu_e > 0.0) {
+                e_face += fu * fu_e;
+            }
+            if (r > 0) {
+                b_prev[u] = bu;
+            }
+        }
+        out_e_cnt[r] = e_face;
+    }
+}
+
+// Split-buffer reverse sampling for UnifiedTenpaiAutomaton LayeredDfaTable matching
+// fast_table_forward_dp_prefix (layers <= prefix_len read from root_f, > prefix_len from local_f).
+template <int kLayers, u16 kStateCap, u16 kFwdCap, u16 kEdgeCap, u16 kTermCap>
+inline void fast_table_reverse_sample_split(
+    const hydra3::v8_dfa::LayeredDfaTable<kLayers, kStateCap, kFwdCap, kEdgeCap, kTermCap>& tbl,
+    const u8* eff_cap,
+    const double (*b_pow)[5],
+    const double* root_f,
+    int prefix_len,
+    const double* local_f,
+    u8 term_id,
+    u64& rng,
+    u8* out_counts,
+    double* out_log_q_fb
+) noexcept {
+    u8 v = term_id;
+    for (int r = kLayers - 1; r >= 0; --r) {
+        const double* const prev =
+            ((root_f != nullptr && prefix_len > 0 && r <= prefix_len) ? root_f : local_f) +
+            tbl.layer_off[r];
+        const u8 cap = eff_cap[r];
+        const double* const wp = b_pow[r];
+        const u16 base = tbl.rev_layer_off[r];
+        const u16 e_beg = tbl.rev_offsets[base + v];
+        const u16 e_end = tbl.rev_offsets[base + v + 1U];
+
+        double edge_w[hydra3::v8_dfa::kMaxRevInDeg] = {};
+        int n_cand = 0;
+        double total_in = 0.0;
+        for (u16 ei = e_beg; ei < e_end; ++ei) {
+            const hydra3::v8_dfa::RevEdge e = tbl.rev_edges[ei];
+            if (e.count > cap) {
+                break;
+            }
+            const double w = prev[e.prev] * wp[e.count];
+            edge_w[n_cand++] = w;
+            total_in += w;
+        }
+        const int ci = hydra3::v8_dfa::detail::sample_discrete(edge_w, n_cand, total_in, rng);
+        const hydra3::v8_dfa::RevEdge chosen = tbl.rev_edges[e_beg + static_cast<u16>(ci)];
+        out_counts[r] = chosen.count;
+        if (out_log_q_fb != nullptr) {
+            *out_log_q_fb += std::log(edge_w[ci]) - std::log(total_in);
+        }
+        v = chosen.prev;
+    }
+}
+
 }  // namespace detail
 
 struct SeatSpec {
@@ -718,11 +917,142 @@ struct MarkedSuitDfaCensus {
     std::size_t lut_bytes = 0U;
 };
 
+struct BagRootDpCache {
+    bool valid = false;
+    int rc_o = 0;
+    bool include_copy_mult = true;
+    double log_scale = 0.0;
+    u8 root_avail[kTileFaces] = {};
+    u8 root_orig_cap[kTileFaces] = {};
+    double theta[kTileFaces] = {};
+    double root_bh_pow[kTileFaces][5] = {};
+    double root_w_hat[kTileFaces][5] = {};
+    double root_log_w[kTileFaces][5] = {};
+    double root_dp[kTileFaces + 1][kMaxConcealed + 1] = {};
+};
+
 // Exact unconstrained multinomial/bag forward-backward DP over rc_o in [0..13] tiles with
 // binomial copy multiplicities C(r_f, k) * exp(k * theta_f), fast shifted-double path, and
 // overflow-proof log-space fallback.
 class UnconstrainedBagWorkspace {
 public:
+    void capture_root_cache(BagRootDpCache& cache) const noexcept {
+        cache.valid = false;
+        if (!prepared_ || use_log_space_ || rc_o_ <= 0) {
+            return;
+        }
+        cache.rc_o = rc_o_;
+        cache.include_copy_mult = include_copy_mult_;
+        cache.log_scale = log_scale_;
+        std::memcpy(cache.root_avail, avail_clamped_, sizeof(cache.root_avail));
+        std::memcpy(cache.root_orig_cap, orig_cap_, sizeof(cache.root_orig_cap));
+        std::memcpy(cache.theta, theta_, sizeof(cache.theta));
+        std::memcpy(cache.root_bh_pow, bh_pow_, sizeof(cache.root_bh_pow));
+        std::memcpy(cache.root_w_hat, w_hat_, sizeof(cache.root_w_hat));
+        std::memcpy(cache.root_log_w, log_w_, sizeof(cache.root_log_w));
+        std::memcpy(cache.root_dp, dp_, sizeof(cache.root_dp));
+        cache.valid = true;
+    }
+
+    bool prepare_from_root_cache(
+        int rc_o,
+        const u8 avail34[kTileFaces],
+        const std::array<double, kTileFaces>& theta,
+        bool include_copy_multiplicity,
+        const BagRootDpCache& cache
+    ) noexcept {
+        if (!cache.valid || avail34 == nullptr || cache.rc_o != rc_o ||
+            cache.include_copy_mult != include_copy_multiplicity) {
+            return prepare(rc_o, avail34, theta, include_copy_multiplicity);
+        }
+        prepared_ = false;
+        use_log_space_ = false;
+        rc_o_ = rc_o;
+        include_copy_mult_ = include_copy_multiplicity;
+        log_scale_ = cache.log_scale;
+        z_hat_ = 0.0;
+        log_z_total_ = detail::kNegInf;
+
+        int usable_tiles = 0;
+        int first_diff = kTileFaces;
+        for (int t = 0; t < kTileFaces; ++t) {
+            const u8 a = (avail34[t] > 4U) ? 4U : avail34[t];
+            if (a > cache.root_avail[t]) {
+                return prepare(rc_o, avail34, theta, include_copy_multiplicity);
+            }
+            avail_clamped_[t] = a;
+            theta_[t] = cache.theta[t];
+            const u8 rcap = cache.root_orig_cap[t];
+            if (a == cache.root_avail[t] || rcap == 0U) {
+                orig_cap_[t] = rcap;
+                usable_tiles += static_cast<int>(rcap);
+                std::memcpy(w_hat_[t], cache.root_w_hat[t], sizeof(double) * 5U);
+                std::memcpy(log_w_[t], cache.root_log_w[t], sizeof(double) * 5U);
+            } else {
+                if (first_diff == kTileFaces) {
+                    first_diff = t;
+                }
+                orig_cap_[t] = a;
+                usable_tiles += static_cast<int>(a);
+                w_hat_[t][0] = 1.0;
+                log_w_[t][0] = 0.0;
+                for (int c = 1; c <= 4; ++c) {
+                    if (c <= static_cast<int>(a)) {
+                        const double mult =
+                            include_copy_mult_ ? hydra3::v8_dfa::detail::kBinom[a][c] : 1.0;
+                        const double w = cache.root_bh_pow[t][c] * mult;
+                        if (!std::isfinite(w) || w <= 0.0) {
+                            return prepare(rc_o, avail34, theta, include_copy_multiplicity);
+                        }
+                        w_hat_[t][c] = w;
+                        log_w_[t][c] = static_cast<double>(c) * theta_[t] +
+                            (include_copy_mult_ ? hydra3::v8_dfa::detail::kLogBinom[a][c] : 0.0);
+                    } else {
+                        w_hat_[t][c] = 0.0;
+                        log_w_[t][c] = detail::kNegInf;
+                    }
+                }
+            }
+        }
+        if (usable_tiles < rc_o_) {
+            return false;
+        }
+
+        const int copy_rows = (first_diff < kTileFaces) ? (first_diff + 1) : (kTileFaces + 1);
+        std::memcpy(dp_, cache.root_dp, static_cast<std::size_t>(copy_rows) * sizeof(dp_[0]));
+        if (first_diff < kTileFaces) {
+            std::memset(
+                dp_ + first_diff + 1,
+                0,
+                static_cast<std::size_t>(kTileFaces - first_diff) * sizeof(dp_[0])
+            );
+            for (int f = first_diff; f < kTileFaces; ++f) {
+                const int cap = static_cast<int>(orig_cap_[f]);
+                for (int t = 0; t <= rc_o_; ++t) {
+                    const double ft = dp_[f][t];
+                    if (ft == 0.0) {
+                        continue;
+                    }
+                    const int rem = rc_o_ - t;
+                    const int cmax = (cap < rem) ? cap : rem;
+                    for (int c = 0; c <= cmax; ++c) {
+                        dp_[f + 1][t + c] += ft * w_hat_[f][c];
+                    }
+                }
+            }
+        }
+        z_hat_ = dp_[kTileFaces][rc_o_];
+        if (std::isfinite(z_hat_) && z_hat_ >= 1.0e-100 && z_hat_ <= 1.0e+100) {
+            const double lz = std::log(z_hat_) + static_cast<double>(rc_o_) * log_scale_;
+            if (std::isfinite(lz)) {
+                log_z_total_ = lz;
+                prepared_ = true;
+                return true;
+            }
+        }
+        return prepare(rc_o, avail34, theta, include_copy_multiplicity);
+    }
+
     bool prepare(
         int rc_o,
         const u8 avail34[kTileFaces],
@@ -999,6 +1329,7 @@ private:
     u8 avail_clamped_[kTileFaces] = {};
     u8 orig_cap_[kTileFaces] = {};
     double theta_[kTileFaces] = {};
+    double bh_pow_[kTileFaces][5] = {};
     double w_hat_[kTileFaces][5] = {};
     double log_w_[kTileFaces][5] = {};
     double dp_[kTileFaces + 1][kMaxConcealed + 1] = {};
@@ -1006,8 +1337,10 @@ private:
 
     bool build_fast_weights(bool same_th) noexcept {
         for (int t = 0; t < kTileFaces; ++t) {
+            bh_pow_[t][0] = 1.0;
             w_hat_[t][0] = 1.0;
             for (int c = 1; c <= 4; ++c) {
+                bh_pow_[t][c] = 0.0;
                 w_hat_[t][c] = 0.0;
             }
             const u8 cap = orig_cap_[t];
@@ -1021,6 +1354,7 @@ private:
             const u8 a = avail_clamped_[t];
             double p = bh;
             for (u8 c = 1U; c <= cap; ++c) {
+                bh_pow_[t][c] = p;
                 const double mult = include_copy_mult_ ? hydra3::v8_dfa::detail::kBinom[a][c] : 1.0;
                 const double w = p * mult;
                 if (!std::isfinite(w) || w <= 0.0) {
@@ -1325,26 +1659,33 @@ struct MarkedLayeredDfaTable {
         total_edges = static_cast<u16>(edge_cursor);
     }
 
-    void forward_dp(
+    void forward_dp_prefix(
         const u8* eff_cap,
         const double (*b_pow)[5],
         u16 group_g_mask,
         int rc_o,
-        double* f_buf
+        const double* root_f,
+        int prefix_len,
+        double* local_f
     ) const noexcept {
         assert(rc_o >= 0 && rc_o <= kMaxConcealed);
-        if (rc_o < 0 || rc_o > kMaxConcealed) {
+        if (rc_o < 0 || rc_o > kMaxConcealed || prefix_len >= kLayers) {
             return;
         }
-        f_buf[0] = 1.0;
-        for (int r = 0; r < kLayers; ++r) {
+        if (prefix_len <= 0) {
+            local_f[0] = 1.0;
+        }
+        const int r_start = (prefix_len > 0) ? prefix_len : 0;
+        for (int r = r_start; r < kLayers; ++r) {
             const u16 prev_off = layer_off[r];
             const u16 curr_off = layer_off[r + 1];
             const u16 prev_end = layer_tot_end[r][rc_o];
             const u16 curr_end = layer_tot_end[r + 1][rc_o];
-            double* const curr = f_buf + curr_off;
+            double* const curr = local_f + curr_off;
             std::memset(curr, 0, static_cast<std::size_t>(curr_end) * sizeof(double));
-            const double* const prev = f_buf + prev_off;
+            const double* const prev = (root_f != nullptr && prefix_len > 0 && r == prefix_len)
+                ? (root_f + prev_off)
+                : (local_f + prev_off);
             const int cap = static_cast<int>(eff_cap[r]);
             const double* const wp = b_pow[r];
             const int g = static_cast<int>((group_g_mask >> static_cast<unsigned>(r)) & 1U);
@@ -1364,6 +1705,16 @@ struct MarkedLayeredDfaTable {
                 }
             }
         }
+    }
+
+    void forward_dp(
+        const u8* eff_cap,
+        const double (*b_pow)[5],
+        u16 group_g_mask,
+        int rc_o,
+        double* f_buf
+    ) const noexcept {
+        forward_dp_prefix(eff_cap, b_pow, group_g_mask, rc_o, nullptr, 0, f_buf);
     }
 
     void forward_tropical_max(
@@ -1469,10 +1820,12 @@ struct MarkedLayeredDfaTable {
         }
     }
 
-    void backward_marginals(
+    void backward_marginals_split(
         const u8* eff_cap,
         const double (*b_pow)[5],
-        const double* f_buf,
+        const double* root_f,
+        int prefix_len,
+        const double* local_f,
         const double* b_term,
         u16 group_g_mask,
         int rc_o,
@@ -1485,7 +1838,8 @@ struct MarkedLayeredDfaTable {
         double b_layer[2][kMaxWidth];
         const u16 term_off = layer_off[kLayers];
         const u16 term_end = layer_tot_end[kLayers][rc_o];
-        const double* const f_term = f_buf + term_off;
+        const double* const f_term =
+            ((root_f != nullptr && prefix_len >= kLayers) ? root_f : local_f) + term_off;
         double* const b_term_dst = b_layer[kLayers & 1];
         bool any_live = false;
         for (u16 q = 0U; q < term_end; ++q) {
@@ -1506,7 +1860,9 @@ struct MarkedLayeredDfaTable {
             const u16 prev_end = layer_tot_end[r][rc_o];
             const double* const b_curr = b_layer[(r + 1) & 1];
             double* const b_prev = b_layer[r & 1];
-            const double* const f_prev = f_buf + prev_off;
+            const double* const f_prev =
+                ((root_f != nullptr && prefix_len > 0 && r <= prefix_len) ? root_f : local_f) +
+                prev_off;
             const int cap = static_cast<int>(eff_cap[r]);
             const double* const wp = b_pow[r];
             const int g = static_cast<int>((group_g_mask >> static_cast<unsigned>(r)) & 1U);
@@ -1544,10 +1900,34 @@ struct MarkedLayeredDfaTable {
         }
     }
 
-    void reverse_sample(
+    void backward_marginals(
         const u8* eff_cap,
         const double (*b_pow)[5],
         const double* f_buf,
+        const double* b_term,
+        u16 group_g_mask,
+        int rc_o,
+        double* out_e_cnt
+    ) const noexcept {
+        backward_marginals_split(
+            eff_cap,
+            b_pow,
+            nullptr,
+            0,
+            f_buf,
+            b_term,
+            group_g_mask,
+            rc_o,
+            out_e_cnt
+        );
+    }
+
+    void reverse_sample_split(
+        const u8* eff_cap,
+        const double (*b_pow)[5],
+        const double* root_f,
+        int prefix_len,
+        const double* local_f,
         u16 group_g_mask,
         u8 term_id,
         u64& rng,
@@ -1556,7 +1936,9 @@ struct MarkedLayeredDfaTable {
     ) const noexcept {
         u16 v = static_cast<u16>(term_id);
         for (int r = kLayers - 1; r >= 0; --r) {
-            const double* const prev = f_buf + layer_off[r];
+            const double* const prev =
+                ((root_f != nullptr && prefix_len > 0 && r <= prefix_len) ? root_f : local_f) +
+                layer_off[r];
             const u8 cap = eff_cap[r];
             const double* const wp = b_pow[r];
             const int g = static_cast<int>((group_g_mask >> static_cast<unsigned>(r)) & 1U);
@@ -1586,6 +1968,30 @@ struct MarkedLayeredDfaTable {
             }
             v = detail::unpack_marked_rev_prev(chosen);
         }
+    }
+
+    void reverse_sample(
+        const u8* eff_cap,
+        const double (*b_pow)[5],
+        const double* f_buf,
+        u16 group_g_mask,
+        u8 term_id,
+        u64& rng,
+        u8* out_counts,
+        double* out_log_q_fb
+    ) const noexcept {
+        reverse_sample_split(
+            eff_cap,
+            b_pow,
+            nullptr,
+            0,
+            f_buf,
+            group_g_mask,
+            term_id,
+            rng,
+            out_counts,
+            out_log_q_fb
+        );
     }
 
     u16 trace_terminal(const u8* counts, u16 group_g_mask) const noexcept {
@@ -2084,8 +2490,38 @@ inline MarkedSuitDfaCensus measure_fixed_mask_marked_suit_dfa(u16 suit_g_mask) {
     };
 }
 
-// Reusable exact forward-backward workspace for MarkedGenbutsuAutomaton with tropical (max, +)
-// fallback, exact copy-multiplicity support, exact sampling, eval_log_q, and exact marginals.
+struct MarkedRootDpCache {
+    bool valid = false;
+    int rc_o = 0;
+    bool include_copy_mult = true;
+    bool same_lb = false;
+    u64 genbutsu_mask = 0ULL;
+    double log_scale = 0.0;
+    double min_lb = detail::kPosInf;
+    bool group_uses_fast[4] = {};
+    u8 root_avail[kTileFaces] = {};
+    u8 root_orig_cap[kTileFaces] = {};
+    u8 root_eff_cap[kTileFaces] = {};
+    double root_exact_lbh[kTileFaces] = {};
+    double root_bh_pow[kTileFaces][5] = {};
+    double root_b_pow[kTileFaces][5] = {};
+    double root_log_b_pow[kTileFaces][5] = {};
+    std::vector<double> suit_f_buf;
+    double hon_f[kMarkedHonorStateCap] = {};
+
+    const double* suit_f_ptr(int m) const noexcept {
+        return suit_f_buf.data() + static_cast<std::size_t>(m) * kMarkedSuitStateCap;
+    }
+
+    double* suit_f_ptr(int m) noexcept {
+        return suit_f_buf.data() + static_cast<std::size_t>(m) * kMarkedSuitStateCap;
+    }
+};
+
+// Reusable exact forward-backward workspace for MarkedGenbutsuAutomaton with per-group
+// L1-resident UnifiedTenpaiAutomaton selection (whenever group_g_mask == 0), root-level
+// prefix/full-suit DP memoization, tropical (max, +) fallback, exact copy-multiplicity
+// support, exact sampling, eval_log_q, and exact marginals.
 class MarkedGenbutsuWorkspace {
 public:
     bool prepare(
@@ -2096,20 +2532,30 @@ public:
         u64 genbutsu_mask,
         bool allow_chiitoi = true,
         bool allow_kokushi = true,
-        bool include_copy_multiplicity = true
+        bool include_copy_multiplicity = true,
+        const UnifiedTenpaiDfa* fast_dfa = &UnifiedTenpaiDfa::global()
     ) {
         dfa_ = nullptr;
+        fast_dfa_ = fast_dfa;
+        root_cache_ = nullptr;
         prepared_ = false;
+        used_tropical_ = false;
         rc_o_ = 0;
         allow_chii_ = false;
         allow_koku_ = false;
         include_copy_mult_ = include_copy_multiplicity;
+        same_lb_ = false;
         genbutsu_mask_ = genbutsu_mask;
+        min_lb_ = detail::kPosInf;
         log_scale_ = 0.0;
         z_std_chii_hat_ = 0.0;
         z_koku_hat_ = 0.0;
         z_total_hat_ = 0.0;
         log_z_total_hat_ = detail::kNegInf;
+        for (int g = 0; g < 4; ++g) {
+            group_uses_fast_[g] = false;
+            grp_prefix_len_[g] = 0;
+        }
 
         if (avail34 == nullptr || !hydra3::v8_dfa::detail::is_valid_rc_o(rc_o)) {
             return false;
@@ -2121,11 +2567,20 @@ public:
         allow_chii_ = (rc_o == 13) && allow_chiitoi;
         allow_koku_ = (rc_o == 13) && allow_kokushi;
 
+        if (fast_dfa_ != nullptr) {
+            for (int m = 0; m < 3; ++m) {
+                const u16 gm =
+                    static_cast<u16>((genbutsu_mask_ >> static_cast<unsigned>(m * 9)) & 0x1FFU);
+                group_uses_fast_[m] = (gm == 0U);
+            }
+            const u16 hgm = static_cast<u16>((genbutsu_mask_ >> 27U) & 0x7FU);
+            group_uses_fast_[3] = (hgm == 0U);
+        }
+
         if (suit_f_buf_.size() < static_cast<std::size_t>(3U * kMarkedSuitStateCap)) {
             suit_f_buf_.resize(static_cast<std::size_t>(3U * kMarkedSuitStateCap), 0.0);
         }
 
-        u8 orig_cap[kTileFaces] = {};
         double lb[kTileFaces];
         double min_lb = detail::kPosInf;
         double max_lb = detail::kNegInf;
@@ -2135,13 +2590,13 @@ public:
             avail_clamped_[t] = cap;
             const double th = theta[static_cast<std::size_t>(t)];
             if (cap > 0U && std::isfinite(th)) {
-                orig_cap[t] = cap;
+                orig_cap_[t] = cap;
                 lb[t] = th;
                 min_lb = (th < min_lb) ? th : min_lb;
                 max_lb = (th > max_lb) ? th : max_lb;
                 usable_tiles += static_cast<int>(cap);
             } else {
-                orig_cap[t] = 0U;
+                orig_cap_[t] = 0U;
                 lb[t] = detail::kNegInf;
             }
         }
@@ -2149,28 +2604,30 @@ public:
             return false;
         }
 
-        const bool same_lb = (min_lb == max_lb);
-        if (same_lb) {
+        min_lb_ = min_lb;
+        same_lb_ = (min_lb == max_lb);
+        if (same_lb_) {
             log_scale_ = max_lb;
         } else {
             const double half_span = 0.5 * (max_lb - min_lb);
             log_scale_ = max_lb - ((half_span < 48.0) ? half_span : 48.0);
         }
 
-        bool weights_ok = build_scaled_weights(orig_cap, lb, same_lb);
+        bool weights_ok = build_scaled_weights(orig_cap_, lb, same_lb_);
         if (weights_ok) {
             run_forward_all(dfa);
         }
 
         const bool provably_empty =
-            weights_ok && (z_total_hat_ == 0.0) && (same_lb || (min_lb - log_scale_ >= -20.0));
+            weights_ok && (z_total_hat_ == 0.0) && (same_lb_ || (min_lb - log_scale_ >= -20.0));
         const bool needs_tropical = !provably_empty &&
             (!weights_ok || !std::isfinite(z_total_hat_) || z_total_hat_ < 1.0e-100 ||
              z_total_hat_ > 1.0e+100);
         if (needs_tropical) {
+            used_tropical_ = true;
             u8 usable_cap[kTileFaces] = {};
             double max_valid_log_w = detail::kNegInf;
-            if (!run_tropical_max_dp(dfa, orig_cap, lb, usable_cap, max_valid_log_w)) {
+            if (!run_tropical_max_dp(dfa, orig_cap_, lb, usable_cap, max_valid_log_w)) {
                 z_std_chii_hat_ = 0.0;
                 z_koku_hat_ = 0.0;
                 z_total_hat_ = 0.0;
@@ -2195,6 +2652,240 @@ public:
                 return true;
             }
         }
+        z_std_chii_hat_ = 0.0;
+        z_koku_hat_ = 0.0;
+        z_total_hat_ = 0.0;
+        return false;
+    }
+
+    void capture_root_cache(MarkedRootDpCache& cache) const {
+        cache.valid = false;
+        if (!prepared_ || used_tropical_ || dfa_ == nullptr || root_cache_ != nullptr) {
+            return;
+        }
+        if (cache.suit_f_buf.size() < static_cast<std::size_t>(3U * kMarkedSuitStateCap)) {
+            cache.suit_f_buf.resize(static_cast<std::size_t>(3U * kMarkedSuitStateCap), 0.0);
+        }
+        cache.rc_o = rc_o_;
+        cache.include_copy_mult = include_copy_mult_;
+        cache.same_lb = same_lb_;
+        cache.genbutsu_mask = genbutsu_mask_;
+        cache.log_scale = log_scale_;
+        cache.min_lb = min_lb_;
+        for (int g = 0; g < 4; ++g) {
+            cache.group_uses_fast[g] = group_uses_fast_[g];
+        }
+        std::memcpy(cache.root_avail, avail_clamped_, sizeof(cache.root_avail));
+        std::memcpy(cache.root_orig_cap, orig_cap_, sizeof(cache.root_orig_cap));
+        std::memcpy(cache.root_eff_cap, eff_cap_, sizeof(cache.root_eff_cap));
+        std::memcpy(cache.root_exact_lbh, exact_lbh_, sizeof(cache.root_exact_lbh));
+        std::memcpy(cache.root_bh_pow, bh_pow_, sizeof(cache.root_bh_pow));
+        std::memcpy(cache.root_b_pow, b_pow_, sizeof(cache.root_b_pow));
+        std::memcpy(cache.root_log_b_pow, log_b_pow_, sizeof(cache.root_log_b_pow));
+        for (int m = 0; m < 3; ++m) {
+            const u16 n_st =
+                group_uses_fast_[m] ? fast_dfa_->suit().total_states : dfa_->suit().total_states;
+            std::memcpy(
+                cache.suit_f_ptr(m),
+                suit_f_ptr(m),
+                static_cast<std::size_t>(n_st) * sizeof(double)
+            );
+        }
+        const u16 hn_st =
+            group_uses_fast_[3] ? fast_dfa_->honor().total_states : dfa_->honor().total_states;
+        std::memcpy(cache.hon_f, hon_f_, static_cast<std::size_t>(hn_st) * sizeof(double));
+        cache.valid = true;
+    }
+
+    bool prepare_from_root_cache(
+        const MarkedGenbutsuAutomaton& dfa,
+        const UnifiedTenpaiDfa& fast_dfa,
+        int rc_o,
+        const u8 avail34[kTileFaces],
+        const std::array<double, kTileFaces>& theta,
+        u64 genbutsu_mask,
+        bool allow_chiitoi,
+        bool allow_kokushi,
+        bool include_copy_multiplicity,
+        const MarkedRootDpCache& cache
+    ) {
+        if (!cache.valid || avail34 == nullptr || cache.rc_o != rc_o ||
+            cache.genbutsu_mask != genbutsu_mask ||
+            cache.include_copy_mult != include_copy_multiplicity) {
+            return prepare(
+                dfa,
+                rc_o,
+                avail34,
+                theta,
+                genbutsu_mask,
+                allow_chiitoi,
+                allow_kokushi,
+                include_copy_multiplicity,
+                &fast_dfa
+            );
+        }
+
+        int usable_tiles = 0;
+        for (int t = 0; t < kTileFaces; ++t) {
+            const u8 a = (avail34[t] > 4U) ? 4U : avail34[t];
+            if (a > cache.root_avail[t]) {
+                return prepare(
+                    dfa,
+                    rc_o,
+                    avail34,
+                    theta,
+                    genbutsu_mask,
+                    allow_chiitoi,
+                    allow_kokushi,
+                    include_copy_multiplicity,
+                    &fast_dfa
+                );
+            }
+            avail_clamped_[t] = a;
+            if (a > 0U && cache.root_orig_cap[t] > 0U) {
+                orig_cap_[t] = a;
+                usable_tiles += static_cast<int>(a);
+            } else {
+                orig_cap_[t] = 0U;
+            }
+        }
+        if (usable_tiles < rc_o) {
+            dfa_ = nullptr;
+            root_cache_ = nullptr;
+            prepared_ = false;
+            z_std_chii_hat_ = 0.0;
+            z_koku_hat_ = 0.0;
+            z_total_hat_ = 0.0;
+            return false;
+        }
+
+        dfa_ = nullptr;
+        fast_dfa_ = &fast_dfa;
+        root_cache_ = &cache;
+        prepared_ = false;
+        used_tropical_ = false;
+        rc_o_ = rc_o;
+        allow_chii_ = (rc_o == 13) && allow_chiitoi;
+        allow_koku_ = (rc_o == 13) && allow_kokushi;
+        include_copy_mult_ = include_copy_multiplicity;
+        same_lb_ = cache.same_lb;
+        genbutsu_mask_ = genbutsu_mask;
+        min_lb_ = cache.min_lb;
+        log_scale_ = cache.log_scale;
+        z_std_chii_hat_ = 0.0;
+        z_koku_hat_ = 0.0;
+        z_total_hat_ = 0.0;
+        log_z_total_hat_ = detail::kNegInf;
+        for (int g = 0; g < 4; ++g) {
+            group_uses_fast_[g] = cache.group_uses_fast[g];
+            grp_prefix_len_[g] = 0;
+        }
+
+        if (suit_f_buf_.size() < static_cast<std::size_t>(3U * kMarkedSuitStateCap)) {
+            suit_f_buf_.resize(static_cast<std::size_t>(3U * kMarkedSuitStateCap), 0.0);
+        }
+
+        const double dbl_min = std::numeric_limits<double>::min();
+        bool weights_ok = true;
+        for (int g = 0; g < 4; ++g) {
+            const int f_off = (g < 3) ? (g * 9) : 27;
+            const int n_faces = (g < 3) ? kSuitRanks : kHonorFaces;
+            int prefix = 0;
+            bool prefix_open = true;
+            for (int r = 0; r < n_faces; ++r) {
+                const int t = f_off + r;
+                const u8 a = avail_clamped_[t];
+                const u8 ra = cache.root_avail[t];
+                const u8 rcap = cache.root_eff_cap[t];
+                if (a == ra || rcap == 0U) {
+                    eff_cap_[t] = rcap;
+                    std::memcpy(b_pow_[t], cache.root_b_pow[t], sizeof(double) * 5U);
+                    std::memcpy(log_b_pow_[t], cache.root_log_b_pow[t], sizeof(double) * 5U);
+                    if (prefix_open) {
+                        ++prefix;
+                    }
+                } else {
+                    prefix_open = false;
+                    b_pow_[t][0] = 1.0;
+                    log_b_pow_[t][0] = 0.0;
+                    for (int c = 1; c <= 4; ++c) {
+                        b_pow_[t][c] = 0.0;
+                        log_b_pow_[t][c] = detail::kNegInf;
+                    }
+                    if (a == 0U) {
+                        eff_cap_[t] = 0U;
+                        continue;
+                    }
+                    const u8 cap = (a < rcap) ? a : rcap;
+                    u8 max_pos_c = 0U;
+                    for (u8 c = 1U; c <= cap; ++c) {
+                        const double mult =
+                            include_copy_mult_ ? hydra3::v8_dfa::detail::kBinom[a][c] : 1.0;
+                        const double w = cache.root_bh_pow[t][c] * mult;
+                        if (!std::isfinite(w)) {
+                            weights_ok = false;
+                            break;
+                        }
+                        if (w > 0.0) {
+                            b_pow_[t][c] = w;
+                            if (w >= dbl_min) {
+                                log_b_pow_[t][c] =
+                                    static_cast<double>(c) * cache.root_exact_lbh[t] +
+                                    (include_copy_mult_ ? hydra3::v8_dfa::detail::kLogBinom[a][c]
+                                                        : 0.0);
+                            } else {
+                                log_b_pow_[t][c] = std::log(w);
+                            }
+                            max_pos_c = c;
+                        } else {
+                            break;
+                        }
+                    }
+                    eff_cap_[t] = max_pos_c;
+                    if (!weights_ok) {
+                        break;
+                    }
+                }
+            }
+            if (!weights_ok) {
+                break;
+            }
+            grp_prefix_len_[g] = prefix;
+        }
+
+        if (weights_ok) {
+            run_forward_all_cached(dfa, cache);
+        }
+
+        const bool provably_empty =
+            weights_ok && (z_total_hat_ == 0.0) && (same_lb_ || (min_lb_ - log_scale_ >= -20.0));
+        const bool needs_tropical = !provably_empty &&
+            (!weights_ok || !std::isfinite(z_total_hat_) || z_total_hat_ < 1.0e-100 ||
+             z_total_hat_ > 1.0e+100);
+        if (needs_tropical) {
+            return prepare(
+                dfa,
+                rc_o,
+                avail34,
+                theta,
+                genbutsu_mask,
+                allow_chiitoi,
+                allow_kokushi,
+                include_copy_multiplicity,
+                &fast_dfa
+            );
+        }
+
+        if (z_total_hat_ > 0.0 && std::isfinite(z_total_hat_)) {
+            const double lzh = std::log(z_total_hat_);
+            if (std::isfinite(lzh + static_cast<double>(rc_o_) * log_scale_)) {
+                log_z_total_hat_ = lzh;
+                dfa_ = &dfa;
+                prepared_ = true;
+                return true;
+            }
+        }
+        root_cache_ = nullptr;
         z_std_chii_hat_ = 0.0;
         z_koku_hat_ = 0.0;
         z_total_hat_ = 0.0;
@@ -2242,30 +2933,67 @@ public:
         u8 chosen_q[4] = {};
         sample_group_terminals(dfa, rng, chosen_q, lq_ptr);
         for (int m = 0; m < 3; ++m) {
-            const u16 gm =
-                static_cast<u16>((genbutsu_mask_ >> static_cast<unsigned>(m * 9)) & 0x1FFU);
-            dfa.suit().reverse_sample(
-                eff_cap_ + m * 9,
-                b_pow_ + m * 9,
-                suit_f_ptr(m),
-                gm,
-                chosen_q[m],
+            const double* const root_f =
+                (root_cache_ != nullptr) ? root_cache_->suit_f_ptr(m) : nullptr;
+            if (group_uses_fast_[m]) {
+                detail::fast_table_reverse_sample_split(
+                    fast_dfa_->suit(),
+                    eff_cap_ + m * 9,
+                    b_pow_ + m * 9,
+                    root_f,
+                    grp_prefix_len_[m],
+                    suit_f_ptr(m),
+                    chosen_q[m],
+                    rng,
+                    out_h34 + m * 9,
+                    lq_ptr
+                );
+            } else {
+                const u16 gm =
+                    static_cast<u16>((genbutsu_mask_ >> static_cast<unsigned>(m * 9)) & 0x1FFU);
+                dfa.suit().reverse_sample_split(
+                    eff_cap_ + m * 9,
+                    b_pow_ + m * 9,
+                    root_f,
+                    grp_prefix_len_[m],
+                    suit_f_ptr(m),
+                    gm,
+                    chosen_q[m],
+                    rng,
+                    out_h34 + m * 9,
+                    lq_ptr
+                );
+            }
+        }
+        const double* const root_hf = (root_cache_ != nullptr) ? root_cache_->hon_f : nullptr;
+        if (group_uses_fast_[3]) {
+            detail::fast_table_reverse_sample_split(
+                fast_dfa_->honor(),
+                eff_cap_ + 27,
+                b_pow_ + 27,
+                root_hf,
+                grp_prefix_len_[3],
+                hon_f_,
+                chosen_q[3],
                 rng,
-                out_h34 + m * 9,
+                out_h34 + 27,
+                lq_ptr
+            );
+        } else {
+            const u16 hgm = static_cast<u16>((genbutsu_mask_ >> 27U) & 0x7FU);
+            dfa.honor().reverse_sample_split(
+                eff_cap_ + 27,
+                b_pow_ + 27,
+                root_hf,
+                grp_prefix_len_[3],
+                hon_f_,
+                hgm,
+                chosen_q[3],
+                rng,
+                out_h34 + 27,
                 lq_ptr
             );
         }
-        const u16 hgm = static_cast<u16>((genbutsu_mask_ >> 27U) & 0x7FU);
-        dfa.honor().reverse_sample(
-            eff_cap_ + 27,
-            b_pow_ + 27,
-            hon_f_,
-            hgm,
-            chosen_q[3],
-            rng,
-            out_h34 + 27,
-            lq_ptr
-        );
         if (out_log_q_fb != nullptr) {
             *out_log_q_fb = log_q;
         }
@@ -2323,19 +3051,26 @@ public:
             const int cmode = allow_chii_ ? 1 : 0;
             double b_term[4][kMarkedSuitTermCap] = {};
             for (int g = 3; g >= 0; --g) {
-                const double* const z_g = (g < 3)
-                    ? (suit_f_ptr(g) + dfa.suit().layer_off[kSuitRanks])
-                    : (hon_f_ + dfa.honor().layer_off[kHonorFaces]);
-                const hydra3::v8_dfa::TermInfo* const terms =
-                    (g < 3) ? dfa.suit().terms : dfa.honor().terms;
-                const u16 q_end = (g < 3) ? dfa.suit().layer_tot_end[kSuitRanks][rc_o_]
-                                          : dfa.honor().layer_tot_end[kHonorFaces][rc_o_];
+                const bool is_fast = group_uses_fast_[g];
+                const double* const z_g = grp_term_f_ptr(g) + group_term_off(dfa, g);
+                const hydra3::v8_dfa::TermInfo* const terms = group_terms(dfa, g);
+                const u16 q_end = group_term_end(dfa, g, rc_o_);
 
                 u8 active_q[kMarkedSuitTermCap] = {};
+                u8 active_scls[kMarkedSuitTermCap] = {};
+                u8 active_ccls[kMarkedSuitTermCap] = {};
+                u8 active_tot[kMarkedSuitTermCap] = {};
                 u16 n_active = 0U;
                 for (u16 q = 0U; q < q_end; ++q) {
                     if (z_g[q] > 0.0) {
-                        active_q[n_active++] = static_cast<u8>(q);
+                        const hydra3::v8_dfa::TermInfo ti = terms[q];
+                        active_q[n_active] = static_cast<u8>(q);
+                        active_scls[n_active] =
+                            is_fast ? detail::kFastToMarkedStdCls[ti.std_cls] : ti.std_cls;
+                        active_ccls[n_active] =
+                            is_fast ? detail::kFastToMarkedChiiCls[ti.chii_cls] : ti.chii_cls;
+                        active_tot[n_active] = ti.tot;
+                        ++n_active;
                     }
                 }
                 for (u8 cur_agg = 0U; cur_agg < kMarkedNumLiveAgg; ++cur_agg) {
@@ -2348,16 +3083,16 @@ public:
                             continue;
                         }
                         for (u16 ai = 0U; ai < n_active; ++ai) {
-                            const u8 q = active_q[ai];
-                            const hydra3::v8_dfa::TermInfo ti = terms[q];
-                            const int prev_t = cur_t - static_cast<int>(ti.tot);
+                            const int prev_t = cur_t - static_cast<int>(active_tot[ai]);
                             if (prev_t < 0) {
                                 break;
                             }
-                            u64 mask = dfa.rev_agg_mask(cmode, cur_agg, ti.std_cls, ti.chii_cls);
+                            u64 mask =
+                                dfa.rev_agg_mask(cmode, cur_agg, active_scls[ai], active_ccls[ai]);
                             if (mask == 0ULL) {
                                 continue;
                             }
+                            const u8 q = active_q[ai];
                             const double zq_bg = z_g[q] * bg_next;
                             double sum_f = 0.0;
                             while (mask != 0ULL) {
@@ -2380,28 +3115,63 @@ public:
             }
 
             for (int m = 0; m < 3; ++m) {
-                const u16 gm =
-                    static_cast<u16>((genbutsu_mask_ >> static_cast<unsigned>(m * 9)) & 0x1FFU);
-                dfa.suit().backward_marginals(
-                    eff_cap_ + m * 9,
-                    b_pow_ + m * 9,
-                    suit_f_ptr(m),
-                    b_term[m],
-                    gm,
+                const double* const root_f =
+                    (root_cache_ != nullptr) ? root_cache_->suit_f_ptr(m) : nullptr;
+                if (group_uses_fast_[m]) {
+                    detail::fast_table_backward_marginals_split(
+                        fast_dfa_->suit(),
+                        eff_cap_ + m * 9,
+                        b_pow_ + m * 9,
+                        root_f,
+                        grp_prefix_len_[m],
+                        suit_f_ptr(m),
+                        b_term[m],
+                        rc_o_,
+                        out_e_cnt + m * 9
+                    );
+                } else {
+                    const u16 gm =
+                        static_cast<u16>((genbutsu_mask_ >> static_cast<unsigned>(m * 9)) & 0x1FFU);
+                    dfa.suit().backward_marginals_split(
+                        eff_cap_ + m * 9,
+                        b_pow_ + m * 9,
+                        root_f,
+                        grp_prefix_len_[m],
+                        suit_f_ptr(m),
+                        b_term[m],
+                        gm,
+                        rc_o_,
+                        out_e_cnt + m * 9
+                    );
+                }
+            }
+            const double* const root_hf = (root_cache_ != nullptr) ? root_cache_->hon_f : nullptr;
+            if (group_uses_fast_[3]) {
+                detail::fast_table_backward_marginals_split(
+                    fast_dfa_->honor(),
+                    eff_cap_ + 27,
+                    b_pow_ + 27,
+                    root_hf,
+                    grp_prefix_len_[3],
+                    hon_f_,
+                    b_term[3],
                     rc_o_,
-                    out_e_cnt + m * 9
+                    out_e_cnt + 27
+                );
+            } else {
+                const u16 hgm = static_cast<u16>((genbutsu_mask_ >> 27U) & 0x7FU);
+                dfa.honor().backward_marginals_split(
+                    eff_cap_ + 27,
+                    b_pow_ + 27,
+                    root_hf,
+                    grp_prefix_len_[3],
+                    hon_f_,
+                    b_term[3],
+                    hgm,
+                    rc_o_,
+                    out_e_cnt + 27
                 );
             }
-            const u16 hgm = static_cast<u16>((genbutsu_mask_ >> 27U) & 0x7FU);
-            dfa.honor().backward_marginals(
-                eff_cap_ + 27,
-                b_pow_ + 27,
-                hon_f_,
-                b_term[3],
-                hgm,
-                rc_o_,
-                out_e_cnt + 27
-            );
         }
 
         if (allow_koku_ && z_koku_hat_ > 0.0) {
@@ -2447,20 +3217,30 @@ public:
 
 private:
     const MarkedGenbutsuAutomaton* dfa_ = nullptr;
+    const UnifiedTenpaiDfa* fast_dfa_ = nullptr;
+    const MarkedRootDpCache* root_cache_ = nullptr;
     bool prepared_ = false;
+    bool used_tropical_ = false;
     int rc_o_ = 0;
     bool allow_chii_ = false;
     bool allow_koku_ = false;
     bool include_copy_mult_ = true;
+    bool same_lb_ = false;
     u64 genbutsu_mask_ = 0ULL;
+    double min_lb_ = detail::kPosInf;
     double log_scale_ = 0.0;
     double z_std_chii_hat_ = 0.0;
     double z_koku_hat_ = 0.0;
     double z_total_hat_ = 0.0;
     double log_z_total_hat_ = detail::kNegInf;
+    bool group_uses_fast_[4] = {};
+    int grp_prefix_len_[4] = {};
 
     u8 avail_clamped_[kTileFaces] = {};
+    u8 orig_cap_[kTileFaces] = {};
     u8 eff_cap_[kTileFaces] = {};
+    double exact_lbh_[kTileFaces] = {};
+    double bh_pow_[kTileFaces][5] = {};
     double b_pow_[kTileFaces][5] = {};
     double log_b_pow_[kTileFaces][5] = {};
 
@@ -2477,6 +3257,41 @@ private:
         return suit_f_buf_.data() + static_cast<std::size_t>(m) * kMarkedSuitStateCap;
     }
 
+    const double* grp_term_f_ptr(int g) const noexcept {
+        const int n_layers = (g < 3) ? kSuitRanks : kHonorFaces;
+        if (root_cache_ != nullptr && grp_prefix_len_[g] >= n_layers) {
+            return (g < 3) ? root_cache_->suit_f_ptr(g) : root_cache_->hon_f;
+        }
+        return (g < 3) ? suit_f_ptr(g) : hon_f_;
+    }
+
+    u16 group_term_off(const MarkedGenbutsuAutomaton& dfa, int g) const noexcept {
+        if (group_uses_fast_[g]) {
+            return (g < 3) ? fast_dfa_->suit().layer_off[kSuitRanks]
+                           : fast_dfa_->honor().layer_off[kHonorFaces];
+        }
+        return (g < 3) ? dfa.suit().layer_off[kSuitRanks] : dfa.honor().layer_off[kHonorFaces];
+    }
+
+    const hydra3::v8_dfa::TermInfo* group_terms(
+        const MarkedGenbutsuAutomaton& dfa,
+        int g
+    ) const noexcept {
+        if (group_uses_fast_[g]) {
+            return (g < 3) ? fast_dfa_->suit().terms : fast_dfa_->honor().terms;
+        }
+        return (g < 3) ? dfa.suit().terms : dfa.honor().terms;
+    }
+
+    u16 group_term_end(const MarkedGenbutsuAutomaton& dfa, int g, int max_tot) const noexcept {
+        if (group_uses_fast_[g]) {
+            return (g < 3) ? fast_dfa_->suit().layer_tot_end[kSuitRanks][max_tot]
+                           : fast_dfa_->honor().layer_tot_end[kHonorFaces][max_tot];
+        }
+        return (g < 3) ? dfa.suit().layer_tot_end[kSuitRanks][max_tot]
+                       : dfa.honor().layer_tot_end[kHonorFaces][max_tot];
+    }
+
     bool build_scaled_weights(
         const u8 cap_in[kTileFaces],
         const double lb[kTileFaces],
@@ -2484,9 +3299,12 @@ private:
     ) noexcept {
         const double dbl_min = std::numeric_limits<double>::min();
         for (int t = 0; t < kTileFaces; ++t) {
+            exact_lbh_[t] = detail::kNegInf;
+            bh_pow_[t][0] = 1.0;
             b_pow_[t][0] = 1.0;
             log_b_pow_[t][0] = 0.0;
             for (int c = 1; c <= 4; ++c) {
+                bh_pow_[t][c] = 0.0;
                 b_pow_[t][c] = 0.0;
                 log_b_pow_[t][c] = detail::kNegInf;
             }
@@ -2505,10 +3323,12 @@ private:
                 continue;
             }
             const double exact_lbh = (bh >= dbl_min) ? lbh : std::log(bh);
+            exact_lbh_[t] = exact_lbh;
             const u8 a = avail_clamped_[t];
             double p = bh;
             u8 max_pos_c = 0U;
             for (u8 c = 1U; c <= cap; ++c) {
+                bh_pow_[t][c] = p;
                 const double mult = include_copy_mult_ ? hydra3::v8_dfa::detail::kBinom[a][c] : 1.0;
                 const double w = p * mult;
                 if (!std::isfinite(w)) {
@@ -2537,12 +3357,86 @@ private:
 
     void run_forward_all(const MarkedGenbutsuAutomaton& dfa) noexcept {
         for (int m = 0; m < 3; ++m) {
-            const u16 gm =
-                static_cast<u16>((genbutsu_mask_ >> static_cast<unsigned>(m * 9)) & 0x1FFU);
-            dfa.suit().forward_dp(eff_cap_ + m * 9, b_pow_ + m * 9, gm, rc_o_, suit_f_ptr(m));
+            if (group_uses_fast_[m]) {
+                fast_dfa_->suit()
+                    .forward_dp(eff_cap_ + m * 9, b_pow_ + m * 9, rc_o_, suit_f_ptr(m));
+            } else {
+                const u16 gm =
+                    static_cast<u16>((genbutsu_mask_ >> static_cast<unsigned>(m * 9)) & 0x1FFU);
+                dfa.suit().forward_dp(eff_cap_ + m * 9, b_pow_ + m * 9, gm, rc_o_, suit_f_ptr(m));
+            }
         }
-        const u16 hgm = static_cast<u16>((genbutsu_mask_ >> 27U) & 0x7FU);
-        dfa.honor().forward_dp(eff_cap_ + 27, b_pow_ + 27, hgm, rc_o_, hon_f_);
+        if (group_uses_fast_[3]) {
+            fast_dfa_->honor().forward_dp(eff_cap_ + 27, b_pow_ + 27, rc_o_, hon_f_);
+        } else {
+            const u16 hgm = static_cast<u16>((genbutsu_mask_ >> 27U) & 0x7FU);
+            dfa.honor().forward_dp(eff_cap_ + 27, b_pow_ + 27, hgm, rc_o_, hon_f_);
+        }
+        run_group_dp(dfa);
+        if (allow_koku_) {
+            run_kokushi_dp();
+        } else {
+            z_koku_hat_ = 0.0;
+        }
+        z_total_hat_ = z_std_chii_hat_ + z_koku_hat_;
+    }
+
+    void run_forward_all_cached(
+        const MarkedGenbutsuAutomaton& dfa,
+        const MarkedRootDpCache& cache
+    ) noexcept {
+        for (int m = 0; m < 3; ++m) {
+            if (grp_prefix_len_[m] >= kSuitRanks) {
+                continue;
+            }
+            if (group_uses_fast_[m]) {
+                detail::fast_table_forward_dp_prefix(
+                    fast_dfa_->suit(),
+                    eff_cap_ + m * 9,
+                    b_pow_ + m * 9,
+                    rc_o_,
+                    cache.suit_f_ptr(m),
+                    grp_prefix_len_[m],
+                    suit_f_ptr(m)
+                );
+            } else {
+                const u16 gm =
+                    static_cast<u16>((genbutsu_mask_ >> static_cast<unsigned>(m * 9)) & 0x1FFU);
+                dfa.suit().forward_dp_prefix(
+                    eff_cap_ + m * 9,
+                    b_pow_ + m * 9,
+                    gm,
+                    rc_o_,
+                    cache.suit_f_ptr(m),
+                    grp_prefix_len_[m],
+                    suit_f_ptr(m)
+                );
+            }
+        }
+        if (grp_prefix_len_[3] < kHonorFaces) {
+            if (group_uses_fast_[3]) {
+                detail::fast_table_forward_dp_prefix(
+                    fast_dfa_->honor(),
+                    eff_cap_ + 27,
+                    b_pow_ + 27,
+                    rc_o_,
+                    cache.hon_f,
+                    grp_prefix_len_[3],
+                    hon_f_
+                );
+            } else {
+                const u16 hgm = static_cast<u16>((genbutsu_mask_ >> 27U) & 0x7FU);
+                dfa.honor().forward_dp_prefix(
+                    eff_cap_ + 27,
+                    b_pow_ + 27,
+                    hgm,
+                    rc_o_,
+                    cache.hon_f,
+                    grp_prefix_len_[3],
+                    hon_f_
+                );
+            }
+        }
         run_group_dp(dfa);
         if (allow_koku_) {
             run_kokushi_dp();
@@ -2574,13 +3468,27 @@ private:
         }
 
         for (int m = 0; m < 3; ++m) {
-            const u16 gm =
-                static_cast<u16>((genbutsu_mask_ >> static_cast<unsigned>(m * 9)) & 0x1FFU);
-            dfa.suit()
-                .forward_tropical_max(orig_cap + m * 9, log_w + m * 9, gm, rc_o_, suit_f_ptr(m));
+            if (group_uses_fast_[m]) {
+                fast_dfa_->suit()
+                    .forward_tropical_max(orig_cap + m * 9, log_w + m * 9, rc_o_, suit_f_ptr(m));
+            } else {
+                const u16 gm =
+                    static_cast<u16>((genbutsu_mask_ >> static_cast<unsigned>(m * 9)) & 0x1FFU);
+                dfa.suit().forward_tropical_max(
+                    orig_cap + m * 9,
+                    log_w + m * 9,
+                    gm,
+                    rc_o_,
+                    suit_f_ptr(m)
+                );
+            }
         }
-        const u16 hgm = static_cast<u16>((genbutsu_mask_ >> 27U) & 0x7FU);
-        dfa.honor().forward_tropical_max(orig_cap + 27, log_w + 27, hgm, rc_o_, hon_f_);
+        if (group_uses_fast_[3]) {
+            fast_dfa_->honor().forward_tropical_max(orig_cap + 27, log_w + 27, rc_o_, hon_f_);
+        } else {
+            const u16 hgm = static_cast<u16>((genbutsu_mask_ >> 27U) & 0x7FU);
+            dfa.honor().forward_tropical_max(orig_cap + 27, log_w + 27, hgm, rc_o_, hon_f_);
+        }
 
         const int cmode = allow_chii_ ? 1 : 0;
         for (int g = 0; g < 5; ++g) {
@@ -2594,18 +3502,26 @@ private:
 
         bool grp_possible = true;
         for (int g = 0; g < 4; ++g) {
-            const double* const z_g = (g < 3) ? (suit_f_ptr(g) + dfa.suit().layer_off[kSuitRanks])
-                                              : (hon_f_ + dfa.honor().layer_off[kHonorFaces]);
-            const hydra3::v8_dfa::TermInfo* const terms =
-                (g < 3) ? dfa.suit().terms : dfa.honor().terms;
-            const u16 q_end = (g < 3) ? dfa.suit().layer_tot_end[kSuitRanks][rc_o_]
-                                      : dfa.honor().layer_tot_end[kHonorFaces][rc_o_];
+            const bool is_fast = group_uses_fast_[g];
+            const double* const z_g = ((g < 3) ? suit_f_ptr(g) : hon_f_) + group_term_off(dfa, g);
+            const hydra3::v8_dfa::TermInfo* const terms = group_terms(dfa, g);
+            const u16 q_end = group_term_end(dfa, g, rc_o_);
 
-            u8 active_q[kMarkedSuitTermCap] = {};
+            u8 active_scls[kMarkedSuitTermCap] = {};
+            u8 active_ccls[kMarkedSuitTermCap] = {};
+            u8 active_tot[kMarkedSuitTermCap] = {};
+            double active_z[kMarkedSuitTermCap] = {};
             u16 n_active = 0U;
             for (u16 q = 0U; q < q_end; ++q) {
                 if (z_g[q] > detail::kNegInf) {
-                    active_q[n_active++] = static_cast<u8>(q);
+                    const hydra3::v8_dfa::TermInfo ti = terms[q];
+                    active_scls[n_active] =
+                        is_fast ? detail::kFastToMarkedStdCls[ti.std_cls] : ti.std_cls;
+                    active_ccls[n_active] =
+                        is_fast ? detail::kFastToMarkedChiiCls[ti.chii_cls] : ti.chii_cls;
+                    active_tot[n_active] = ti.tot;
+                    active_z[n_active] = z_g[q];
+                    ++n_active;
                 }
             }
             if (n_active == 0U) {
@@ -2622,15 +3538,13 @@ private:
                         continue;
                     }
                     for (u16 ai = 0U; ai < n_active; ++ai) {
-                        const u8 q = active_q[ai];
-                        const hydra3::v8_dfa::TermInfo ti = terms[q];
-                        const int nt = t + static_cast<int>(ti.tot);
+                        const int nt = t + static_cast<int>(active_tot[ai]);
                         if (nt > rc_o_) {
                             break;
                         }
-                        const u8 nagg = dfa.fwd_agg(cmode, agg, ti.std_cls, ti.chii_cls);
+                        const u8 nagg = dfa.fwd_agg(cmode, agg, active_scls[ai], active_ccls[ai]);
                         if (nagg != kMarkedAggBothDead) {
-                            const double cand = base + z_g[q];
+                            const double cand = base + active_z[ai];
                             if (cand > group_dp_[g + 1][nagg][nt]) {
                                 group_dp_[g + 1][nagg][nt] = cand;
                             }
@@ -2718,13 +3632,11 @@ private:
             }
             bool term_live[4][kMarkedSuitTermCap] = {};
             for (int g = 3; g >= 0; --g) {
-                const double* const z_g = (g < 3)
-                    ? (suit_f_ptr(g) + dfa.suit().layer_off[kSuitRanks])
-                    : (hon_f_ + dfa.honor().layer_off[kHonorFaces]);
-                const hydra3::v8_dfa::TermInfo* const terms =
-                    (g < 3) ? dfa.suit().terms : dfa.honor().terms;
-                const u16 q_end = (g < 3) ? dfa.suit().layer_tot_end[kSuitRanks][rc_o_]
-                                          : dfa.honor().layer_tot_end[kHonorFaces][rc_o_];
+                const bool is_fast = group_uses_fast_[g];
+                const double* const z_g =
+                    ((g < 3) ? suit_f_ptr(g) : hon_f_) + group_term_off(dfa, g);
+                const hydra3::v8_dfa::TermInfo* const terms = group_terms(dfa, g);
+                const u16 q_end = group_term_end(dfa, g, rc_o_);
                 for (u8 cur_agg = 0U; cur_agg < kMarkedNumLiveAgg; ++cur_agg) {
                     if (!allow_chii_ && (cur_agg % 4U) != 3U) {
                         continue;
@@ -2742,7 +3654,11 @@ private:
                             if (prev_t < 0) {
                                 break;
                             }
-                            u64 mask = dfa.rev_agg_mask(cmode, cur_agg, ti.std_cls, ti.chii_cls);
+                            const u8 scls =
+                                is_fast ? detail::kFastToMarkedStdCls[ti.std_cls] : ti.std_cls;
+                            const u8 ccls =
+                                is_fast ? detail::kFastToMarkedChiiCls[ti.chii_cls] : ti.chii_cls;
+                            u64 mask = dfa.rev_agg_mask(cmode, cur_agg, scls, ccls);
                             while (mask != 0ULL) {
                                 const unsigned pa = static_cast<unsigned>(std::countr_zero(mask));
                                 mask &= (mask - 1ULL);
@@ -2756,25 +3672,46 @@ private:
                 }
             }
             for (int m = 0; m < 3; ++m) {
-                const u16 gm =
-                    static_cast<u16>((genbutsu_mask_ >> static_cast<unsigned>(m * 9)) & 0x1FFU);
-                dfa.suit().backward_usable_caps(
-                    orig_cap + m * 9,
-                    suit_f_ptr(m),
-                    term_live[m],
-                    gm,
+                if (group_uses_fast_[m]) {
+                    fast_dfa_->suit().backward_usable_caps(
+                        orig_cap + m * 9,
+                        suit_f_ptr(m),
+                        term_live[m],
+                        rc_o_,
+                        out_usable_cap + m * 9
+                    );
+                } else {
+                    const u16 gm =
+                        static_cast<u16>((genbutsu_mask_ >> static_cast<unsigned>(m * 9)) & 0x1FFU);
+                    dfa.suit().backward_usable_caps(
+                        orig_cap + m * 9,
+                        suit_f_ptr(m),
+                        term_live[m],
+                        gm,
+                        rc_o_,
+                        out_usable_cap + m * 9
+                    );
+                }
+            }
+            if (group_uses_fast_[3]) {
+                fast_dfa_->honor().backward_usable_caps(
+                    orig_cap + 27,
+                    hon_f_,
+                    term_live[3],
                     rc_o_,
-                    out_usable_cap + m * 9
+                    out_usable_cap + 27
+                );
+            } else {
+                const u16 hgm = static_cast<u16>((genbutsu_mask_ >> 27U) & 0x7FU);
+                dfa.honor().backward_usable_caps(
+                    orig_cap + 27,
+                    hon_f_,
+                    term_live[3],
+                    hgm,
+                    rc_o_,
+                    out_usable_cap + 27
                 );
             }
-            dfa.honor().backward_usable_caps(
-                orig_cap + 27,
-                hon_f_,
-                term_live[3],
-                hgm,
-                rc_o_,
-                out_usable_cap + 27
-            );
         }
 
         if (max_koku > detail::kNegInf) {
@@ -2811,18 +3748,27 @@ private:
         group_dp_[0][allow_chii_ ? 0U : 3U][0] = 1.0;
 
         for (int g = 0; g < 4; ++g) {
-            const double* const z_g = (g < 3) ? (suit_f_ptr(g) + dfa.suit().layer_off[kSuitRanks])
-                                              : (hon_f_ + dfa.honor().layer_off[kHonorFaces]);
-            const hydra3::v8_dfa::TermInfo* const terms =
-                (g < 3) ? dfa.suit().terms : dfa.honor().terms;
-            const u16 q_end = (g < 3) ? dfa.suit().layer_tot_end[kSuitRanks][rc_o_]
-                                      : dfa.honor().layer_tot_end[kHonorFaces][rc_o_];
+            const bool is_fast = group_uses_fast_[g];
+            const double* const z_g = grp_term_f_ptr(g) + group_term_off(dfa, g);
+            const hydra3::v8_dfa::TermInfo* const terms = group_terms(dfa, g);
+            const u16 q_end = group_term_end(dfa, g, rc_o_);
 
-            u8 active_q[kMarkedSuitTermCap] = {};
+            u8 active_scls[kMarkedSuitTermCap] = {};
+            u8 active_ccls[kMarkedSuitTermCap] = {};
+            u8 active_tot[kMarkedSuitTermCap] = {};
+            double active_z[kMarkedSuitTermCap] = {};
             u16 n_active = 0U;
             for (u16 q = 0U; q < q_end; ++q) {
-                if (z_g[q] > 0.0) {
-                    active_q[n_active++] = static_cast<u8>(q);
+                const double zq = z_g[q];
+                if (zq > 0.0) {
+                    const hydra3::v8_dfa::TermInfo ti = terms[q];
+                    active_scls[n_active] =
+                        is_fast ? detail::kFastToMarkedStdCls[ti.std_cls] : ti.std_cls;
+                    active_ccls[n_active] =
+                        is_fast ? detail::kFastToMarkedChiiCls[ti.chii_cls] : ti.chii_cls;
+                    active_tot[n_active] = ti.tot;
+                    active_z[n_active] = zq;
+                    ++n_active;
                 }
             }
             if (n_active == 0U) {
@@ -2839,15 +3785,13 @@ private:
                         continue;
                     }
                     for (u16 ai = 0U; ai < n_active; ++ai) {
-                        const u8 q = active_q[ai];
-                        const hydra3::v8_dfa::TermInfo ti = terms[q];
-                        const int nt = t + static_cast<int>(ti.tot);
+                        const int nt = t + static_cast<int>(active_tot[ai]);
                         if (nt > rc_o_) {
                             break;
                         }
-                        const u8 nagg = dfa.fwd_agg(cmode, agg, ti.std_cls, ti.chii_cls);
+                        const u8 nagg = dfa.fwd_agg(cmode, agg, active_scls[ai], active_ccls[ai]);
                         if (nagg != kMarkedAggBothDead) {
-                            group_dp_[g + 1][nagg][nt] += base * z_g[q];
+                            group_dp_[g + 1][nagg][nt] += base * active_z[ai];
                         }
                     }
                 }
@@ -3005,12 +3949,10 @@ private:
 
         int cur_t = rc_o_;
         for (int g = 3; g >= 0; --g) {
-            const double* const z_g = (g < 3) ? (suit_f_ptr(g) + dfa.suit().layer_off[kSuitRanks])
-                                              : (hon_f_ + dfa.honor().layer_off[kHonorFaces]);
-            const hydra3::v8_dfa::TermInfo* const terms =
-                (g < 3) ? dfa.suit().terms : dfa.honor().terms;
-            const u16 q_end = (g < 3) ? dfa.suit().layer_tot_end[kSuitRanks][cur_t]
-                                      : dfa.honor().layer_tot_end[kHonorFaces][cur_t];
+            const bool is_fast = group_uses_fast_[g];
+            const double* const z_g = grp_term_f_ptr(g) + group_term_off(dfa, g);
+            const hydra3::v8_dfa::TermInfo* const terms = group_terms(dfa, g);
+            const u16 q_end = group_term_end(dfa, g, cur_t);
 
             u8 cand_pa[kMarkedMaxGroupCands] = {};
             u8 cand_q[kMarkedMaxGroupCands] = {};
@@ -3024,7 +3966,9 @@ private:
                 }
                 const hydra3::v8_dfa::TermInfo ti = terms[q];
                 const int prev_t = cur_t - static_cast<int>(ti.tot);
-                u64 mask = dfa.rev_agg_mask(cmode, cur_agg, ti.std_cls, ti.chii_cls);
+                const u8 scls = is_fast ? detail::kFastToMarkedStdCls[ti.std_cls] : ti.std_cls;
+                const u8 ccls = is_fast ? detail::kFastToMarkedChiiCls[ti.chii_cls] : ti.chii_cls;
+                u64 mask = dfa.rev_agg_mask(cmode, cur_agg, scls, ccls);
                 while (mask != 0ULL) {
                     const unsigned pa = static_cast<unsigned>(std::countr_zero(mask));
                     mask &= (mask - 1ULL);
@@ -3556,10 +4500,21 @@ inline bool seat_accepts(const SeatSpec& spec, const u8 h34[kTileFaces]) noexcep
     return std::isfinite(seat_log_potential(spec, h34));
 }
 
+struct SeatRootDpCache {
+    bool valid = false;
+    bool has_bag = false;
+    bool has_tenpai = false;
+    bool tenpai_provably_empty = false;
+    u8 root_avail[kTileFaces] = {};
+    BagRootDpCache bag{};
+    MarkedRootDpCache tenpai{};
+};
+
 // Unified single-seat workspace automatically dispatching to:
 //   - UnconstrainedBagWorkspace when !use_tenpai_mixture && !tenpai_required,
 //   - fast 22.09 KiB UnifiedTenpaiDfaWorkspace when tenpai_required without genbutsu/toggles,
-//   - MarkedGenbutsuWorkspace when genbutsu_mask != 0 or custom chiitoi/kokushi toggles,
+//   - MarkedGenbutsuWorkspace when genbutsu_mask != 0 or custom chiitoi/kokushi toggles
+//     (automatically using L1-resident UnifiedTenpaiAutomaton per group with group_g_mask == 0),
 //   - exact additive Bag+Tenpai mixture (kModeMixture, Report #6 section 4) when use_tenpai_mixture.
 class SeatModelWorkspace {
 public:
@@ -3571,6 +4526,193 @@ public:
         return prepare_with_automata(
             UnifiedTenpaiDfa::global(),
             MarkedGenbutsuAutomaton::global(),
+            spec,
+            avail34,
+            include_copy_multiplicity
+        );
+    }
+
+    void capture_root_cache(
+        const UnifiedTenpaiDfa& fast_dfa,
+        const MarkedGenbutsuAutomaton& marked_aut,
+        const SeatSpec& spec,
+        const u8 root_avail34[kTileFaces],
+        bool include_copy_multiplicity,
+        SeatRootDpCache& cache
+    ) {
+        cache.valid = false;
+        cache.has_bag = false;
+        cache.has_tenpai = false;
+        cache.tenpai_provably_empty = false;
+        cache.bag.valid = false;
+        cache.tenpai.valid = false;
+        if (mode_ == kModeNone || root_avail34 == nullptr) {
+            return;
+        }
+        for (int t = 0; t < kTileFaces; ++t) {
+            cache.root_avail[t] = (root_avail34[t] > 4U) ? 4U : root_avail34[t];
+        }
+
+        if (mode_ == kModeBag) {
+            bag_ws_.capture_root_cache(cache.bag);
+            cache.has_bag = cache.bag.valid;
+            cache.valid = cache.has_bag;
+            return;
+        }
+        if (mode_ == kModeMarkedTenpai) {
+            marked_ws_.capture_root_cache(cache.tenpai);
+            cache.has_tenpai = cache.tenpai.valid;
+            cache.valid = cache.has_tenpai;
+            return;
+        }
+        if (mode_ == kModeFastTenpai) {
+            if (marked_ws_.prepare(
+                    marked_aut,
+                    spec.rc_o,
+                    root_avail34,
+                    spec.theta,
+                    spec.genbutsu_mask,
+                    spec.allow_chiitoi,
+                    spec.allow_kokushi,
+                    include_copy_multiplicity,
+                    &fast_dfa
+                )) {
+                marked_ws_.capture_root_cache(cache.tenpai);
+                cache.has_tenpai = cache.tenpai.valid;
+            }
+            cache.valid = cache.has_tenpai;
+            return;
+        }
+        if (mode_ == kModeMixture) {
+            if (mix_bag_valid_) {
+                bag_ws_.capture_root_cache(cache.bag);
+                cache.has_bag = cache.bag.valid;
+            }
+            if (mix_tenpai_valid_) {
+                if (mix_tenpai_submode_ == kModeMarkedTenpai) {
+                    marked_ws_.capture_root_cache(cache.tenpai);
+                    cache.has_tenpai = cache.tenpai.valid;
+                } else if (mix_tenpai_submode_ == kModeFastTenpai) {
+                    const std::array<double, kTileFaces>& theta_t =
+                        spec.mix_shared_theta ? spec.theta : spec.theta_tenpai;
+                    if (marked_ws_.prepare(
+                            marked_aut,
+                            spec.rc_o,
+                            root_avail34,
+                            theta_t,
+                            spec.genbutsu_mask,
+                            spec.allow_chiitoi,
+                            spec.allow_kokushi,
+                            include_copy_multiplicity,
+                            &fast_dfa
+                        )) {
+                        marked_ws_.capture_root_cache(cache.tenpai);
+                        cache.has_tenpai = cache.tenpai.valid;
+                    }
+                }
+            } else if (hydra3::v8_dfa::detail::is_valid_rc_o(spec.rc_o)) {
+                const std::array<double, kTileFaces>& theta_t =
+                    spec.mix_shared_theta ? spec.theta : spec.theta_tenpai;
+                bool theta_reasonable = true;
+                for (int t = 0; t < kTileFaces; ++t) {
+                    const double th = theta_t[static_cast<std::size_t>(t)];
+                    if (std::isfinite(th) && std::fabs(th) >= 1.0e6) {
+                        theta_reasonable = false;
+                        break;
+                    }
+                }
+                if (theta_reasonable) {
+                    cache.tenpai_provably_empty = true;
+                }
+            }
+            cache.valid = cache.has_bag || cache.has_tenpai || cache.tenpai_provably_empty;
+        }
+    }
+
+    bool prepare_with_root_cache(
+        const UnifiedTenpaiDfa& fast_dfa,
+        const MarkedGenbutsuAutomaton& marked_aut,
+        const SeatSpec& spec,
+        const u8 avail34[kTileFaces],
+        bool include_copy_multiplicity,
+        const SeatRootDpCache& cache
+    ) {
+        if (!cache.valid || avail34 == nullptr) {
+            return prepare_with_automata(
+                fast_dfa,
+                marked_aut,
+                spec,
+                avail34,
+                include_copy_multiplicity
+            );
+        }
+        mode_ = kModeNone;
+        rc_o_ = 0;
+        theta_shift_ = 0.0;
+        fast_dfa_ = &fast_dfa;
+        marked_aut_ = &marked_aut;
+        mix_bag_valid_ = false;
+        mix_tenpai_valid_ = false;
+        mix_tenpai_submode_ = kModeNone;
+        mix_log_z_bag_ = detail::kNegInf;
+        mix_log_z_tenpai_ = detail::kNegInf;
+        mix_log_z_total_ = detail::kNegInf;
+
+        if (!detail::is_valid_theta_array(spec.theta)) {
+            return false;
+        }
+        if (spec.use_tenpai_mixture) {
+            return prepare_mixture_with_root_cache(
+                fast_dfa,
+                marked_aut,
+                spec,
+                avail34,
+                include_copy_multiplicity,
+                cache
+            );
+        }
+        if (!spec.tenpai_required) {
+            const bool ok = cache.has_bag
+                ? bag_ws_.prepare_from_root_cache(
+                      spec.rc_o,
+                      avail34,
+                      spec.theta,
+                      include_copy_multiplicity,
+                      cache.bag
+                  )
+                : bag_ws_.prepare(spec.rc_o, avail34, spec.theta, include_copy_multiplicity);
+            if (!ok) {
+                return false;
+            }
+            mode_ = kModeBag;
+            rc_o_ = spec.rc_o;
+            return true;
+        }
+        if (!hydra3::v8_dfa::detail::is_valid_rc_o(spec.rc_o)) {
+            return false;
+        }
+        if (cache.has_tenpai) {
+            if (!marked_ws_.prepare_from_root_cache(
+                    marked_aut,
+                    fast_dfa,
+                    spec.rc_o,
+                    avail34,
+                    spec.theta,
+                    spec.genbutsu_mask,
+                    spec.allow_chiitoi,
+                    spec.allow_kokushi,
+                    include_copy_multiplicity,
+                    cache.tenpai
+                )) {
+                return false;
+            }
+            mode_ = kModeMarkedTenpai;
+            rc_o_ = spec.rc_o;
+            return true;
+        }
+        return prepare_with_automata(
+            fast_dfa,
+            marked_aut,
             spec,
             avail34,
             include_copy_multiplicity
@@ -3648,7 +4790,8 @@ public:
                 spec.genbutsu_mask,
                 spec.allow_chiitoi,
                 spec.allow_kokushi,
-                include_copy_multiplicity
+                include_copy_multiplicity,
+                &fast_dfa
             )) {
             return false;
         }
@@ -3846,7 +4989,140 @@ private:
                     spec.genbutsu_mask,
                     spec.allow_chiitoi,
                     spec.allow_kokushi,
-                    include_copy_multiplicity
+                    include_copy_multiplicity,
+                    &fast_dfa
+                )
+            ) {
+                const double lz = marked_ws_.log_z_total();
+                if (std::isfinite(lz)) {
+                    mix_tenpai_valid_ = true;
+                    mix_tenpai_submode_ = kModeMarkedTenpai;
+                    mix_log_z_tenpai_ = lz;
+                }
+            }
+        }
+
+        if (!spec.mix_shared_theta) {
+            const double lt0 = mix_bag_valid_ ? (spec.mix_b0 + mix_log_z_bag_) : detail::kNegInf;
+            const double lt1 =
+                mix_tenpai_valid_ ? (spec.mix_b1 + mix_log_z_tenpai_) : detail::kNegInf;
+            mix_log_z_total_ = detail::logaddexp(lt0, lt1);
+        } else {
+            if (!mix_bag_valid_) {
+                return false;
+            }
+            if (!mix_tenpai_valid_ || spec.mix_b1 == 0.0) {
+                mix_log_z_total_ = mix_log_z_bag_;
+            } else if (spec.mix_b1 > 0.0) {
+                mix_log_z_total_ = detail::logaddexp(
+                    mix_log_z_bag_,
+                    detail::log_expm1_pos(spec.mix_b1) + mix_log_z_tenpai_
+                );
+            } else {
+                const double diff = mix_log_z_tenpai_ - mix_log_z_bag_;
+                if (diff >= detail::kSharedNegZeroNonTenpaiTol) {
+                    mix_log_z_total_ = std::isfinite(spec.mix_b1)
+                        ? (mix_log_z_tenpai_ + spec.mix_b1)
+                        : detail::kNegInf;
+                } else {
+                    const double log_z_nontenpai = mix_log_z_bag_ + std::log(-std::expm1(diff));
+                    const double log_z_tenpai_scaled = std::isfinite(spec.mix_b1)
+                        ? (mix_log_z_tenpai_ + spec.mix_b1)
+                        : detail::kNegInf;
+                    mix_log_z_total_ = detail::logaddexp(log_z_nontenpai, log_z_tenpai_scaled);
+                }
+            }
+        }
+        if (!std::isfinite(mix_log_z_total_)) {
+            return false;
+        }
+        mode_ = kModeMixture;
+        rc_o_ = spec.rc_o;
+        return true;
+    }
+
+    bool prepare_mixture_with_root_cache(
+        const UnifiedTenpaiDfa& fast_dfa,
+        const MarkedGenbutsuAutomaton& marked_aut,
+        const SeatSpec& spec,
+        const u8 avail34[kTileFaces],
+        bool include_copy_multiplicity,
+        const SeatRootDpCache& cache
+    ) {
+        if (spec.rc_o < 0 || spec.rc_o > kMaxConcealed || !detail::is_valid_bias(spec.mix_b1)) {
+            return false;
+        }
+        if (!spec.mix_shared_theta &&
+            (!detail::is_valid_bias(spec.mix_b0) ||
+             !detail::is_valid_theta_array(spec.theta_tenpai))) {
+            return false;
+        }
+
+        mix_spec_ = spec;
+        mix_include_copy_mult_ = include_copy_multiplicity;
+        bool is_subset_of_root = true;
+        for (int t = 0; t < kTileFaces; ++t) {
+            const u8 a = (avail34[t] > 4U) ? 4U : avail34[t];
+            mix_avail_[t] = a;
+            if (a > cache.root_avail[t]) {
+                is_subset_of_root = false;
+            }
+        }
+
+        if (spec.mix_shared_theta || std::isfinite(spec.mix_b0)) {
+            const bool bag_ok = cache.has_bag
+                ? bag_ws_.prepare_from_root_cache(
+                      spec.rc_o,
+                      avail34,
+                      spec.theta,
+                      include_copy_multiplicity,
+                      cache.bag
+                  )
+                : bag_ws_.prepare(spec.rc_o, avail34, spec.theta, include_copy_multiplicity);
+            if (bag_ok) {
+                mix_bag_valid_ = true;
+                mix_log_z_bag_ = bag_ws_.log_z_total();
+            }
+        }
+
+        const bool skip_empty_tenpai = is_subset_of_root && cache.tenpai_provably_empty;
+        const bool want_tenpai = !skip_empty_tenpai &&
+            hydra3::v8_dfa::detail::is_valid_rc_o(spec.rc_o) &&
+            (spec.mix_shared_theta ? mix_bag_valid_ : std::isfinite(spec.mix_b1));
+        if (want_tenpai) {
+            const std::array<double, kTileFaces>& theta_t =
+                spec.mix_shared_theta ? spec.theta : spec.theta_tenpai;
+            if (cache.has_tenpai) {
+                if (marked_ws_.prepare_from_root_cache(
+                        marked_aut,
+                        fast_dfa,
+                        spec.rc_o,
+                        avail34,
+                        theta_t,
+                        spec.genbutsu_mask,
+                        spec.allow_chiitoi,
+                        spec.allow_kokushi,
+                        include_copy_multiplicity,
+                        cache.tenpai
+                    )) {
+                    const double lz = marked_ws_.log_z_total();
+                    if (std::isfinite(lz)) {
+                        mix_tenpai_valid_ = true;
+                        mix_tenpai_submode_ = kModeMarkedTenpai;
+                        mix_log_z_tenpai_ = lz;
+                    }
+                }
+            } else if (
+                marked_ws_.prepare(
+                    marked_aut,
+                    spec.rc_o,
+                    avail34,
+                    theta_t,
+                    spec.genbutsu_mask,
+                    spec.allow_chiitoi,
+                    spec.allow_kokushi,
+                    include_copy_multiplicity,
+                    &fast_dfa
                 )
             ) {
                 const double lz = marked_ws_.log_z_total();

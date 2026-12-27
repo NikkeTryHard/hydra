@@ -14,6 +14,7 @@ import os
 import signal
 import sys
 import tempfile
+import warnings
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -2982,6 +2983,667 @@ def test_wave82b_lean107_108_besag_clifford_slot0_unbiasedness_and_wiring() -> N
     assert tf_e.shape == (0,) and phys_e is None and off_e is None and sl_e is None
 
 
+def test_wave84a_neal_truth_slot_conditional_ensemble_and_warning_fix() -> None:
+    """Verify Report #7 §2.3 bias, §3.2 Neal Truth-Slot exactness, & zero -inf RuntimeWarning."""
+    # 1. Exact Report #7 §2.3 binary counterexample: p*(E) = r_0(E) = 0.5, k_0 = 1, k_1 = 1.
+    #    r_mix(E) = 0.75, r_mix(E^c) = 0.25 => offset diff log(r_0/r_mix) = log(1/3).
+    #    At true residual delta = 0 (r = 1/3), fixed-quota expected gradient is exact -1/70,
+    #    and the MLE is r* = (sqrt(3) - 1) / 2 -> implied p_hat(E) ~ 52.337% != 50%.
+    log_off_diff_fq = math.log((0.5 / 0.75) / (0.5 / 0.25))  # log(1/3)
+    fq_outcomes = ((0, 0, 1), (0, 1, 1), (1, 0, 1), (1, 1, 1))
+
+    def _fixed_quota_expected_grad(delta: float) -> float:
+        r = math.exp(delta + log_off_diff_fq)
+        exp_pi_e = 0.0
+        exp_true_e = 0.0
+        for x0, x1, x2 in fq_outcomes:
+            n_e = x0 + x1 + x2
+            n_0 = 3 - n_e
+            exp_pi_e += 0.25 * ((n_e * r) / (n_0 + n_e * r))
+            exp_true_e += 0.25 * float(x0)
+        return exp_pi_e - exp_true_e
+
+    grad_fq_true = _fixed_quota_expected_grad(0.0)
+    assert abs(grad_fq_true - (-1.0 / 70.0)) < 1.0e-12, (
+        f"Expected fixed-quota gradient -1/70, got {grad_fq_true:.15f}"
+    )
+    r_star_fq = (math.sqrt(3.0) - 1.0) / 2.0
+    delta_star_fq = math.log(r_star_fq) - log_off_diff_fq
+    assert abs(_fixed_quota_expected_grad(delta_star_fq)) < 1.0e-12
+    p_hat_fq = (0.5 * math.exp(delta_star_fq)) / (0.5 * math.exp(delta_star_fq) + 0.5)
+    assert abs(p_hat_fq - ((3.0 * r_star_fq) / (3.0 * r_star_fq + 1.0))) < 1.0e-12
+    assert 0.5233 < p_hat_fq < 0.5235, f"Expected biased MLE ~52.34%, got {p_hat_fq:.6f}"
+
+    # 2a. Exact enumeration over ALL (x*, b*, j*, X_{-j*}) for binary truth-slot ensembles:
+    #     both 3-slot (k_0=2, k_1=1) and 2-slot (k_0=1, k_1=1), symmetric and asymmetric.
+    for k0_bin, k1_bin, p_star_e, r0_e, p_gam_e in (
+        (2, 1, 0.5, 0.5, 0.5),
+        (1, 1, 0.5, 0.5, 0.5),
+        (2, 1, 0.35, 0.5, 0.62),
+        (1, 1, 0.72, 0.28, 0.41),
+    ):
+        n_bin = k0_bin + k1_bin
+        lam0_b = float(k0_bin) / float(n_bin)
+        lam1_b = float(k1_bin) / float(n_bin)
+        r_branch = (
+            (1.0 - r0_e, r0_e),  # branch 0: r_0
+            (0.0, 1.0),  # branch 1: r_1 = 1_E / p_e
+        )
+        r_mix_b = (lam0_b * (1.0 - r0_e), lam0_b * r0_e + lam1_b * 1.0)
+        p_star_b = (1.0 - p_star_e, p_star_e)
+        p_gam_b = (1.0 - p_gam_e, p_gam_e)
+        log_w_mis_b = (
+            math.log(p_gam_b[0] / r_mix_b[0]),
+            math.log(p_gam_b[1] / r_mix_b[1]),
+        )
+        delta_true_b = math.log((p_star_b[1] / p_gam_b[1]) / (p_star_b[0] / p_gam_b[0]))
+        slot_branches_b = tuple([0] * k0_bin + [1] * k1_bin)
+
+        ke_arr = np.array([[k0_bin, k1_bin, 0], [k0_bin, k1_bin, 0]], dtype=np.int64)
+        resp_bin = infonce_cli.compute_truth_slot_branch_responsibilities(
+            ke_arr,
+            np.array([r0_e, r0_e], dtype=np.float64),
+            np.array([0.0, 0.0], dtype=np.float64),
+            np.array([False, True], dtype=np.bool_),
+            np.array([False, False], dtype=np.bool_),
+        )
+
+        # Enumerate all (x*, b*, j*, X_{-j*}) tuples in float64.
+        grad_ts_b = 0.0
+        tot_prob_b = 0.0
+        for x_star in (0, 1):
+            px = p_star_b[x_star]
+            for b_star in (0, 1):
+                pb = float(resp_bin[x_star, b_star])
+                if pb <= 0.0:
+                    continue
+                slots_in_b = [j for j, sb in enumerate(slot_branches_b) if sb == b_star]
+                pj_given_b = 1.0 / float(len(slots_in_b))
+                for j_star in slots_in_b:
+                    rem_branches = [slot_branches_b[j] for j in range(n_bin) if j != j_star]
+                    # Iterate all 2^(n_bin - 1) realizations of X_{-j*}.
+                    for mask in range(1 << (n_bin - 1)):
+                        neg_states = [(mask >> idx) & 1 for idx in range(n_bin - 1)]
+                        p_neg = 1.0
+                        for st_k, br_k in zip(neg_states, rem_branches):
+                            p_neg *= r_branch[br_k][st_k]
+                        if p_neg <= 0.0:
+                            continue
+                        prob = px * pb * pj_given_b * p_neg
+                        tot_prob_b += prob
+                        cands = (x_star, *neg_states)
+                        logits = [(delta_true_b if s == 1 else 0.0) + log_w_mis_b[s] for s in cands]
+                        mx = max(logits)
+                        ex = [math.exp(v - mx) for v in logits]
+                        z = sum(ex)
+                        pi_e = sum(e for s, e in zip(cands, ex) if s == 1) / z
+                        grad_ts_b += prob * (pi_e - float(x_star))
+
+        assert abs(tot_prob_b - 1.0) < 1.0e-12
+        assert abs(grad_ts_b) < 1.0e-12, (
+            f"Binary truth-slot ({k0_bin},{k1_bin}) expected 0.0 grad at g*, got {grad_ts_b:.3e}"
+        )
+
+    # 2b. Exact 3-branch (k_0=2, k_1=1, k_2=1) enumeration over {0:~E, 1:E\V, 2:V, 3:dead-end}
+    #     with branch-dependent dead-end failure probabilities (r_0(dead) != r_1(dead) != r_2(dead)).
+    m0, m1, m2 = 0.50, 0.30, 0.20
+    p_e_3 = m1 + m2  # 0.50
+    p_v_3 = m2  # 0.20
+    surv = (0.90, 0.75, 0.60)
+    r0_3 = (
+        m0 * surv[0],
+        m1 * surv[1],
+        m2 * surv[2],
+        1.0 - (m0 * surv[0] + m1 * surv[1] + m2 * surv[2]),
+    )
+    r1_3 = (
+        0.0,
+        (m1 / p_e_3) * surv[1],
+        (m2 / p_e_3) * surv[2],
+        1.0 - ((m1 / p_e_3) * surv[1] + (m2 / p_e_3) * surv[2]),
+    )
+    r2_3 = (0.0, 0.0, (m2 / p_v_3) * surv[2], 1.0 - surv[2])
+    r_br_3 = (r0_3, r1_3, r2_3)
+    assert abs(r0_3[3] - r1_3[3]) > 0.05 and abs(r1_3[3] - r2_3[3]) > 0.05
+
+    k_eff_3 = (2, 1, 1)
+    n_3 = sum(k_eff_3)  # 4
+    lam_full_3 = tuple(k / float(n_3) for k in k_eff_3)
+    r_mix_full_3 = tuple(sum(lam_full_3[b] * r_br_3[b][s] for b in range(3)) for s in range(3))
+    p_star_3 = (0.55, 0.25, 0.20)
+    p_gam_3 = (0.60, 0.30, 0.10)
+    g_star_3 = tuple(math.log(p_star_3[s] / p_gam_3[s]) for s in range(3))
+    lwm_full_3 = tuple(math.log(p_gam_3[s] / r_mix_full_3[s]) for s in range(3))
+    slot_br_3 = (0, 0, 1, 2)
+
+    resp_3 = infonce_cli.compute_truth_slot_branch_responsibilities(
+        np.tile(np.array([k_eff_3], dtype=np.int64), (3, 1)),
+        np.full((3,), p_e_3, dtype=np.float64),
+        np.full((3,), p_v_3, dtype=np.float64),
+        np.array([False, True, True], dtype=np.bool_),
+        np.array([False, False, True], dtype=np.bool_),
+    )
+
+    grad_exact_3 = np.zeros((3,), dtype=np.float64)
+    grad_wrong_nm1 = np.zeros((3,), dtype=np.float64)
+    grad_wrong_drop_dead = np.zeros((3,), dtype=np.float64)
+    tot_prob_3 = 0.0
+    for x_star in range(3):
+        px = p_star_3[x_star]
+        for b_star in range(3):
+            pb = float(resp_3[x_star, b_star])
+            if pb <= 0.0:
+                continue
+            slots_b = [j for j, sb in enumerate(slot_br_3) if sb == b_star]
+            pj = 1.0 / float(len(slots_b))
+            # Deliberately wrong N-1 remaining-branch mixture for negative control:
+            k_rem_wrong = [k_eff_3[b] - (1 if b == b_star else 0) for b in range(3)]
+            lam_wrong = [k / float(n_3 - 1) for k in k_rem_wrong]
+            r_mix_wrong = [sum(lam_wrong[b] * r_br_3[b][s] for b in range(3)) for s in range(3)]
+            lwm_wrong = [math.log(p_gam_3[s] / r_mix_wrong[s]) for s in range(3)]
+
+            for j_star in slots_b:
+                rem_br = [slot_br_3[j] for j in range(n_3) if j != j_star]
+                # Exact enumeration over 4^3 = 64 realizations of X_{-j*} (state 3 = failed slot).
+                for s0 in range(4):
+                    p0 = r_br_3[rem_br[0]][s0]
+                    if p0 <= 0.0:
+                        continue
+                    for s1 in range(4):
+                        p1 = r_br_3[rem_br[1]][s1]
+                        if p1 <= 0.0:
+                            continue
+                        for s2 in range(4):
+                            p2 = r_br_3[rem_br[2]][s2]
+                            if p2 <= 0.0:
+                                continue
+                            prob = px * pb * pj * p0 * p1 * p2
+                            tot_prob_3 += prob
+                            valid_cands = [x_star] + [s for s in (s0, s1, s2) if s < 3]
+
+                            # Exact full N-slot offset (failed slots masked as zero-mass).
+                            lg_ok = [g_star_3[s] + lwm_full_3[s] for s in valid_cands]
+                            mx_ok = max(lg_ok)
+                            ex_ok = [math.exp(v - mx_ok) for v in lg_ok]
+                            z_ok = sum(ex_ok)
+                            for s, e in zip(valid_cands, ex_ok):
+                                grad_exact_3[s] += prob * (e / z_ok)
+                            grad_exact_3[x_star] -= prob
+
+                            # Wrong N-1 mixture offset control.
+                            lg_w = [g_star_3[s] + lwm_wrong[s] for s in valid_cands]
+                            mx_w = max(lg_w)
+                            ex_w = [math.exp(v - mx_w) for v in lg_w]
+                            z_w = sum(ex_w)
+                            for s, e in zip(valid_cands, ex_w):
+                                grad_wrong_nm1[s] += prob * (e / z_w)
+                            grad_wrong_nm1[x_star] -= prob
+
+                            # Wrong control: conditioning j_star on non-failed slots only changes
+                            # survival weight of branch b_star by 1 / (1 - r_{b_star}(dead)).
+                            p_cond_ok = prob / (1.0 - r_br_3[b_star][3])
+                            for s, e in zip(valid_cands, ex_ok):
+                                grad_wrong_drop_dead[s] += p_cond_ok * (e / z_ok)
+                            grad_wrong_drop_dead[x_star] -= p_cond_ok
+
+    assert abs(tot_prob_3 - 1.0) < 1.0e-12
+    assert float(np.max(np.abs(grad_exact_3))) < 1.0e-12, (
+        f"3-branch + dead-end truth-slot expected 0.0 grad at g*, got {grad_exact_3.tolist()}"
+    )
+    assert float(np.max(np.abs(grad_wrong_nm1))) > 1.0e-3, (
+        "Using N-1 mixture instead of full N-slot mixture must induce measurable gradient bias"
+    )
+    assert float(np.max(np.abs(grad_wrong_drop_dead))) > 1.0e-3, (
+        "Dropping failed slots from j_star selection must induce measurable gradient bias"
+    )
+
+    # 3. Direct tests of `apply_truth_slot_conditional_ensemble`:
+    #    - N=3 edge case (lam_f64 shape (G, 3) MUST NOT be sliced even though N == 3!)
+    #    - Multi-branch synthetic batch with collapsed p_v=0/k2=0, collapsed p_e=0/k1=k2=0,
+    #      failed slots (wv == 0) retained in j_star selection pool, k_eff fallback from
+    #      branch_id_u8, no j_star/b_star leakage in sw_out, exact log_w_mis alignment,
+    #      and exact empirical Monte Carlo replacement shares.
+    w_n3 = np.arange(2 * 3 * 4 * 37, dtype=np.uint8).reshape(2, 3, 4, 37)
+    wv_n3 = np.ones((2, 3), dtype=np.uint8)
+    lam_n3 = np.array([[2.0 / 3.0, 1.0 / 3.0, 0.0], [2.0 / 3.0, 1.0 / 3.0, 0.0]], dtype=np.float64)
+    sw_n3 = {
+        "worlds_4x37": w_n3,
+        "world_valid": wv_n3,
+        "branch_id_u8": np.array([[0, 0, 1], [0, 0, 1]], dtype=np.uint8),
+        "log_w_mis_f64": np.array([[10.0, 11.0, 12.0], [20.0, 21.0, 22.0]], dtype=np.float64),
+        "log_w_base_f64": np.array([[10.5, 11.5, 13.0], [20.5, 21.5, 23.0]], dtype=np.float64),
+        "lam_f64": lam_n3,
+        "p_e_f64": np.array([0.5, 0.5], dtype=np.float64),
+        "p_v_f64": np.array([0.0, 0.0], dtype=np.float64),
+        "w_true_log_w_mis_f64": np.array([10.2, 21.8], dtype=np.float64),
+        "w_true_valid_u8": np.array([1, 1], dtype=np.uint8),
+    }
+    w_neg_n3, wv_neg_n3, sw_out_n3, diag_n3 = infonce_cli.apply_truth_slot_conditional_ensemble(
+        w_n3,
+        wv_n3,
+        sw_n3,
+        in_e_true=np.array([False, True], dtype=np.bool_),
+        in_v_true=np.array([False, False], dtype=np.bool_),
+        rng=8401,
+    )
+    assert w_neg_n3.shape == (2, 2, 4, 37) and wv_neg_n3.shape == (2, 2)
+    assert sw_out_n3["lam_f64"].shape == (2, 3)
+    assert np.array_equal(sw_out_n3["lam_f64"], lam_n3), "N=3 must NOT slice lam_f64!"
+    assert sw_out_n3["k_eff_i32"].shape == (2, 3)
+    assert np.array_equal(sw_out_n3["k_eff_i32"], np.array([[2, 1, 0], [2, 1, 0]], dtype=np.int32))
+    assert sw_out_n3["log_w_mis_f64"].shape == (2, 2)
+    assert sw_out_n3["branch_id_u8"].shape == (2, 2)
+    assert "j_star" not in sw_out_n3 and "b_star" not in sw_out_n3
+    assert int(diag_n3["b_star"][0]) == 0 and int(diag_n3["j_star"][0]) in (0, 1)
+
+    # Multi-root batch with collapsed branches + failed slots (N=8, K_neg=7).
+    g_mb, n_mb = 4, 8
+    w_mb = np.zeros((g_mb, n_mb, 4, 37), dtype=np.uint8)
+    for g in range(g_mb):
+        for j in range(n_mb):
+            w_mb[g, j, 0, 0] = np.uint8(g * 16 + j)
+    wv_mb = np.ones((g_mb, n_mb), dtype=np.uint8)
+    wv_mb[0, 1] = 0  # failed slot in branch 0
+    wv_mb[0, 4] = 0  # failed slot in branch 1
+    wv_mb[0, 7] = 0  # failed slot in branch 2
+    bid_mb = np.array(
+        [
+            [0, 0, 0, 0, 1, 1, 2, 2],  # root 0: full (4, 2, 2), H* in V
+            [0, 0, 0, 0, 1, 1, 1, 1],  # root 1: collapsed p_v=0/k2=0 (4, 4, 0), H* in E\V
+            [0, 0, 0, 0, 0, 0, 0, 0],  # root 2: collapsed p_e=p_v=0 (8, 0, 0)
+            [0, 0, 0, 0, 1, 1, 2, 2],  # root 3: full (4, 2, 2), H* outside E
+        ],
+        dtype=np.uint8,
+    )
+    lwb_mb = np.broadcast_to(np.arange(n_mb, dtype=np.float64)[None, :] + 30.0, (g_mb, n_mb)).copy()
+    lwm_mb = lwb_mb - 1.25
+    lwb_mb[wv_mb == 0] = -np.inf
+    lwm_mb[wv_mb == 0] = -np.inf
+    p_e_mb = np.array([0.25, 0.20, 0.0, 0.25], dtype=np.float64)
+    p_v_mb = np.array([0.10, 0.0, 0.0, 0.10], dtype=np.float64)
+    # Intentionally omit k_eff_i32 and lam_f64 to test fallback counting from N-slot branch_id_u8.
+    sw_mb = {
+        "worlds_4x37": w_mb,
+        "world_valid": wv_mb,
+        "branch_id_u8": bid_mb,
+        "log_w_base_f64": lwb_mb,
+        "log_w_mis_f64": lwm_mb,
+        "p_e_f64": p_e_mb,
+        "p_v_f64": p_v_mb,
+        "w_true_log_w_mis_f64": np.array([31.0, 32.0, 33.0, 34.0], dtype=np.float64),
+        "w_true_valid_u8": np.array([1, 0, 1, 1], dtype=np.uint8),
+        "eff_g_mask_u64": np.zeros((g_mb,), dtype=np.uint64),
+        "target_seat_i32": np.zeros((g_mb,), dtype=np.int32),
+    }
+    in_e_mb = np.array([True, True, False, False], dtype=np.bool_)
+    in_v_mb = np.array([True, False, False, False], dtype=np.bool_)
+
+    w_neg_a, wv_neg_a, sw_out_a, diag_a = infonce_cli.apply_truth_slot_conditional_ensemble(
+        w_mb, wv_mb, sw_mb, in_e_true=in_e_mb, in_v_true=in_v_mb, rng=8402
+    )
+    w_neg_b, wv_neg_b, sw_out_b, diag_b = infonce_cli.apply_truth_slot_conditional_ensemble(
+        w_mb, wv_mb, sw_mb, in_e_true=in_e_mb, in_v_true=in_v_mb, rng=8402
+    )
+    assert np.array_equal(w_neg_a, w_neg_b) and np.array_equal(wv_neg_a, wv_neg_b)
+    assert np.array_equal(sw_out_a["log_w_mis_f64"], sw_out_b["log_w_mis_f64"])
+    assert np.array_equal(diag_a["j_star"], diag_b["j_star"])
+    assert np.array_equal(diag_a["b_star"], diag_b["b_star"])
+    assert "j_star" not in sw_out_a and "b_star" not in sw_out_a
+
+    # Verify full N-slot lam_f64 & k_eff_i32 (NOT N-1!).
+    exp_k_eff_mb = np.array([[4, 2, 2], [4, 4, 0], [8, 0, 0], [4, 2, 2]], dtype=np.int32)
+    assert np.array_equal(sw_out_a["k_eff_i32"], exp_k_eff_mb)
+    assert np.allclose(sw_out_a["lam_f64"], exp_k_eff_mb.astype(np.float64) / 8.0, atol=1.0e-15)
+
+    # Verify exact slot drop alignment on every root.
+    for g in range(g_mb):
+        js = int(diag_a["j_star"][g])
+        bs = int(diag_a["b_star"][g])
+        assert int(bid_mb[g, js]) == bs
+        keep_js = [j for j in range(n_mb) if j != js]
+        assert np.array_equal(w_neg_a[g, :, 0, 0], w_mb[g, keep_js, 0, 0])
+        assert np.array_equal(wv_neg_a[g], wv_mb[g, keep_js])
+        assert np.array_equal(sw_out_a["branch_id_u8"][g], bid_mb[g, keep_js])
+        assert np.array_equal(sw_out_a["log_w_mis_f64"][g], lwm_mb[g, keep_js])
+        assert np.array_equal(sw_out_a["log_w_base_f64"][g], lwb_mb[g, keep_js])
+
+    # Verify exact analytical responsibilities and Monte Carlo failed-slot retention.
+    # Root 0: [4, 2/0.25=8, 2/0.10=20] / 32 = [0.125, 0.25, 0.625].
+    # Root 1: [4, 4/0.20=20, 0] / 24 = [1/6, 5/6, 0].
+    # Root 2 & 3: [1, 0, 0].
+    exp_resp_mb = np.array(
+        [[0.125, 0.25, 0.625], [1.0 / 6.0, 5.0 / 6.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+        dtype=np.float64,
+    )
+    assert np.allclose(diag_a["resp_probs"], exp_resp_mb, atol=1.0e-12)
+
+    n_mc = 4000
+    w_mc = np.broadcast_to(w_mb[0:1], (n_mc, n_mb, 4, 37))
+    wv_mc = np.broadcast_to(wv_mb[0:1], (n_mc, n_mb))
+    sw_mc = {
+        "branch_id_u8": np.broadcast_to(bid_mb[0:1], (n_mc, n_mb)),
+        "p_e_f64": np.full((n_mc,), 0.25, dtype=np.float64),
+        "p_v_f64": np.full((n_mc,), 0.10, dtype=np.float64),
+    }
+    _, wv_neg_mc, _, diag_mc = infonce_cli.apply_truth_slot_conditional_ensemble(
+        w_mc,
+        wv_mc,
+        sw_mc,
+        in_e_true=np.ones((n_mc,), dtype=np.bool_),
+        in_v_true=np.ones((n_mc,), dtype=np.bool_),
+        rng=8403,
+    )
+    assert np.allclose(diag_mc["branch_replace_fracs"], exp_resp_mb[0], atol=0.03)
+    # Failed slots j in {1, 4, 7} MUST be selectable for j_star at uniform 1/k_b rate!
+    j_mc = diag_mc["j_star"]
+    b_mc = diag_mc["b_star"]
+    for b_idx, dead_j, exp_u in ((0, 1, 0.25), (1, 4, 0.50), (2, 7, 0.50)):
+        in_b = b_mc == b_idx
+        dead_pick_rate = float(np.mean(j_mc[in_b] == dead_j))
+        assert abs(dead_pick_rate - exp_u) < 0.06, (
+            f"Branch {b_idx} failed slot {dead_j} pick rate {dead_pick_rate:.3f} != {exp_u:.3f}"
+        )
+    # Whenever a failed slot was NOT dropped, it remains wv_neg == 0.
+    not_dropped_7 = j_mc != 7
+    assert np.all(wv_neg_mc[not_dropped_7, -1] == 0)
+
+    # 4. Zero RuntimeWarning on -inf - -inf dead-end entries in compute_defensive_mis_symmetric_log_offset
+    #    (both Path 0 and Path 1 fallback, verifying Path 1 uses full N-slot lam_f64!).
+    phys_true_mb = np.zeros((g_mb, 1, 3, 4), dtype=np.uint32)
+    phys_true_mb[1, 0, 0, 0] = np.uint32(1 << 3)  # root 1 (w_true_valid=0) waits on tile 3 (in E)
+    sl_mb = np.full((g_mb, 4), -1, dtype=np.int32)
+    sl_mb[:, 0] = 3
+    gb_mb = np.zeros((g_mb, 3, 34), dtype=np.uint8)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        off_mb = infonce_cli.compute_defensive_mis_symmetric_log_offset(
+            sw_out_a,
+            wv_true=np.ones((g_mb, 1), dtype=np.uint8),
+            wv_neg=wv_neg_a,
+            phys_true_u32=phys_true_mb,
+            phys_neg_u32=None,
+            genbutsu_3x34=gb_mb,
+            shortlist_tile_faces_i32=sl_mb,
+        )
+    assert off_mb.shape == (g_mb, 1 + (n_mb - 1)) and off_mb.dtype == np.float32
+    assert bool(np.all(np.isfinite(off_mb)))
+    # Root 1 went through Path 1 fallback with full N=8 lam=[0.5, 0.5, 0.0], p_e=0.20, in_e=True:
+    exp_r1_full = 0.5 + 0.5 / 0.20  # 3.0 (would be 3/7 + 4/7/0.20 = 3.286 if wrongly N-1!)
+    assert abs(float(off_mb[1, 0]) - (-math.log(exp_r1_full))) < 1.0e-5, (
+        f"Path 1 fallback must use full N-slot lam_f64: got {float(off_mb[1, 0]):.6f}, "
+        f"expected {-math.log(exp_r1_full):.6f}"
+    )
+    # Dead-end negative slots in root 0 must have exact 0.0 offset.
+    assert np.all(off_mb[0, 1:][wv_neg_a[0] == 0] == 0.0)
+
+    # 5. CLI flag defaults, validation, and `_finalize_root_chunk` wiring (N = 1 + K_neg -> 43/10/11).
+    ap = infonce_cli.build_arg_parser()
+    args_def = ap.parse_args(["--actor-ckpt", "a.st", "--out-ckpt", "o.st"])
+    assert args_def.truth_slot_ensemble is False
+    args_ts = ap.parse_args(
+        [
+            "--actor-ckpt",
+            "a.st",
+            "--out-ckpt",
+            "o.st",
+            "--proposal-mode",
+            "defensive_mis",
+            "--truth-slot-ensemble",
+        ]
+    )
+    assert args_ts.truth_slot_ensemble is True
+
+    with tempfile.TemporaryDirectory() as td:
+        bad_ts_args = ap.parse_args(
+            [
+                "--actor-ckpt",
+                str(Path(td) / "a.st"),
+                "--out-ckpt",
+                str(Path(td) / "o.st"),
+                "--proposal-mode",
+                "legacy",
+                "--truth-slot-ensemble",
+            ]
+        )
+        tiny_cfg_ts = V72ModelConfig(preset="tiny", width=64, depth=1, heads=1, ff_dim=128)
+        with (
+            mock.patch.object(infonce_cli, "load_safetensors_metadata", return_value={}),
+            mock.patch.object(infonce_cli, "_import_mahcu_tpu_ext", return_value=object()),
+            mock.patch.object(infonce_cli, "resolve_model_cfg_from_ckpt", return_value=tiny_cfg_ts),
+            mock.patch.object(infonce_cli, "load_safetensors_params", return_value={}),
+            mock.patch.object(infonce_cli, "_make_rollout_packer", return_value=lambda p: p),
+            mock.patch.object(infonce_cli, "_pack_model_for_rollout", return_value={}),
+        ):
+            _assert_raises(
+                ValueError,
+                "--truth-slot-ensemble requires --proposal-mode=defensive_mis",
+                lambda: infonce_cli.run_infonce_training(bad_ts_args),
+            )
+
+    seen_mis_counts: list[tuple[int, int, int]] = []
+
+    class _TruthSlotMext:
+        def extract_true_worlds_batch(self, sb_list: list[bytes]) -> dict[str, np.ndarray]:
+            n = len(sb_list)
+            w = np.zeros((n, 1, 4, 37), dtype=np.uint8)
+            w[:, 0, 0, 0] = 99
+            return {"worlds_4x37": w, "world_valid": np.ones((n, 1), dtype=np.uint8)}
+
+        def compute_world_physics_batch(
+            self,
+            _sp: Any,
+            sb_list: list[bytes],
+            worlds_4x37: np.ndarray,
+            _world_valid: np.ndarray,
+            _flag: bool,
+        ) -> np.ndarray:
+            g = len(sb_list)
+            k = int(worlds_4x37.shape[1])
+            phys = np.zeros((g, k, 3, 4), dtype=np.uint32)
+            # Root 0 H* in V (wait on tile 5, dora=4); root 1 H* outside E.
+            phys[0, 0, 0, 0] = np.uint32(1 << 5)
+            phys[0, 0, 0, 2] = np.uint32(4 << 24)
+            return phys
+
+        def sample_defensive_mis_worlds_batch(
+            self, _sp: Any, sb_list: list[bytes], *_args: Any, **kw: Any
+        ) -> dict[str, Any]:
+            k0, k1, k2 = int(kw["k_ordinary"]), int(kw["k_marked_ron"]), int(kw["k_marked_hv"])
+            seen_mis_counts.append((k0, k1, k2))
+            g, n_tot = len(sb_list), k0 + k1 + k2
+            bid = np.broadcast_to(
+                np.array([0] * k0 + [1] * k1 + [2] * k2, dtype=np.uint8)[None, :], (g, n_tot)
+            ).copy()
+            lam = np.broadcast_to(
+                np.array([k0 / n_tot, k1 / n_tot, k2 / n_tot], dtype=np.float64)[None, :], (g, 3)
+            ).copy()
+            w = np.zeros((g, n_tot, 4, 37), dtype=np.uint8)
+            wv = np.ones((g, n_tot), dtype=np.uint8)
+            wv[:, -1] = 0  # one failed slot with -inf weights
+            lwb = np.full((g, n_tot), 15.0, dtype=np.float64)
+            lwm = np.full((g, n_tot), 14.0, dtype=np.float64)
+            lwb[:, -1] = -np.inf
+            lwm[:, -1] = -np.inf
+            return {
+                "worlds_4x37": w,
+                "world_valid": wv,
+                "branch_id_u8": bid,
+                "lam_f64": lam,
+                "p_e_f64": np.full((g,), 0.2, dtype=np.float64),
+                "p_v_f64": np.full((g,), 0.05, dtype=np.float64),
+                "target_seat_i32": np.zeros((g,), dtype=np.int32),
+                "eff_g_mask_u64": np.zeros((g,), dtype=np.uint64),
+                "log_w_base_f64": lwb,
+                "log_w_mis_f64": lwm,
+                "w_true_log_w_mis_f64": np.full((g,), 14.5, dtype=np.float64),
+                "w_true_valid_u8": np.ones((g,), dtype=np.uint8),
+            }
+
+    sharding = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+    diag_fc: dict[str, Any] = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        enc_ts, w_ts, wv_ts, _, phys_ts, off_ts, _ = infonce_cli._finalize_root_chunk(
+            mext=_TruthSlotMext(),
+            sp=None,
+            encode_chunk_jit=lambda _a, tok, _e, _l: jnp.zeros(
+                (tok.shape[0], SEQ_LEN, 16), dtype=jnp.uint16
+            ),
+            frozen_actor_dev={},
+            sharding=sharding,
+            encode_chunk_size=4,
+            tok_list=[np.zeros((SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16) for _ in range(2)],
+            ev_list=[np.zeros((MAX_EVENTS_V72,), dtype=np.uint32) for _ in range(2)],
+            el_list=[1, 1],
+            sb_list=[b"r0", b"r1"],
+            b1_list=[np.full((4, 37), 0.25, dtype=np.float32) for _ in range(2)],
+            b2_list=[np.full((3, 34), 0.1, dtype=np.float32) for _ in range(2)],
+            tf_list=[1, 2],
+            shortlist_faces_list=[np.array([5, -1, -1, -1], dtype=np.int32) for _ in range(2)],
+            k_neg=63,
+            defensive_temp=1.35,
+            defensive_frac=0.0,
+            b2_logit_bias=0.0,
+            seed=8404,
+            use_physics_feats=True,
+            proposal_mode="defensive_mis",
+            truth_slot_ensemble=True,
+            out_diag=diag_fc,
+        )
+    assert seen_mis_counts == [(43, 10, 11)], (
+        f"Expected 64-slot (43, 10, 11) for k_neg=63 truth-slot ensemble, got {seen_mis_counts}"
+    )
+    assert enc_ts.shape == (2, SEQ_LEN, 16)
+    assert w_ts.shape == (2, 64, 4, 37) and wv_ts.shape == (2, 64)
+    assert phys_ts is not None and phys_ts.shape == (2, 64, 3, 4)
+    assert off_ts is not None and off_ts.shape == (2, 64) and bool(np.all(np.isfinite(off_ts)))
+    assert "truth_slot_b_star" in diag_fc and diag_fc["truth_slot_b_star"].shape == (2,)
+    assert int(diag_fc["truth_slot_b_star"][1]) == 0
+
+    # 6. Live C++ `_mahcu_tpu_ext` parity: verify `_eval_defensive_mis_events_from_phys` +
+    #    `apply_truth_slot_conditional_ensemble` + `compute_defensive_mis_symmetric_log_offset`
+    #    match C++ `v8_defensive_mis_sampler.hpp` ratio & emit zero RuntimeWarning.
+    mext = _import_mahcu_tpu_ext()
+    g_cpp = 8
+    pool_cpp = mext.MahCuTpuPool(
+        _TABLES_DIR,
+        batch_per_cohort=g_cpp,
+        num_cohorts=1,
+        num_threads=2,
+        seed=8405,
+        privq_factorization_a=True,
+        wire_version=WIRE_VERSION_V72,
+    )
+    sp_cpp = mext.BeliefSearchPool(
+        _TABLES_DIR, batch_size=g_cpp, num_threads=2, wire_version=WIRE_VERSION_V72
+    )
+    pool_cpp.reset_cohort(0, True, True)
+    ar_c = np.arange(g_cpp, dtype=np.int32)
+    for _ in range(18):
+        v_c = pool_cpp.views(0)
+        acts_c = np.ascontiguousarray(v_c["cand_action_id_bk"][ar_c, 0], dtype=np.int32)
+        pool_cpp.step_and_encode(0, acts_c, encode_priv=False, auto_reset=True, skip_compact=True)
+    v_c = pool_cpp.views(0)
+    sb_c = [pool_cpp.get_state_bytes(0, g) for g in range(g_cpp)]
+    tw_c = mext.extract_true_worlds_batch(sb_c)
+    wt_c = np.ascontiguousarray(tw_c["worlds_4x37"], dtype=np.uint8)
+    wvt_c = np.ascontiguousarray(tw_c["world_valid"], dtype=np.uint8)
+    tok_c = np.asarray(v_c["tok_pub_pad128_u16"], dtype=np.uint16)
+    gb_c = infonce_cli.extract_genbutsu_np(tok_c)
+    desc_c = np.asarray(v_c["desc_bk"], dtype=np.int8)
+    lc_c = np.asarray(v_c["legal_counts"], dtype=np.int32)
+    sl_c = np.stack(
+        [
+            infonce_cli.extract_hero_shortlist_faces_one_np(desc_c[g], int(lc_c[g]))
+            for g in range(g_cpp)
+        ],
+        axis=0,
+    )
+    b1_c = np.full((g_cpp, 4, 37), 0.25, dtype=np.float32)
+    b2_c = np.full((g_cpp, 3, 34), 0.12, dtype=np.float32)
+    k0_c, k1_c, k2_c = infonce_cli.resolve_defensive_mis_counts(16)
+    sw_c = mext.sample_defensive_mis_worlds_batch(
+        sp_cpp,
+        sb_c,
+        b1_c,
+        b2_c,
+        sl_c,
+        k_ordinary=k0_c,
+        k_marked_ron=k1_c,
+        k_marked_hv=k2_c,
+        seed=8406,
+        genbutsu_3x34=gb_c,
+        b2_logit_bias=0.0,
+        b2_is_nwm=False,
+        alpha_bag=0.9785,
+        alpha_tenpai=0.4271,
+        beta_bag_34=None,
+        beta_tenpai_34=None,
+        use_a2_mixture=True,
+        scarcity_delta=0.25,
+        non_riichi_genbutsu=True,
+        w_true_u8=wt_c[:, 0, :, :],
+    )
+    phys_t_c = mext.compute_world_physics_batch(sp_cpp, sb_c, wt_c, wvt_c, True)
+    in_e_c, in_v_c = infonce_cli._eval_defensive_mis_events_from_phys(
+        phys_t_c,
+        gb_c,
+        sl_c,
+        sw_c["target_seat_i32"],
+        eff_g_mask_u64=sw_c["eff_g_mask_u64"],
+    )
+    lam_c = np.asarray(sw_c["lam_f64"], dtype=np.float64)
+    pe_c = np.asarray(sw_c["p_e_f64"], dtype=np.float64)
+    pv_c = np.asarray(sw_c["p_v_f64"], dtype=np.float64)
+    wt_val_c = np.asarray(sw_c["w_true_valid_u8"], dtype=np.uint8)
+    for g in range(g_cpp):
+        if wt_val_c[g] > 0:
+            ratio_py = (
+                lam_c[g, 0]
+                + (
+                    lam_c[g, 1] / pe_c[g]
+                    if (in_e_c[g, 0] and lam_c[g, 1] > 0 and pe_c[g] > 0)
+                    else 0.0
+                )
+                + (
+                    lam_c[g, 2] / pv_c[g]
+                    if (in_v_c[g, 0] and lam_c[g, 2] > 0 and pv_c[g] > 0)
+                    else 0.0
+                )
+            )
+            ratio_cpp = math.exp(
+                float(sw_c["w_true_log_w_base_f64"][g] - sw_c["w_true_log_w_mis_f64"][g])
+            )
+            assert abs(ratio_py - ratio_cpp) < 1.0e-9, (
+                f"Root {g}: Python (in_e={bool(in_e_c[g, 0])}, in_v={bool(in_v_c[g, 0])}) "
+                f"ratio {ratio_py:.12f} != C++ ratio {ratio_cpp:.12f}"
+            )
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        wn_c, wvn_c, sw_out_c, diag_c = infonce_cli.apply_truth_slot_conditional_ensemble(
+            sw_c["worlds_4x37"],
+            sw_c["world_valid"],
+            sw_c,
+            phys_true_u32=phys_t_c,
+            genbutsu_3x34=gb_c,
+            shortlist_tile_faces_i32=sl_c,
+            rng=8407,
+        )
+        off_c = infonce_cli.compute_defensive_mis_symmetric_log_offset(
+            sw_out_c,
+            wv_true=wvt_c,
+            wv_neg=wvn_c,
+            phys_true_u32=phys_t_c,
+            phys_neg_u32=None,
+            genbutsu_3x34=gb_c,
+            shortlist_tile_faces_i32=sl_c,
+        )
+    assert wn_c.shape == (g_cpp, 15, 4, 37) and wvn_c.shape == (g_cpp, 15)
+    assert np.array_equal(sw_out_c["lam_f64"], lam_c)
+    assert off_c.shape == (g_cpp, 16) and bool(np.all(np.isfinite(off_c)))
+    assert int(np.sum(diag_c["branch_replace_counts"])) == g_cpp
+
+
 def main() -> int:
     for fn in (
         test_infonce_param_count_shape_determinism_dropout_and_grads,
@@ -2998,6 +3660,7 @@ def main() -> int:
         test_wave74b_lean111_defensive_mis_offset_and_k_ord_floor,
         test_wave74b_lean110_clamping_nan_safety_and_unconditional_metrics,
         test_wave82b_lean107_108_besag_clifford_slot0_unbiasedness_and_wiring,
+        test_wave84a_neal_truth_slot_conditional_ensemble_and_warning_fix,
     ):
         fn()
         print(f"PASS: {fn.__name__}", flush=True)

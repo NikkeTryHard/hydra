@@ -62,10 +62,13 @@ struct DefensiveMisSample {
 struct DefensiveMisWorkspace {
     JointDfaWorkspace joint_ws;
     ScarcityPlan scarcity_plan;
+    detail_v8_mwd::SharedTargetPairDags shared_pair_dags;
     MarkedWaitPartitionWorkspace wait_ws0;  // for bag/main theta of seat0_tilted
     MarkedWaitPartitionWorkspace wait_ws1;  // for theta_tenpai if 2-branch mixture
     MarkedDoraWorkspace dora_ws0;  // for bag/main theta of seat0_tilted
     MarkedDoraWorkspace dora_ws1;  // for theta_tenpai if 2-branch mixture
+    SeatRootDpCache seat1_root_cache;
+    SeatRootDpCache seat2_root_cache;
 };
 
 struct DefensiveMisBatchSummary {
@@ -191,6 +194,25 @@ inline bool sample_3seat_defensive_mis_batch(
         return false;
     }
 
+    // Capture root-level suit/honor/bag DP caches for seat(1) and seat(2) directly from the
+    // full-supply root prepares already completed inside prepare_scarcity_plan_with_automata.
+    ws.joint_ws.seat(1).capture_root_cache(
+        fast_dfa,
+        marked_aut,
+        ws.scarcity_plan.seat1_tilted,
+        spec.supply.data(),
+        true,
+        ws.seat1_root_cache
+    );
+    ws.joint_ws.seat(2).capture_root_cache(
+        fast_dfa,
+        marked_aut,
+        ws.scarcity_plan.seat2_orig,
+        spec.supply.data(),
+        true,
+        ws.seat2_root_cache
+    );
+
     // Mask red_unseen_mask3 to suits that actually have >= 1 copy in supply.
     u8 eff_red_mask3 = 0U;
     for (int m = 0; m < 3; ++m) {
@@ -216,73 +238,84 @@ inline bool sample_3seat_defensive_mis_batch(
     double q_e1 = 0.0;
     double q_v1 = 0.0;
 
-    if (req_eff != 0ULL && hydra3::v8_dfa::detail::is_valid_rc_o(s0_tilted.rc_o)) {
+    const bool need_forced_prep = req_eff != 0ULL &&
+        hydra3::v8_dfa::detail::is_valid_rc_o(s0_tilted.rc_o) &&
+        ((is_two_branch_mix &&
+          (std::isfinite(s0_tilted.mix_b0) || std::isfinite(s0_tilted.mix_b1))) ||
+         (!is_two_branch_mix && (!is_shared_mix || std::isfinite(s0_tilted.mix_b1))));
+
+    if (need_forced_prep) {
+        // Build structural TargetPairDags ONCE per root and share across wait_ws0, dora_ws0,
+        // wait_ws1, and dora_ws1; also derive wait_ws forward buffers from dora_ws's d=0..3
+        // sum whenever dora_ws ran unrescaled at delta_red == 0.
+        ws.shared_pair_dags.build(marked_aut, s0_tilted.rc_o, spec.supply.data(), g_mask, req_eff);
+        const bool dora_possible = detail_v8_mwd::max_possible_dora(
+                                       s0_tilted.rc_o,
+                                       spec.supply.data(),
+                                       cfg.dora_mult34,
+                                       cfg.d_meld,
+                                       eff_red_mask3
+                                   ) >= 3;
+
+        auto prep_branch = [&](const std::array<double, kTileFaces>& th,
+                               MarkedWaitPartitionWorkspace& wait_ws,
+                               MarkedDoraWorkspace& dora_ws,
+                               bool& out_w_ok,
+                               bool& out_d_ok) {
+            out_w_ok = false;
+            out_d_ok = false;
+            detail_v8_mwd::DoraScalarForwardExport dora_exp{};
+            if (dora_possible) {
+                const bool d_prep = dora_ws.prepare_forced_wait_hv_for_mis(
+                    marked_aut,
+                    fast_dfa,
+                    ws.shared_pair_dags,
+                    s0_tilted.rc_o,
+                    spec.supply.data(),
+                    th,
+                    g_mask,
+                    req_eff,
+                    cfg.dora_mult34.data(),
+                    cfg.d_meld,
+                    eff_red_mask3,
+                    s0_tilted.allow_chiitoi,
+                    s0_tilted.allow_kokushi,
+                    true,
+                    0.0
+                );
+                out_d_ok = d_prep && dora_ws.has_forced_hv_hand() &&
+                    std::isfinite(dora_ws.log_z_forced_hv());
+                if (d_prep) {
+                    dora_exp = dora_ws.export_scalar_forward();
+                }
+            }
+            const bool w_prep = wait_ws.prepare_forced_wait_for_mis(
+                marked_aut,
+                fast_dfa,
+                ws.shared_pair_dags,
+                dora_exp.valid ? &dora_exp : nullptr,
+                s0_tilted.rc_o,
+                spec.supply.data(),
+                th,
+                g_mask,
+                req_eff,
+                s0_tilted.allow_chiitoi,
+                s0_tilted.allow_kokushi,
+                true
+            );
+            out_w_ok = w_prep && wait_ws.has_forced_hand() && std::isfinite(wait_ws.log_z_forced());
+        };
+
         if (is_two_branch_mix) {
             bool w0_ok = false;
             bool w1_ok = false;
             bool d0_ok = false;
             bool d1_ok = false;
             if (std::isfinite(s0_tilted.mix_b0)) {
-                w0_ok = ws.wait_ws0.prepare_forced_wait(
-                            marked_aut,
-                            s0_tilted.rc_o,
-                            spec.supply.data(),
-                            s0_tilted.theta,
-                            g_mask,
-                            req_eff,
-                            s0_tilted.allow_chiitoi,
-                            s0_tilted.allow_kokushi,
-                            true
-                        ) &&
-                    ws.wait_ws0.has_forced_hand() && std::isfinite(ws.wait_ws0.log_z_forced());
-                d0_ok = ws.dora_ws0.prepare_forced_wait_hv(
-                            marked_aut,
-                            s0_tilted.rc_o,
-                            spec.supply.data(),
-                            s0_tilted.theta,
-                            g_mask,
-                            req_eff,
-                            cfg.dora_mult34.data(),
-                            cfg.d_meld,
-                            eff_red_mask3,
-                            s0_tilted.allow_chiitoi,
-                            s0_tilted.allow_kokushi,
-                            true,
-                            0.0
-                        ) &&
-                    ws.dora_ws0.has_forced_hv_hand() &&
-                    std::isfinite(ws.dora_ws0.log_z_forced_hv());
+                prep_branch(s0_tilted.theta, ws.wait_ws0, ws.dora_ws0, w0_ok, d0_ok);
             }
             if (std::isfinite(s0_tilted.mix_b1)) {
-                w1_ok = ws.wait_ws1.prepare_forced_wait(
-                            marked_aut,
-                            s0_tilted.rc_o,
-                            spec.supply.data(),
-                            s0_tilted.theta_tenpai,
-                            g_mask,
-                            req_eff,
-                            s0_tilted.allow_chiitoi,
-                            s0_tilted.allow_kokushi,
-                            true
-                        ) &&
-                    ws.wait_ws1.has_forced_hand() && std::isfinite(ws.wait_ws1.log_z_forced());
-                d1_ok = ws.dora_ws1.prepare_forced_wait_hv(
-                            marked_aut,
-                            s0_tilted.rc_o,
-                            spec.supply.data(),
-                            s0_tilted.theta_tenpai,
-                            g_mask,
-                            req_eff,
-                            cfg.dora_mult34.data(),
-                            cfg.d_meld,
-                            eff_red_mask3,
-                            s0_tilted.allow_chiitoi,
-                            s0_tilted.allow_kokushi,
-                            true,
-                            0.0
-                        ) &&
-                    ws.dora_ws1.has_forced_hv_hand() &&
-                    std::isfinite(ws.dora_ws1.log_z_forced_hv());
+                prep_branch(s0_tilted.theta_tenpai, ws.wait_ws1, ws.dora_ws1, w1_ok, d1_ok);
             }
             const double lze0 =
                 w0_ok ? (s0_tilted.mix_b0 + ws.wait_ws0.log_z_forced()) : detail::kNegInf;
@@ -301,35 +334,10 @@ inline bool sample_3seat_defensive_mis_batch(
             if (d1_ok && std::isfinite(log_z_v)) {
                 q_v1 = d0_ok ? std::exp(lzv1 - log_z_v) : 1.0;
             }
-        } else if (!is_shared_mix || std::isfinite(s0_tilted.mix_b1)) {
-            const bool w0_ok = ws.wait_ws0.prepare_forced_wait(
-                                   marked_aut,
-                                   s0_tilted.rc_o,
-                                   spec.supply.data(),
-                                   s0_tilted.theta,
-                                   g_mask,
-                                   req_eff,
-                                   s0_tilted.allow_chiitoi,
-                                   s0_tilted.allow_kokushi,
-                                   true
-                               ) &&
-                ws.wait_ws0.has_forced_hand() && std::isfinite(ws.wait_ws0.log_z_forced());
-            const bool d0_ok = ws.dora_ws0.prepare_forced_wait_hv(
-                                   marked_aut,
-                                   s0_tilted.rc_o,
-                                   spec.supply.data(),
-                                   s0_tilted.theta,
-                                   g_mask,
-                                   req_eff,
-                                   cfg.dora_mult34.data(),
-                                   cfg.d_meld,
-                                   eff_red_mask3,
-                                   s0_tilted.allow_chiitoi,
-                                   s0_tilted.allow_kokushi,
-                                   true,
-                                   0.0
-                               ) &&
-                ws.dora_ws0.has_forced_hv_hand() && std::isfinite(ws.dora_ws0.log_z_forced_hv());
+        } else {
+            bool w0_ok = false;
+            bool d0_ok = false;
+            prep_branch(s0_tilted.theta, ws.wait_ws0, ws.dora_ws0, w0_ok, d0_ok);
             const double bias = is_shared_mix ? s0_tilted.mix_b1 : 0.0;
             if (w0_ok) {
                 log_z_e = bias + ws.wait_ws0.log_z_forced();
@@ -458,12 +466,14 @@ inline bool sample_3seat_defensive_mis_batch(
         }
 
         // Single sequential suffix pass for order[1] and order[2]: never retry dead ends.
-        if (!ws.joint_ws.seat(1).prepare_with_automata(
+        // Reuses root-level prefix/full-suit DP caches whenever residual supply faces match root.
+        if (!ws.joint_ws.seat(1).prepare_with_root_cache(
                 fast_dfa,
                 marked_aut,
                 ws.scarcity_plan.seat1_tilted,
                 r1.data(),
-                true
+                true,
+                ws.seat1_root_cache
             ) ||
             !ws.joint_ws.seat(1).sample(rng, samp.hands34[u1], nullptr)) {
             ++out_summary.dead_end_count;
@@ -481,12 +491,13 @@ inline bool sample_3seat_defensive_mis_batch(
             }
         }
 
-        if (!ws.joint_ws.seat(2).prepare_with_automata(
+        if (!ws.joint_ws.seat(2).prepare_with_root_cache(
                 fast_dfa,
                 marked_aut,
                 ws.scarcity_plan.seat2_orig,
                 r2.data(),
-                true
+                true,
+                ws.seat2_root_cache
             ) ||
             !ws.joint_ws.seat(2).sample(rng, samp.hands34[u2], nullptr)) {
             ++out_summary.dead_end_count;

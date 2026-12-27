@@ -742,6 +742,7 @@ def cube_compress_two_stage_packed_np(
     telemetry: Any = None,
     stage2_ctx_out: dict[str, Any] | None = None,
     residual_cv_ctx_out: dict[str, Any] | None = None,
+    stage0_only: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Run two-stage `K_prop -> k0 + k1` moment-preserving compression and pack `[G, k_w]`."""
     from hydra3_v8.balanced_compress import (
@@ -779,6 +780,7 @@ def cube_compress_two_stage_packed_np(
                 sl_faces,
                 payoff=payoff,
             )
+    seed_cube = (int(seed_u64) ^ 0x43554245) & ((1 << 64) - 1)
     res = compress_worlds_two_stage_np(
         w_raw,
         wv_raw,
@@ -786,10 +788,11 @@ def cube_compress_two_stage_packed_np(
         phi,
         k_stage0=k0,
         k_stage1=k1,
-        seed=(int(seed_u64) ^ 0x43554245) & ((1 << 64) - 1),
+        seed=seed_cube,
         temp=float(temp),
         box_split=True,
         rank_cap_mode=bool(rank_cap_mode),
+        stage0_only=bool(stage0_only),
     )
     if telemetry is not None and hasattr(telemetry, "cube_ess_roots"):
         ess_slot0 = res.ess_slot_stage0
@@ -807,18 +810,23 @@ def cube_compress_two_stage_packed_np(
         p_norm, has_mass, valid_raw = _softmax_valid_p_norm_np(wv_raw, lw_final, temp)
         if need_s2 and stage2_ctx_out is not None:
             stage2_ctx_out.clear()
-            stage2_ctx_out.update(
-                w_raw=w_raw,
-                wv_raw=wv_raw,
-                p_norm=p_norm,
-                has_mass=has_mass,
-                valid_mask=valid_raw,
-                ctrl_all=ctrl_all,
-                sl_faces=sl_faces,
-                k0=k0,
-                k1=k1,
-                seed=(int(seed_u64) ^ 0x52414E4B32) & ((1 << 64) - 1),
-            )
+            s2_payload: dict[str, Any] = {
+                "w_raw": w_raw,
+                "wv_raw": wv_raw,
+                "p_norm": p_norm,
+                "has_mass": has_mass,
+                "valid_mask": valid_raw,
+                "ctrl_all": ctrl_all,
+                "sl_faces": sl_faces,
+                "k0": k0,
+                "k1": k1,
+                "seed": (int(seed_u64) ^ 0x52414E4B32) & ((1 << 64) - 1),
+            }
+            if stage0_only:
+                s2_payload["stage1_deferred"] = True
+                s2_payload["phi_stage1"] = phi
+                s2_payload["seed_stage1"] = seed_cube
+            stage2_ctx_out.update(s2_payload)
         if need_cv and residual_cv_ctx_out is not None:
             sel_idx = np.concatenate([res.idx_stage0, res.idx_stage1], axis=1)
             _populate_residual_cv_ctx_np(
@@ -833,6 +841,160 @@ def cube_compress_two_stage_packed_np(
     wv_cat = np.concatenate([res.wv_stage0, res.wv_stage1], axis=1)
     wv_out = np.ascontiguousarray((wv_cat > 0) & (wt_out > 0.0), dtype=np.uint8)
     return w_out, wv_out, wt_out, res.ess_frac
+
+
+def _write_stage1_compressed_slice_np(
+    *,
+    w_raw: np.ndarray,
+    wv_raw: np.ndarray,
+    has_mass: np.ndarray,
+    ctrl_all: np.ndarray,
+    sl_faces: np.ndarray,
+    k0: int,
+    k1: int,
+    g_idx: list[int],
+    l_idx: list[int],
+    idx1: np.ndarray,
+    w1: np.ndarray,
+    worlds: np.ndarray,
+    wv: np.ndarray,
+    weights: np.ndarray,
+    ctrl_sel: np.ndarray | None = None,
+    cv_sel_list: list[np.ndarray] | None = None,
+    h_cands: Sequence[np.ndarray] | None = None,
+    desc_hard: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Scatter Stage-1 compressed `(idx1, w1)` into `[k0:k0+k1]` and return `(ess_slot, ess_hid)`."""
+    from hydra3_v8.balanced_compress import compute_compression_ess_stats
+
+    m_sl = int(ctrl_all.shape[2])
+    l_arr = np.asarray(l_idx, dtype=np.intp)
+    hm_sel = has_mass[l_arr]
+    w_s1 = np.ascontiguousarray(w_raw[l_arr[:, None], idx1], dtype=np.uint8)
+    wv_s1_raw = np.where(hm_sel[:, None], wv_raw[l_arr[:, None], idx1], np.uint8(0))
+    wt_s1 = np.where(hm_sel[:, None], 0.5 * w1, 0.0)
+    wv_s1 = np.ascontiguousarray((wv_s1_raw > 0) & (wt_s1 > 0.0), dtype=np.uint8)
+    if not bool(np.all(hm_sel)):
+        w_s1[~hm_sel] = 0
+    g_arr = np.asarray(g_idx, dtype=np.intp)
+    worlds[g_arr, k0 : k0 + k1] = w_s1
+    wv[g_arr, k0 : k0 + k1] = wv_s1
+    weights[g_arr, k0 : k0 + k1] = wt_s1
+    if ctrl_sel is not None:
+        c_s1 = np.ascontiguousarray(ctrl_all[l_arr[:, None], idx1], dtype=np.float64)
+        if not bool(np.all(hm_sel)):
+            c_s1[~hm_sel] = 0.0
+        ctrl_sel[g_arr, k0 : k0 + k1, :m_sl] = c_s1
+    if cv_sel_list is not None and h_cands is not None and desc_hard is not None:
+        db_cv = np.asarray(desc_hard, dtype=np.int32)
+        for i, (gi, li) in enumerate(zip(g_idx, l_idx)):
+            cv_g = cv_sel_list[gi]
+            if not bool(hm_sel[i]):
+                cv_g[:, k0 : k0 + k1] = 0.0
+                continue
+            face_to_col = {
+                int(f): col for col, f in enumerate(sl_faces[li].tolist()) if 0 <= int(f) < 34
+            }
+            for cpos, slot in enumerate(np.asarray(h_cands[gi], dtype=np.int32).tolist()):
+                kind = int(db_cv[gi, slot, DESC_COL_KIND])
+                face = int(db_cv[gi, slot, DESC_COL_PRIMARY_FACE])
+                if kind in (KIND_DISCARD, KIND_TSUMOGIRI, KIND_RIICHI_DISCARD):
+                    col = face_to_col.get(face)
+                    if col is not None and col < m_sl:
+                        cv_g[cpos, k0 : k0 + k1] = ctrl_all[li, idx1[i], col]
+                    else:
+                        cv_g[cpos, k0 : k0 + k1] = 0.0
+                else:
+                    cv_g[cpos, k0 : k0 + k1] = 0.0
+    return compute_compression_ess_stats(idx1, w1)
+
+
+def complete_deferred_rank_cube_stage1_np(
+    stage2_ctx: Mapping[str, Any],
+    worlds: np.ndarray,
+    wv: np.ndarray,
+    weights: np.ndarray,
+    *,
+    global_roots: Sequence[int] | None = None,
+    local_roots: Sequence[int] | None = None,
+    h_cands: Sequence[np.ndarray] | None = None,
+    desc_hard: np.ndarray | None = None,
+    ctrl_sel: np.ndarray | None = None,
+    cv_sel_list: list[np.ndarray] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compress Stage-1 worlds on demand for rare deferred roots not overwritten by `surv == 2`."""
+    from hydra3_v8.balanced_compress import randomized_moment_compress_batch
+
+    if (
+        not stage2_ctx
+        or not bool(stage2_ctx.get("stage1_deferred", False))
+        or "phi_stage1" not in stage2_ctx
+        or "p_norm" not in stage2_ctx
+    ):
+        z = np.zeros((0,), dtype=np.float64)
+        return z, z.copy()
+    w_raw: np.ndarray = stage2_ctx["w_raw"]
+    wv_raw: np.ndarray = stage2_ctx["wv_raw"]
+    p_norm: np.ndarray = stage2_ctx["p_norm"]
+    has_mass: np.ndarray = stage2_ctx["has_mass"]
+    valid_mask: np.ndarray = stage2_ctx["valid_mask"]
+    ctrl_all: np.ndarray = stage2_ctx["ctrl_all"]
+    sl_faces: np.ndarray = stage2_ctx["sl_faces"]
+    phi_s1: np.ndarray = stage2_ctx["phi_stage1"]
+    k0, k1 = int(stage2_ctx["k0"]), int(stage2_ctx["k1"])
+    seed_s1 = int(stage2_ctx["seed_stage1"])
+    g_ctx = int(ctrl_all.shape[0])
+
+    if global_roots is None and local_roots is None:
+        g_idx = list(range(g_ctx))
+        l_idx = list(range(g_ctx))
+    else:
+        assert global_roots is not None and local_roots is not None
+        g_idx = [int(x) for x in global_roots]
+        l_idx = [int(x) for x in local_roots]
+        if len(g_idx) != len(l_idx):
+            raise ValueError(f"global_roots ({len(g_idx)}) != local_roots ({len(l_idx)})")
+    if not g_idx:
+        z = np.zeros((0,), dtype=np.float64)
+        return z, z.copy()
+
+    if len(l_idx) == g_ctx and l_idx == list(range(g_ctx)):
+        eff_seed = seed_s1
+    else:
+        eff_seed = (
+            seed_s1 ^ (int(l_idx[0]) * 0x9E3779B97F4A7C15) ^ (len(l_idx) * 0xBF58476D1CE4E5B9)
+        ) & ((1 << 64) - 1)
+    rng1 = np.random.default_rng(np.random.SeedSequence(eff_seed).spawn(2)[1])
+    l_arr = np.asarray(l_idx, dtype=np.intp)
+    idx1, w1 = randomized_moment_compress_batch(
+        p_norm[l_arr],
+        phi_s1[l_arr],
+        k1,
+        rng=rng1,
+        valid_mask=valid_mask[l_arr],
+        box_split=True,
+        rank_cap_mode=True,
+    )
+    return _write_stage1_compressed_slice_np(
+        w_raw=w_raw,
+        wv_raw=wv_raw,
+        has_mass=has_mass,
+        ctrl_all=ctrl_all,
+        sl_faces=sl_faces,
+        k0=k0,
+        k1=k1,
+        g_idx=g_idx,
+        l_idx=l_idx,
+        idx1=idx1,
+        w1=w1,
+        worlds=worlds,
+        wv=wv,
+        weights=weights,
+        ctrl_sel=ctrl_sel,
+        cv_sel_list=cv_sel_list,
+        h_cands=h_cands,
+        desc_hard=desc_hard,
+    )
 
 
 def recompress_rank_cube_stage2_survivors_np(
@@ -856,10 +1018,7 @@ def recompress_rank_cube_stage2_survivors_np(
     Theorem #115 residual CV is active) `ctrl_sel` / `cv_sel_list` in place using exact paired
     control difference `C_{s0} - C_{s1}` and returns `(ess_slot_s1, ess_hidden_s1)`.
     """
-    from hydra3_v8.balanced_compress import (
-        compute_compression_ess_stats,
-        randomized_moment_compress_batch,
-    )
+    from hydra3_v8.balanced_compress import randomized_moment_compress_batch
 
     if not stage2_ctx or "ctrl_all" not in stage2_ctx or "p_norm" not in stage2_ctx:
         z = np.zeros((0,), dtype=np.float64)
@@ -932,44 +1091,26 @@ def recompress_rank_cube_stage2_survivors_np(
         box_split=True,
         rank_cap_mode=True,
     )
-    hm_sel = has_mass[l_arr]
-    w_s1 = np.ascontiguousarray(w_raw[l_arr[:, None], idx1], dtype=np.uint8)
-    wv_s1_raw = np.where(hm_sel[:, None], wv_raw[l_arr[:, None], idx1], np.uint8(0))
-    wt_s1 = np.where(hm_sel[:, None], 0.5 * w1, 0.0)
-    wv_s1 = np.ascontiguousarray((wv_s1_raw > 0) & (wt_s1 > 0.0), dtype=np.uint8)
-    if not bool(np.all(hm_sel)):
-        w_s1[~hm_sel] = 0
-    g_arr = np.asarray(g_idx, dtype=np.intp)
-    worlds[g_arr, k0 : k0 + k1] = w_s1
-    wv[g_arr, k0 : k0 + k1] = wv_s1
-    weights[g_arr, k0 : k0 + k1] = wt_s1
-    if ctrl_sel is not None:
-        c_s1 = np.ascontiguousarray(ctrl_all[l_arr[:, None], idx1], dtype=np.float64)
-        if not bool(np.all(hm_sel)):
-            c_s1[~hm_sel] = 0.0
-        ctrl_sel[g_arr, k0 : k0 + k1, :m_sl] = c_s1
-    if cv_sel_list is not None and h_cands is not None and desc_hard is not None:
-        db_cv = np.asarray(desc_hard, dtype=np.int32)
-        for i, (gi, li) in enumerate(zip(g_idx, l_idx)):
-            cv_g = cv_sel_list[gi]
-            if not bool(hm_sel[i]):
-                cv_g[:, k0 : k0 + k1] = 0.0
-                continue
-            face_to_col = {
-                int(f): col for col, f in enumerate(sl_faces[li].tolist()) if 0 <= int(f) < 34
-            }
-            for cpos, slot in enumerate(np.asarray(h_cands[gi], dtype=np.int32).tolist()):
-                kind = int(db_cv[gi, slot, DESC_COL_KIND])
-                face = int(db_cv[gi, slot, DESC_COL_PRIMARY_FACE])
-                if kind in (KIND_DISCARD, KIND_TSUMOGIRI, KIND_RIICHI_DISCARD):
-                    col = face_to_col.get(face)
-                    if col is not None and col < m_sl:
-                        cv_g[cpos, k0 : k0 + k1] = ctrl_all[li, idx1[i], col]
-                    else:
-                        cv_g[cpos, k0 : k0 + k1] = 0.0
-                else:
-                    cv_g[cpos, k0 : k0 + k1] = 0.0
-    return compute_compression_ess_stats(idx1, w1)
+    return _write_stage1_compressed_slice_np(
+        w_raw=w_raw,
+        wv_raw=wv_raw,
+        has_mass=has_mass,
+        ctrl_all=ctrl_all,
+        sl_faces=sl_faces,
+        k0=k0,
+        k1=k1,
+        g_idx=g_idx,
+        l_idx=l_idx,
+        idx1=idx1,
+        w1=w1,
+        worlds=worlds,
+        wv=wv,
+        weights=weights,
+        ctrl_sel=ctrl_sel,
+        cv_sel_list=cv_sel_list,
+        h_cands=h_cands,
+        desc_hard=desc_hard,
+    )
 
 
 def compute_world_threat_keys_np(
@@ -2070,12 +2211,16 @@ def plan_model_grouped_crn_waves(
     buckets: tuple[int, ...],
     *,
     is_s4w_hard: np.ndarray | None = None,
+    merge_within_wave_cap: bool = False,
 ) -> list[PlannedWave]:
     """Plan CRN-exact pure-model (`P=1`) waves interleaved across portfolio models.
 
     When `is_s4w_hard` (`bool[H]`) is provided, segregates `e1_s3` (`~is_s4w_hard`) and
     `s4_west` (`is_s4w_hard`) roots into separate waves (`e1_s3` first, tagged via
     `PlannedWave.is_s4w`) so 256-ply South-4/West-1 stragglers never inflate E1-S3 waves.
+    When `merge_within_wave_cap=True` and combined E1 + S4W lanes for each portfolio model
+    fit inside one `wave_cap` wave, packs them together to halve TPU wave launches and
+    maximize MXU utilization without altering rollout math.
     """
     if is_s4w_hard is None:
         return _plan_model_grouped_group(
@@ -2086,6 +2231,14 @@ def plan_model_grouped_crn_waves(
         raise ValueError(
             f"is_s4w_hard shape {s4w_m.shape} does not match len(root_cpos)={len(root_cpos)}"
         )
+    if merge_within_wave_cap:
+        p_cnt = max(1, int(num_models))
+        max_k_p = (max(0, int(w_e) - int(w_s)) + p_cnt - 1) // p_cnt
+        tot_p = sum(int(cp.size) for cp in root_cpos)
+        if tot_p * max_k_p <= int(wave_cap):
+            return _plan_model_grouped_group(
+                root_cpos, root_cact, w_s, w_e, num_models, wave_cap, buckets, is_s4w=False
+            )
     empty_i32 = np.zeros((0,), dtype=np.int32)
     cpos_e1 = [cp if not bool(s4w_m[g]) else empty_i32 for g, cp in enumerate(root_cpos)]
     cact_e1 = [ca if not bool(s4w_m[g]) else empty_i32 for g, ca in enumerate(root_cact)]
@@ -2353,6 +2506,39 @@ def resolve_sb_buckets(hero_buckets: Sequence[int]) -> tuple[int, ...]:
     return tuple(base)
 
 
+@dataclass(frozen=True)
+class _DecoupledInfoNCEIndexedFn:
+    """Two-stage TPU InfoNCE wrapper: tiny 1-op gather JIT + 6-bucket Transformer JIT."""
+
+    gather_jit: Callable[[Any, Any], Any]
+    score_jit: Callable[..., Any]
+    use_physics: bool
+
+    def __call__(self, p: Any, e_full: Any, h_idx: Any, w: Any, ph: Any | None = None) -> Any:
+        e_sub = self.gather_jit(e_full, h_idx)
+        if self.use_physics:
+            return self.score_jit(p, e_sub, w, ph)
+        return self.score_jit(p, e_sub, w)
+
+
+_GATHER_ENC_JIT_CACHE: dict[int, Callable[[Any, Any], Any]] = {}
+
+
+def _get_gather_enc_jit() -> Callable[[Any, Any], Any]:
+    """Return cached tiny 1-op static-shape TPU gather JIT `e_full[h_idx]`."""
+    import jax
+
+    jit_fn = getattr(jax, "jit", None)
+    if jit_fn is None:
+        return lambda enc, idx: enc[idx]
+    key = id(jit_fn)
+    fn = _GATHER_ENC_JIT_CACHE.get(key)
+    if fn is None:
+        fn = jit_fn(lambda enc, idx: enc[idx])
+        _GATHER_ENC_JIT_CACHE[key] = fn
+    return fn
+
+
 def make_infonce_score_jit(ic_cfg: Any, *, use_physics: bool) -> Callable[..., Any]:
     """Compile static-bucket InfoNCE rescorer JIT over pre-gathered `[b_ic, 39, W]` encodings."""
     import jax
@@ -2363,38 +2549,31 @@ def make_infonce_score_jit(ic_cfg: Any, *, use_physics: bool) -> Callable[..., A
     return jax.jit(lambda p, e, w: score_worlds(p, ic_cfg, e, w, dropout_rate=0.0))
 
 
-def make_infonce_score_indexed_jit(ic_cfg: Any, *, use_physics: bool) -> Callable[..., Any]:
-    """Compile ONE static-bucket InfoNCE JIT gathering `enc_full[h_idx]` inside XLA."""
-    import jax
-    from hydra3_tpu.infonce_rescorer import score_worlds
+def make_infonce_score_indexed_jit(
+    ic_cfg: Any,
+    *,
+    use_physics: bool,
+    score_jit: Callable[..., Any] | None = None,
+) -> Callable[..., Any]:
+    """Compose tiny 1-op `_gather_enc_jit(e_full, h_idx)` + 6-bucket `score_jit`.
 
-    if use_physics:
-        return jax.jit(
-            lambda p, e_full, h_idx, w, ph: score_worlds(
-                p, ic_cfg, e_full[h_idx], w, ph, dropout_rate=0.0
-            )
-        )
-    return jax.jit(
-        lambda p, e_full, h_idx, w: score_worlds(p, ic_cfg, e_full[h_idx], w, dropout_rate=0.0)
+    Decoupling the gather from the full InfoNCE Transformer cuts heavy XLA compilations from
+    the `(hero_buckets x INFONCE_G_BUCKETS)` Cartesian product (38 compiles) down to
+    `len(INFONCE_G_BUCKETS)` (6 compiles) with 100% bit-identical outputs.
+    """
+    s_jit = (
+        make_infonce_score_jit(ic_cfg, use_physics=use_physics) if score_jit is None else score_jit
     )
-
-
-_GATHER_ENC_JIT_CACHE: dict[int, Callable[[Any, Any], Any]] = {}
+    return _DecoupledInfoNCEIndexedFn(
+        gather_jit=_get_gather_enc_jit(),
+        score_jit=s_jit,
+        use_physics=bool(use_physics),
+    )
 
 
 def _gather_encoded_static(enc_dev: Any, h_idx_d: Any) -> Any:
     """Gather `[b_ic, 39, W]` rows from TPU `enc_dev` via a cached static-shape JIT."""
-    import jax
-
-    jit_fn = getattr(jax, "jit", None)
-    if jit_fn is None:
-        return enc_dev[h_idx_d]
-    key = id(jit_fn)
-    fn = _GATHER_ENC_JIT_CACHE.get(key)
-    if fn is None:
-        fn = jit_fn(lambda enc, idx: enc[idx])
-        _GATHER_ENC_JIT_CACHE[key] = fn
-    return fn(enc_dev, h_idx_d)
+    return _get_gather_enc_jit()(enc_dev, h_idx_d)
 
 
 def warmup_v8_tpu_buckets(
@@ -2487,7 +2666,13 @@ def warmup_v8_tpu_buckets(
             int(bi): jax.device_put(np.zeros((int(bi), 39, hero_width), dtype=bf16_dt), sh)
             for bi in hero_buckets
         }
+        is_decoupled = isinstance(infonce_indexed_jit, _DecoupledInfoNCEIndexedFn)
         for g_b in INFONCE_G_BUCKETS:
+            feas_bi = [
+                int(bi) for bi in hero_buckets if g_b <= pick_bucket(int(bi), INFONCE_G_BUCKETS)
+            ]
+            if not feas_bi:
+                continue
             idx_d = jax.device_put(np.zeros((g_b,), dtype=np.int32), sh)
             wd = jax.device_put(np.zeros((g_b, k_prop, 4, 37), dtype=np.uint8), sh)
             pd = (
@@ -2495,14 +2680,26 @@ def warmup_v8_tpu_buckets(
                 if infonce_use_physics
                 else None
             )
-            for bi in hero_buckets:
-                if g_b > pick_bucket(int(bi), INFONCE_G_BUCKETS):
-                    continue
-                ed = ed_by_b[int(bi)]
+            if is_decoupled:
+                assert isinstance(infonce_indexed_jit, _DecoupledInfoNCEIndexedFn)
+                e_sub0 = infonce_indexed_jit.gather_jit(ed_by_b[feas_bi[0]], idx_d)
                 if infonce_use_physics:
-                    jax.block_until_ready(infonce_indexed_jit(infonce_params, ed, idx_d, wd, pd))
+                    jax.block_until_ready(
+                        infonce_indexed_jit.score_jit(infonce_params, e_sub0, wd, pd)
+                    )
                 else:
-                    jax.block_until_ready(infonce_indexed_jit(infonce_params, ed, idx_d, wd))
+                    jax.block_until_ready(infonce_indexed_jit.score_jit(infonce_params, e_sub0, wd))
+                for bi in feas_bi[1:]:
+                    jax.block_until_ready(infonce_indexed_jit.gather_jit(ed_by_b[bi], idx_d))
+            else:
+                for bi in feas_bi:
+                    ed = ed_by_b[bi]
+                    if infonce_use_physics:
+                        jax.block_until_ready(
+                            infonce_indexed_jit(infonce_params, ed, idx_d, wd, pd)
+                        )
+                    else:
+                        jax.block_until_ready(infonce_indexed_jit(infonce_params, ed, idx_d, wd))
     elif infonce_jit is not None and infonce_params is not None:
         for g_b in INFONCE_G_BUCKETS:
             ed = jax.device_put(np.zeros((g_b, 39, hero_width), dtype=bf16_dt), sh)
@@ -2620,7 +2817,7 @@ def load_tpu_search_models(
         ic_phys = bool(ic_cfg.use_physics_feats)
         ic_params = jax.device_put(ic_raw, sh)
         ic_jit = make_infonce_score_jit(ic_cfg, use_physics=ic_phys)
-        ic_idx_jit = make_infonce_score_indexed_jit(ic_cfg, use_physics=ic_phys)
+        ic_idx_jit = make_infonce_score_indexed_jit(ic_cfg, use_physics=ic_phys, score_jit=ic_jit)
 
     min_w = int(k_worlds) * int(shortlist_m)
     wave_cap = max(6144, min_w) if (not is_cpu) else max(256, min_w)
@@ -3227,77 +3424,30 @@ def score_safebayes_riichi_batched(
     return log_l_sum, has_riichi_mask, post_tR_pen, n_invalid
 
 
-def sample_hard_worlds(
+def sample_raw_proposal_worlds(
     *,
     cfg: Any,
     mext: Any,
     sp: Any,
     telemetry: Any,
     b2_logit_bias: float,
-    infonce_score_fn: Callable[..., Any] | None,
-    infonce_params: Any,
-    infonce_use_physics: bool,
-    sharding: Any,
     sb_list: list[bytes],
     tok_h: np.ndarray,
     b1_h: np.ndarray | None,
     b2_h: np.ndarray | None,
-    enc_h: Any | None,
     seed_u64: int,
+    use_ic: bool,
+    k_sample: int,
     cand_tile_mask: np.ndarray | None = None,
-    snaps_bytes: np.ndarray | None = None,
-    snap_mask: np.ndarray | None = None,
-    root_actor_fn: Callable[..., dict[str, Any]] | None = None,
-    hero_buckets: Sequence[int] = (),
-    b2_is_nwm: bool | None = None,
-    sb_actor_fn: Callable[..., dict[str, Any]] | None = None,
-    phys_exec: ThreadPoolExecutor | None = None,
     shortlist_tile_faces: np.ndarray | None = None,
-    enc_indices: np.ndarray | None = None,
-    infonce_indexed_fn: Callable[..., Any] | None = None,
-    rank_cube_stage2_ctx: dict[str, Any] | None = None,
-    payoff: Sequence[float] | np.ndarray | None = None,
+    root_actor_fn: Callable[..., dict[str, Any]] | None = None,
+    b2_is_nwm: bool | None = None,
     infonce_meta: Mapping[str, str] | None = None,
-    residual_cv_ctx: dict[str, Any] | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Sample `[G, K, 4, 37]` opponent worlds via oracle, SWAR b1+b2, SQMC, Cube, SafeBayes, or InfoNCE."""
-    g_cnt, k_w = len(sb_list), int(cfg.k_worlds)
-    want_residual_cv = residual_cv_ctx is not None
+) -> tuple[dict[str, Any], np.ndarray, np.ndarray, np.ndarray | None]:
+    """Sample raw proposal worlds `[G, k_sample, 4, 37]` for one cohort with exact `seed_u64`."""
+    g_cnt = len(sb_list)
     prop_mode = resolve_proposal_mode(
         getattr(cfg, "proposal_mode", ""), bool(getattr(cfg, "constructive_tenpai", False))
-    )
-    resamp_mode = resolve_resampler(
-        getattr(cfg, "resampler", ""), bool(getattr(cfg, "cube_compress", False))
-    )
-    if (
-        prop_mode in ("joint_dfa_lpl", "defensive_mis")
-        and float(getattr(cfg, "safebayes_eta", 0.0)) > 0.0
-    ):
-        raise ValueError(f"{prop_mode} requires --safebayes-eta 0.0 (ADR-V8-KILL-SAFEBAYES)")
-    if cfg.oracle_belief:
-        if residual_cv_ctx is not None:
-            residual_cv_ctx.clear()
-        tw = mext.extract_true_worlds_batch(sb_list)
-        wt = np.asarray(tw["worlds_4x37"], dtype=np.uint8)
-        wvt = np.asarray(tw["world_valid"], dtype=np.uint8)
-        wt4 = wt[:, None] if wt.ndim == 3 else wt
-        wvt2 = wvt[:, None] if wvt.ndim == 1 else wvt
-        w_o = np.ascontiguousarray(np.broadcast_to(wt4, (g_cnt, k_w, 4, 37)).copy())
-        wv_o = np.ascontiguousarray(np.broadcast_to(wvt2, (g_cnt, k_w)).copy())
-        return w_o, wv_o, wv_o.astype(np.float64)
-
-    use_ic = (
-        (infonce_score_fn is not None or infonce_indexed_fn is not None)
-        and infonce_params is not None
-        and enc_h is not None
-    )
-    use_cube = resamp_mode in ("box_split_cube", "rank_cube")
-    use_rank_cube = resamp_mode == "rank_cube"
-    use_sqmc_s0 = (not use_ic) and bool(getattr(cfg, "sqmc_stage0", False))
-    k_sample = (
-        max(int(cfg.k_prop), k_w)
-        if use_cube
-        else (int(cfg.k_prop) if (use_ic or use_sqmc_s0) else k_w)
     )
     b1_in = None if b1_h is None else np.ascontiguousarray(b1_h, dtype=np.float32)
     b2_in = None if b2_h is None else np.ascontiguousarray(b2_h, dtype=np.float32)
@@ -3386,6 +3536,108 @@ def sample_hard_worlds(
         telemetry.riichi_invalid_worlds += int(sw.get("raw_riichi_invalid", 0))
     w_raw = np.ascontiguousarray(sw["worlds_4x37"], dtype=np.uint8)
     wv_raw = np.ascontiguousarray(sw["world_valid"], dtype=np.uint8)
+    return sw, w_raw, wv_raw, seq_lw
+
+
+def sample_hard_worlds(
+    *,
+    cfg: Any,
+    mext: Any,
+    sp: Any,
+    telemetry: Any,
+    b2_logit_bias: float,
+    infonce_score_fn: Callable[..., Any] | None,
+    infonce_params: Any,
+    infonce_use_physics: bool,
+    sharding: Any,
+    sb_list: list[bytes],
+    tok_h: np.ndarray,
+    b1_h: np.ndarray | None,
+    b2_h: np.ndarray | None,
+    enc_h: Any | None,
+    seed_u64: int,
+    cand_tile_mask: np.ndarray | None = None,
+    snaps_bytes: np.ndarray | None = None,
+    snap_mask: np.ndarray | None = None,
+    root_actor_fn: Callable[..., dict[str, Any]] | None = None,
+    hero_buckets: Sequence[int] = (),
+    b2_is_nwm: bool | None = None,
+    sb_actor_fn: Callable[..., dict[str, Any]] | None = None,
+    phys_exec: ThreadPoolExecutor | None = None,
+    shortlist_tile_faces: np.ndarray | None = None,
+    enc_indices: np.ndarray | None = None,
+    infonce_indexed_fn: Callable[..., Any] | None = None,
+    rank_cube_stage2_ctx: dict[str, Any] | None = None,
+    payoff: Sequence[float] | np.ndarray | None = None,
+    infonce_meta: Mapping[str, str] | None = None,
+    residual_cv_ctx: dict[str, Any] | None = None,
+    rank_cube_stage0_only: bool = False,
+    precomputed_proposal: tuple[dict[str, Any], np.ndarray, np.ndarray, np.ndarray | None]
+    | None = None,
+    precomputed_phys: np.ndarray | None = None,
+    precomputed_sc_ic: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Sample `[G, K, 4, 37]` opponent worlds via oracle, SWAR b1+b2, SQMC, Cube, SafeBayes, or InfoNCE."""
+    g_cnt, k_w = len(sb_list), int(cfg.k_worlds)
+    want_residual_cv = residual_cv_ctx is not None
+    prop_mode = resolve_proposal_mode(
+        getattr(cfg, "proposal_mode", ""), bool(getattr(cfg, "constructive_tenpai", False))
+    )
+    resamp_mode = resolve_resampler(
+        getattr(cfg, "resampler", ""), bool(getattr(cfg, "cube_compress", False))
+    )
+    if (
+        prop_mode in ("joint_dfa_lpl", "defensive_mis")
+        and float(getattr(cfg, "safebayes_eta", 0.0)) > 0.0
+    ):
+        raise ValueError(f"{prop_mode} requires --safebayes-eta 0.0 (ADR-V8-KILL-SAFEBAYES)")
+    if cfg.oracle_belief:
+        if residual_cv_ctx is not None:
+            residual_cv_ctx.clear()
+        tw = mext.extract_true_worlds_batch(sb_list)
+        wt = np.asarray(tw["worlds_4x37"], dtype=np.uint8)
+        wvt = np.asarray(tw["world_valid"], dtype=np.uint8)
+        wt4 = wt[:, None] if wt.ndim == 3 else wt
+        wvt2 = wvt[:, None] if wvt.ndim == 1 else wvt
+        w_o = np.ascontiguousarray(np.broadcast_to(wt4, (g_cnt, k_w, 4, 37)).copy())
+        wv_o = np.ascontiguousarray(np.broadcast_to(wvt2, (g_cnt, k_w)).copy())
+        return w_o, wv_o, wv_o.astype(np.float64)
+
+    use_ic = (
+        (infonce_score_fn is not None or infonce_indexed_fn is not None)
+        and infonce_params is not None
+        and enc_h is not None
+    )
+    use_cube = resamp_mode in ("box_split_cube", "rank_cube")
+    use_rank_cube = resamp_mode == "rank_cube"
+    use_sqmc_s0 = (not use_ic) and bool(getattr(cfg, "sqmc_stage0", False))
+    k_sample = (
+        max(int(cfg.k_prop), k_w)
+        if use_cube
+        else (int(cfg.k_prop) if (use_ic or use_sqmc_s0) else k_w)
+    )
+    if precomputed_proposal is not None:
+        sw, w_raw, wv_raw, seq_lw = precomputed_proposal
+    else:
+        sw, w_raw, wv_raw, seq_lw = sample_raw_proposal_worlds(
+            cfg=cfg,
+            mext=mext,
+            sp=sp,
+            telemetry=telemetry,
+            b2_logit_bias=b2_logit_bias,
+            sb_list=sb_list,
+            tok_h=tok_h,
+            b1_h=b1_h,
+            b2_h=b2_h,
+            seed_u64=seed_u64,
+            use_ic=use_ic,
+            k_sample=k_sample,
+            cand_tile_mask=cand_tile_mask,
+            shortlist_tile_faces=shortlist_tile_faces,
+            root_actor_fn=root_actor_fn,
+            b2_is_nwm=b2_is_nwm,
+            infonce_meta=infonce_meta,
+        )
 
     sb_eta = float(getattr(cfg, "safebayes_eta", 0.0))
     dep_gamma = parse_dep_phys_gamma(getattr(cfg, "dep_phys_gamma", ()))
@@ -3393,7 +3645,8 @@ def sample_hard_worlds(
     eff_sb_actor = root_actor_fn if sb_actor_fn is None else sb_actor_fn
     sb_res: tuple[np.ndarray, np.ndarray, np.ndarray, int] | None = None
     want_overlap_phys = bool(
-        (use_ic and infonce_use_physics) or has_dep_gamma or use_cube or want_residual_cv
+        precomputed_phys is None
+        and ((use_ic and infonce_use_physics) or has_dep_gamma or use_cube or want_residual_cv)
     )
     phys_fut: Future[Any] | None = None
     local_phys_exec: ThreadPoolExecutor | None = None
@@ -3431,7 +3684,7 @@ def sample_hard_worlds(
             ex = local_phys_exec
         phys_fut = ex.submit(mext.compute_world_physics_batch, sp, sb_list, w_raw, wv_raw, True)
 
-    phys: np.ndarray | None = None
+    phys: np.ndarray | None = precomputed_phys
     try:
         if (
             sb_eta > 0.0
@@ -3472,17 +3725,20 @@ def sample_hard_worlds(
             infonce_params is not None
         )
         phys_ic = phys if infonce_use_physics else None
-        sc_ic = score_worlds_infonce_batched(
-            infonce_score_fn,
-            infonce_params,
-            enc_h,
-            w_raw,
-            phys_ic,
-            use_physics=infonce_use_physics,
-            sharding=sharding,
-            enc_indices=enc_indices,
-            infonce_indexed_fn=infonce_indexed_fn,
-        )
+        if precomputed_sc_ic is not None:
+            sc_ic = precomputed_sc_ic
+        else:
+            sc_ic = score_worlds_infonce_batched(
+                infonce_score_fn,
+                infonce_params,
+                enc_h,
+                w_raw,
+                phys_ic,
+                use_physics=infonce_use_physics,
+                sharding=sharding,
+                enc_indices=enc_indices,
+                infonce_indexed_fn=infonce_indexed_fn,
+            )
         if sb_res is not None and bool(np.any(sb_res[1])):
             log_l_sum, hrm, _, _ = sb_res
             base_lw = np.asarray(sc_ic, dtype=np.float64) / max(float(cfg.infonce_temp), 1.0e-6)
@@ -3540,6 +3796,7 @@ def sample_hard_worlds(
                 telemetry=telemetry,
                 stage2_ctx_out=rank_cube_stage2_ctx if use_rank_cube else None,
                 residual_cv_ctx_out=residual_cv_ctx,
+                stage0_only=bool(rank_cube_stage0_only and use_rank_cube),
             )
             telemetry.infonce_ess_sum += float(np.sum(ess))
             telemetry.infonce_roots += g_cnt
@@ -3639,6 +3896,7 @@ def sample_hard_worlds(
             telemetry=telemetry,
             stage2_ctx_out=rank_cube_stage2_ctx if use_rank_cube else None,
             residual_cv_ctx_out=residual_cv_ctx,
+            stage0_only=bool(rank_cube_stage0_only and use_rank_cube),
         )
         telemetry.infonce_ess_sum += float(np.sum(ess))
         telemetry.infonce_roots += g_cnt
