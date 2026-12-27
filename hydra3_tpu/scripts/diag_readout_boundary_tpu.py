@@ -12,6 +12,11 @@ Implements Report #7 Breakthroughs #16, #20, and #21 (Theorems #145-#148) in pur
 4. Radius-constrained Gordan max-margin `gamma(r)` and certified utility-weighted unavoidable
    mistake floor (`solve_radius_gordan_and_mistake_floor`, §10 / Breakthrough #21 / Theorem #148),
    solved via exact primal-dual interior-point 1-cone SOCP with certified `< 1e-6` duality gap.
+5. Heteroscedastic Uncertainty-Normalized Anchored KL-DRO Readout Fitter
+   (`un_adpo_dr_dpo_loss_and_grad`, `fit_un_adpo_dr_dpo_readout`, Wave-96C Track 1 / Lean
+   Theorems #156-#157): variance-floored SNR Bayesian targets (`UNM-DPO` + `TPO` floor),
+   anchored logit scaling (`ADPO`), KL-DRO log-sum-exp outlier downweighting (`Dr.DPO`), and
+   `DDR` L2 anchor regularization with optional Euclidean ball constraint `||d||_2 <= r_max`.
 """
 
 from __future__ import annotations
@@ -28,10 +33,11 @@ from typing import Any, Literal
 import numpy as np
 from scipy.linalg import cho_factor, cho_solve
 from scipy.optimize import linprog, minimize
-from scipy.special import logsumexp
+from scipy.special import erfc, expit, logsumexp
 from scipy.stats import binom
 
 _LN10: float = math.log(10.0)
+_INV_SQRT2: float = 1.0 / math.sqrt(2.0)
 
 
 @dataclass(frozen=True)
@@ -104,6 +110,70 @@ class BregmanBoundaryResult:
             "grad_norm_inf": self.grad_norm_inf,
             "kkt_proj_grad_norm_inf": self.kkt_proj_grad_norm_inf,
             "constraint_violation": self.constraint_violation,
+            "nit": self.nit,
+            "converged": self.converged,
+            "n_samples": self.n_samples,
+        }
+
+
+@dataclass(frozen=True)
+class UnAdpoDrDpoResult:
+    """Fitted heteroscedastic UN-ADPO + Dr.DPO + DDR readout update `w = w0 + delta_w`."""
+
+    d: np.ndarray
+    delta_w: np.ndarray
+    direction: np.ndarray
+    d_perp: np.ndarray
+    w_updated: np.ndarray
+    omega: np.ndarray
+    d_norm: float
+    delta_w_norm: float
+    cos_with_w0: float
+    alpha: float
+    tau: float
+    sigma_0: float
+    beta_dro: float
+    l2_anchor: float
+    r_max: float | None
+    use_soft_target: bool
+    loss_init: float
+    loss_final: float
+    reg_loss_final: float
+    grad_norm_inf: float
+    kkt_proj_grad_norm_inf: float
+    constraint_violation: float
+    outlier_weight_ratio: float
+    omega_min_max_ratio: float
+    n_discordant: int
+    eff_sample_size: float
+    eff_sample_fraction: float
+    nit: int
+    converged: bool
+    n_samples: int
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        return {
+            "d_norm": self.d_norm,
+            "delta_w_norm": self.delta_w_norm,
+            "cos_with_w0": self.cos_with_w0,
+            "alpha": self.alpha,
+            "tau": self.tau,
+            "sigma_0": self.sigma_0,
+            "beta_dro": self.beta_dro,
+            "l2_anchor": self.l2_anchor,
+            "r_max": self.r_max,
+            "use_soft_target": self.use_soft_target,
+            "loss_init": self.loss_init,
+            "loss_final": self.loss_final,
+            "reg_loss_final": self.reg_loss_final,
+            "grad_norm_inf": self.grad_norm_inf,
+            "kkt_proj_grad_norm_inf": self.kkt_proj_grad_norm_inf,
+            "constraint_violation": self.constraint_violation,
+            "outlier_weight_ratio": self.outlier_weight_ratio,
+            "omega_min_max_ratio": self.omega_min_max_ratio,
+            "n_discordant": self.n_discordant,
+            "eff_sample_size": self.eff_sample_size,
+            "eff_sample_fraction": self.eff_sample_fraction,
             "nit": self.nit,
             "converged": self.converged,
             "n_samples": self.n_samples,
@@ -845,6 +915,501 @@ def fit_bregman_boundary_readout(
         nit=total_nit,
         converged=converged,
         n_samples=n,
+    )
+
+
+def _log_sigmoid(u: np.ndarray) -> np.ndarray:
+    """Overflow- and cancellation-free `log(sigmoid(u)) = -softplus(-u) <= 0`."""
+    return np.minimum(u, 0.0) - np.log1p(np.exp(-np.abs(u)))
+
+
+def _prepare_un_adpo_arrays(
+    *,
+    x: np.ndarray,
+    m0: np.ndarray,
+    du: np.ndarray,
+    sigma: float | np.ndarray,
+    weights: np.ndarray | None,
+    sigma_0: float,
+    tau: float,
+    alpha: float,
+    beta_dro: float,
+    l2_anchor: float,
+    use_soft_target: bool,
+    z_clip: float | None,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    """Validate and precompute pair-level UN-ADPO + Dr.DPO arrays in FP64."""
+    x_f64 = np.asarray(x, dtype=np.float64)
+    if x_f64.ndim != 2 or x_f64.shape[0] < 1 or x_f64.shape[1] < 1:
+        raise ValueError(f"Expected non-empty 2D X [N, dim], got {x_f64.shape}")
+    if not np.all(np.isfinite(x_f64)):
+        raise ValueError("X must be finite")
+    n = int(x_f64.shape[0])
+
+    m0_f64 = np.asarray(m0, dtype=np.float64).reshape(-1)
+    du_f64 = np.asarray(du, dtype=np.float64).reshape(-1)
+    if m0_f64.shape[0] != n or du_f64.shape[0] != n:
+        raise ValueError(f"Expected m0 and du length {n}, got {m0_f64.shape[0]}, {du_f64.shape[0]}")
+    if not np.all(np.isfinite(m0_f64)) or not np.all(np.isfinite(du_f64)):
+        raise ValueError("m0 and du must be finite")
+
+    sigma_arr = _as_nonneg_vector(sigma, n, "sigma")
+    sigma_0_val = float(sigma_0)
+    if not math.isfinite(sigma_0_val) or sigma_0_val <= 0.0:
+        raise ValueError(f"sigma_0 must be finite and > 0, got {sigma_0}")
+    tau_val = float(tau)
+    if not math.isfinite(tau_val) or tau_val <= 0.0:
+        raise ValueError(f"tau must be finite and > 0, got {tau}")
+    alpha_val = float(alpha)
+    if not math.isfinite(alpha_val) or alpha_val <= 0.0:
+        raise ValueError(f"alpha must be finite and > 0, got {alpha}")
+    beta_val = float(beta_dro)
+    if math.isnan(beta_val) or beta_val <= 0.0:
+        raise ValueError(f"beta_dro must be > 0 (or +inf), got {beta_dro}")
+    l2_val = float(l2_anchor)
+    if not math.isfinite(l2_val) or l2_val < 0.0:
+        raise ValueError(f"l2_anchor must be finite and >= 0, got {l2_anchor}")
+
+    w_arr = (
+        np.ones((n,), dtype=np.float64)
+        if weights is None
+        else _as_nonneg_vector(weights, n, "weights")
+    )
+    w_sum = float(np.sum(w_arr))
+    if w_sum <= 0.0:
+        raise ValueError("weights must have strictly positive sum")
+    p_arr = w_arr / w_sum
+    pos = p_arr > 0.0
+    p_pos = p_arr[pos]
+
+    s_eff = np.hypot(sigma_arr, sigma_0_val)
+    med_s_eff = float(np.median(s_eff))
+    tau_eff = tau_val * (s_eff / med_s_eff)
+    inv_tau_eff = 1.0 / tau_eff
+
+    z_raw = du_f64 / s_eff
+    if z_clip is not None:
+        zc = float(z_clip)
+        if not math.isfinite(zc) or zc <= 0.0:
+            raise ValueError(f"z_clip must be finite and > 0 (or None), got {z_clip}")
+        z = np.clip(z_raw, -zc, zc)
+    else:
+        z = z_raw
+
+    if use_soft_target:
+        q = np.asarray(0.5 * erfc(-z * _INV_SQRT2), dtype=np.float64)
+        one_minus_q = np.asarray(0.5 * erfc(z * _INV_SQRT2), dtype=np.float64)
+    else:
+        q = np.where(du_f64 >= 0.0, 1.0, 0.0)
+        one_minus_q = 1.0 - q
+
+    return x_f64, m0_f64, p_arr, pos, p_pos, s_eff, inv_tau_eff, q, one_minus_q, z
+
+
+def _un_adpo_dr_dpo_eval(
+    d_vec: np.ndarray,
+    *,
+    x: np.ndarray,
+    m0: np.ndarray,
+    p_arr: np.ndarray,
+    pos: np.ndarray,
+    p_pos: np.ndarray,
+    inv_tau_eff: np.ndarray,
+    q: np.ndarray,
+    one_minus_q: np.ndarray,
+    alpha: float,
+    beta_dro: float,
+    l2_anchor: float,
+    r_max: float | None = None,
+    al_nu: float = 0.0,
+    al_rho: float = 0.0,
+) -> tuple[float, float, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Evaluate exact UN-ADPO + Dr.DPO + DDR objective, gradient, Boltzmann weights, `ell`, `u`."""
+    u = (m0 + alpha * (x @ d_vec)) * inv_tau_eff
+    ell = q * _log_sigmoid(u) + one_minus_q * _log_sigmoid(-u)
+
+    if math.isinf(beta_dro):
+        dro_loss = float(-np.dot(p_pos, ell[pos]))
+        omega = p_arr.copy()
+    else:
+        scaled = ell[pos] / beta_dro
+        m_max = float(np.max(scaled))
+        delta = scaled - m_max
+        s_expm1 = float(np.dot(p_pos, np.expm1(delta)))
+        if s_expm1 > -0.5:
+            lse = m_max + math.log1p(s_expm1)
+            omega_pos = (p_pos * np.exp(delta)) / (1.0 + s_expm1)
+        else:
+            a = np.log(p_pos) + scaled
+            a_max = float(np.max(a))
+            ex = np.exp(a - a_max)
+            sum_ex = float(np.sum(ex))
+            lse = a_max + math.log(sum_ex)
+            omega_pos = ex / sum_ex
+        dro_loss = float(-beta_dro * lse)
+        omega = np.zeros_like(p_arr)
+        omega[pos] = omega_pos
+
+    # Exact cancellation-free `sigmoid(u) - q`:
+    # For u >= 0: (1 - expit(-u)) - (1 - one_minus_q) = one_minus_q - expit(-u).
+    # For u < 0:  expit(u) - q = expit(-|u|) - q.
+    s_neg = np.asarray(expit(-np.abs(u)), dtype=np.float64)
+    resid = np.where(u >= 0.0, one_minus_q - s_neg, s_neg - q)
+    grad_d = x.T @ (omega * resid * (alpha * inv_tau_eff))
+
+    total_loss = dro_loss
+    if l2_anchor > 0.0:
+        total_loss += 0.5 * l2_anchor * float(np.dot(d_vec, d_vec))
+        grad_d = grad_d + l2_anchor * d_vec
+
+    if al_rho > 0.0 and r_max is not None and math.isfinite(r_max) and r_max > 0.0:
+        viol = float(np.dot(d_vec, d_vec)) - r_max * r_max
+        t_pos = max(0.0, al_nu + al_rho * viol)
+        total_loss += 0.5 * (t_pos * t_pos - al_nu * al_nu) / al_rho
+        if t_pos > 0.0:
+            grad_d = grad_d + (2.0 * t_pos) * d_vec
+
+    return float(total_loss), dro_loss, grad_d, omega, ell, u
+
+
+def un_adpo_dr_dpo_loss_and_grad(
+    d: np.ndarray,
+    x: np.ndarray,
+    m0: np.ndarray,
+    du: np.ndarray,
+    sigma: float | np.ndarray = 0.0,
+    *,
+    weights: np.ndarray | None = None,
+    sigma_0: float = 0.05,
+    tau: float = 1.0,
+    alpha: float = 1.0,
+    beta_dro: float = 1.0,
+    l2_anchor: float = 1e-2,
+    use_soft_target: bool = True,
+    z_clip: float | None = 8.0,
+) -> tuple[float, np.ndarray]:
+    """Exact FP64 objective and analytical gradient for UN-ADPO + Dr.DPO + DDR readout.
+
+    Implements Wave-96C Track 1 and Lean Theorems #156-#157:
+    - Variance-floored SNR (`UNM-DPO` WR + `TPO` floor): `s_eff_i = hypot(sigma_i, sigma_0)`,
+      `z_i = du_i / s_eff_i`, `q_i = Phi(z_i)` (or `1{du_i >= 0}` when `use_soft_target=False`).
+    - Anchored logit (`ADPO`): `u_i(d) = (m0_i + alpha * (X_i @ d)) / tau_eff_i` with
+      dimensionless-normalized `tau_eff_i = tau * (s_eff_i / median(s_eff))`.
+    - KL-DRO outlier downweighting (`Dr.DPO`): `L_dro(d) = -beta_dro * log(sum_i p_i exp(ell_i / beta_dro))`
+      (`beta_dro = +inf` recovers standard weighted cross-entropy `-sum_i p_i ell_i`).
+    - `DDR` L2 anchor penalty: `+ 0.5 * l2_anchor * ||d||_2^2`.
+    """
+    d_vec = np.asarray(d, dtype=np.float64).reshape(-1)
+    x_f64, m0_f64, p_arr, pos, p_pos, _, inv_tau_eff, q, one_minus_q, _ = _prepare_un_adpo_arrays(
+        x=x,
+        m0=m0,
+        du=du,
+        sigma=sigma,
+        weights=weights,
+        sigma_0=sigma_0,
+        tau=tau,
+        alpha=alpha,
+        beta_dro=beta_dro,
+        l2_anchor=l2_anchor,
+        use_soft_target=use_soft_target,
+        z_clip=z_clip,
+    )
+    if d_vec.shape[0] != x_f64.shape[1] or not np.all(np.isfinite(d_vec)):
+        raise ValueError(f"Expected finite d of length {x_f64.shape[1]}, got {d_vec.shape}")
+    total_loss, _, grad_d, _, _, _ = _un_adpo_dr_dpo_eval(
+        d_vec,
+        x=x_f64,
+        m0=m0_f64,
+        p_arr=p_arr,
+        pos=pos,
+        p_pos=p_pos,
+        inv_tau_eff=inv_tau_eff,
+        q=q,
+        one_minus_q=one_minus_q,
+        alpha=float(alpha),
+        beta_dro=float(beta_dro),
+        l2_anchor=float(l2_anchor),
+    )
+    return total_loss, grad_d
+
+
+def fit_un_adpo_dr_dpo_readout(
+    x: np.ndarray,
+    du: np.ndarray,
+    w0: np.ndarray,
+    sigma: float | np.ndarray = 0.0,
+    *,
+    weights: np.ndarray | None = None,
+    sigma_0: float = 0.05,
+    tau: float = 1.0,
+    alpha: float = 1.0,
+    beta_dro: float = 1.0,
+    l2_anchor: float = 1e-2,
+    r_max: float | None = None,
+    use_soft_target: bool = True,
+    z_clip: float | None = 8.0,
+    maxiter: int = 300,
+    tol: float = 1e-9,
+) -> UnAdpoDrDpoResult:
+    """Fit heteroscedastic UN-ADPO + Dr.DPO + DDR readout update `w = w0 + alpha * d`.
+
+    Minimizes `L_dro(d) + 0.5 * l2_anchor * ||d||_2^2` from anchor `d = 0` via L-BFGS-B with
+    exact analytical FP64 gradients, enforcing optional Euclidean ball `||d||_2 <= r_max` via
+    smooth Augmented Lagrangian steps consistent with `fit_bregman_boundary_readout`.
+    """
+    w0_f64 = np.asarray(w0, dtype=np.float64).reshape(-1)
+    if w0_f64.size < 1 or not np.all(np.isfinite(w0_f64)):
+        raise ValueError(f"w0 must be non-empty finite 1D vector, got {w0_f64.shape}")
+    x_raw = np.asarray(x, dtype=np.float64)
+    if x_raw.ndim != 2 or x_raw.shape[1] != w0_f64.shape[0]:
+        raise ValueError(f"Expected X [N, {w0_f64.shape[0]}], got {x_raw.shape}")
+    m0 = x_raw @ w0_f64
+
+    x_f64, m0_f64, p_arr, pos, p_pos, _, inv_tau_eff, q, one_minus_q, _ = _prepare_un_adpo_arrays(
+        x=x_raw,
+        m0=m0,
+        du=du,
+        sigma=sigma,
+        weights=weights,
+        sigma_0=sigma_0,
+        tau=tau,
+        alpha=alpha,
+        beta_dro=beta_dro,
+        l2_anchor=l2_anchor,
+        use_soft_target=use_soft_target,
+        z_clip=z_clip,
+    )
+    n, dim = int(x_f64.shape[0]), int(x_f64.shape[1])
+    alpha_val = float(alpha)
+    beta_val = float(beta_dro)
+    l2_val = float(l2_anchor)
+
+    r_lim: float | None
+    if r_max is None or (math.isinf(float(r_max)) and float(r_max) > 0.0):
+        r_lim = None
+    else:
+        r_f = float(r_max)
+        if not math.isfinite(r_f) or r_f < 0.0:
+            raise ValueError(f"r_max must be >= 0 (or None / +inf), got {r_max}")
+        r_lim = r_f
+
+    d0 = np.zeros((dim,), dtype=np.float64)
+    loss_init, _, grad_init, omega_init, _, u_init = _un_adpo_dr_dpo_eval(
+        d0,
+        x=x_f64,
+        m0=m0_f64,
+        p_arr=p_arr,
+        pos=pos,
+        p_pos=p_pos,
+        inv_tau_eff=inv_tau_eff,
+        q=q,
+        one_minus_q=one_minus_q,
+        alpha=alpha_val,
+        beta_dro=beta_val,
+        l2_anchor=l2_val,
+    )
+
+    def _kkt_proj_grad_inf(d_vec: np.ndarray, grad_vec: np.ndarray) -> float:
+        if r_lim is None:
+            return float(np.max(np.abs(grad_vec))) if dim > 0 else 0.0
+        if r_lim <= 0.0 or dim == 0:
+            return 0.0
+        dn = float(np.linalg.norm(d_vec))
+        if dn >= r_lim * (1.0 - 1.0e-6) and dn > 1.0e-15:
+            u_hat = d_vec / dn
+            lam_ball = max(0.0, -float(np.dot(u_hat, grad_vec)))
+            g_kkt = grad_vec + lam_ball * u_hat
+        else:
+            g_kkt = grad_vec
+        return float(np.max(np.abs(g_kkt)))
+
+    def _pack_result(
+        d_sol: np.ndarray,
+        *,
+        dro_loss_final: float,
+        reg_loss_final: float,
+        grad_final: np.ndarray,
+        omega_final: np.ndarray,
+        u_final: np.ndarray,
+        viol_before_proj: float,
+        total_nit: int,
+        converged: bool,
+    ) -> UnAdpoDrDpoResult:
+        delta_w = alpha_val * d_sol
+        d_norm = float(np.linalg.norm(d_sol))
+        dw_norm = float(np.linalg.norm(delta_w))
+        direction = (delta_w / dw_norm) if dw_norm > 1.0e-15 else np.zeros((dim,), dtype=np.float64)
+        w0_norm = float(np.linalg.norm(w0_f64))
+        if w0_norm > 1.0e-15 and dw_norm > 1.0e-15:
+            proj = float(np.dot(delta_w, w0_f64)) / (w0_norm * w0_norm)
+            d_perp = delta_w - proj * w0_f64
+            cos_w0 = float(np.clip(float(np.dot(delta_w, w0_f64)) / (dw_norm * w0_norm), -1.0, 1.0))
+        else:
+            d_perp = delta_w.copy()
+            cos_w0 = 0.0
+
+        omega_pos_arr = omega_final[pos]
+        omega_mm_ratio = float(np.min(omega_pos_arr)) / max(float(np.max(omega_pos_arr)), 1.0e-300)
+        disc = pos & (((u_final < 0.0) & (q > 0.5)) | ((u_final > 0.0) & (q < 0.5)))
+        conc = pos & (((u_final > 0.0) & (q > 0.5)) | ((u_final < 0.0) & (q < 0.5)))
+        n_disc = int(np.sum(disc))
+        if n_disc > 0 and int(np.sum(conc)) > 0:
+            outlier_ratio = float(np.mean(omega_final[disc])) / max(
+                float(np.mean(omega_final[conc])), 1.0e-300
+            )
+        else:
+            outlier_ratio = omega_mm_ratio
+
+        n_active = int(np.sum(pos))
+        ess = 1.0 / max(float(np.dot(omega_final, omega_final)), 1.0e-300)
+        return UnAdpoDrDpoResult(
+            d=d_sol,
+            delta_w=delta_w,
+            direction=direction,
+            d_perp=d_perp,
+            w_updated=w0_f64 + delta_w,
+            omega=omega_final,
+            d_norm=d_norm,
+            delta_w_norm=dw_norm,
+            cos_with_w0=cos_w0,
+            alpha=alpha_val,
+            tau=float(tau),
+            sigma_0=float(sigma_0),
+            beta_dro=beta_val,
+            l2_anchor=l2_val,
+            r_max=r_lim,
+            use_soft_target=bool(use_soft_target),
+            loss_init=loss_init,
+            loss_final=dro_loss_final,
+            reg_loss_final=reg_loss_final,
+            grad_norm_inf=float(np.max(np.abs(grad_final))),
+            kkt_proj_grad_norm_inf=_kkt_proj_grad_inf(d_sol, grad_final),
+            constraint_violation=viol_before_proj,
+            outlier_weight_ratio=outlier_ratio,
+            omega_min_max_ratio=omega_mm_ratio,
+            n_discordant=n_disc,
+            eff_sample_size=ess,
+            eff_sample_fraction=ess / float(max(n_active, 1)),
+            nit=total_nit,
+            converged=converged,
+            n_samples=n,
+        )
+
+    if r_lim is not None and r_lim == 0.0:
+        return _pack_result(
+            d0,
+            dro_loss_final=loss_init,
+            reg_loss_final=loss_init,
+            grad_final=grad_init,
+            omega_final=omega_init,
+            u_final=u_init,
+            viol_before_proj=0.0,
+            total_nit=0,
+            converged=True,
+        )
+
+    bounds: list[tuple[float | None, float | None]] | None = (
+        [(-r_lim, r_lim)] * dim if r_lim is not None else None
+    )
+
+    def _run_lbfgs(d_start: np.ndarray, nu: float, rho: float, iters: int) -> Any:
+        def _obj_and_grad(dv: np.ndarray) -> tuple[float, np.ndarray]:
+            tot, _, g, _, _, _ = _un_adpo_dr_dpo_eval(
+                dv,
+                x=x_f64,
+                m0=m0_f64,
+                p_arr=p_arr,
+                pos=pos,
+                p_pos=p_pos,
+                inv_tau_eff=inv_tau_eff,
+                q=q,
+                one_minus_q=one_minus_q,
+                alpha=alpha_val,
+                beta_dro=beta_val,
+                l2_anchor=l2_val,
+                r_max=r_lim,
+                al_nu=nu,
+                al_rho=rho,
+            )
+            return tot, g
+
+        return minimize(
+            _obj_and_grad,
+            x0=d_start,
+            method="L-BFGS-B",
+            jac=True,
+            bounds=bounds,
+            options={"maxiter": iters, "ftol": 1e-14, "gtol": float(tol)},
+        )
+
+    res = _run_lbfgs(d0, 0.0, 0.0, int(maxiter))
+    d_cur = np.asarray(res.x, dtype=np.float64)
+    total_nit = int(res.nit)
+    converged = bool(res.success)
+
+    if r_lim is not None:
+        d_norm_raw = float(np.linalg.norm(d_cur))
+        if d_norm_raw > r_lim * (1.0 + 1.0e-9):
+            al_nu = 0.0
+            al_rho = max(1.0 / max(r_lim * r_lim, 1.0e-8), 1.0)
+            prev_viol = d_norm_raw * d_norm_raw - r_lim * r_lim
+            for _ in range(16):
+                res = _run_lbfgs(d_cur, al_nu, al_rho, max(int(maxiter) // 2, 120))
+                d_cur = np.asarray(res.x, dtype=np.float64)
+                total_nit += int(res.nit)
+                converged = bool(res.success)
+                d_sq = float(np.dot(d_cur, d_cur))
+                viol = d_sq - r_lim * r_lim
+                if viol <= 1.0e-10 * max(r_lim * r_lim, 1.0):
+                    break
+                al_nu = max(0.0, al_nu + al_rho * viol)
+                if viol > 0.25 * prev_viol:
+                    al_rho = min(al_rho * 5.0, 1.0e10)
+                prev_viol = max(viol, 0.0)
+
+    d_sol = d_cur.copy()
+    viol_before_proj = 0.0
+    if r_lim is not None:
+        raw_norm = float(np.linalg.norm(d_sol))
+        viol_before_proj = max(0.0, raw_norm - r_lim)
+        if raw_norm > r_lim:
+            d_sol *= r_lim / raw_norm
+
+    reg_loss_final, dro_loss_final, grad_final, omega_final, _, u_final = _un_adpo_dr_dpo_eval(
+        d_sol,
+        x=x_f64,
+        m0=m0_f64,
+        p_arr=p_arr,
+        pos=pos,
+        p_pos=p_pos,
+        inv_tau_eff=inv_tau_eff,
+        q=q,
+        one_minus_q=one_minus_q,
+        alpha=alpha_val,
+        beta_dro=beta_val,
+        l2_anchor=l2_val,
+    )
+    return _pack_result(
+        d_sol,
+        dro_loss_final=dro_loss_final,
+        reg_loss_final=reg_loss_final,
+        grad_final=grad_final,
+        omega_final=omega_final,
+        u_final=u_final,
+        viol_before_proj=viol_before_proj,
+        total_nit=total_nit,
+        converged=converged,
     )
 
 
@@ -2048,13 +2613,344 @@ def _test_radius_gordan_and_floor_d256() -> dict[str, Any]:
     }
 
 
+def _test_un_adpo_dr_dpo_d256() -> dict[str, Any]:
+    """Verify UN-ADPO + Dr.DPO + DDR exact grads (<1e-8), Lean #156-#157, and 256-D noisy-flip."""
+    rng = np.random.default_rng(156157)
+
+    # 1. Exact analytical gradient checks (< 1e-8) across soft/binary + finite/inf/large beta_dro.
+    d_g = 16
+    x_g = rng.standard_normal((32, d_g))
+    m0_g = rng.standard_normal((32,))
+    du_g = rng.normal(scale=1.2, size=(32,))
+    sigma_g = rng.uniform(0.0, 1.5, size=(32,))
+    sigma_g[:4] = 0.0  # Explicitly stress sigma_i = 0 variance floor (Lean #157).
+    weights_g = rng.uniform(0.3, 2.5, size=(32,))
+    weights_g[0] = 0.0  # Explicitly stress zero-weight pair handling.
+    d0_g = rng.normal(scale=0.25, size=(d_g,))
+
+    fd_soft_dro = _finite_diff_max_err(
+        lambda dv: un_adpo_dr_dpo_loss_and_grad(
+            dv,
+            x_g,
+            m0_g,
+            du_g,
+            sigma_g,
+            weights=weights_g,
+            sigma_0=0.08,
+            tau=0.7,
+            alpha=1.3,
+            beta_dro=0.8,
+            l2_anchor=0.05,
+            use_soft_target=True,
+        ),
+        d0_g,
+    )
+    fd_soft_inf = _finite_diff_max_err(
+        lambda dv: un_adpo_dr_dpo_loss_and_grad(
+            dv,
+            x_g,
+            m0_g,
+            du_g,
+            sigma_g,
+            weights=weights_g,
+            sigma_0=0.08,
+            tau=0.7,
+            alpha=1.3,
+            beta_dro=float("inf"),
+            l2_anchor=0.05,
+            use_soft_target=True,
+        ),
+        d0_g,
+    )
+    fd_bin_dro = _finite_diff_max_err(
+        lambda dv: un_adpo_dr_dpo_loss_and_grad(
+            dv,
+            x_g,
+            m0_g,
+            du_g,
+            sigma_g,
+            weights=weights_g,
+            sigma_0=0.08,
+            tau=1.1,
+            alpha=0.9,
+            beta_dro=1.2,
+            l2_anchor=0.02,
+            use_soft_target=False,
+        ),
+        d0_g,
+    )
+    fd_large_beta = _finite_diff_max_err(
+        lambda dv: un_adpo_dr_dpo_loss_and_grad(
+            dv,
+            x_g,
+            m0_g,
+            du_g,
+            sigma_g,
+            weights=weights_g,
+            sigma_0=0.08,
+            tau=0.7,
+            alpha=1.3,
+            beta_dro=1.0e8,
+            l2_anchor=0.05,
+            use_soft_target=True,
+        ),
+        d0_g,
+    )
+    for name, err in (
+        ("soft_dro", fd_soft_dro),
+        ("soft_beta_inf", fd_soft_inf),
+        ("binary_dro", fd_bin_dro),
+        ("large_beta_1e8", fd_large_beta),
+    ):
+        if err >= 1.0e-8:
+            raise AssertionError(
+                f"UN-ADPO finite-diff gradient error too large ({name}): {err:.3e}"
+            )
+
+    # Verify large-beta continuity to beta_dro = inf (no log(N) cancellation).
+    loss_inf, grad_inf = un_adpo_dr_dpo_loss_and_grad(
+        d0_g,
+        x_g,
+        m0_g,
+        du_g,
+        sigma_g,
+        weights=weights_g,
+        sigma_0=0.08,
+        tau=0.7,
+        alpha=1.3,
+        beta_dro=float("inf"),
+        l2_anchor=0.05,
+    )
+    loss_big, grad_big = un_adpo_dr_dpo_loss_and_grad(
+        d0_g,
+        x_g,
+        m0_g,
+        du_g,
+        sigma_g,
+        weights=weights_g,
+        sigma_0=0.08,
+        tau=0.7,
+        alpha=1.3,
+        beta_dro=1.0e8,
+        l2_anchor=0.05,
+    )
+    if abs(loss_big - loss_inf) >= 1.0e-6 or float(np.max(np.abs(grad_big - grad_inf))) >= 1.0e-6:
+        raise AssertionError(
+            f"Large-beta limit mismatch: dloss={abs(loss_big - loss_inf):.3e}, "
+            f"dgrad={float(np.max(np.abs(grad_big - grad_inf))):.3e}"
+        )
+
+    # Verify Lean #156 risk sandwich + strict monotonicity and Lean #157 floored SNR bound.
+    _, _, p_u, pos_u, p_pos_u, s_eff_u, inv_tau_u, q_u, omq_u, z_u = _prepare_un_adpo_arrays(
+        x=x_g,
+        m0=m0_g,
+        du=du_g,
+        sigma=sigma_g,
+        weights=None,
+        sigma_0=0.08,
+        tau=1.0,
+        alpha=1.0,
+        beta_dro=0.75,
+        l2_anchor=0.0,
+        use_soft_target=True,
+        z_clip=None,
+    )
+    if np.any(np.abs(z_u) > np.abs(du_g) / 0.08 + 1.0e-12) or np.any(s_eff_u < 0.08 - 1.0e-15):
+        raise AssertionError("Lean #157 floored SNR bound violated")
+    _, dro_u, _, omega_u, ell_u, _ = _un_adpo_dr_dpo_eval(
+        d0_g,
+        x=x_g,
+        m0=m0_g,
+        p_arr=p_u,
+        pos=pos_u,
+        p_pos=p_pos_u,
+        inv_tau_eff=inv_tau_u,
+        q=q_u,
+        one_minus_q=omq_u,
+        alpha=1.0,
+        beta_dro=0.75,
+        l2_anchor=0.0,
+    )
+    neg_ell = -ell_u
+    if not (float(np.min(neg_ell)) - 1.0e-12 <= dro_u <= float(np.max(neg_ell)) + 1.0e-12):
+        raise AssertionError(
+            f"Lean #156 risk sandwich violated: [{np.min(neg_ell)}, {np.max(neg_ell)}] vs {dro_u}"
+        )
+    order = np.argsort(ell_u)
+    if np.any(np.diff(omega_u[order]) < -1.0e-15):
+        raise AssertionError("Lean #156 Boltzmann weight monotonicity violated")
+
+    # 2. Synthetic 256-D heteroscedastic benchmark with 25% flipped-sign noisy outliers.
+    dim = 256
+    n_train = 1600
+    n_test = 2000
+    k_actions = 4
+
+    w0 = rng.standard_normal((dim,))
+    w0 /= np.linalg.norm(w0)
+    d_star = rng.standard_normal((dim,))
+    d_star -= float(np.dot(d_star, w0)) * w0
+    d_star *= 0.85 / float(np.linalg.norm(d_star))
+    w_star = w0 + d_star
+
+    # Isotropic unit-variance action-difference pairs X_i = h(a_i^+) - h(a_i^-) in R^256.
+    x_tr = rng.standard_normal((n_train, dim))
+    du_true = 2.0 * (x_tr @ w_star)
+
+    # Heteroscedastic standard errors spanning high-SNR to very noisy rollouts.
+    sigma_tr = np.exp(rng.uniform(math.log(0.05), math.log(2.5), size=n_train))
+    du_obs = du_true + rng.normal(loc=0.0, scale=sigma_tr)
+
+    # Inject exactly 25% flipped-sign heavy outliers from the same heteroscedastic pool.
+    n_flip = n_train // 4
+    flipped_mask = np.zeros((n_train,), dtype=np.bool_)
+    flipped_mask[rng.choice(n_train, size=n_flip, replace=False)] = True
+    clean_mask = ~flipped_mask
+    flip_mag = rng.uniform(1.5, 3.0, size=n_flip)
+    du_obs[flipped_mask] = -flip_mag * du_true[flipped_mask] + rng.normal(
+        loc=0.0, scale=sigma_tr[flipped_mask]
+    )
+
+    # Fit UN-ADPO + Dr.DPO + DDR (unconstrained and active ball-constrained).
+    res_un_adpo = fit_un_adpo_dr_dpo_readout(
+        x_tr,
+        du_obs,
+        w0,
+        sigma=sigma_tr,
+        sigma_0=0.05,
+        tau=0.6,
+        alpha=1.0,
+        beta_dro=0.6,
+        l2_anchor=0.25,
+        r_max=None,
+        use_soft_target=True,
+    )
+    if res_un_adpo.loss_final >= res_un_adpo.loss_init:
+        raise AssertionError(
+            f"UN-ADPO loss did not decrease: {res_un_adpo.loss_final} >= {res_un_adpo.loss_init}"
+        )
+    if res_un_adpo.kkt_proj_grad_norm_inf >= 1.0e-6:
+        raise AssertionError(
+            f"UN-ADPO unconstrained KKT residual too large: {res_un_adpo.kkt_proj_grad_norm_inf:.3e}"
+        )
+
+    # Also verify active Euclidean ball constraint `||d||_2 <= r_tight` KKT optimality.
+    r_tight = 0.25
+    res_ball = fit_un_adpo_dr_dpo_readout(
+        x_tr,
+        du_obs,
+        w0,
+        sigma=sigma_tr,
+        sigma_0=0.05,
+        tau=0.6,
+        alpha=1.0,
+        beta_dro=0.6,
+        l2_anchor=0.25,
+        r_max=r_tight,
+        use_soft_target=True,
+    )
+    if res_ball.d_norm > r_tight + 1.0e-9 or res_ball.kkt_proj_grad_norm_inf >= 1.0e-4:
+        raise AssertionError(
+            f"UN-ADPO ball constraint check failed: d_norm={res_ball.d_norm:.6f} (r={r_tight}), "
+            f"kkt={res_ball.kkt_proj_grad_norm_inf:.3e}"
+        )
+
+    # Verify Lean #156 outlier downweighting in live code on true flipped vs clean pairs.
+    mean_omega_flipped = float(np.mean(res_un_adpo.omega[flipped_mask]))
+    mean_omega_clean = float(np.mean(res_un_adpo.omega[clean_mask]))
+    true_flip_clean_ratio = mean_omega_flipped / max(mean_omega_clean, 1.0e-300)
+    if not (mean_omega_flipped < 0.5 * mean_omega_clean and res_un_adpo.outlier_weight_ratio < 0.5):
+        raise AssertionError(
+            f"Dr.DPO failed to downweight flipped outliers: "
+            f"mean_flip={mean_omega_flipped:.6e}, mean_clean={mean_omega_clean:.6e}, "
+            f"true_ratio={true_flip_clean_ratio:.4f}, fitted_ratio={res_un_adpo.outlier_weight_ratio:.4f}"
+        )
+
+    # Baseline 1: Matched-L2 Ridge regression (both standard ridge and w0-anchored ridge).
+    gram = x_tr.T @ x_tr + (0.25 * float(n_train)) * np.eye(dim, dtype=np.float64)
+    w_ridge = np.linalg.solve(gram, x_tr.T @ du_obs)
+    d_ridge_anc = np.linalg.solve(gram, x_tr.T @ (du_obs - x_tr @ w0))
+    w_ridge_anc = w0 + d_ridge_anc
+
+    # Baseline 2: Unregularized homoscedastic binary CE (beta_dro=+inf, l2=0, binary targets).
+    res_bin_ce = fit_un_adpo_dr_dpo_readout(
+        x_tr,
+        du_obs,
+        w0,
+        sigma=0.0,
+        sigma_0=0.05,
+        tau=0.6,
+        alpha=1.0,
+        beta_dro=float("inf"),
+        l2_anchor=0.0,
+        r_max=None,
+        use_soft_target=False,
+        maxiter=300,
+    )
+
+    # Held-out 4-action argmax utility evaluation under true w* = w0 + d*.
+    h_te = rng.standard_normal((n_test, k_actions, dim))
+    u_true_te = np.einsum("nkd,d->nk", h_te, w_star)
+
+    def _eval_argmax_util(w_vec: np.ndarray) -> float:
+        scores_te = np.einsum("nkd,d->nk", h_te, w_vec)
+        chosen = np.argmax(scores_te, axis=1)
+        return float(np.mean(u_true_te[np.arange(n_test), chosen]))
+
+    util_oracle = _eval_argmax_util(w_star)
+    util_w0 = _eval_argmax_util(w0)
+    util_un_adpo = _eval_argmax_util(res_un_adpo.w_updated)
+    util_ridge = _eval_argmax_util(w_ridge)
+    util_ridge_anc = _eval_argmax_util(w_ridge_anc)
+    util_bin_ce = _eval_argmax_util(res_bin_ce.w_updated)
+    cos_un_adpo_dstar = float(
+        np.dot(res_un_adpo.direction, d_star) / max(float(np.linalg.norm(d_star)), 1.0e-15)
+    )
+
+    if not (
+        util_un_adpo > util_w0 + 0.01
+        and util_un_adpo > util_ridge + 0.02
+        and util_un_adpo > util_ridge_anc + 0.01
+        and util_un_adpo > util_bin_ce + 0.02
+    ):
+        raise AssertionError(
+            f"UN-ADPO + Dr.DPO + DDR did not strictly beat baselines on held-out argmax utility: "
+            f"un_adpo={util_un_adpo:.4f}, w0={util_w0:.4f}, ridge={util_ridge:.4f}, "
+            f"ridge_anc={util_ridge_anc:.4f}, bin_ce={util_bin_ce:.4f}, oracle={util_oracle:.4f}"
+        )
+
+    sanitized_summary = _sanitize_json(res_un_adpo.to_summary_dict())
+    json.dumps(sanitized_summary, allow_nan=False)
+
+    return {
+        "fd_err_soft_dro": fd_soft_dro,
+        "fd_err_soft_beta_inf": fd_soft_inf,
+        "fd_err_binary_dro": fd_bin_dro,
+        "fd_err_large_beta_1e8": fd_large_beta,
+        "true_flip_clean_omega_ratio": true_flip_clean_ratio,
+        "fitted_outlier_weight_ratio": res_un_adpo.outlier_weight_ratio,
+        "eff_sample_size": res_un_adpo.eff_sample_size,
+        "cos_direction_d_star": cos_un_adpo_dstar,
+        "util_oracle": util_oracle,
+        "util_un_adpo": util_un_adpo,
+        "util_w0": util_w0,
+        "util_ridge": util_ridge,
+        "util_ridge_anc": util_ridge_anc,
+        "util_binary_ce": util_bin_ce,
+        "ball_d_norm": res_ball.d_norm,
+        "ball_kkt_proj_grad_norm_inf": res_ball.kkt_proj_grad_norm_inf,
+        "summary": sanitized_summary,
+    }
+
+
 def run_self_test(*, json_out: str = "") -> dict[str, Any]:
-    """Run pure-CPU self-test covering all 4 Report #7 primitives in < 2s."""
+    """Run pure-CPU self-test covering Report #7 primitives + UN-ADPO/Dr.DPO/DDR in < 3s."""
     t0 = time.perf_counter()
     cov_rep = _test_cover_and_perm_null()
     reach_rep = _test_reachable_margins_d256()
     breg_rep = _test_bregman_boundary_and_grads()
     floor_rep = _test_radius_gordan_and_floor_d256()
+    un_adpo_rep = _test_un_adpo_dr_dpo_d256()
     elapsed_s = float(time.perf_counter() - t0)
 
     report = _sanitize_json(
@@ -2065,6 +2961,7 @@ def run_self_test(*, json_out: str = "") -> dict[str, Any]:
             "reachable_margins_d256": reach_rep,
             "bregman_boundary_d64": breg_rep,
             "radius_gordan_and_floor_d256": floor_rep,
+            "un_adpo_dr_dpo_d256": un_adpo_rep,
         }
     )
     if json_out:
@@ -2073,6 +2970,12 @@ def run_self_test(*, json_out: str = "") -> dict[str, Any]:
         out_p.write_text(json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
     inf_r = floor_rep["infeas_d256"]
+    un_fd_max = max(
+        un_adpo_rep["fd_err_soft_dro"],
+        un_adpo_rep["fd_err_soft_beta_inf"],
+        un_adpo_rep["fd_err_binary_dro"],
+        un_adpo_rep["fd_err_large_beta_1e8"],
+    )
     print(
         f"[diag_readout_boundary] SELF-TEST PASS in {elapsed_s:.3f}s | "
         f"cover(310,256)={cov_rep['cover_310_256_p_sep']:.8f} "
@@ -2083,14 +2986,17 @@ def run_self_test(*, json_out: str = "") -> dict[str, Any]:
         f"fd_max={max(breg_rep['fd_err_pairwise'], breg_rep['fd_err_lse_mean_consistent'], breg_rep['fd_err_lse_forward_kl']):.2e} | "
         f"gamma_gap={inf_r['gamma_duality_gap']:.2e} "
         f"floor={inf_r['certified_mistake_floor']:.3f} <= min_200={floor_rep['min_actual_weighted_mistakes_200_rand']:.3f} "
-        f"(floor_gap={inf_r['floor_duality_gap']:.2e})",
+        f"(floor_gap={inf_r['floor_duality_gap']:.2e}) | "
+        f"un_adpo_fd={un_fd_max:.2e} flip_ratio={un_adpo_rep['true_flip_clean_omega_ratio']:.3f} "
+        f"util={un_adpo_rep['util_un_adpo']:.4f} > w0={un_adpo_rep['util_w0']:.4f} "
+        f"ridge={un_adpo_rep['util_ridge']:.4f} binCE={un_adpo_rep['util_binary_ce']:.4f}",
         flush=True,
     )
     return report
 
 
 def _run_npz_audit(args: argparse.Namespace) -> dict[str, Any]:
-    """Run all 4 Report #7 boundary/certificate diagnostics on a saved `.npz` comparison bank."""
+    """Run Report #7 boundary/certificate diagnostics (+ optional UN-ADPO/Dr.DPO) on `.npz` bank."""
     with np.load(args.npz_in, allow_pickle=False) as data:
         x = np.asarray(data["x"], dtype=np.float64)
         y = np.asarray(data["y"], dtype=np.float64).reshape(-1)
@@ -2107,6 +3013,16 @@ def _run_npz_audit(args: argparse.Namespace) -> dict[str, Any]:
             np.asarray(data["b_quant"], dtype=np.float64).reshape(-1)
             if "b_quant" in data
             else float(args.b_quant)
+        )
+        has_sigma = ("sigma" in data) or ("se" in data)
+        if "sigma" in data:
+            sigma: float | np.ndarray = np.asarray(data["sigma"], dtype=np.float64).reshape(-1)
+        elif "se" in data:
+            sigma = np.asarray(data["se"], dtype=np.float64).reshape(-1)
+        else:
+            sigma = 0.0
+        pair_weights = (
+            np.asarray(data["weights"], dtype=np.float64).reshape(-1) if "weights" in data else None
         )
 
     reach = filter_reachable_margins(x, w0, float(args.radius), b_quant=b_quant)
@@ -2136,15 +3052,49 @@ def _run_npz_audit(args: argparse.Namespace) -> dict[str, Any]:
         z_nz, w0, float(args.radius), v_weights[nz], b_quant=b_nz
     )
 
-    report = _sanitize_json(
-        {
-            "npz_in": str(args.npz_in),
-            "reachable_margins": reach.to_summary_dict(),
-            "bregman_fit": breg.to_summary_dict(),
-            "cover_and_perm_null": perm.to_summary_dict(),
-            "radius_gordan_and_mistake_floor": floor_res.to_summary_dict(),
-        }
+    report_payload: dict[str, Any] = {
+        "npz_in": str(args.npz_in),
+        "reachable_margins": reach.to_summary_dict(),
+        "bregman_fit": breg.to_summary_dict(),
+        "cover_and_perm_null": perm.to_summary_dict(),
+        "radius_gordan_and_mistake_floor": floor_res.to_summary_dict(),
+    }
+
+    run_un_adpo = (
+        bool(getattr(args, "fit_un_adpo", False))
+        or has_sigma
+        or bool(str(getattr(args, "un_adpo_npz_out", "")).strip())
     )
+    if run_un_adpo:
+        un_adpo = fit_un_adpo_dr_dpo_readout(
+            x,
+            y,
+            w0,
+            sigma=sigma,
+            weights=pair_weights,
+            sigma_0=float(getattr(args, "sigma_0", 0.05)),
+            tau=float(getattr(args, "tau", 1.0)),
+            beta_dro=float(getattr(args, "beta_dro", 1.0)),
+            l2_anchor=float(getattr(args, "l2_anchor", 1e-2)),
+            r_max=float(args.radius),
+            use_soft_target=not bool(getattr(args, "un_adpo_binary", False)),
+        )
+        report_payload["un_adpo_dr_dpo_fit"] = un_adpo.to_summary_dict()
+        npz_out = str(getattr(args, "un_adpo_npz_out", "")).strip()
+        if npz_out:
+            out_npz_p = Path(npz_out)
+            out_npz_p.parent.mkdir(parents=True, exist_ok=True)
+            np.savez(
+                out_npz_p,
+                direction=un_adpo.direction,
+                delta_w=un_adpo.delta_w,
+                d_perp=un_adpo.d_perp,
+                w0=w0,
+                w_updated=un_adpo.w_updated,
+                omega=un_adpo.omega,
+            )
+
+    report = _sanitize_json(report_payload)
     if args.json_out:
         out_p = Path(args.json_out)
         out_p.parent.mkdir(parents=True, exist_ok=True)
@@ -2157,26 +3107,68 @@ def build_arg_parser() -> argparse.ArgumentParser:
     """Build CLI parser for Report #7 readout boundary & certificate diagnostic."""
     p = argparse.ArgumentParser(
         description=(
-            "Report #7 Breakthroughs #16, #20 & #21: Reachable-Margin Filter, "
-            "Mean-Consistent Bregman Readout Fitter, Cover + Stratified Permutation Null, "
-            "and Radius-Constrained Gordan + Utility-Weighted Mistake Floor Certificate"
+            "Report #7 Breakthroughs #16, #20 & #21 + Wave-96C UN-ADPO/Dr.DPO/DDR: "
+            "Reachable-Margin Filter, Mean-Consistent Bregman Readout Fitter, "
+            "Heteroscedastic UN-ADPO + Dr.DPO + DDR Readout Fitter, "
+            "Cover + Stratified Permutation Null, and Radius-Constrained Gordan + "
+            "Utility-Weighted Mistake Floor Certificate"
         )
     )
     p.add_argument(
         "--self-test",
         action="store_true",
-        help="Run pure-CPU d=256/d=64 mathematical self-test suite (< 2s)",
+        help="Run pure-CPU d=256/d=64 mathematical self-test suite (< 3s)",
     )
     p.add_argument(
         "--npz-in",
         type=str,
         default="",
-        help="Optional saved .npz bank containing x [N,d], y [N], w0 [d] (+ strata, v_weights, b_quant)",
+        help="Optional saved .npz bank containing x [N,d], y [N], w0 [d] (+ strata, v_weights, b_quant, sigma, weights)",
     )
     p.add_argument("--radius", type=float, default=0.304, help="Perturbation L2 radius r")
     p.add_argument("--b-quant", type=float, default=0.0, help="BF16 quantization slack b_quant")
     p.add_argument("--eps", type=float, default=0.5, help="Bregman smoothing parameter eps > 0")
     p.add_argument("--l2-reg", type=float, default=1e-2, help="L2 trust-region penalty weight")
+    p.add_argument(
+        "--fit-un-adpo",
+        action="store_true",
+        help="Fit heteroscedastic UN-ADPO + Dr.DPO + DDR readout candidate during --npz-in audit",
+    )
+    p.add_argument(
+        "--sigma-0",
+        type=float,
+        default=0.05,
+        help="UN-ADPO variance floor sigma_0 > 0 (Lean #157)",
+    )
+    p.add_argument(
+        "--tau",
+        type=float,
+        default=1.0,
+        help="UN-ADPO dimensionless logit temperature tau > 0",
+    )
+    p.add_argument(
+        "--beta-dro",
+        type=float,
+        default=1.0,
+        help="Dr.DPO KL-DRO temperature beta_dro > 0 (inf for standard weighted CE, Lean #156)",
+    )
+    p.add_argument(
+        "--l2-anchor",
+        type=float,
+        default=1e-2,
+        help="DDR L2 anchor penalty weight >= 0 for UN-ADPO + Dr.DPO",
+    )
+    p.add_argument(
+        "--un-adpo-binary",
+        action="store_true",
+        help="Use binary targets 1{du >= 0} instead of soft Bayesian Phi(z) targets in UN-ADPO",
+    )
+    p.add_argument(
+        "--un-adpo-npz-out",
+        type=str,
+        default="",
+        help="Optional .npz output path for fitted UN-ADPO direction, delta_w, w_updated, omega",
+    )
     p.add_argument(
         "--n-perm", type=int, default=100, help="Stratified permutations for Gordan null"
     )
