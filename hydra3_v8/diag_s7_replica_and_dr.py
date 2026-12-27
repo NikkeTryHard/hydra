@@ -33,6 +33,14 @@ Pure-NumPy, CPU-only implementations covering:
    1v3 vs 3v1 Bucket-1 split, South-4 terminal fourth-place partition, and symmetric
    deal-in frequency-severity decomposition
    `(d_1 - d_0) * (r_1 + r_0) / 2 + (r_1 - r_0) * (d_1 + d_0) / 2`.
+
+6. Live TPU Bank Replica Diagnostics (`--run-bank-replicas`, `run_bank_replicas_tpu`):
+   Lazy-imports the existing S7 proposal + physics + InfoNCE + `dep_phys` + `b2_danger`
+   pipeline on saved banks (e.g. `bank_mortal_2k_w6.npz`) to run two conditionally
+   independent `K_prop` posterior replicas (zero truth insertion) for Breakthrough #18,
+   Wave-91C's zero-rollout 4-D Bernoulli-Deviance Trust-Region EP bake-off across
+   `tau in (0.25, 0.5, 1.0, 2.0)` x `eta_ess in (0.35, 0.7)`, and Report #7 §8.5's
+   survival-conditioned wall-usefulness covariance `Cov(R_a, L_a | I)`.
 """
 
 from __future__ import annotations
@@ -40,6 +48,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import sys
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields
@@ -49,7 +59,30 @@ from typing import Any, Literal
 import numpy as np
 
 DEFAULT_REPLICA_N_VALUES: tuple[int | float, ...] = (1, 2, 4, 8, math.inf)
+DEFAULT_EP_TAUS: tuple[float, ...] = (0.25, 0.5, 1.0, 2.0)
+DEFAULT_EP_ETAS: tuple[float, ...] = (0.35, 0.7)
 _SINGULAR_RCOND: float = 1.0e-12
+_DESC_COL_KIND: int = 1
+_DESC_COL_PRIMARY_FACE: int = 3
+_DISCARD_KINDS: tuple[int, int, int] = (1, 2, 3)
+_TOK_TILE_COL_HAND_CNT: int = 0
+_TOK_TILE_COL_IS_OWN_WAIT: int = 16
+_TOK_TILE_COL_IS_EFFECTIVE: int = 17
+_REPLICA_CHUNK: int = 128
+
+
+def _build_hand_adj_mask_34() -> np.ndarray:
+    """Return `[34, 34]` bool adjacency mask (`x == t` or suited distance `<= 2`)."""
+    adj = np.eye(34, dtype=bool)
+    for suit in range(3):
+        base = suit * 9
+        for r in range(9):
+            lo, hi = max(0, r - 2), min(8, r + 2)
+            adj[base + r, base + lo : base + hi + 1] = True
+    return adj
+
+
+_HAND_ADJ_MASK_34: np.ndarray = _build_hand_adj_mask_34()
 
 
 def _to_json_value(val: Any) -> Any:
@@ -894,9 +927,18 @@ def bernoulli_deviance_trust_region_ep(
             for _ in range(30):
                 cand = lam_a - lr * step
                 c_dual, c_grad, c_hess, c_p, _ = _eval_dual(cand)
-                if math.isfinite(c_dual) and c_dual <= dual_active - 1.0e-4 * lr * max(slope, 0.0):
+                c_gnorm = float(np.linalg.norm(c_grad))
+                armijo_ok = math.isfinite(c_dual) and (
+                    c_dual <= dual_active - 1.0e-4 * lr * max(slope, 0.0)
+                    or (
+                        grad_norm <= 1.0e-7
+                        and c_gnorm < 0.5 * grad_norm
+                        and c_dual <= dual_active + 1.0e-14 * (1.0 + abs(dual_active))
+                    )
+                )
+                if armijo_ok:
                     lam_a, dual_active, grad, hess, p_uncon_v = cand, c_dual, c_grad, c_hess, c_p
-                    grad_norm = float(np.linalg.norm(grad))
+                    grad_norm = c_gnorm
                     accepted = True
                     break
                 lr *= 0.5
@@ -1567,6 +1609,1460 @@ def bidirectional_avoid4_ledger(
     return ledger
 
 
+def _bf16_u16_to_f32_np(arr: np.ndarray) -> np.ndarray:
+    """Decode `uint16` BF16 bit patterns (or float arrays) to `float32` without JAX."""
+    a = np.asarray(arr)
+    if a.dtype == np.uint16:
+        return (a.astype(np.uint32) << np.uint32(16)).view(np.float32)
+    return a.astype(np.float32, copy=False)
+
+
+def _parse_dep_gamma_arg(raw: str | Sequence[float] | np.ndarray | None) -> tuple[float, ...]:
+    """Parse optional 6-float `--dep-gamma` CSV string (or sequence) into `tuple[float, ...]`."""
+    if raw is None:
+        return ()
+    if isinstance(raw, str):
+        toks = [t.strip() for t in raw.split(",") if t.strip()]
+        if not toks:
+            return ()
+        try:
+            vals = tuple(float(t) for t in toks)
+        except ValueError as exc:
+            raise ValueError(f"--dep-gamma contains non-numeric entry in {raw!r}") from exc
+    else:
+        vals = tuple(float(x) for x in raw)
+    if len(vals) not in (0, 6) or any(not math.isfinite(x) for x in vals):
+        raise ValueError(f"--dep-gamma must have 0 or 6 finite floats, got {vals!r}")
+    return vals
+
+
+def _atomic_write_json(path: str | Path, payload: Mapping[str, Any]) -> Path:
+    """Atomically write a JSON payload to `path` (creating parent directories as needed)."""
+    out_p = Path(path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = out_p.with_name(f".{out_p.name}.tmp.{os.getpid()}")
+    tmp_p.write_text(json.dumps(_to_json_value(payload), indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_p, out_p)
+    return out_p
+
+
+def _decode_legal_ron_any_u64(phys_u32: np.ndarray) -> np.ndarray:
+    """Decode `compute_world_physics_batch` `[..., 3, 4]` u32 -> any-opponent `legal_ron` u64."""
+    p = np.asarray(phys_u32, dtype=np.uint32)
+    if p.ndim < 2 or p.shape[-2:] != (3, 4):
+        raise ValueError(f"Expected physics trailing shape (3, 4), got {p.shape}")
+    w1 = p[..., 1].astype(np.uint64)
+    lr_hi = ((p[..., 2] >> np.uint32(2)) & np.uint32(3)).astype(np.uint64)
+    lr_3 = w1 | (lr_hi << np.uint64(32))
+    return np.asarray(lr_3[..., 0] | lr_3[..., 1] | lr_3[..., 2], dtype=np.uint64)
+
+
+def _extract_wall_34_f64(worlds_4x37: np.ndarray) -> np.ndarray:
+    """Extract residual 34-face wall counts `[..., 34]` float64 from `worlds_4x37 [..., 4, 37]`."""
+    w = np.asarray(worlds_4x37, dtype=np.uint8)
+    if w.ndim < 2 or w.shape[-2:] != (4, 37):
+        raise ValueError(f"Expected worlds trailing shape (4, 37), got {w.shape}")
+    wall = w[..., 3, :34].astype(np.float64, copy=True)
+    wall[..., 4] += w[..., 3, 34]
+    wall[..., 13] += w[..., 3, 35]
+    wall[..., 22] += w[..., 3, 36]
+    return wall
+
+
+def _extract_root_discard_slots(desc_row: np.ndarray, cand_slots_row: np.ndarray) -> list[int]:
+    """Return shortlist discard tile faces (preserving slot multiplicity for pair alignment)."""
+    faces: list[int] = []
+    for sl in np.asarray(cand_slots_row, dtype=np.int32).reshape(-1).tolist():
+        kind = int(desc_row[sl, _DESC_COL_KIND])
+        face = int(desc_row[sl, _DESC_COL_PRIMARY_FACE])
+        if kind in _DISCARD_KINDS and 0 <= face < 34:
+            faces.append(face)
+    return faces
+
+
+def _direct_any_for_face(b2d_row: np.ndarray, face: int) -> float:
+    """Compute union direct danger `1 - prod_o (1 - D_o(face))` for `[3, 34]` or `[34]` input."""
+    if b2d_row.ndim == 2:
+        probs = np.clip(b2d_row[:, face], 0.0, 1.0)
+        return float(1.0 - np.prod(1.0 - probs))
+    return float(np.clip(b2d_row[face], 0.0, 1.0))
+
+
+def _danger_logloss_vec(p: np.ndarray, y: np.ndarray, *, eps: float = 1.0e-7) -> np.ndarray:
+    pc = np.clip(np.asarray(p, dtype=np.float64), eps, 1.0 - eps)
+    yv = np.asarray(y, dtype=np.float64)
+    return -(yv * np.log(pc) + (1.0 - yv) * np.log(1.0 - pc))
+
+
+def _danger_calibration_stats(
+    p: np.ndarray,
+    y: np.ndarray,
+    cluster_ids: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Cluster-aware Brier, log-loss, 10-bin ECE, and prevalence calibration summary."""
+    pv = np.clip(np.asarray(p, dtype=np.float64).reshape(-1), 0.0, 1.0)
+    yv = np.asarray(y, dtype=np.float64).reshape(-1)
+    n = int(pv.size)
+    if n == 0:
+        return {
+            "n_pairs": 0,
+            "n_pos": 0,
+            "n_clusters": 0,
+            "brier": 0.0,
+            "brier_se": 0.0,
+            "log_loss": 0.0,
+            "log_loss_se": 0.0,
+            "ece_10bin": 0.0,
+            "mean_pred": 0.0,
+            "mean_true": 0.0,
+            "rel_mean_err": math.nan,
+        }
+    brier_vec = (pv - yv) ** 2
+    ll_vec = _danger_logloss_vec(pv, yv)
+    brier, brier_se, n_cl = _clustered_mean_se(brier_vec, cluster_ids)
+    ll, ll_se, _ = _clustered_mean_se(ll_vec, cluster_ids)
+    bins = np.minimum((pv * 10.0).astype(np.int64), 9)
+    ece = float(np.sum(np.abs(np.bincount(bins, pv, 10) - np.bincount(bins, yv, 10))) / float(n))
+    mp, mt = float(np.mean(pv)), float(np.mean(yv))
+    rel_err = ((mp - mt) / mt) if mt > 1.0e-15 else math.nan
+    return {
+        "n_pairs": n,
+        "n_pos": int(np.sum(yv > 0.5)),
+        "n_clusters": n_cl,
+        "brier": brier,
+        "brier_se": brier_se,
+        "log_loss": ll,
+        "log_loss_se": ll_se,
+        "ece_10bin": ece,
+        "mean_pred": mp,
+        "mean_true": mt,
+        "rel_mean_err": rel_err,
+    }
+
+
+def _summarize_ep_slice(
+    w_prior: np.ndarray,
+    d_direct: np.ndarray,
+    y_true: np.ndarray,
+    pair_qids: np.ndarray,
+    ep_preds: Mapping[tuple[float, float], np.ndarray],
+    ep_root_stats: Mapping[tuple[float, float], dict[str, np.ndarray]],
+    pair_mask: np.ndarray,
+    root_mask: np.ndarray,
+    taus: Sequence[float],
+    etas: Sequence[float],
+) -> dict[str, Any]:
+    """Aggregate out-of-sample EP bake-off metrics over one pair/root slice."""
+    wp = w_prior[pair_mask]
+    dd = d_direct[pair_mask]
+    yy = y_true[pair_mask]
+    qq = pair_qids[pair_mask]
+    prior_cal = _danger_calibration_stats(wp, yy, qq)
+    direct_cal = _danger_calibration_stats(dd, yy, qq)
+    prior_bs_v = (wp - yy) ** 2
+    prior_ll_v = _danger_logloss_vec(wp, yy)
+    n_roots_sl = int(np.sum(root_mask))
+
+    configs: list[dict[str, Any]] = []
+    for tau in taus:
+        for eta in etas:
+            key = (float(tau), float(eta))
+            ep_p = ep_preds[key][pair_mask]
+            cal = _danger_calibration_stats(ep_p, yy, qq)
+            dbs, dbs_se, _ = _clustered_mean_se((ep_p - yy) ** 2 - prior_bs_v, qq)
+            dll, dll_se, _ = _clustered_mean_se(_danger_logloss_vec(ep_p, yy) - prior_ll_v, qq)
+            rs = ep_root_stats[key]
+            if n_roots_sl > 0:
+                ess_p = rs["ess_prior"][root_mask]
+                ess_t = rs["ess_tilde"][root_mask]
+                ess_v = rs["ess_frac_valid"][root_mask]
+                kl_v = rs["kl_div"][root_mask]
+                kl_u = rs["kl_unconstrained"][root_mask]
+                tr_a = rs["tr_active"][root_mask]
+                dgap = rs["duality_gap"][root_mask]
+                conv = rs["converged"][root_mask]
+                ess_p_mean = float(np.mean(ess_p))
+                ess_t_mean = float(np.mean(ess_t))
+                ess_ratio_mean = float(np.mean(ess_t / np.maximum(ess_p, 1.0e-12)))
+                ess_ratio_pooled = ess_t_mean / max(ess_p_mean, 1.0e-12)
+                ess_frac_valid = float(np.mean(ess_v))
+                kl_mean = float(np.mean(kl_v))
+                kl_max = float(np.max(kl_v))
+                kl_unc_mean = float(np.mean(kl_u))
+                tr_rate = float(np.mean(tr_a))
+                max_dgap = float(np.max(dgap))
+                all_conv = bool(np.all(conv))
+            else:
+                ess_p_mean = ess_t_mean = ess_ratio_mean = ess_ratio_pooled = 0.0
+                ess_frac_valid = kl_mean = kl_max = kl_unc_mean = tr_rate = max_dgap = 0.0
+                all_conv = True
+            configs.append(
+                {
+                    "tau": float(tau),
+                    "eta_ess": float(eta),
+                    "n_roots": n_roots_sl,
+                    **cal,
+                    "delta_brier_vs_prior": dbs,
+                    "delta_brier_vs_prior_se": dbs_se,
+                    "delta_log_loss_vs_prior": dll,
+                    "delta_log_loss_vs_prior_se": dll_se,
+                    "ess_prior_mean": ess_p_mean,
+                    "ess_tilde_mean": ess_t_mean,
+                    "ess_ratio_vs_prior": ess_ratio_mean,
+                    "ess_ratio_vs_prior_pooled": ess_ratio_pooled,
+                    "ess_frac_valid": ess_frac_valid,
+                    "kl_div_mean": kl_mean,
+                    "kl_div_max": kl_max,
+                    "kl_unconstrained_mean": kl_unc_mean,
+                    "tr_active_rate": tr_rate,
+                    "max_duality_gap": max_dgap,
+                    "all_converged": all_conv,
+                }
+            )
+
+    best_brier = min(configs, key=lambda c: c["brier"]) if configs else None
+    best_ll = min(configs, key=lambda c: c["log_loss"]) if configs else None
+    return {
+        "n_roots": n_roots_sl,
+        "n_pairs": int(yy.size),
+        "p_prior": prior_cal,
+        "direct_any": direct_cal,
+        "configs": configs,
+        "best_brier": None
+        if best_brier is None
+        else {
+            "tau": best_brier["tau"],
+            "eta_ess": best_brier["eta_ess"],
+            "brier": best_brier["brier"],
+            "delta_brier_vs_prior": best_brier["delta_brier_vs_prior"],
+            "ess_ratio_vs_prior": best_brier["ess_ratio_vs_prior"],
+        },
+        "best_log_loss": None
+        if best_ll is None
+        else {
+            "tau": best_ll["tau"],
+            "eta_ess": best_ll["eta_ess"],
+            "log_loss": best_ll["log_loss"],
+            "delta_log_loss_vs_prior": best_ll["delta_log_loss_vs_prior"],
+            "ess_ratio_vs_prior": best_ll["ess_ratio_vs_prior"],
+        },
+    }
+
+
+def evaluate_replica_ep_bakeoff(
+    p_prior: np.ndarray,
+    lr_pa: np.ndarray,
+    lr_ta: np.ndarray,
+    b2_danger_probs: np.ndarray,
+    desc_bk: np.ndarray,
+    cand_slots: Sequence[np.ndarray],
+    quad_ids: np.ndarray,
+    *,
+    valid_roots: np.ndarray | None = None,
+    slice_masks: Mapping[str, np.ndarray] | None = None,
+    taus: Sequence[float] = DEFAULT_EP_TAUS,
+    etas: Sequence[float] = DEFAULT_EP_ETAS,
+    max_iter: int = 12,
+) -> dict[str, Any]:
+    """Run zero-fit out-of-sample 4-D Bernoulli-Deviance Trust-Region EP bake-off on Replica 1.
+
+    Solves `bernoulli_deviance_trust_region_ep` per root over distinct shortlisted discard faces
+    (deduplicating red-5 / black-5 pairs so each face enters the convex dual once), using ONLY
+    legal root inputs `(p_prior, phi_ron, b2_danger)`, then evaluates resulting `mu_tilde`
+    out-of-sample against true hidden `legal_ron` from `phys_true`.
+    """
+    p_arr = np.asarray(p_prior, dtype=np.float64)
+    lr_p = np.asarray(lr_pa, dtype=np.uint64)
+    lr_t = np.asarray(lr_ta, dtype=np.uint64).reshape(-1)
+    b2d = np.asarray(b2_danger_probs, dtype=np.float64)
+    db = np.asarray(desc_bk, dtype=np.int32)
+    qids = np.asarray(quad_ids, dtype=np.int64).reshape(-1)
+    g_cnt = int(p_arr.shape[0])
+    if lr_p.shape != p_arr.shape or lr_t.shape[0] != g_cnt or qids.shape[0] != g_cnt:
+        raise ValueError("Mismatched leading root dimensions in evaluate_replica_ep_bakeoff")
+    vr = (
+        np.ones(g_cnt, dtype=bool)
+        if valid_roots is None
+        else (np.asarray(valid_roots).reshape(g_cnt) > 0)
+    )
+    grid_keys = [(float(t), float(e)) for t in taus for e in etas]
+
+    w_prior_l: list[float] = []
+    d_dir_l: list[float] = []
+    y_true_l: list[float] = []
+    pair_qid_l: list[int] = []
+    pair_root_l: list[int] = []
+    used_root_l: list[int] = []
+    ep_pred_l: dict[tuple[float, float], list[float]] = {k: [] for k in grid_keys}
+    ep_root_buf: dict[tuple[float, float], dict[str, list[Any]]] = {
+        k: {
+            "ess_prior": [],
+            "ess_tilde": [],
+            "ess_frac_valid": [],
+            "kl_div": [],
+            "kl_unconstrained": [],
+            "tr_active": [],
+            "duality_gap": [],
+            "converged": [],
+        }
+        for k in grid_keys
+    }
+
+    for g in range(g_cnt):
+        if not bool(vr[g]):
+            continue
+        p_g = p_arr[g]
+        if float(np.sum(p_g[p_g > 0.0])) <= 0.0:
+            continue
+        slot_faces = _extract_root_discard_slots(db[g], cand_slots[g])
+        if not slot_faces:
+            continue
+        uniq_faces: list[int] = []
+        face_to_col: dict[int, int] = {}
+        for f in slot_faces:
+            if f not in face_to_col:
+                face_to_col[f] = len(uniq_faces)
+                uniq_faces.append(f)
+        bits_u = np.uint64(1) << np.asarray(uniq_faces, dtype=np.uint64)
+        phi_ron = ((lr_p[g, :, None] & bits_u[None, :]) != 0).astype(np.float64)
+        m_dir = np.asarray(
+            [_direct_any_for_face(b2d[g], f) for f in uniq_faces],
+            dtype=np.float64,
+        )
+        mu_prior_u = p_g @ phi_ron
+        y_u = ((lr_t[g] & bits_u) != 0).astype(np.float64)
+        used_root_l.append(g)
+
+        for f in slot_faces:
+            col = face_to_col[f]
+            w_prior_l.append(float(mu_prior_u[col]))
+            d_dir_l.append(float(m_dir[col]))
+            y_true_l.append(float(y_u[col]))
+            pair_qid_l.append(int(qids[g]))
+            pair_root_l.append(g)
+
+        for key in grid_keys:
+            tau_v, eta_v = key
+            ep = bernoulli_deviance_trust_region_ep(
+                p_g, phi_ron, m_dir, tau=tau_v, eta_ess=eta_v, max_iter=max_iter
+            )
+            rb = ep_root_buf[key]
+            rb["ess_prior"].append(ep.ess_prior)
+            rb["ess_tilde"].append(ep.ess_tilde)
+            rb["ess_frac_valid"].append(ep.ess_ratio)
+            rb["kl_div"].append(ep.kl_div)
+            rb["kl_unconstrained"].append(ep.kl_unconstrained)
+            rb["tr_active"].append(1.0 if ep.trust_region_active else 0.0)
+            rb["duality_gap"].append(ep.duality_gap)
+            rb["converged"].append(ep.converged)
+            preds_k = ep_pred_l[key]
+            for f in slot_faces:
+                preds_k.append(float(ep.mu_tilde[face_to_col[f]]))
+
+    w_prior_arr = np.asarray(w_prior_l, dtype=np.float64)
+    d_dir_arr = np.asarray(d_dir_l, dtype=np.float64)
+    y_true_arr = np.asarray(y_true_l, dtype=np.float64)
+    pair_qid_arr = np.asarray(pair_qid_l, dtype=np.int64)
+    pair_root_arr = np.asarray(pair_root_l, dtype=np.int64)
+    used_root_arr = np.asarray(used_root_l, dtype=np.int64)
+    ep_preds_np = {k: np.asarray(v, dtype=np.float64) for k, v in ep_pred_l.items()}
+    ep_roots_np = {
+        k: {
+            fn: np.asarray(fv, dtype=bool if fn == "converged" else np.float64)
+            for fn, fv in fdict.items()
+        }
+        for k, fdict in ep_root_buf.items()
+    }
+
+    all_p_mask = np.ones(pair_root_arr.shape[0], dtype=bool)
+    all_r_mask = np.ones(used_root_arr.shape[0], dtype=bool)
+    out: dict[str, Any] = {
+        "taus": [float(t) for t in taus],
+        "etas": [float(e) for e in etas],
+        "all_roots": _summarize_ep_slice(
+            w_prior_arr,
+            d_dir_arr,
+            y_true_arr,
+            pair_qid_arr,
+            ep_preds_np,
+            ep_roots_np,
+            all_p_mask,
+            all_r_mask,
+            taus,
+            etas,
+        ),
+    }
+    if slice_masks:
+        for s_name, g_mask in slice_masks.items():
+            if s_name == "all_roots":
+                continue
+            gm = np.asarray(g_mask, dtype=bool).reshape(g_cnt)
+            p_m = gm[pair_root_arr] if pair_root_arr.size > 0 else np.zeros(0, dtype=bool)
+            r_m = gm[used_root_arr] if used_root_arr.size > 0 else np.zeros(0, dtype=bool)
+            if int(np.sum(p_m)) > 0:
+                out[str(s_name)] = _summarize_ep_slice(
+                    w_prior_arr,
+                    d_dir_arr,
+                    y_true_arr,
+                    pair_qid_arr,
+                    ep_preds_np,
+                    ep_roots_np,
+                    p_m,
+                    r_m,
+                    taus,
+                    etas,
+                )
+    return out
+
+
+def _summarize_s85_slice(
+    data: Mapping[str, np.ndarray],
+    pair_mask: np.ndarray,
+    root_mask: np.ndarray,
+    has_true_world: bool,
+) -> dict[str, Any]:
+    """Aggregate Report #7 §8.5 survival-conditioned wall-usefulness covariance stats on a slice."""
+    n_p = int(np.sum(pair_mask))
+    if n_p == 0:
+        return {
+            "n_pairs": 0,
+            "n_roots": 0,
+            "n_clusters": 0,
+            "n_active_ron_pairs": 0,
+            "identity_max_err": 0.0,
+            "cond_gap_identity_max_err": 0.0,
+            "verdict": "NO_DATA",
+        }
+    p_a = data["p_a"][pair_mask]
+    e_l = data["e_l"][pair_mask]
+    m_a = data["m_a"][pair_mask]
+    indep_a = data["indep_a"][pair_mask]
+    cov_rl = data["cov_rl"][pair_mask]
+    corr_rl = data["corr_rl"][pair_mask]
+    cond_gap = data["cond_gap"][pair_mask]
+    id_err = data["id_err"][pair_mask]
+    cgap_err = data["cgap_err"][pair_mask]
+    active = data["active"][pair_mask]
+    cov_adj_only = data["cov_adj_only"][pair_mask]
+    qids = data["pair_qid"][pair_mask]
+
+    cov_mean, cov_se, n_cl = _clustered_mean_se(cov_rl, qids)
+    cov_t = (cov_mean / cov_se) if cov_se > 1.0e-15 else 0.0
+    abs_cov = np.abs(cov_rl)
+    adj_cov_mean, adj_cov_se, _ = _clustered_mean_se(cov_adj_only, qids)
+
+    n_act = int(np.sum(active))
+    if n_act > 0:
+        a_cov = cov_rl[active]
+        a_corr = corr_rl[active]
+        a_gap = cond_gap[active]
+        a_qids = qids[active]
+        a_m = m_a[active]
+        act_cov_mean, act_cov_se, act_cl = _clustered_mean_se(a_cov, a_qids)
+        act_cov_t = (act_cov_mean / act_cov_se) if act_cov_se > 1.0e-15 else 0.0
+        act_corr_mean, act_corr_se, _ = _clustered_mean_se(a_corr, a_qids)
+        act_abs_corr_mean = float(np.mean(np.abs(a_corr)))
+        act_abs_corr_p95 = float(np.percentile(np.abs(a_corr), 95))
+        act_gap_mean, act_gap_se, _ = _clustered_mean_se(a_gap, a_qids)
+        rel_cov_m = float(np.mean(np.abs(a_cov) / np.maximum(a_m, 1.0e-12)))
+        active_block: dict[str, Any] = {
+            "n_pairs": n_act,
+            "n_clusters": act_cl,
+            "cov_mean": act_cov_mean,
+            "cov_se": act_cov_se,
+            "cov_t_stat": act_cov_t,
+            "abs_cov_mean": float(np.mean(np.abs(a_cov))),
+            "abs_cov_p95": float(np.percentile(np.abs(a_cov), 95)),
+            "corr_mean": act_corr_mean,
+            "corr_se": act_corr_se,
+            "abs_corr_mean": act_abs_corr_mean,
+            "abs_corr_p95": act_abs_corr_p95,
+            "cond_gap_ron_minus_surv_mean": act_gap_mean,
+            "cond_gap_ron_minus_surv_se": act_gap_se,
+            "rel_abs_cov_to_m_mean": rel_cov_m,
+        }
+    else:
+        act_abs_corr_mean = 0.0
+        active_block = {"n_pairs": 0, "n_clusters": 0}
+
+    ge2_mask = root_mask & data["root_ge2"]
+    n_ge2 = int(np.sum(ge2_mask))
+    if n_ge2 > 0:
+        spr = data["root_cov_spread"][ge2_mask]
+        flips = data["root_argmax_flip"][ge2_mask]
+        flip_rate = float(np.mean(flips))
+        within_root: dict[str, Any] = {
+            "n_roots_ge2": n_ge2,
+            "cov_spread_mean": float(np.mean(spr)),
+            "cov_spread_p95": float(np.percentile(spr, 95)),
+            "cov_spread_max": float(np.max(spr)),
+            "m_vs_indep_argmax_flip_rate": flip_rate,
+        }
+    else:
+        flip_rate = 0.0
+        within_root = {
+            "n_roots_ge2": 0,
+            "cov_spread_mean": 0.0,
+            "cov_spread_p95": 0.0,
+            "cov_spread_max": 0.0,
+            "m_vs_indep_argmax_flip_rate": 0.0,
+        }
+
+    true_calib: dict[str, Any] | None = None
+    if has_true_world:
+        l_tr = data["l_true"][pair_mask]
+        m_tr = data["m_true"][pair_mask]
+        bias_l, bias_l_se, _ = _clustered_mean_se(e_l - l_tr, qids)
+        bias_m, bias_m_se, _ = _clustered_mean_se(m_a - m_tr, qids)
+        true_calib = {
+            "mean_l_pred": float(np.mean(e_l)),
+            "mean_l_true": float(np.mean(l_tr)),
+            "bias_l": bias_l,
+            "bias_l_se": bias_l_se,
+            "rmse_l": math.sqrt(float(np.mean((e_l - l_tr) ** 2))),
+            "mean_m_pred": float(np.mean(m_a)),
+            "mean_m_true": float(np.mean(m_tr)),
+            "bias_m": bias_m,
+            "bias_m_se": bias_m_se,
+            "rmse_m": math.sqrt(float(np.mean((m_a - m_tr) ** 2))),
+            "rmse_indep_m": math.sqrt(float(np.mean((indep_a - m_tr) ** 2))),
+        }
+
+    non_trivial = bool(
+        n_act > 0 and (abs(cov_t) >= 2.0 or act_abs_corr_mean >= 0.05 or flip_rate >= 0.005)
+    )
+    return {
+        "n_pairs": n_p,
+        "n_roots": int(np.sum(root_mask)),
+        "n_clusters": n_cl,
+        "n_active_ron_pairs": n_act,
+        "identity_max_err": float(np.max(id_err)),
+        "cond_gap_identity_max_err": float(np.max(cgap_err)),
+        "mean_p_ron": float(np.mean(p_a)),
+        "mean_e_l": float(np.mean(e_l)),
+        "mean_m_a": float(np.mean(m_a)),
+        "mean_indep_a": float(np.mean(indep_a)),
+        "cov_mean": cov_mean,
+        "cov_se": cov_se,
+        "cov_t_stat": cov_t,
+        "abs_cov_mean": float(np.mean(abs_cov)),
+        "abs_cov_p95": float(np.percentile(abs_cov, 95)),
+        "abs_cov_max": float(np.max(abs_cov)),
+        "active_ron": active_block,
+        "within_root_ge2": within_root,
+        "hand_adj_all_cov_mean": adj_cov_mean,
+        "hand_adj_all_cov_se": adj_cov_se,
+        "true_world_calib": true_calib,
+        "verdict": "NON_TRIVIAL" if non_trivial else "SMALL_OR_NEGLIGIBLE",
+    }
+
+
+def compute_survival_wall_usefulness_cov(
+    p_bank: np.ndarray,
+    worlds_4x37: np.ndarray,
+    lr_pa: np.ndarray,
+    tok_pub: np.ndarray,
+    desc_bk: np.ndarray,
+    cand_slots: Sequence[np.ndarray],
+    quad_ids: np.ndarray,
+    *,
+    w_true_4x37: np.ndarray | None = None,
+    lr_ta: np.ndarray | None = None,
+    valid_roots: np.ndarray | None = None,
+    slice_masks: Mapping[str, np.ndarray] | None = None,
+) -> dict[str, Any]:
+    """Compute Report #7 §8.5 survival-conditioned wall-usefulness covariance `Cov(R_a, L_a | I)`.
+
+    For each shortlisted discard `a` (face `f_a`), builds the actor-visible post-discard
+    hand-adjacent useful tile set `U_a(x, I)` from `tok_pub` (closed hand counts `col 0`
+    minus `f_a`, intersected with `is_own_wait | is_effective` cols `16/17` when non-empty,
+    falling back to all hand-adjacent tiles), computes per-world residual wall usefulness
+        `L_a(H) = sum_x (n_x(H) * U_a(x, I)) / sum_x n_x(H)`
+    from `worlds_4x37[..., 3, :]`, and verifies the exact §8.5 identity
+        `M_a = E[(1 - R_a) L_a | I] == (1 - p_a) E[L_a | I] - Cov(R_a, L_a | I)`.
+    """
+    p_arr = np.asarray(p_bank, dtype=np.float64)
+    w_arr = np.asarray(worlds_4x37, dtype=np.uint8)
+    lr_p = np.asarray(lr_pa, dtype=np.uint64)
+    tok = np.asarray(tok_pub)
+    db = np.asarray(desc_bk, dtype=np.int32)
+    qids = np.asarray(quad_ids, dtype=np.int64).reshape(-1)
+    g_cnt = int(p_arr.shape[0])
+    if w_arr.shape[:2] != p_arr.shape or lr_p.shape != p_arr.shape or qids.shape[0] != g_cnt:
+        raise ValueError("Mismatched shapes in compute_survival_wall_usefulness_cov")
+    vr = (
+        np.ones(g_cnt, dtype=bool)
+        if valid_roots is None
+        else (np.asarray(valid_roots).reshape(g_cnt) > 0)
+    )
+
+    has_true_world = w_true_4x37 is not None and lr_ta is not None
+    wt_arr: np.ndarray | None = None
+    lrt_arr: np.ndarray | None = None
+    if has_true_world:
+        assert w_true_4x37 is not None and lr_ta is not None
+        wt_raw = np.asarray(w_true_4x37, dtype=np.uint8)
+        wt_arr = wt_raw[:, 0] if (wt_raw.ndim == 4 and wt_raw.shape[1] == 1) else wt_raw
+        lrt_arr = np.asarray(lr_ta, dtype=np.uint64).reshape(g_cnt)
+
+    w_tok = int(tok.shape[-1]) if (tok.ndim == 3 and int(tok.shape[1]) >= 34) else 0
+    has_wait = w_tok > _TOK_TILE_COL_IS_OWN_WAIT
+    has_eff = w_tok > _TOK_TILE_COL_IS_EFFECTIVE
+
+    p_a_l: list[float] = []
+    e_l_l: list[float] = []
+    m_a_l: list[float] = []
+    indep_l: list[float] = []
+    cov_l: list[float] = []
+    corr_l: list[float] = []
+    cgap_l: list[float] = []
+    id_err_l: list[float] = []
+    cgap_err_l: list[float] = []
+    act_l: list[bool] = []
+    cov_adj_l: list[float] = []
+    l_true_l: list[float] = []
+    m_true_l: list[float] = []
+    pair_qid_l: list[int] = []
+    pair_root_l: list[int] = []
+    used_root_l: list[int] = []
+    root_ge2_l: list[bool] = []
+    root_spread_l: list[float] = []
+    root_flip_l: list[float] = []
+
+    for g in range(g_cnt):
+        if not bool(vr[g]):
+            continue
+        p_g = p_arr[g]
+        if float(np.sum(p_g[p_g > 0.0])) <= 0.0:
+            continue
+        slot_faces = _extract_root_discard_slots(db[g], cand_slots[g])
+        if not slot_faces:
+            continue
+        used_root_l.append(g)
+
+        if w_tok > _TOK_TILE_COL_HAND_CNT:
+            h_raw = np.clip(
+                np.round(_bf16_u16_to_f32_np(tok[g, :34, _TOK_TILE_COL_HAND_CNT])), 0.0, 4.0
+            )
+        else:
+            h_raw = np.zeros(34, dtype=np.float32)
+        eff_or_wait = np.zeros(34, dtype=bool)
+        if has_wait:
+            eff_or_wait |= _bf16_u16_to_f32_np(tok[g, :34, _TOK_TILE_COL_IS_OWN_WAIT]) > 0.5
+        if has_eff:
+            eff_or_wait |= _bf16_u16_to_f32_np(tok[g, :34, _TOK_TILE_COL_IS_EFFECTIVE]) > 0.5
+
+        wall_g = _extract_wall_34_f64(w_arr[g])
+        wall_tot_g = np.sum(wall_g, axis=-1)
+        inv_wall_g = np.where(wall_tot_g > 0.0, 1.0 / np.maximum(wall_tot_g, 1.0), 0.0)
+
+        wall_t_g: np.ndarray | None = None
+        inv_wall_t = 0.0
+        if has_true_world:
+            assert wt_arr is not None
+            wall_t_g = _extract_wall_34_f64(wt_arr[g])
+            wt_sum = float(np.sum(wall_t_g))
+            inv_wall_t = (1.0 / wt_sum) if wt_sum > 0.0 else 0.0
+
+        root_covs: list[float] = []
+        root_ms: list[float] = []
+        root_indeps: list[float] = []
+        for f in slot_faces:
+            h_post = h_raw.copy()
+            h_post[f] = max(0.0, float(h_post[f]) - 1.0)
+            hand_adj = (_HAND_ADJ_MASK_34 @ (h_post > 0.5)) > 0
+            inter = hand_adj & eff_or_wait
+            if bool(np.any(inter)):
+                u_mask = inter.astype(np.float64)
+            elif bool(np.any(hand_adj)):
+                u_mask = hand_adj.astype(np.float64)
+            else:
+                u_mask = eff_or_wait.astype(np.float64)
+            u_adj_only = hand_adj.astype(np.float64)
+
+            l_k = (wall_g @ u_mask) * inv_wall_g
+            l_adj_k = (wall_g @ u_adj_only) * inv_wall_g
+            r_k = ((lr_p[g] & (np.uint64(1) << np.uint64(f))) != 0).astype(np.float64)
+
+            p_a = float(np.dot(p_g, r_k))
+            e_l = float(np.dot(p_g, l_k))
+            m_a = float(np.dot(p_g, (1.0 - r_k) * l_k))
+            indep_a = (1.0 - p_a) * e_l
+            cov_rl = float(np.dot(p_g, (r_k - p_a) * (l_k - e_l)))
+            id_err = abs(m_a - (indep_a - cov_rl))
+
+            e_l_adj = float(np.dot(p_g, l_adj_k))
+            cov_adj = float(np.dot(p_g, (r_k - p_a) * (l_adj_k - e_l_adj)))
+
+            var_r = max(0.0, p_a * (1.0 - p_a))
+            var_l = max(0.0, float(np.dot(p_g, (l_k - e_l) ** 2)))
+            is_act = bool(var_r > 1.0e-15 and var_l > 1.0e-15)
+            if is_act:
+                corr_rl = cov_rl / math.sqrt(var_r * var_l)
+                e_l_ron = float(np.dot(p_g, r_k * l_k)) / p_a
+                e_l_surv = m_a / (1.0 - p_a)
+                cgap = e_l_ron - e_l_surv
+                cgap_err = abs(cov_rl - p_a * (1.0 - p_a) * cgap)
+            else:
+                corr_rl = 0.0
+                cgap = 0.0
+                cgap_err = 0.0
+
+            p_a_l.append(p_a)
+            e_l_l.append(e_l)
+            m_a_l.append(m_a)
+            indep_l.append(indep_a)
+            cov_l.append(cov_rl)
+            corr_l.append(corr_rl)
+            cgap_l.append(cgap)
+            id_err_l.append(id_err)
+            cgap_err_l.append(cgap_err)
+            act_l.append(is_act)
+            cov_adj_l.append(cov_adj)
+            pair_qid_l.append(int(qids[g]))
+            pair_root_l.append(g)
+            root_covs.append(cov_rl)
+            root_ms.append(m_a)
+            root_indeps.append(indep_a)
+
+            if has_true_world:
+                assert wall_t_g is not None and lrt_arr is not None
+                l_tr = float(np.dot(wall_t_g, u_mask)) * inv_wall_t
+                y_tr = float((lrt_arr[g] & (np.uint64(1) << np.uint64(f))) != 0)
+                l_true_l.append(l_tr)
+                m_true_l.append((1.0 - y_tr) * l_tr)
+
+        is_ge2 = len(root_covs) >= 2
+        root_ge2_l.append(is_ge2)
+        if is_ge2:
+            root_spread_l.append(max(root_covs) - min(root_covs))
+            best_m = int(np.argmax(root_ms))
+            best_ind = int(np.argmax(root_indeps))
+            diff_m = abs(root_ms[best_m] - root_ms[best_ind])
+            root_flip_l.append(1.0 if (best_m != best_ind and diff_m > 1.0e-12) else 0.0)
+        else:
+            root_spread_l.append(0.0)
+            root_flip_l.append(0.0)
+
+    pair_root_arr = np.asarray(pair_root_l, dtype=np.int64)
+    used_root_arr = np.asarray(used_root_l, dtype=np.int64)
+    data_np: dict[str, np.ndarray] = {
+        "p_a": np.asarray(p_a_l, dtype=np.float64),
+        "e_l": np.asarray(e_l_l, dtype=np.float64),
+        "m_a": np.asarray(m_a_l, dtype=np.float64),
+        "indep_a": np.asarray(indep_l, dtype=np.float64),
+        "cov_rl": np.asarray(cov_l, dtype=np.float64),
+        "corr_rl": np.asarray(corr_l, dtype=np.float64),
+        "cond_gap": np.asarray(cgap_l, dtype=np.float64),
+        "id_err": np.asarray(id_err_l, dtype=np.float64),
+        "cgap_err": np.asarray(cgap_err_l, dtype=np.float64),
+        "active": np.asarray(act_l, dtype=bool),
+        "cov_adj_only": np.asarray(cov_adj_l, dtype=np.float64),
+        "pair_qid": np.asarray(pair_qid_l, dtype=np.int64),
+        "root_ge2": np.asarray(root_ge2_l, dtype=bool),
+        "root_cov_spread": np.asarray(root_spread_l, dtype=np.float64),
+        "root_argmax_flip": np.asarray(root_flip_l, dtype=np.float64),
+    }
+    if has_true_world:
+        data_np["l_true"] = np.asarray(l_true_l, dtype=np.float64)
+        data_np["m_true"] = np.asarray(m_true_l, dtype=np.float64)
+
+    all_p_mask = np.ones(pair_root_arr.shape[0], dtype=bool)
+    all_r_mask = np.ones(used_root_arr.shape[0], dtype=bool)
+    out: dict[str, Any] = {
+        "all_roots": _summarize_s85_slice(data_np, all_p_mask, all_r_mask, has_true_world)
+    }
+    if slice_masks:
+        for s_name, g_mask in slice_masks.items():
+            if s_name == "all_roots":
+                continue
+            gm = np.asarray(g_mask, dtype=bool).reshape(g_cnt)
+            p_m = gm[pair_root_arr] if pair_root_arr.size > 0 else np.zeros(0, dtype=bool)
+            r_m = gm[used_root_arr] if used_root_arr.size > 0 else np.zeros(0, dtype=bool)
+            if int(np.sum(p_m)) > 0:
+                out[str(s_name)] = _summarize_s85_slice(data_np, p_m, r_m, has_true_world)
+    return out
+
+
+def analyze_bank_replicas_np(
+    *,
+    p_rep1: np.ndarray,
+    p_rep2: np.ndarray,
+    worlds_rep1: np.ndarray,
+    phys_rep1: np.ndarray,
+    phys_rep2: np.ndarray,
+    phys_true: np.ndarray,
+    b2_danger_probs: np.ndarray,
+    tok_pub: np.ndarray,
+    desc_bk: np.ndarray,
+    cand_slots: Sequence[np.ndarray],
+    quad_ids: np.ndarray,
+    valid_roots: np.ndarray | None = None,
+    w_true: np.ndarray | None = None,
+    hard_mask: np.ndarray | None = None,
+    is_threat: np.ndarray | None = None,
+    taus: Sequence[float] = DEFAULT_EP_TAUS,
+    etas: Sequence[float] = DEFAULT_EP_ETAS,
+) -> dict[str, Any]:
+    """Run Breakthrough #18 replica Brier decomp + 4-D EP bake-off + §8.5 survival covariance."""
+    p1 = np.asarray(p_rep1, dtype=np.float64)
+    p2 = np.asarray(p_rep2, dtype=np.float64)
+    g_cnt, k_prop = int(p1.shape[0]), int(p1.shape[1])
+    if p2.shape != (g_cnt, k_prop):
+        raise ValueError(f"p_rep2 shape {p2.shape} != p_rep1 shape {p1.shape}")
+    if len(cand_slots) != g_cnt:
+        raise ValueError(f"cand_slots length {len(cand_slots)} != G={g_cnt}")
+
+    pt_raw = np.asarray(phys_true, dtype=np.uint32)
+    pt = pt_raw[:, 0] if (pt_raw.ndim == 4 and pt_raw.shape[1] == 1) else pt_raw
+    lr_pa_1 = _decode_legal_ron_any_u64(phys_rep1)
+    lr_pa_2 = _decode_legal_ron_any_u64(phys_rep2)
+    lr_ta = _decode_legal_ron_any_u64(pt)
+    b2d = np.asarray(b2_danger_probs, dtype=np.float64)
+    db = np.asarray(desc_bk, dtype=np.int32)
+    qids = np.asarray(quad_ids, dtype=np.int64).reshape(g_cnt)
+
+    has_m1 = np.sum(p1 > 0.0, axis=1) > 0
+    has_m2 = np.sum(p2 > 0.0, axis=1) > 0
+    vr = has_m1 & has_m2
+    if valid_roots is not None:
+        vr = vr & (np.asarray(valid_roots).reshape(g_cnt) > 0)
+
+    slice_masks: dict[str, np.ndarray] = {"all_roots": vr}
+    if hard_mask is not None:
+        hm = np.asarray(hard_mask, dtype=bool).reshape(g_cnt) & vr
+        if bool(np.any(hm)):
+            slice_masks["hard_gate"] = hm
+    if is_threat is not None:
+        tm = np.asarray(is_threat, dtype=bool).reshape(g_cnt) & vr
+        ntm = (~np.asarray(is_threat, dtype=bool).reshape(g_cnt)) & vr
+        if bool(np.any(tm)):
+            slice_masks["threat"] = tm
+        if bool(np.any(ntm)):
+            slice_masks["non_threat"] = ntm
+
+    w1_l: list[float] = []
+    w2_l: list[float] = []
+    d_l: list[float] = []
+    y_l: list[float] = []
+    pq_l: list[int] = []
+    pr_l: list[int] = []
+    ess1_l: list[float] = []
+    ess2_l: list[float] = []
+    ess1_frac_l: list[float] = []
+    ess2_frac_l: list[float] = []
+    n_discard_roots = 0
+
+    for g in range(g_cnt):
+        if not bool(vr[g]):
+            continue
+        slot_faces = _extract_root_discard_slots(db[g], cand_slots[g])
+        if not slot_faces:
+            continue
+        n_discard_roots += 1
+        p1_g, p2_g = p1[g], p2[g]
+        nv1 = max(1, int(np.sum(p1_g > 0.0)))
+        nv2 = max(1, int(np.sum(p2_g > 0.0)))
+        e1 = 1.0 / max(float(np.sum(p1_g * p1_g)), 1.0e-30)
+        e2 = 1.0 / max(float(np.sum(p2_g * p2_g)), 1.0e-30)
+        ess1_l.append(e1)
+        ess2_l.append(e2)
+        ess1_frac_l.append(e1 / float(nv1))
+        ess2_frac_l.append(e2 / float(nv2))
+
+        for f in slot_faces:
+            bit = np.uint64(1) << np.uint64(f)
+            r1 = ((lr_pa_1[g] & bit) != 0).astype(np.float64)
+            r2 = ((lr_pa_2[g] & bit) != 0).astype(np.float64)
+            w1_l.append(float(np.dot(p1_g, r1)))
+            w2_l.append(float(np.dot(p2_g, r2)))
+            d_l.append(_direct_any_for_face(b2d[g], f))
+            y_l.append(float((lr_ta[g] & bit) != 0))
+            pq_l.append(int(qids[g]))
+            pr_l.append(g)
+
+    w1_arr = np.asarray(w1_l, dtype=np.float64)
+    w2_arr = np.asarray(w2_l, dtype=np.float64)
+    d_arr = np.asarray(d_l, dtype=np.float64)
+    y_arr = np.asarray(y_l, dtype=np.float64)
+    pq_arr = np.asarray(pq_l, dtype=np.int64)
+    pr_arr = np.asarray(pr_l, dtype=np.int64)
+
+    replica_brier: dict[str, Any] = {}
+    for s_name, gm in slice_masks.items():
+        pm = gm[pr_arr] if pr_arr.size > 0 else np.zeros(0, dtype=bool)
+        if int(np.sum(pm)) == 0:
+            continue
+        dec = independent_replica_brier_decomp(
+            w1_arr[pm], w2_arr[pm], d_arr[pm], y_arr[pm], cluster_ids=pq_arr[pm]
+        )
+        cal_w1 = _danger_calibration_stats(w1_arr[pm], y_arr[pm], pq_arr[pm])
+        cal_w2 = _danger_calibration_stats(w2_arr[pm], y_arr[pm], pq_arr[pm])
+        cal_d = _danger_calibration_stats(d_arr[pm], y_arr[pm], pq_arr[pm])
+        diff_w = np.abs(w1_arr[pm] - w2_arr[pm])
+        replica_brier[s_name] = {
+            **dec.to_dict(),
+            "n_pos": int(np.sum(y_arr[pm] > 0.5)),
+            "log_loss_w1": cal_w1["log_loss"],
+            "log_loss_w2": cal_w2["log_loss"],
+            "log_loss_d": cal_d["log_loss"],
+            "ece_w1": cal_w1["ece_10bin"],
+            "ece_d": cal_d["ece_10bin"],
+            "mean_abs_w1_minus_w2": float(np.mean(diff_w)),
+            "max_abs_w1_minus_w2": float(np.max(diff_w)),
+        }
+
+    ep_bakeoff = evaluate_replica_ep_bakeoff(
+        p_prior=p1,
+        lr_pa=lr_pa_1,
+        lr_ta=lr_ta,
+        b2_danger_probs=b2d,
+        desc_bk=db,
+        cand_slots=cand_slots,
+        quad_ids=qids,
+        valid_roots=vr,
+        slice_masks=slice_masks,
+        taus=taus,
+        etas=etas,
+    )
+    survival_cov = compute_survival_wall_usefulness_cov(
+        p_bank=p1,
+        worlds_4x37=worlds_rep1,
+        lr_pa=lr_pa_1,
+        tok_pub=tok_pub,
+        desc_bk=db,
+        cand_slots=cand_slots,
+        quad_ids=qids,
+        w_true_4x37=w_true,
+        lr_ta=lr_ta,
+        valid_roots=vr,
+        slice_masks=slice_masks,
+    )
+
+    return {
+        "n_roots_input": g_cnt,
+        "n_roots_valid": int(np.sum(vr)),
+        "n_roots_skipped_invalid": int(g_cnt - np.sum(vr)),
+        "n_roots_with_discards": n_discard_roots,
+        "n_pairs_all": int(y_arr.size),
+        "k_prop": k_prop,
+        "replica_ess": {
+            "rep1_ess_mean": float(np.mean(ess1_l)) if ess1_l else 0.0,
+            "rep2_ess_mean": float(np.mean(ess2_l)) if ess2_l else 0.0,
+            "rep1_ess_frac_mean": float(np.mean(ess1_frac_l)) if ess1_frac_l else 0.0,
+            "rep2_ess_frac_mean": float(np.mean(ess2_frac_l)) if ess2_frac_l else 0.0,
+        },
+        "replica_brier_decomp": replica_brier,
+        "ep_bakeoff": ep_bakeoff,
+        "survival_wall_usefulness_cov": survival_cov,
+    }
+
+
+def format_bank_replicas_report(res: Mapping[str, Any]) -> str:
+    """Format a compact, scannable multi-section text report for live-bank replica analysis."""
+    lines: list[str] = []
+    cfg = res.get("config", {})
+    ess = res.get("replica_ess", {})
+    lines.append(
+        f"[s7-replicas] bank={cfg.get('bank', '<mock>')} prop={cfg.get('proposal_mode', '?')} "
+        f"K_prop={res.get('k_prop', 0)} T={cfg.get('infonce_temp', 1.0)} "
+        f"dep_gamma={cfg.get('dep_gamma', [])} seeds=({cfg.get('seed1', '?')},{cfg.get('seed2', '?')}) "
+        f"roots={res.get('n_roots_with_discards', 0)}/{res.get('n_roots_valid', 0)} "
+        f"pairs={res.get('n_pairs_all', 0)} "
+        f"ESS=(r1:{ess.get('rep1_ess_mean', 0.0):.1f}, r2:{ess.get('rep2_ess_mean', 0.0):.1f}) "
+        f"t={res.get('elapsed_s', 0.0):.1f}s"
+    )
+
+    rb_map = res.get("replica_brier_decomp", {})
+    if rb_map:
+        lines.append(
+            "1. Breakthrough #18: Independent-Replica Brier Decomposition (quad_id clustered)"
+        )
+        lines.append(
+            f"  {'Slice':<11} {'Pairs':>6} {'Pos':>4} {'Cl':>4} {'BS_W':>9} {'BS_D':>9} "
+            f"{'Gap':>9} {'V_W':>9} {'InfBS':>9} {'a*':>7} {'a_mu':>7} {'Verdict':<18}"
+        )
+        for s_name in ("all_roots", "hard_gate", "threat", "non_threat"):
+            if s_name not in rb_map:
+                continue
+            r = rb_map[s_name]
+            a_st = f"{r['alpha_star']:+.3f}" if r.get("alpha_star") is not None else "    --"
+            a_mu = f"{r['alpha_mean']:+.3f}" if r.get("alpha_mean") is not None else "    --"
+            lines.append(
+                f"  {s_name:<11} {int(r['n_samples']):>6d} {int(r['n_pos']):>4d} "
+                f"{int(r['n_clusters']):>4d} {r['bs_w']:9.6f} {r['bs_d']:9.6f} "
+                f"{r['brier_gap']:+9.6f} {r['finite_bank_var']:9.6f} "
+                f"{r['inf_replica_bs']:9.6f} {a_st:>7} {a_mu:>7} {r['verdict']:<18}"
+            )
+            lines.append(
+                f"    SEs: gap+/-{r['brier_gap_se']:.6f} V_W+/-{r['finite_bank_var_se']:.6f} "
+                f"excess+/-{r['excess_over_direct_se']:.6f} | "
+                f"means(W={100.0 * r['w_mean']:.4f}%, D={100.0 * r['d_mean']:.4f}%, "
+                f"Y={100.0 * r['y_mean']:.4f}%) | "
+                f"LL(W1={r['log_loss_w1']:.5f}, W2={r['log_loss_w2']:.5f}, D={r['log_loss_d']:.5f})"
+            )
+
+    ep_map = res.get("ep_bakeoff", {})
+    for s_name in ("all_roots", "hard_gate"):
+        if s_name not in ep_map:
+            continue
+        sl = ep_map[s_name]
+        lines.append(
+            f"2. Wave-91C Primitive #3: 4-D Bernoulli-Deviance TR-EP Bake-Off "
+            f"(Replica 1, {s_name}, n_pairs={sl['n_pairs']})"
+        )
+        lines.append(
+            f"  {'Config':<16} {'Brier':>9} {'dBrier':>10} {'LogLoss':>9} {'dLL':>10} "
+            f"{'MeanPred%':>10} {'ESS':>7} {'ESS/p0':>8} {'KL':>7} {'TR%':>6}"
+        )
+        pp = sl["p_prior"]
+        dd = sl["direct_any"]
+        lines.append(
+            f"  {'p_prior':<16} {pp['brier']:9.6f} {0.0:+10.6f} {pp['log_loss']:9.5f} "
+            f"{0.0:+10.5f} {100.0 * pp['mean_pred']:9.4f}% {'--':>7} {'1.000':>8} "
+            f"{0.0:7.4f} {'0.0%':>6}"
+        )
+        lines.append(
+            f"  {'direct_any':<16} {dd['brier']:9.6f} {dd['brier'] - pp['brier']:+10.6f} "
+            f"{dd['log_loss']:9.5f} {dd['log_loss'] - pp['log_loss']:+10.5f} "
+            f"{100.0 * dd['mean_pred']:9.4f}% {'--':>7} {'--':>8} {'--':>7} {'--':>6}"
+        )
+        for c in sl["configs"]:
+            lbl = f"t={c['tau']:.2f},e={c['eta_ess']:.2f}"
+            lines.append(
+                f"  {lbl:<16} {c['brier']:9.6f} {c['delta_brier_vs_prior']:+10.6f} "
+                f"{c['log_loss']:9.5f} {c['delta_log_loss_vs_prior']:+10.5f} "
+                f"{100.0 * c['mean_pred']:9.4f}% {c['ess_tilde_mean']:7.2f} "
+                f"{c['ess_ratio_vs_prior']:8.4f} {c['kl_div_mean']:7.4f} "
+                f"{100.0 * c['tr_active_rate']:5.1f}%"
+            )
+
+    s85_map = res.get("survival_wall_usefulness_cov", {})
+    if s85_map:
+        lines.append(
+            "3. Report #7 §8.5: Survival-Conditioned Wall-Usefulness Covariance Cov(R_a, L_a | I)"
+        )
+        for s_name in ("all_roots", "hard_gate", "threat", "non_threat"):
+            if s_name not in s85_map:
+                continue
+            s = s85_map[s_name]
+            act = s.get("active_ron", {})
+            wr = s.get("within_root_ge2", {})
+            lines.append(
+                f"  [{s_name:<10}] pairs={s['n_pairs']} act={s['n_active_ron_pairs']} "
+                f"Cov={s['cov_mean']:+.3e}+/-{s['cov_se']:.2e} (t={s['cov_t_stat']:+.2f}, "
+                f"|Cov|_mu={s['abs_cov_mean']:.3e}, p95={s['abs_cov_p95']:.3e}) "
+                f"verdict={s['verdict']} id_err={s['identity_max_err']:.1e}"
+            )
+            if act.get("n_pairs", 0) > 0:
+                lines.append(
+                    f"    active_ron: Cov={act['cov_mean']:+.3e}+/-{act['cov_se']:.2e} "
+                    f"(t={act['cov_t_stat']:+.2f}) Corr={act['corr_mean']:+.4f}+/-"
+                    f"{act['corr_se']:.4f} (|Corr|_mu={act['abs_corr_mean']:.4f}, "
+                    f"p95={act['abs_corr_p95']:.4f}) E[L|Ron]-E[L|Surv]="
+                    f"{act['cond_gap_ron_minus_surv_mean']:+.4f} "
+                    f"spread_p95={wr.get('cov_spread_p95', 0.0):.3e} "
+                    f"flip%={100.0 * wr.get('m_vs_indep_argmax_flip_rate', 0.0):.2f}%"
+                )
+            tc = s.get("true_world_calib")
+            if tc is not None:
+                lines.append(
+                    f"    true_world: E[L]={tc['mean_l_pred']:.4f} vs true={tc['mean_l_true']:.4f} "
+                    f"(bias={tc['bias_l']:+.4f}+/-{tc['bias_l_se']:.4f}, RMSE={tc['rmse_l']:.4f}) | "
+                    f"RMSE(M)={tc['rmse_m']:.4f} vs indep={tc['rmse_indep_m']:.4f}"
+                )
+    return "\n".join(lines)
+
+
+def run_bank_replicas_tpu(
+    *,
+    bank_path: str | Path,
+    actor_ckpt: str,
+    infonce_ckpt: str = "",
+    lpl_calib_json: str = "",
+    tables_dir: str = "mahcu/assets",
+    wire_version: int = 6,
+    k_prop: int = 192,
+    infonce_temp: float = 1.0,
+    dep_gamma: str | Sequence[float] | None = None,
+    proposal_mode: str = "defensive_mis",
+    joint_dfa_mode: str = "scarcity_imh",
+    seed1: int = 100001,
+    seed2: int = 200002,
+    num_threads: int = 32,
+    shortlist_m: int = 4,
+    margin_thr: float = 2.0,
+    threat_margin_thr: float = 4.5,
+    min_prior: float = 0.01,
+    inject_safe_shortlist: bool = True,
+    json_out: str = "",
+    print_report: bool = True,
+) -> dict[str, Any]:
+    """Run live TPU S7 two-replica Breakthrough #18 + 4-D EP bake-off + §8.5 covariance on a bank.
+
+    Lazy-imports `blind_fork_eval`, `_runtime`, `search_v8_tpu`, and `_mahcu_tpu_ext` so pure-CPU
+    `--self-test` and `--ledger-json` invocations never import JAX or initialize TPU devices.
+    Generates two conditionally independent `K_prop` posterior banks (`seed1` and `seed2`, zero
+    truth insertion!) on the exact same legal roots of `bank_path`.
+    """
+    if int(k_prop) < 2:
+        raise ValueError(f"--k-prop must be >= 2, got {k_prop}")
+    if not math.isfinite(float(infonce_temp)) or float(infonce_temp) <= 0.0:
+        raise ValueError(f"--infonce-temp must be finite and > 0, got {infonce_temp}")
+    if int(seed1) == int(seed2):
+        raise ValueError(f"--seed1 ({seed1}) and --seed2 ({seed2}) must differ")
+    if int(num_threads) < 1:
+        raise ValueError(f"--num-threads must be >= 1, got {num_threads}")
+    dep_g = _parse_dep_gamma_arg(dep_gamma)
+
+    repo_root = str(Path(__file__).resolve().parents[1])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+
+    # Lazy TPU/C++ imports: keep module top-level 100% pure-CPU.
+    from hydra3_v8 import _runtime as rt
+    from hydra3_v8 import blind_fork_eval as bfe
+    from hydra3_v8 import search_v8_tpu as sv8
+    from hydra3_v8.joint_dfa_proposal import resolve_proposal_mode
+
+    bfe.validate_blind_fork_seed(int(seed1))
+    bfe.validate_blind_fork_seed(int(seed2))
+    bfe._ensure_tpu_vmem_96mib()
+
+    t0 = time.monotonic()
+    prop_mode = resolve_proposal_mode(str(proposal_mode), False)
+    has_dep = len(dep_g) == 6 and any(x != 0.0 for x in dep_g)
+
+    mext = bfe._tpu_ext()
+    bank = bfe._load_bank(bank_path)
+    sb_all = [row.tobytes() for row in bank["state_bytes"]]
+
+    cfg = sv8.V8SearchConfig(
+        cand_ckpt=str(actor_ckpt),
+        opp_ckpt="__offline__",
+        tables_dir=str(tables_dir),
+        wire_version=int(wire_version),
+        k_worlds=min(64, max(1, int(k_prop) - 1)),
+        shortlist_m=int(shortlist_m),
+        margin_thr=float(margin_thr),
+        threat_margin_thr=float(threat_margin_thr),
+        inject_safe_shortlist=bool(inject_safe_shortlist),
+        min_prior=float(min_prior),
+        agari_certified=True,
+        proposal_mode=prop_mode,
+        lpl_calib_json=str(lpl_calib_json),
+        joint_dfa_mode=str(joint_dfa_mode),
+        safebayes_eta=0.0,
+        infonce_ckpt=str(infonce_ckpt),
+        k_prop=int(k_prop),
+        infonce_temp=float(infonce_temp),
+        dep_phys_gamma=dep_g,
+        num_threads=int(num_threads),
+    )
+
+    mod = rt.load_tpu_search_models(
+        mext=mext,
+        cand_ckpt=str(actor_ckpt),
+        portfolio_paths=(),
+        wire_v=int(wire_version),
+        k_worlds=int(cfg.k_worlds),
+        shortlist_m=int(shortlist_m),
+        oracle_belief=False,
+        infonce_ckpt=str(infonce_ckpt),
+    )
+    bfe._validate_bank_wire_compat(bank, mod, label="hero")
+    sp = rt.create_belief_search_pool(
+        mext,
+        str(tables_dir),
+        batch_size=max(256, int(k_prop)),
+        num_threads=int(num_threads),
+        wire_version=int(wire_version),
+        num_slots=1,
+    )
+
+    use_ic = mod.infonce_jit is not None and mod.infonce_params is not None
+    actor_out = bfe._run_root_actor_batched(
+        mod, bank, None, want_encoded=use_ic, want_b2_danger=True
+    )
+    if "b2_danger_probs" not in actor_out:
+        raise ValueError(
+            "Hero actor checkpoint did not emit calibrated b2_danger_probs; "
+            "cannot evaluate Breakthrough #18 direct danger or 4-D EP."
+        )
+
+    tok = bank["tok_pub"]
+    db = bank["desc_bk"]
+    lc = bank["legal_counts"]
+    n_bank = int(tok.shape[0])
+    wtv_all = bank["w_true_valid"] if "w_true_valid" in bank else np.ones(n_bank, dtype=np.uint8)
+    if "phys_true" in bank:
+        phys_true_all = np.asarray(bank["phys_true"], dtype=np.uint32)
+    else:
+        raw_pt = mext.compute_world_physics_batch(
+            sp, sb_all, bank["w_true"][:, None], wtv_all[:, None], True
+        )
+        phys_true_all = np.ascontiguousarray(np.asarray(raw_pt, dtype=np.uint32)[:, 0])
+    is_thr_all = (
+        bank["is_threat"].astype(bool)
+        if "is_threat" in bank
+        else rt.detect_threat_turns_np(tok, db, lc)[0]
+    )
+
+    eff_lg, _, has_ct, eff_cnt = rt.apply_root_agari_and_twin_gate_np(
+        actor_out["action_logits"],
+        db,
+        lc,
+        tok,
+        agari_certified=cfg.agari_certified,
+        collapse_red5_dominated=cfg.collapse_red5_dominated,
+    )
+    zr_all = rt.extract_zero_risk_np(tok) if cfg.inject_safe_shortlist else None
+    b2d_all = actor_out["b2_danger_probs"]
+    all_sl, all_cands, _, _ = rt.select_hard_turn_shortlists_np(
+        eff_lg,
+        db,
+        lc,
+        tok,
+        has_ct,
+        eff_cnt,
+        margin_thr=0.0,
+        shortlist_m=cfg.shortlist_m,
+        min_prior=cfg.min_prior,
+        threat_margin_thr=-1.0,
+        inject_safe_shortlist=cfg.inject_safe_shortlist,
+        stratify_defensive=False,
+        zero_risk_3x34=zr_all,
+        b2_danger_3x34=b2d_all if cfg.inject_safe_shortlist else None,
+    )
+    hard_sl_set = set(
+        rt.select_hard_turn_shortlists_np(
+            eff_lg,
+            db,
+            lc,
+            tok,
+            has_ct,
+            eff_cnt,
+            margin_thr=cfg.margin_thr,
+            shortlist_m=cfg.shortlist_m,
+            min_prior=cfg.min_prior,
+            threat_margin_thr=cfg.threat_margin_thr,
+            inject_safe_shortlist=cfg.inject_safe_shortlist,
+            stratify_defensive=False,
+            zero_risk_3x34=zr_all,
+            b2_danger_3x34=b2d_all if cfg.inject_safe_shortlist else None,
+        )[0]
+    )
+
+    sl_idx = np.asarray(all_sl, dtype=np.int32)
+    g_tot = int(sl_idx.size)
+    if g_tot == 0:
+        raise RuntimeError("No legal multi-action roots found in bank for replica analysis")
+
+    qids_sl, clustered_by = bfe._resolve_cv_group_ids(bank, sl_idx)
+    if qids_sl is None:
+        qids_sl = sl_idx.astype(np.int64)
+    hard_mask_sl = np.asarray([int(gi) in hard_sl_set for gi in all_sl], dtype=bool)
+    b2_bias = rt.resolve_b2_logit_bias(hero_meta=mod.hero_meta, infonce_meta=mod.infonce_meta)
+    b2_is_nwm = rt.is_nwm_b2_meta(mod.hero_meta)
+    inv_t = 1.0 / max(float(infonce_temp), 1.0e-6)
+    tel_r1, tel_r2 = sv8.V8SearchTelemetry(), sv8.V8SearchTelemetry()
+
+    def _sample_replica_chunk(
+        *,
+        sb_c: list[bytes],
+        tok_c: np.ndarray,
+        b1_c: np.ndarray | None,
+        b2_c: np.ndarray | None,
+        enc_c: np.ndarray | None,
+        ctm: np.ndarray,
+        sl_faces: np.ndarray,
+        seed_c: int,
+        telemetry: Any,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """Sample one independent `K_prop` bank (ZERO truth insertion) with exact S7 weights."""
+        sw, w_raw, wv_raw, seq_lw = rt.sample_raw_proposal_worlds(
+            cfg=cfg,
+            mext=mext,
+            sp=sp,
+            telemetry=telemetry,
+            b2_logit_bias=b2_bias,
+            sb_list=sb_c,
+            tok_h=tok_c,
+            b1_h=b1_c,
+            b2_h=b2_c,
+            seed_u64=seed_c,
+            use_ic=use_ic,
+            k_sample=int(k_prop),
+            cand_tile_mask=ctm,
+            shortlist_tile_faces=sl_faces,
+            b2_is_nwm=b2_is_nwm,
+            infonce_meta=mod.infonce_meta,
+        )
+        phys_raw = np.ascontiguousarray(
+            mext.compute_world_physics_batch(sp, sb_c, w_raw, wv_raw, True),
+            dtype=np.uint32,
+        )
+        if use_ic:
+            assert enc_c is not None
+            phys_ic = phys_raw if mod.infonce_use_physics else None
+            sc_ic = rt.score_worlds_infonce_batched(
+                mod.infonce_jit,
+                mod.infonce_params,
+                enc_c,
+                w_raw,
+                phys_ic,
+                use_physics=mod.infonce_use_physics,
+                sharding=mod.sharding,
+            )
+            lw_bank = np.asarray(sc_ic, dtype=np.float64) * inv_t
+            if seq_lw is not None:
+                lw_bank = np.where(wv_raw > 0, lw_bank + seq_lw, -np.inf)
+        elif prop_mode == "defensive_mis":
+            assert seq_lw is not None
+            lw_bank = np.asarray(seq_lw, dtype=np.float64)
+        elif prop_mode == "joint_dfa_lpl":
+            lw_bank = (
+                np.asarray(seq_lw, dtype=np.float64)
+                if seq_lw is not None
+                else np.zeros((len(sb_c), int(k_prop)), dtype=np.float64)
+            )
+        else:
+            lw_bank = np.clip(np.asarray(sw["log_lik_delta"], dtype=np.float64), -12.0, 12.0)
+
+        if has_dep:
+            lw_bank = rt.apply_dep_phys_residual_np(
+                lw_bank, wv_raw, phys_raw, tok_c, dep_g, cand_tile_mask=ctm
+            )
+        p_norm, has_mass, _ = rt._softmax_valid_p_norm_np(wv_raw, lw_bank, temp=1.0)
+        return p_norm, w_raw, phys_raw, has_mass
+
+    p1_parts: list[np.ndarray] = []
+    p2_parts: list[np.ndarray] = []
+    w1_worlds_parts: list[np.ndarray] = []
+    phys1_parts: list[np.ndarray] = []
+    phys2_parts: list[np.ndarray] = []
+    ok1_parts: list[np.ndarray] = []
+    ok2_parts: list[np.ndarray] = []
+
+    for ch_i, off in enumerate(range(0, g_tot, _REPLICA_CHUNK)):
+        end = min(g_tot, off + _REPLICA_CHUNK)
+        sl = sl_idx[off:end]
+        cands_c = all_cands[off:end]
+        sb_c = [sb_all[int(i)] for i in sl.tolist()]
+        tok_c = tok[sl]
+        b1_c = actor_out["b1_probs"][sl] if "b1_probs" in actor_out else None
+        b2_c = actor_out["b2_wait_probs"][sl] if "b2_wait_probs" in actor_out else None
+        enc_c = np.ascontiguousarray(actor_out["encoded"][sl]) if use_ic else None
+        ctm = rt.extract_top2_cand_tile_mask_np(db[sl], cands_c)
+        sl_faces = rt.extract_shortlist_tile_faces_np(
+            db[sl], cands_c, max_m=max(4, int(shortlist_m))
+        )
+        salt = (ch_i + 1) * 0x9E3779B97F4A7C15
+        seed1_c = (int(seed1) ^ salt) & ((1 << 64) - 1)
+        seed2_c = (int(seed2) ^ salt) & ((1 << 64) - 1)
+
+        p1_c, w1_c, ph1_c, ok1_c = _sample_replica_chunk(
+            sb_c=sb_c,
+            tok_c=tok_c,
+            b1_c=b1_c,
+            b2_c=b2_c,
+            enc_c=enc_c,
+            ctm=ctm,
+            sl_faces=sl_faces,
+            seed_c=seed1_c,
+            telemetry=tel_r1,
+        )
+        p2_c, _, ph2_c, ok2_c = _sample_replica_chunk(
+            sb_c=sb_c,
+            tok_c=tok_c,
+            b1_c=b1_c,
+            b2_c=b2_c,
+            enc_c=enc_c,
+            ctm=ctm,
+            sl_faces=sl_faces,
+            seed_c=seed2_c,
+            telemetry=tel_r2,
+        )
+        p1_parts.append(p1_c)
+        p2_parts.append(p2_c)
+        w1_worlds_parts.append(w1_c)
+        phys1_parts.append(ph1_c)
+        phys2_parts.append(ph2_c)
+        ok1_parts.append(ok1_c)
+        ok2_parts.append(ok2_c)
+
+    p_rep1 = np.concatenate(p1_parts, axis=0)
+    p_rep2 = np.concatenate(p2_parts, axis=0)
+    worlds_rep1 = np.concatenate(w1_worlds_parts, axis=0)
+    phys_rep1 = np.concatenate(phys1_parts, axis=0)
+    phys_rep2 = np.concatenate(phys2_parts, axis=0)
+    valid_sl = (wtv_all[sl_idx] > 0) & np.concatenate(ok1_parts) & np.concatenate(ok2_parts)
+
+    analysis = analyze_bank_replicas_np(
+        p_rep1=p_rep1,
+        p_rep2=p_rep2,
+        worlds_rep1=worlds_rep1,
+        phys_rep1=phys_rep1,
+        phys_rep2=phys_rep2,
+        phys_true=phys_true_all[sl_idx],
+        b2_danger_probs=b2d_all[sl_idx],
+        tok_pub=tok[sl_idx],
+        desc_bk=db[sl_idx],
+        cand_slots=all_cands,
+        quad_ids=qids_sl,
+        valid_roots=valid_sl,
+        w_true=bank["w_true"][sl_idx] if "w_true" in bank else None,
+        hard_mask=hard_mask_sl,
+        is_threat=is_thr_all[sl_idx],
+    )
+    elapsed_s = time.monotonic() - t0
+    result: dict[str, Any] = {
+        "config": {
+            "bank": str(bank_path),
+            "actor_ckpt": str(actor_ckpt),
+            "infonce_ckpt": str(infonce_ckpt),
+            "lpl_calib_json": str(lpl_calib_json),
+            "tables": str(tables_dir),
+            "wire_version": int(wire_version),
+            "proposal_mode": prop_mode,
+            "joint_dfa_mode": str(joint_dfa_mode),
+            "k_prop": int(k_prop),
+            "infonce_temp": float(infonce_temp),
+            "dep_gamma": list(dep_g),
+            "seed1": int(seed1),
+            "seed2": int(seed2),
+            "num_threads": int(num_threads),
+            "shortlist_m": int(shortlist_m),
+            "margin_thr": float(margin_thr),
+            "threat_margin_thr": float(threat_margin_thr),
+            "min_prior": float(min_prior),
+            "inject_safe_shortlist": bool(inject_safe_shortlist),
+            "clustered_by": clustered_by,
+            "ic_offset_mode": rt.resolve_infonce_score_offset_mode(mod.infonce_meta)
+            if use_ic
+            else "none",
+            "b2_is_nwm": b2_is_nwm,
+            "b2_logit_bias": b2_bias,
+            "zero_truth_insertion": True,
+        },
+        "n_bank_total": n_bank,
+        "n_hard_gate_roots": int(np.sum(hard_mask_sl & valid_sl)),
+        "elapsed_s": elapsed_s,
+        "proposal_telemetry": {
+            "rep1_mis_dead_ends": int(tel_r1.mis_dead_ends),
+            "rep2_mis_dead_ends": int(tel_r2.mis_dead_ends),
+            "rep1_riichi_invalid": int(tel_r1.riichi_invalid_worlds),
+            "rep2_riichi_invalid": int(tel_r2.riichi_invalid_worlds),
+        },
+        **analysis,
+    }
+    if print_report:
+        print(format_bank_replicas_report(result), flush=True)
+    if str(json_out or "").strip():
+        _atomic_write_json(json_out, result)
+    return result
+
+
 def run_self_test(*, tol: float = 1.0e-11) -> dict[str, Any]:
     """Verify every Report #7 & Wave-91C identity to `< tol` on synthetic multi-cluster data."""
     rng = np.random.default_rng(20261227)
@@ -1895,6 +3391,171 @@ def run_self_test(*, tol: float = 1.0e-11) -> dict[str, Any]:
     )
     _assert_lt("ledger_freq_sev_id", eps_df.rank_drop_decomp.identity_err)
 
+    # 6. Mocked-bank replica summary + 4-D EP bake-off + §8.5 survival wall-usefulness covariance.
+    g_mk, k_mk = 48, 64
+    qids_mk = np.repeat(np.arange(12, dtype=np.int64), 4)
+    hard_mk = np.arange(g_mk) < 36
+    threat_mk = (np.arange(g_mk) % 2) == 0
+    valid_mk = np.ones(g_mk, dtype=bool)
+    valid_mk[-1] = False
+
+    # Construct BF16 uint16 tok_pub with held tiles (col 0) and effective tiles (col 17).
+    tok_f32 = np.zeros((g_mk, 39, 24), dtype=np.float32)
+    desc_mk = np.full((g_mk, 8, 6), -1, dtype=np.int32)
+    cands_mk: list[np.ndarray] = []
+    for g in range(g_mk):
+        # 14-tile hand spanning faces 1..5 (manzu), 11..14 (pinzu), 21..24 (souzu), plus 27.
+        held_faces = [1, 2, 3, 4, 4, 5, 11, 12, 13, 14, 21, 22, 23, 27]
+        for hf in held_faces:
+            tok_f32[g, hf, _TOK_TILE_COL_HAND_CNT] += 1.0
+        for ef in (0, 3, 6, 10, 15, 20, 24):
+            tok_f32[g, ef, _TOK_TILE_COL_IS_EFFECTIVE] = 1.0
+        # Shortlist: 3-4 discard slots; root 0 tests duplicate red-5/black-5 face + non-discard Chi.
+        if g == 0:
+            slot_spec = [(1, 4), (2, 4), (1, 13), (4, 10)]  # dup face 4 + Chi(kind=4)
+        else:
+            slot_spec = [(1, 4), (1, 13), (1, 22), (3, 27)]
+        for s_i, (kd, fc) in enumerate(slot_spec):
+            desc_mk[g, s_i, _DESC_COL_KIND] = kd
+            desc_mk[g, s_i, _DESC_COL_PRIMARY_FACE] = fc
+        cands_mk.append(np.arange(len(slot_spec), dtype=np.int32))
+    tok_u16_mk = (np.ascontiguousarray(tok_f32, dtype=np.float32).view(np.uint32) >> 16).astype(
+        np.uint16
+    )
+
+    p1_mk = rng.dirichlet(np.full(k_mk, 3.0), size=g_mk)
+    p2_mk = rng.dirichlet(np.full(k_mk, 3.0), size=g_mk)
+    phys1_mk = np.zeros((g_mk, k_mk, 3, 4), dtype=np.uint32)
+    phys2_mk = np.zeros((g_mk, k_mk, 3, 4), dtype=np.uint32)
+    physt_mk = np.zeros((g_mk, 3, 4), dtype=np.uint32)
+    worlds1_mk = np.zeros((g_mk, k_mk, 4, 37), dtype=np.uint8)
+    wtrue_mk = np.zeros((g_mk, 4, 37), dtype=np.uint8)
+    b2d_mk = np.full((g_mk, 3, 34), 0.015, dtype=np.float64)
+
+    # Plant negative Ron-vs-useful-wall coupling so Cov(R_a, L_a | I) is strictly non-trivial.
+    target_faces_mk = (4, 13, 22, 27)
+    for g in range(g_mk):
+        # Baseline residual wall copies across all 34 faces.
+        worlds1_mk[g, :, 3, :34] = 2
+        wtrue_mk[g, 3, :34] = 2
+        for f_idx, f in enumerate(target_faces_mk):
+            p_lat = 0.06 + 0.08 * f_idx if threat_mk[g] else 0.02 + 0.02 * f_idx
+            d_o = 1.0 - (1.0 - min(0.85, p_lat * 1.15)) ** (1.0 / 3.0)
+            b2d_mk[g, :, f] = d_o
+            r1_hit = rng.uniform(size=k_mk) < p_lat
+            r2_hit = rng.uniform(size=k_mk) < p_lat
+            rt_hit = bool(rng.uniform() < p_lat)
+            bit32 = np.uint32(1) << np.uint32(f)
+            phys1_mk[g, r1_hit, 0, 1] |= bit32
+            phys2_mk[g, r2_hit, 0, 1] |= bit32
+            if rt_hit:
+                physt_mk[g, 0, 1] |= bit32
+            # In worlds where opponent Rons on face f, opponents hold hero's effective tiles (0, 3, 6).
+            if f == 4:
+                worlds1_mk[g, r1_hit, 3, 0] = 0
+                worlds1_mk[g, r1_hit, 3, 3] = 0
+                worlds1_mk[g, r1_hit, 3, 6] = 0
+                worlds1_mk[g, ~r1_hit, 3, 0] = 3
+                worlds1_mk[g, ~r1_hit, 3, 3] = 3
+                worlds1_mk[g, ~r1_hit, 3, 6] = 3
+                if rt_hit:
+                    wtrue_mk[g, 3, 0] = 0
+                    wtrue_mk[g, 3, 3] = 0
+                    wtrue_mk[g, 3, 6] = 0
+
+    mk_res = analyze_bank_replicas_np(
+        p_rep1=p1_mk,
+        p_rep2=p2_mk,
+        worlds_rep1=worlds1_mk,
+        phys_rep1=phys1_mk,
+        phys_rep2=phys2_mk,
+        phys_true=physt_mk,
+        b2_danger_probs=b2d_mk,
+        tok_pub=tok_u16_mk,
+        desc_bk=desc_mk,
+        cand_slots=cands_mk,
+        quad_ids=qids_mk,
+        valid_roots=valid_mk,
+        w_true=wtrue_mk,
+        hard_mask=hard_mk,
+        is_threat=threat_mk,
+    )
+    if mk_res["n_roots_valid"] != g_mk - 1 or mk_res["n_roots_skipped_invalid"] != 1:
+        raise AssertionError(f"Unexpected valid/skipped root counts: {mk_res}")
+    rb_all = mk_res["replica_brier_decomp"]["all_roots"]
+    rb_hard = mk_res["replica_brier_decomp"]["hard_gate"]
+    _assert_lt("mock_bank_brier_decomp_id", rb_all["decomp_identity_err"])
+    _assert_lt("mock_bank_brier_alpha_id", rb_all["alpha_identity_err"])
+    _assert_lt("mock_bank_hard_decomp_id", rb_hard["decomp_identity_err"])
+
+    ep_all = mk_res["ep_bakeoff"]["all_roots"]
+    if len(ep_all["configs"]) != len(DEFAULT_EP_TAUS) * len(DEFAULT_EP_ETAS):
+        raise AssertionError(f"Expected 8 EP configs, got {len(ep_all['configs'])}")
+    max_ep_dgap = 0.0
+    max_ep_kl_excess = 0.0
+    for c_ep in ep_all["configs"]:
+        if not c_ep["all_converged"]:
+            raise AssertionError(f"EP bake-off config failed to converge: {c_ep}")
+        if not (math.isfinite(c_ep["ess_ratio_vs_prior"]) and c_ep["ess_ratio_vs_prior"] > 0.0):
+            raise AssertionError(f"Invalid EP ess_ratio_vs_prior: {c_ep}")
+        max_ep_dgap = max(max_ep_dgap, float(c_ep["max_duality_gap"]))
+        max_ep_kl_excess = max(
+            max_ep_kl_excess, max(0.0, float(c_ep["kl_div_max"] - c_ep["eta_ess"]))
+        )
+    _assert_lt("mock_bank_ep_duality_gap", max_ep_dgap)
+    _assert_lt("mock_bank_ep_kl_cap", max_ep_kl_excess)
+
+    s85_all = mk_res["survival_wall_usefulness_cov"]["all_roots"]
+    _assert_lt("mock_bank_s85_identity", s85_all["identity_max_err"])
+    _assert_lt("mock_bank_s85_cond_gap_id", s85_all["cond_gap_identity_max_err"])
+    if s85_all["cov_mean"] >= 0.0 or s85_all["verdict"] != "NON_TRIVIAL":
+        raise AssertionError(
+            f"Expected negative NON_TRIVIAL §8.5 survival covariance on mocked bank, got {s85_all}"
+        )
+
+    parsed_cli = build_arg_parser().parse_args(
+        [
+            "--run-bank-replicas",
+            "--bank",
+            "bank_mortal_2k_w6.npz",
+            "--actor-ckpt",
+            "actor.safetensors",
+            "--infonce-ckpt",
+            "infonce.safetensors",
+            "--lpl-calib-json",
+            "lpl.json",
+            "--tables",
+            "mahcu/assets",
+            "--wire-version",
+            "6",
+            "--k-prop",
+            "192",
+            "--infonce-temp",
+            "1.086582",
+            "--dep-gamma=-0.153558,-0.063703,-0.141493,-0.076794,-0.098819,-0.385018",
+            "--proposal-mode",
+            "defensive_mis",
+            "--seed1",
+            "100001",
+            "--seed2",
+            "200002",
+            "--num-threads",
+            "32",
+            "--json-out",
+            "out.json",
+        ]
+    )
+    dep_parsed = _parse_dep_gamma_arg(parsed_cli.dep_gamma)
+    dep_expected = (-0.153558, -0.063703, -0.141493, -0.076794, -0.098819, -0.385018)
+    _assert_lt(
+        "mock_bank_cli_dep_gamma",
+        max(abs(a - b) for a, b in zip(dep_parsed, dep_expected)),
+    )
+    rep_txt = format_bank_replicas_report(mk_res)
+    if "[s7-replicas]" not in rep_txt or "Wave-91C Primitive #3" not in rep_txt:
+        raise AssertionError("format_bank_replicas_report missing expected sections")
+    json.dumps(_to_json_value(mk_res), allow_nan=False)
+
     max_err = max(checks.values()) if checks else 0.0
     return {
         "passed": True,
@@ -1906,10 +3567,10 @@ def run_self_test(*, tol: float = 1.0e-11) -> dict[str, Any]:
     }
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point for `--self-test` and `--ledger-json`."""
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build CLI parser for `--self-test`, `--ledger-json`, and `--run-bank-replicas`."""
     ap = argparse.ArgumentParser(
-        description="Report #7 & Wave-91C offline replica/DR/EP/Avoid4 diagnostics"
+        description="Report #7 & Wave-91C offline/live-TPU replica, DR, EP, and Avoid4 diagnostics"
     )
     ap.add_argument(
         "--self-test",
@@ -1933,9 +3594,146 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Emit machine-readable JSON output in addition to (or instead of) text tables",
     )
+    ap.add_argument(
+        "--run-bank-replicas",
+        action="store_true",
+        help="Run live TPU two-replica Breakthrough #18 + 4-D EP bake-off + §8.5 covariance on --bank",
+    )
+    ap.add_argument(
+        "--bank",
+        type=str,
+        default="",
+        help="Path to saved Blind-Fork bank `.npz` (e.g. bank_mortal_2k_w6.npz)",
+    )
+    ap.add_argument(
+        "--actor-ckpt",
+        type=str,
+        default="",
+        help="Hero actor checkpoint `.safetensors` emitting calibrated b1/b2/b2_danger",
+    )
+    ap.add_argument(
+        "--infonce-ckpt",
+        type=str,
+        default="",
+        help="Optional InfoNCE rescorer checkpoint `.safetensors`",
+    )
+    ap.add_argument(
+        "--lpl-calib-json",
+        type=str,
+        default="",
+        help="Optional LPL calibration JSON for defensive_mis / joint_dfa_lpl proposals",
+    )
+    ap.add_argument(
+        "--tables",
+        type=str,
+        default="mahcu/assets",
+        help="Path to MahCu lookup tables directory (default: mahcu/assets)",
+    )
+    ap.add_argument(
+        "--wire-version",
+        type=int,
+        default=6,
+        choices=(6, 7, 8),
+        help="Public wire version matching --bank and --actor-ckpt (default: 6)",
+    )
+    ap.add_argument(
+        "--k-prop",
+        type=int,
+        default=192,
+        help="Number of proposal worlds per independent replica (default: 192)",
+    )
+    ap.add_argument(
+        "--infonce-temp",
+        type=float,
+        default=1.0,
+        help="InfoNCE rescoring temperature T = 1/alpha (default: 1.0)",
+    )
+    ap.add_argument(
+        "--dep-gamma",
+        type=str,
+        default="",
+        help="Optional 6 comma-separated dep_phys floats (supports --dep-gamma=-0.15,...)",
+    )
+    ap.add_argument(
+        "--proposal-mode",
+        type=str,
+        default="defensive_mis",
+        help="Proposal sampler mode (default: defensive_mis)",
+    )
+    ap.add_argument(
+        "--joint-dfa-mode",
+        type=str,
+        default="scarcity_imh",
+        help="Joint DFA sub-mode when --proposal-mode=joint_dfa_lpl (default: scarcity_imh)",
+    )
+    ap.add_argument(
+        "--seed1",
+        type=int,
+        default=100001,
+        help="RNG seed for independent posterior Replica 1 (default: 100001)",
+    )
+    ap.add_argument(
+        "--seed2",
+        type=int,
+        default=200002,
+        help="RNG seed for independent posterior Replica 2 (default: 200002)",
+    )
+    ap.add_argument(
+        "--num-threads",
+        type=int,
+        default=32,
+        help="C++ BeliefSearchPool worker thread count (default: 32)",
+    )
+    ap.add_argument(
+        "--shortlist-m",
+        type=int,
+        default=4,
+        help="Maximum shortlist actions per root (default: 4)",
+    )
+    ap.add_argument(
+        "--margin-thr",
+        type=float,
+        default=2.0,
+        help="Hard-gate logit margin threshold for hard_gate slice (default: 2.0)",
+    )
+    ap.add_argument(
+        "--threat-margin-thr",
+        type=float,
+        default=4.5,
+        help="Threat-turn logit margin threshold for hard_gate slice (default: 4.5)",
+    )
+    ap.add_argument(
+        "--min-prior",
+        type=float,
+        default=0.01,
+        help="Minimum shortlist prior probability (default: 0.01)",
+    )
+    ap.add_argument(
+        "--inject-safe-shortlist",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include S7 safe-discard shortlist injection on threat roots (default: True)",
+    )
+    ap.add_argument(
+        "--json-out",
+        type=str,
+        default="",
+        help="Optional output path to write full machine-readable JSON report atomically",
+    )
+    return ap
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point for `--self-test`, `--ledger-json`, and `--run-bank-replicas`."""
+    ap = build_arg_parser()
     args = ap.parse_args(argv)
-    if not args.self_test and args.ledger_json is None:
-        ap.error("Specify at least one of --self-test or --ledger-json")
+    if not args.self_test and args.ledger_json is None and not args.run_bank_replicas:
+        ap.error("Specify at least one of --self-test, --ledger-json, or --run-bank-replicas")
+    if args.run_bank_replicas:
+        if not str(args.bank or "").strip():
+            ap.error("--run-bank-replicas requires --bank")
+        if not str(args.actor_ckpt or "").strip():
+            ap.error("--run-bank-replicas requires --actor-ckpt")
 
     out_payload: dict[str, Any] = {}
     if args.self_test:
@@ -1958,8 +3756,36 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         out_payload["ledger"] = ledger.to_dict()
 
+    if args.run_bank_replicas:
+        rep = run_bank_replicas_tpu(
+            bank_path=args.bank,
+            actor_ckpt=args.actor_ckpt,
+            infonce_ckpt=args.infonce_ckpt,
+            lpl_calib_json=args.lpl_calib_json,
+            tables_dir=args.tables,
+            wire_version=args.wire_version,
+            k_prop=args.k_prop,
+            infonce_temp=args.infonce_temp,
+            dep_gamma=args.dep_gamma,
+            proposal_mode=args.proposal_mode,
+            joint_dfa_mode=args.joint_dfa_mode,
+            seed1=args.seed1,
+            seed2=args.seed2,
+            num_threads=args.num_threads,
+            shortlist_m=args.shortlist_m,
+            margin_thr=args.margin_thr,
+            threat_margin_thr=args.threat_margin_thr,
+            min_prior=args.min_prior,
+            inject_safe_shortlist=args.inject_safe_shortlist,
+            json_out=args.json_out,
+            print_report=not args.json,
+        )
+        out_payload["bank_replicas"] = rep
+    elif str(args.json_out or "").strip():
+        _atomic_write_json(args.json_out, out_payload)
+
     if args.json:
-        print(json.dumps(out_payload, indent=2))
+        print(json.dumps(_to_json_value(out_payload), indent=2))
     return 0
 
 
