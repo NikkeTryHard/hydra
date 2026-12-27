@@ -71,6 +71,7 @@ from hydra3_tpu.config import (
     parse_edm2_sigmas,
     parse_multi_utility_mix,
     payoff_vector,
+    payoff_vector_f64,
     resolve_default_vgrp_ckpt,
 )
 from hydra3_tpu.eval_tpu import evaluate_h2h_tpu
@@ -2405,6 +2406,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--lambda-4th", type=float, default=8.5)
     p.add_argument(
+        "--entropic-risk-beta",
+        type=float,
+        default=0.0,
+        help=(
+            "Optional entropic risk-aversion payoff tilt beta in [-5.0, 5.0] "
+            "(0.0 => bit-exact base utility; <0 => stronger 4th-avoidance, >0 => 1st-chasing; "
+            "mutually exclusive with --multi-utility-mix)"
+        ),
+    )
+    p.add_argument(
         "--multi-utility-mix",
         type=str,
         default="",
@@ -3309,6 +3320,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             f"--lambda-4th={args.lambda_4th} has no effect when "
             f"--utility-mode={args.utility_mode!r} (P1-01); pass --utility-mode tenhou to "
             "customize the 4th-place penalty or keep default --lambda-4th 8.5."
+        )
+    er_beta = float(args.entropic_risk_beta)
+    if (not np.isfinite(er_beta)) or abs(er_beta) > 5.0:
+        raise ValueError(
+            f"--entropic-risk-beta must be finite and in [-5.0, 5.0], got {args.entropic_risk_beta}"
+        )
+    if abs(er_beta) > 0.0 and str(args.multi_utility_mix).strip():
+        raise ValueError(
+            f"--entropic-risk-beta={args.entropic_risk_beta} is mutually exclusive with "
+            f"non-empty --multi-utility-mix={args.multi_utility_mix!r}"
         )
     if args.wave9_vr_pack:
         args.aivat_in_rl = True
@@ -4353,6 +4374,7 @@ def main() -> None:
         tc_mult=16,
         utility_mode=args.utility_mode,
         lambda_4th=float(args.lambda_4th),
+        entropic_risk_beta=float(args.entropic_risk_beta),
         multi_utility_mix=str(args.multi_utility_mix).strip(),
         ctde_priv_u4=bool(args.ctde_priv_u4),
         score_shaping_weight=float(args.score_shaping_weight),
@@ -4584,7 +4606,11 @@ def main() -> None:
     )
     _actor_b2_meta = _resolve_actor_b2_meta(rl_cfg, init_actor_path=init_actor_path)
     resolved_opt = resolve_opt_mode(rl_cfg)
-    resolved_u4 = payoff_vector(rl_cfg.utility_mode, rl_cfg.lambda_4th)
+    resolved_u4 = payoff_vector(
+        rl_cfg.utility_mode,
+        rl_cfg.lambda_4th,
+        entropic_risk_beta=rl_cfg.entropic_risk_beta,
+    )
     u4_str = "[" + ", ".join(f"{float(x):+.4f}" for x in resolved_u4) + "]"
     extra_flags: list[str] = []
     if rl_cfg.open_win_bonus != 0.0:
@@ -4605,6 +4631,8 @@ def main() -> None:
         extra_flags.append(f"q_huber={rl_cfg.q_huber_delta:g}")
     if rl_cfg.multi_utility_mix:
         extra_flags.append(f"multi_u4=({rl_cfg.multi_utility_mix},ctde={int(rl_cfg.ctde_priv_u4)})")
+    if abs(rl_cfg.entropic_risk_beta) >= 1.0e-7:
+        extra_flags.append(f"er_beta={rl_cfg.entropic_risk_beta:+.4g}")
     if rl_cfg.enable_edm2_ema:
         sig_str = ",".join(f"{s:g}" for s in rl_cfg.edm2_sigmas)
         extra_flags.append(f"edm2_ema=({sig_str})")
@@ -4721,6 +4749,23 @@ def main() -> None:
         f"mb={rl_cfg.num_minibatches} accum={rl_cfg.actor_accum_gens}{extra_str} git={git_sha}",
         flush=True,
     )
+    if abs(float(args.entropic_risk_beta)) >= 1.0e-7:
+        resolved_u4_f64 = payoff_vector_f64(
+            rl_cfg.utility_mode,
+            rl_cfg.lambda_4th,
+            entropic_risk_beta=rl_cfg.entropic_risk_beta,
+        )
+        u12_gap = float(resolved_u4_f64[0] - resolved_u4_f64[1])
+        avoid4_ratio = (
+            float((resolved_u4_f64[2] - resolved_u4_f64[3]) / u12_gap)
+            if abs(u12_gap) > 0.0
+            else float("nan")
+        )
+        print(
+            f"[utility] entropic_risk_beta={float(args.entropic_risk_beta):+.4f} "
+            f"u4={u4_str} avoid4_ratio={avoid4_ratio:.4f}",
+            flush=True,
+        )
 
     want_reading_heads = bool(rl_cfg.reading_target_weight > 0.0 or rl_cfg.reading_target_end > 0.0)
     want_cand_target = bool(rl_cfg.cand_target_weight > 0.0)
@@ -5244,7 +5289,13 @@ def main() -> None:
     if rl_cfg.aivat_v28 and hasattr(pool, "set_aivat_v28"):
         pool.set_aivat_v28(True, str(rl_cfg.aivat_vgrp_ckpt or rl_cfg.vgrp_ckpt or ""))
         if hasattr(pool, "set_aivat_u4"):
-            pool.set_aivat_u4(payoff_vector(rl_cfg.utility_mode, rl_cfg.lambda_4th))
+            pool.set_aivat_u4(
+                payoff_vector(
+                    rl_cfg.utility_mode,
+                    rl_cfg.lambda_4th,
+                    entropic_risk_beta=rl_cfg.entropic_risk_beta,
+                )
+            )
     if want_draw_cv37 and hasattr(pool, "set_emit_draw_cv37"):
         pool.set_emit_draw_cv37(True)
 

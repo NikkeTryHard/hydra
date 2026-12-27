@@ -98,20 +98,55 @@ UtilityMode = Literal["arena", "tenhou", "mean_rank", "chase1", "avoid4"]
 KernelBackend = Literal["xla", "tier15", "tier2"]
 
 
-def payoff_vector(mode: UtilityMode = "arena", lambda_4th: float = 8.5) -> np.ndarray:
-    """Return exact 4-place payoff vector u4 (v72_config.hpp:29-56)."""
+def payoff_vector_f64(
+    mode: UtilityMode = "arena",
+    lambda_4th: float = 8.5,
+    entropic_risk_beta: float = 0.0,
+) -> np.ndarray:
+    """Return exact FP64 4-place payoff vector u4 with optional entropic risk tilt.
+
+    Matches v72_config.hpp:29-56 untouched when `abs(entropic_risk_beta) < 1e-7`. For
+    non-zero `entropic_risk_beta` in `[-5.0, 5.0]`, applies the Lean #158
+    (`entropic_risk_tilt_order_and_avoid4_monotone` / Fei & Xu arXiv:2405.02724)
+    exponential tilt `raw = expm1(beta * u0) / beta` followed by positive affine
+    mean+std matching to `u0`.
+    """
+    beta = float(entropic_risk_beta)
+    if (not math.isfinite(beta)) or abs(beta) > 5.0:
+        raise ValueError(
+            f"entropic_risk_beta must be finite and in [-5.0, 5.0], got {entropic_risk_beta!r}"
+        )
     if mode == "arena":
         # Exact affine normalization 1.2 * (s_h + 1/12) of equal-field PL score
-        return np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32)
-    if mode == "tenhou":
-        return np.array([1.0, 0.5, 0.0, -float(lambda_4th) / 6.0], dtype=np.float32)
-    if mode == "mean_rank":
-        return np.array([1.0, 1.0 / 3.0, -1.0 / 3.0, -1.0], dtype=np.float32)
-    if mode == "chase1":
-        return np.array([1.35, 0.35, -0.35, -1.35], dtype=np.float32)
-    if mode == "avoid4":
-        return np.array([0.85, 0.55, 0.15, -1.55], dtype=np.float32)
-    raise ValueError(f"Unknown utility mode: {mode!r}")
+        u0 = np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float64)
+    elif mode == "tenhou":
+        u0 = np.array([1.0, 0.5, 0.0, -float(lambda_4th) / 6.0], dtype=np.float64)
+    elif mode == "mean_rank":
+        u0 = np.array([1.0, 1.0 / 3.0, -1.0 / 3.0, -1.0], dtype=np.float64)
+    elif mode == "chase1":
+        u0 = np.array([1.35, 0.35, -0.35, -1.35], dtype=np.float64)
+    elif mode == "avoid4":
+        u0 = np.array([0.85, 0.55, 0.15, -1.55], dtype=np.float64)
+    else:
+        raise ValueError(f"Unknown utility mode: {mode!r}")
+    if abs(beta) < 1.0e-7:
+        return u0
+    raw = np.expm1(beta * u0) / beta
+    u_beta = u0.mean() + (raw - raw.mean()) * (u0.std() / raw.std())
+    return np.asarray(u_beta, dtype=np.float64)
+
+
+def payoff_vector(
+    mode: UtilityMode = "arena",
+    lambda_4th: float = 8.5,
+    entropic_risk_beta: float = 0.0,
+) -> np.ndarray:
+    """Return exact 4-place payoff vector u4 (v72_config.hpp:29-56)."""
+    return payoff_vector_f64(
+        mode=mode,
+        lambda_4th=lambda_4th,
+        entropic_risk_beta=entropic_risk_beta,
+    ).astype(np.float32)
 
 
 # Wave-3 mean+var-matched (mean=+0.10, std=0.83066239) multi-utility training profiles
@@ -1027,6 +1062,7 @@ class V72RlConfig:
     tc_mult: int = 16
     utility_mode: UtilityMode = "arena"
     lambda_4th: float = 8.5
+    entropic_risk_beta: float = 0.0
     multi_utility_mix: str = ""
     ctde_priv_u4: bool = True
 
@@ -1474,7 +1510,19 @@ class V72RlConfig:
                 "kickstart_teacher_ckpt must be non-empty when kickstart_beta_start > 0.0 "
                 "and kickstart_decay_gens > 0"
             )
+        er_beta = float(self.entropic_risk_beta)
+        if (not math.isfinite(er_beta)) or abs(er_beta) > 5.0:
+            raise ValueError(
+                f"entropic_risk_beta must be finite and in [-5.0, 5.0], "
+                f"got {self.entropic_risk_beta!r}"
+            )
         if str(self.multi_utility_mix).strip():
+            if abs(er_beta) > 0.0:
+                raise ValueError(
+                    "entropic_risk_beta != 0.0 is mutually exclusive with non-empty "
+                    f"multi_utility_mix (got entropic_risk_beta={self.entropic_risk_beta!r}, "
+                    f"multi_utility_mix={self.multi_utility_mix!r})"
+                )
             parse_multi_utility_mix(self.multi_utility_mix)
         opd_m = str(self.opd_mode).strip().lower()
         if opd_m not in ("off", "1ply", "hybrid_4ply"):

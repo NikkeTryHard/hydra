@@ -4161,7 +4161,12 @@ class Hydra3TpuTrainer:
         self._warmed_up = False
         self.last_warmup_timings: dict[str, float] = {}
         self.u4_np = np.asarray(
-            payoff_vector(rl_cfg.utility_mode, rl_cfg.lambda_4th), dtype=np.float32
+            payoff_vector(
+                rl_cfg.utility_mode,
+                rl_cfg.lambda_4th,
+                entropic_risk_beta=rl_cfg.entropic_risk_beta,
+            ),
+            dtype=np.float32,
         )
         self.u4 = jax.device_put(jnp.asarray(self.u4_np, dtype=jnp.float32), self._sharding)
         mu_spec = str(getattr(rl_cfg, "multi_utility_mix", "") or "").strip()
