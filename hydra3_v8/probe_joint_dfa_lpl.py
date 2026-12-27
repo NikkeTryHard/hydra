@@ -783,7 +783,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--bank", default="", help="Offline bank `.npz` (e.g. bank_mortal_2k.npz).")
     ap.add_argument("--tables", dest="tables_dir", default="mahcu/assets")
     ap.add_argument("--cand-ckpt", default="", help="Frozen Hero checkpoint for B1 log-odds.")
-    ap.add_argument("--wire-version", type=int, default=6, choices=(6, 7))
+    ap.add_argument("--wire-version", type=int, default=6, choices=(6, 7, 8))
     ap.add_argument("--k-samples", type=int, default=192)
     ap.add_argument("--num-threads", type=int, default=16)
     ap.add_argument("--val-frac", type=float, default=0.2)

@@ -34,16 +34,18 @@ import jax.numpy as jnp
 import numpy as np
 from hydra3_tpu.config import (
     CAND_FEAT_COLS_V73,
-    MAX_EVENTS_V72,
-    MAX_EVENTS_V73,
     SEQ_LEN,
     TOK_EXT_COLS_V73,
+    WIRE_VERSION_V8,
     WIRE_VERSION_V72,
     WIRE_VERSION_V73,
     V72ModelConfig,
+    default_max_events_for_wire,
     detect_tpu_kernel_config,
     infer_model_cfg_from_ckpt,
     supports_vertical_vmem_backbone,
+    wire_has_cand_feat,
+    wire_has_tok_ext,
 )
 from hydra3_tpu.eval_tpu import eval_infer_params_to_dict, pack_eval_infer_params
 from hydra3_tpu.infonce_rescorer import (
@@ -1386,8 +1388,9 @@ def _unpack_flat_part4(
     ...,
 ]:
     wv = int(wire_version)
-    is_v73 = wv >= WIRE_VERSION_V73
-    max_ev = MAX_EVENTS_V73 if is_v73 else MAX_EVENTS_V72
+    has_ext = wire_has_tok_ext(wv)
+    has_cf = wire_has_cand_feat(wv)
+    max_ev = default_max_events_for_wire(wv)
     prefixes = ("h", "o0", "o1", "o2")
     s_meta = _flat_slice_start(slices, "meta")
     meta = lax.bitcast_convert_type(flat_u32[s_meta : s_meta + 2 * sum(bs)], jnp.int32)
@@ -1409,10 +1412,10 @@ def _unpack_flat_part4(
             ev_k = jnp.zeros((0, max_ev), dtype=jnp.uint32)
             desc_k = jnp.zeros((0, 32, 16), dtype=jnp.int8)
             tok_ext_k = (
-                jnp.zeros((0, SEQ_LEN, TOK_EXT_COLS_V73), dtype=jnp.uint16) if is_v73 else None
+                jnp.zeros((0, SEQ_LEN, TOK_EXT_COLS_V73), dtype=jnp.uint16) if has_ext else None
             )
             cand_feat_k = (
-                jnp.zeros((0, 32, CAND_FEAT_COLS_V73), dtype=jnp.uint16) if is_v73 else None
+                jnp.zeros((0, 32, CAND_FEAT_COLS_V73), dtype=jnp.uint16) if has_cf else None
             )
             el_k = jnp.zeros((0,), dtype=jnp.int32)
             lc_k = jnp.zeros((0,), dtype=jnp.int32)
@@ -1430,11 +1433,12 @@ def _unpack_flat_part4(
         ).reshape(b_k, 32, 16)
         tok_ext_k: jax.Array | None = None
         cand_feat_k: jax.Array | None = None
-        if is_v73:
+        if has_ext:
             s_te = _flat_slice_start(slices, f"{pfx}_tok_ext")
             tok_ext_k = lax.bitcast_convert_type(
                 flat_u32[s_te : s_te + (b_k * SEQ_LEN * TOK_EXT_COLS_V73) // 2], jnp.uint16
             ).reshape(b_k, SEQ_LEN, TOK_EXT_COLS_V73)
+        if has_cf:
             s_cf = _flat_slice_start(slices, f"{pfx}_cand_feat")
             cand_feat_k = lax.bitcast_convert_type(
                 flat_u32[s_cf : s_cf + (b_k * 32 * CAND_FEAT_COLS_V73) // 2], jnp.uint16
@@ -1519,7 +1523,7 @@ def _forward_opp_bucket_greedy(
         lax.bitcast_convert_type(tok_o, jnp.bfloat16),
         tokens_ext_bf16=(
             lax.bitcast_convert_type(tok_ext_o, jnp.bfloat16)
-            if (tok_ext_o is not None and o_cfg.is_v73_wire)
+            if (tok_ext_o is not None and o_cfg.has_tok_ext)
             else None
         ),
         events_u32=ev_o,
@@ -1527,7 +1531,7 @@ def _forward_opp_bucket_greedy(
         desc_bk=desc_o,
         cand_feat_bf16=(
             lax.bitcast_convert_type(cand_feat_o, jnp.bfloat16)
-            if (cand_feat_o is not None and o_cfg.is_v73_wire)
+            if (cand_feat_o is not None and o_cfg.has_cand_feat)
             else None
         ),
         legal_counts=lc_o_safe,
@@ -1835,7 +1839,7 @@ class _BeliefRolloutRunner:
                 lax.bitcast_convert_type(tok_u16, jnp.bfloat16),
                 tokens_ext_bf16=(
                     lax.bitcast_convert_type(tok_ext_u16, jnp.bfloat16)
-                    if (tok_ext_u16 is not None and o_cfg.is_v73_wire)
+                    if (tok_ext_u16 is not None and o_cfg.has_tok_ext)
                     else None
                 ),
                 events_u32=ev_u32,
@@ -1843,7 +1847,7 @@ class _BeliefRolloutRunner:
                 desc_bk=desc_bk,
                 cand_feat_bf16=(
                     lax.bitcast_convert_type(cand_feat_u16, jnp.bfloat16)
-                    if (cand_feat_u16 is not None and o_cfg.is_v73_wire)
+                    if (cand_feat_u16 is not None and o_cfg.has_cand_feat)
                     else None
                 ),
                 legal_counts=lc_s,
@@ -1873,7 +1877,8 @@ class _BeliefRolloutRunner:
         jax.Array | None,
         jax.Array | None,
     ]:
-        is_v73 = self.wire_version >= WIRE_VERSION_V73
+        has_ext = wire_has_tok_ext(self.wire_version)
+        has_cf = wire_has_cand_feat(self.wire_version)
         raw: tuple[Any, ...] = (
             view["tok_pub_pad128_u16"],
             view["events_u32"],
@@ -1881,17 +1886,23 @@ class _BeliefRolloutRunner:
             view["desc_bk"],
             view["legal_counts"],
         )
-        if is_v73:
-            raw = (*raw, view["tok_ext_u16"], view["cand_feat_u16"])
+        if has_ext:
+            raw = (*raw, view["tok_ext_u16"])
+        if has_cf:
+            raw = (*raw, view["cand_feat_u16"])
         if self.is_cpu:
             raw = tuple(np.array(x, copy=True) for x in raw)
-        if is_v73:
-            tok_d, ev_d, el_d, db_d, lc_d, tok_ext_d, cand_feat_d = jax.device_put(
-                raw, self.sharding
-            )
-            return tok_d, ev_d, el_d, db_d, lc_d, tok_ext_d, cand_feat_d
-        tok_d, ev_d, el_d, db_d, lc_d = jax.device_put(raw, self.sharding)
-        return tok_d, ev_d, el_d, db_d, lc_d, None, None
+        staged = jax.device_put(raw, self.sharding)
+        tok_d, ev_d, el_d, db_d, lc_d = staged[:5]
+        idx = 5
+        tok_ext_d: jax.Array | None = None
+        cand_feat_d: jax.Array | None = None
+        if has_ext:
+            tok_ext_d = staged[idx]
+            idx += 1
+        if has_cf:
+            cand_feat_d = staged[idx]
+        return tok_d, ev_d, el_d, db_d, lc_d, tok_ext_d, cand_feat_d
 
     def cohort_episode_idx(self, pool: Any, cohort: int) -> int:
         """Return the persistent episode counter for `(pool, cohort)` (0 until reset)."""
@@ -2554,7 +2565,7 @@ def collect_infonce_roots(
     out_aux: dict[str, np.ndarray | None] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, jax.Array, int]:
     """Synchronously collect `target_roots` mid-kyoku roots with tactical oversampling."""
-    is_v73 = int(wire_version) >= WIRE_VERSION_V73
+    has_ext = wire_has_tok_ext(wire_version)
     pmode = str(proposal_mode or "").strip().lower()
     is_def_mis = pmode == "defensive_mis"
     need_shortlist = is_def_mis or bool(return_shortlist_mask)
@@ -2603,7 +2614,7 @@ def collect_infonce_roots(
             defensive_frac=defensive_frac,
             b2_logit_bias=b2_logit_bias,
             seed=flush_seed,
-            tok_ext_list=(tok_ext_buf if is_v73 else None),
+            tok_ext_list=(tok_ext_buf if has_ext else None),
             shortlist_faces_list=(sl_faces_buf if need_shortlist else None),
             use_physics_feats=use_physics_feats,
             constructive_tenpai=constructive_tenpai,
@@ -2681,7 +2692,7 @@ def collect_infonce_roots(
                         tok_buf.append(
                             np.array(view["tok_pub_pad128_u16"][g], dtype=np.uint16, copy=True)
                         )
-                        if is_v73:
+                        if has_ext:
                             tok_ext_buf.append(
                                 np.array(view["tok_ext_u16"][g], dtype=np.uint16, copy=True)
                             )
@@ -2884,7 +2895,7 @@ def _init_clearml_task(args: argparse.Namespace, meta_cfg: dict[str, Any]) -> An
         max_ev_meta = int(
             meta_cfg.get(
                 "max_events",
-                MAX_EVENTS_V73 if wv_meta >= WIRE_VERSION_V73 else MAX_EVENTS_V72,
+                default_max_events_for_wire(wv_meta),
             )
         )
         ct_meta = bool(meta_cfg.get("constructive_tenpai", False))
@@ -3038,8 +3049,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--wire-version",
         type=int,
         default=WIRE_VERSION_V72,
-        choices=(WIRE_VERSION_V72, WIRE_VERSION_V73),
-        help="Observation/wire version (6=v7.2, 7=v7.3).",
+        choices=(WIRE_VERSION_V72, WIRE_VERSION_V73, WIRE_VERSION_V8),
+        help="Observation/wire version (6=v7.2, 7=v7.3, 8=v6_ext16).",
     )
     ap.add_argument("--width", type=int, default=256)
     ap.add_argument("--depth", type=int, default=2)
@@ -3207,12 +3218,12 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         )
 
     wire_version = int(getattr(args, "wire_version", WIRE_VERSION_V72))
-    if wire_version not in (WIRE_VERSION_V72, WIRE_VERSION_V73):
+    if wire_version not in (WIRE_VERSION_V72, WIRE_VERSION_V73, WIRE_VERSION_V8):
         raise ValueError(
             f"Unsupported wire_version={wire_version}; expected "
-            f"{WIRE_VERSION_V72} or {WIRE_VERSION_V73}"
+            f"{WIRE_VERSION_V72}, {WIRE_VERSION_V73}, or {WIRE_VERSION_V8}"
         )
-    max_events = MAX_EVENTS_V73 if wire_version >= WIRE_VERSION_V73 else MAX_EVENTS_V72
+    max_events = default_max_events_for_wire(wire_version)
     min_live_wall = int(getattr(args, "min_live_wall", 0))
     if min_live_wall < 0:
         raise ValueError(f"min_live_wall must be >= 0, got {min_live_wall}")
@@ -3336,7 +3347,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
     opp_inf_list: list[Any] = []
     for op_path in opp_paths:
         o_cfg = resolve_model_cfg_from_ckpt(
-            op_path, "auto", is_priv_qcritic=False, wire_version=wire_version
+            op_path, "auto", is_priv_qcritic=False, wire_version=None
         )
         o_dir = bool(o_cfg.directed_graph_bias)
         if o_dir not in opp_ops_by_dir:

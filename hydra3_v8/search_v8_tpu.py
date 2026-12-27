@@ -1334,21 +1334,20 @@ class V8SearchEngine:
             b_h,
             1,
         )
-        has_v73 = all(
-            ("hero_tok_ext_u16" in p) and ("hero_cand_feat_u16" in p) for _, _, p, _ in active
-        )
+        has_ext = all("hero_tok_ext_u16" in p for _, _, p, _ in active)
+        has_cf = all("hero_cand_feat_u16" in p for _, _, p, _ in active)
         t_ext_m = (
             _concat_pad_hero_arrays(
                 [p["hero_tok_ext_u16"] for _, _, p, _ in active], counts, b_h, 0
             )
-            if has_v73
+            if has_ext
             else None
         )
         c_feat_m = (
             _concat_pad_hero_arrays(
                 [p["hero_cand_feat_u16"] for _, _, p, _ in active], counts, b_h, 0
             )
-            if has_v73
+            if has_cf
             else None
         )
 
@@ -1493,6 +1492,12 @@ def evaluate_search_v8_tpu(
         oracle_belief=cfg.oracle_belief,
         infonce_ckpt=cfg.infonce_ckpt,
     )
+    hero_wv = getattr(models.hero_cfg, "wire_version", None)
+    if hero_wv is not None and int(hero_wv) != wire_v:
+        raise ValueError(
+            f"Hero checkpoint {cfg.cand_ckpt!r} has wire_version={int(hero_wv)}, "
+            f"but --wire-version={wire_v} was passed; pass --wire-version {int(hero_wv)}."
+        )
     b2_bias = resolve_b2_logit_bias(hero_meta=models.hero_meta, infonce_meta=models.infonce_meta)
 
     sp_cpp = (
@@ -1522,7 +1527,7 @@ def evaluate_search_v8_tpu(
         flush=True,
     )
 
-    opp_v72 = load_ckpt_cfg(cfg.opp_ckpt, wire_v) if cfg.ext_opp_type() == "v72" else None
+    opp_v72 = load_ckpt_cfg(cfg.opp_ckpt, None) if cfg.ext_opp_type() == "v72" else None
     ext_cfg = build_ext_eval_config(cfg, models.hero_cfg.preset, opp_v72, models.is_cpu)
     pool_obj = (
         eval_pool if eval_pool is not None else create_ext_eval_pool(ext_cfg, is_cpu=models.is_cpu)
@@ -1631,7 +1636,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--opp-type", default="mortal0308", choices=_VALID_OPP_TYPES)
     ap.add_argument("--opp-ckpt", required=True)
     ap.add_argument("--opp-fp32", action="store_true")
-    ap.add_argument("--wire-version", type=int, default=6, choices=(6, 7))
+    ap.add_argument("--wire-version", type=int, default=6, choices=(6, 7, 8))
     ap.add_argument("--games", type=int, default=2048)
     ap.add_argument("--cohort-batch", type=int, default=None)
     ap.add_argument("--seed", type=int, default=91000)

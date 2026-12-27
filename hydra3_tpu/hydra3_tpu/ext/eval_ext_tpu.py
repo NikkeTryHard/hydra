@@ -114,7 +114,7 @@ K_RIDGE_GAMMAS: tuple[float, ...] = (
     30.0,
     100.0,
 )
-K_EVAL_COMBAT_SLOTS: int = 15
+K_EVAL_COMBAT_SLOTS: int = 31
 
 VALID_OPP_TYPES: frozenset[str] = frozenset({"mortal0308", "epsilon760", "v71", "v72"})
 
@@ -412,7 +412,7 @@ class EvalAivatFitDiag:
 
 @dataclass
 class EvalCombatCounts:
-    """15 exact kyoku/hanchan combat & Oorasu counters (`v72_eval.hpp:76-92`)."""
+    """31 exact kyoku/hanchan combat, Oorasu, and Report #6 §18.5 Avoid4 counters."""
 
     kyokus: int = 0
     wins: int = 0
@@ -429,6 +429,23 @@ class EvalCombatCounts:
     s1_2nd_to_4th_count: int = 0
     s4_4th_count: int = 0
     s4_4th_escape_count: int = 0
+    # Deep Report #6 §18.5 — 5-Bucket Avoid4 Diagnostic (slots 15..30; Bucket 2 uses 13..14)
+    s1_3rd_count: int = 0
+    s1_3rd_to_4th_count: int = 0
+    kyoku_2nd3rd_count: int = 0
+    kyoku_2nd3rd_to_4th_count: int = 0
+    s4_2nd3rd_count: int = 0
+    s4_2nd3rd_to_4th_count: int = 0
+    non1st_wins: int = 0
+    win_no_rank_improve: int = 0
+    oorasu_non1st_wins: int = 0
+    oorasu_win_no_rank_improve: int = 0
+    dealer_kyokus: int = 0
+    dealer_ext: int = 0
+    dealer_4th_kyokus: int = 0
+    dealer_4th_ext: int = 0
+    dealin_rank_drop: int = 0
+    dealin_drop_to_4th: int = 0
 
     @classmethod
     def from_array(cls, raw: Sequence[int] | np.ndarray | None) -> EvalCombatCounts:
@@ -453,6 +470,22 @@ class EvalCombatCounts:
             s1_2nd_to_4th_count=arr[12],
             s4_4th_count=arr[13],
             s4_4th_escape_count=arr[14],
+            s1_3rd_count=arr[15],
+            s1_3rd_to_4th_count=arr[16],
+            kyoku_2nd3rd_count=arr[17],
+            kyoku_2nd3rd_to_4th_count=arr[18],
+            s4_2nd3rd_count=arr[19],
+            s4_2nd3rd_to_4th_count=arr[20],
+            non1st_wins=arr[21],
+            win_no_rank_improve=arr[22],
+            oorasu_non1st_wins=arr[23],
+            oorasu_win_no_rank_improve=arr[24],
+            dealer_kyokus=arr[25],
+            dealer_ext=arr[26],
+            dealer_4th_kyokus=arr[27],
+            dealer_4th_ext=arr[28],
+            dealin_rank_drop=arr[29],
+            dealin_drop_to_4th=arr[30],
         )
 
     def __add__(self, other: EvalCombatCounts) -> EvalCombatCounts:
@@ -472,6 +505,26 @@ class EvalCombatCounts:
             s1_2nd_to_4th_count=self.s1_2nd_to_4th_count + other.s1_2nd_to_4th_count,
             s4_4th_count=self.s4_4th_count + other.s4_4th_count,
             s4_4th_escape_count=self.s4_4th_escape_count + other.s4_4th_escape_count,
+            s1_3rd_count=self.s1_3rd_count + other.s1_3rd_count,
+            s1_3rd_to_4th_count=self.s1_3rd_to_4th_count + other.s1_3rd_to_4th_count,
+            kyoku_2nd3rd_count=self.kyoku_2nd3rd_count + other.kyoku_2nd3rd_count,
+            kyoku_2nd3rd_to_4th_count=(
+                self.kyoku_2nd3rd_to_4th_count + other.kyoku_2nd3rd_to_4th_count
+            ),
+            s4_2nd3rd_count=self.s4_2nd3rd_count + other.s4_2nd3rd_count,
+            s4_2nd3rd_to_4th_count=self.s4_2nd3rd_to_4th_count + other.s4_2nd3rd_to_4th_count,
+            non1st_wins=self.non1st_wins + other.non1st_wins,
+            win_no_rank_improve=self.win_no_rank_improve + other.win_no_rank_improve,
+            oorasu_non1st_wins=self.oorasu_non1st_wins + other.oorasu_non1st_wins,
+            oorasu_win_no_rank_improve=(
+                self.oorasu_win_no_rank_improve + other.oorasu_win_no_rank_improve
+            ),
+            dealer_kyokus=self.dealer_kyokus + other.dealer_kyokus,
+            dealer_ext=self.dealer_ext + other.dealer_ext,
+            dealer_4th_kyokus=self.dealer_4th_kyokus + other.dealer_4th_kyokus,
+            dealer_4th_ext=self.dealer_4th_ext + other.dealer_4th_ext,
+            dealin_rank_drop=self.dealin_rank_drop + other.dealin_rank_drop,
+            dealin_drop_to_4th=self.dealin_drop_to_4th + other.dealin_drop_to_4th,
         )
 
 
@@ -483,6 +536,9 @@ def combat_counts_to_dict(c: EvalCombatCounts) -> dict[str, Any]:
 
     riichi_r = _div(c.riichis, c.kyokus)
     call_r = _div(c.calls, c.kyokus)
+    s1_2nd3rd = int(c.s1_2nd_count) + int(c.s1_3rd_count)
+    s1_2nd3rd_to_4th = int(c.s1_2nd_to_4th_count) + int(c.s1_3rd_to_4th_count)
+    dealin_non_rank_drop = max(0, int(c.dealins) - int(c.dealin_rank_drop))
     return {
         "rate_basis": "per_kyoku",
         "kyokus": int(c.kyokus),
@@ -511,6 +567,62 @@ def combat_counts_to_dict(c: EvalCombatCounts) -> dict[str, Any]:
         "cert_bottom_win_share": _div(c.cert_bottom_wins, c.oorasu_4th_wins),
         "s1_2nd_to_4th_rate": _div(c.s1_2nd_to_4th_count, c.s1_2nd_count),
         "s4_4th_escape_rate": _div(c.s4_4th_escape_count, c.s4_4th_count),
+        "avoid4_buckets": {
+            "b1_entry_4th": {
+                "s1_2nd_count": int(c.s1_2nd_count),
+                "s1_2nd_to_4th_count": int(c.s1_2nd_to_4th_count),
+                "s1_2nd_to_4th_rate": _div(c.s1_2nd_to_4th_count, c.s1_2nd_count),
+                "s1_3rd_count": int(c.s1_3rd_count),
+                "s1_3rd_to_4th_count": int(c.s1_3rd_to_4th_count),
+                "s1_3rd_to_4th_rate": _div(c.s1_3rd_to_4th_count, c.s1_3rd_count),
+                "s1_2nd3rd_count": s1_2nd3rd,
+                "s1_2nd3rd_to_4th_count": s1_2nd3rd_to_4th,
+                "s1_2nd3rd_to_4th_rate": _div(s1_2nd3rd_to_4th, s1_2nd3rd),
+                "kyoku_2nd3rd_count": int(c.kyoku_2nd3rd_count),
+                "kyoku_2nd3rd_to_4th_count": int(c.kyoku_2nd3rd_to_4th_count),
+                "kyoku_2nd3rd_to_4th_rate": _div(c.kyoku_2nd3rd_to_4th_count, c.kyoku_2nd3rd_count),
+                "s4_2nd3rd_count": int(c.s4_2nd3rd_count),
+                "s4_2nd3rd_to_4th_count": int(c.s4_2nd3rd_to_4th_count),
+                "s4_2nd3rd_to_4th_rate": _div(c.s4_2nd3rd_to_4th_count, c.s4_2nd3rd_count),
+            },
+            "b2_oorasu_escape": {
+                "s4_4th_count": int(c.s4_4th_count),
+                "s4_4th_escape_count": int(c.s4_4th_escape_count),
+                "s4_4th_escape_rate": _div(c.s4_4th_escape_count, c.s4_4th_count),
+                "oorasu_4th_wins": int(c.oorasu_4th_wins),
+                "cert_bottom_wins": int(c.cert_bottom_wins),
+                "cert_bottom_win_share": _div(c.cert_bottom_wins, c.oorasu_4th_wins),
+            },
+            "b3_wins_no_rank_gain": {
+                "non1st_wins": int(c.non1st_wins),
+                "win_no_rank_improve": int(c.win_no_rank_improve),
+                "win_no_rank_improve_rate": _div(c.win_no_rank_improve, c.non1st_wins),
+                "oorasu_non1st_wins": int(c.oorasu_non1st_wins),
+                "oorasu_win_no_rank_improve": int(c.oorasu_win_no_rank_improve),
+                "oorasu_win_no_rank_improve_rate": _div(
+                    c.oorasu_win_no_rank_improve, c.oorasu_non1st_wins
+                ),
+            },
+            "b4_dealer_extension": {
+                "dealer_kyokus": int(c.dealer_kyokus),
+                "dealer_ext": int(c.dealer_ext),
+                "dealer_ext_rate": _div(c.dealer_ext, c.dealer_kyokus),
+                "dealer_4th_kyokus": int(c.dealer_4th_kyokus),
+                "dealer_4th_ext": int(c.dealer_4th_ext),
+                "dealer_4th_ext_rate": _div(c.dealer_4th_ext, c.dealer_4th_kyokus),
+            },
+            "b5_dealin_rank_impact": {
+                "dealins": int(c.dealins),
+                "dealin_rank_drop": int(c.dealin_rank_drop),
+                "dealin_non_rank_drop": dealin_non_rank_drop,
+                "dealin_drop_to_4th": int(c.dealin_drop_to_4th),
+                "dealin_rank_drop_share": _div(c.dealin_rank_drop, c.dealins),
+                "dealin_non_rank_drop_share": _div(dealin_non_rank_drop, c.dealins),
+                "dealin_drop_to_4th_share": _div(c.dealin_drop_to_4th, c.dealins),
+                "dealin_rank_drop_per_kyoku": _div(c.dealin_rank_drop, c.kyokus),
+                "dealin_drop_to_4th_per_kyoku": _div(c.dealin_drop_to_4th, c.kyokus),
+            },
+        },
     }
 
 

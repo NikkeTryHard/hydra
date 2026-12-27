@@ -843,15 +843,16 @@ def _fwd(p_in: Any, cfg: Any, inp: Mapping[str, Any], ops: Any, act: bool) -> An
     from hydra3_tpu import model as tmodel
 
     p_d = p_in if isinstance(p_in, dict) else eval_tpu.eval_infer_params_to_dict(p_in)
-    te, cf, v73 = inp.get("te"), inp.get("cf"), cfg.is_v73_wire
+    te, cf = inp.get("te"), inp.get("cf")
+    has_ext, has_cf = bool(cfg.has_tok_ext), bool(cfg.has_cand_feat)
     kw: dict[str, Any] = {"events_u32": inp["ev"], "event_lens": inp["el"]}
     kw.update(skip_value_head=True, skip_belief_heads=True, kernel_ops=ops)
-    if te is not None and v73:
+    if te is not None and has_ext:
         kw["tokens_ext_bf16"] = lax.bitcast_convert_type(te, jnp.bfloat16)
     if act:
         lc = jnp.maximum(inp["lc"], jnp.int32(1))
         kw.update(desc_bk=inp["db"], legal_counts=lc, return_dense_bk=True)
-        if cf is not None and v73:
+        if cf is not None and has_cf:
             kw["cand_feat_bf16"] = lax.bitcast_convert_type(cf, jnp.bfloat16)
     return tmodel.forward_model(p_d, cfg, lax.bitcast_convert_type(inp["tok"], jnp.bfloat16), **kw)
 
@@ -991,8 +992,21 @@ class _MultiPolicyStream:
         temp: float,
         burn_in_steps: int = 48,
     ) -> None:
+        from hydra3_tpu.config import (
+            CAND_FEAT_COLS_V73,
+            TOK_EXT_COLS_V73,
+            default_max_events_for_wire,
+            wire_has_cand_feat,
+            wire_has_tok_ext,
+        )
+
         bs, wv, sh = int(args.batch_size), int(args.wire_version), ctx["sh"]
         self.bc, self.wv, self.sh, self.temp = bs, wv, sh, float(temp)
+        self._mev = default_max_events_for_wire(wv)
+        self._has_ext = wire_has_tok_ext(wv)
+        self._has_cf = wire_has_cand_feat(wv)
+        self._ext_cols = TOK_EXT_COLS_V73
+        self._cf_cols = CAND_FEAT_COLS_V73
         self.mext, self.sp_tier = mext, ctx.get("sp_tier")
         self.infs, self.cfgs = ctx["p_infs"], ctx["p_cfgs"]
         self.lane_pol = build_persistent_lane_policy_table(bs, len(self.infs) - 1)
@@ -1012,7 +1026,7 @@ class _MultiPolicyStream:
             self._step_once(record=False)
 
     def _step_once(self, record: bool) -> None:
-        v73, mev = self.wv >= 7, 96 if self.wv >= 7 else 72
+        has_ext, has_cf, mev = self._has_ext, self._has_cf, self._mev
         hm = (("tok_pub", "tok_pub_pad128_u16"), ("events_u32", "events_u32"))
         hm += (("event_lens", "event_lens"), ("b1_cd1_u8", "b1_cd1_u8"))
         hm += (("b2_wait_u64", "b2_wait_u64"), ("b2_danger_u64", "b2_danger_u64"))
@@ -1026,7 +1040,7 @@ class _MultiPolicyStream:
             if hi.size > 0:
                 rec = {dk: np.asarray(v[sk])[hi].copy() for dk, sk in hm}
                 rec["event_lens"] = rec["event_lens"].astype(np.int32)
-                if v73:
+                if has_ext:
                     rec["tok_ext"] = np.asarray(v["tok_ext_u16"])[hi].copy()
                 if self.sp_tier is not None:
                     sbl = [self.pool.get_state_bytes(0, int(gi)) for gi in hi]
@@ -1050,10 +1064,11 @@ class _MultiPolicyStream:
             inp["db"] = np.full((bp, 32, 16), -1, np.int8)
             for k, sk in pm:
                 inp[k][:ni] = np.asarray(v[sk])[idx]
-            if v73:
-                inp["te"] = np.zeros((bp, 39, 16), np.uint16)
-                inp["cf"] = np.zeros((bp, 32, 16), np.uint16)
+            if has_ext:
+                inp["te"] = np.zeros((bp, 39, self._ext_cols), np.uint16)
                 inp["te"][:ni] = np.asarray(v["tok_ext_u16"])[idx]
+            if has_cf:
+                inp["cf"] = np.zeros((bp, 32, self._cf_cols), np.uint16)
                 inp["cf"][:ni] = np.asarray(v["cand_feat_u16"])[idx]
             fn = self._jits[(cfg, self.temp if pi == 0 else 0.0)]
             cd, self.rng = fn(inf, jax.device_put(inp, self.sh), self.rng)
@@ -1076,7 +1091,7 @@ def _eval_ood_ext(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, An
         int(args.batch_size),
         int(args.num_threads),
     )
-    oc = rt.load_ckpt_cfg(args.ood_opp_ckpt, wv) if ot == "v72" else None
+    oc = rt.load_ckpt_cfg(args.ood_opp_ckpt, None) if ot == "v72" else None
     ckw: dict[str, Any] = {
         "cand_ckpt": args.actor_ckpt,
         "opp_type": ot,
@@ -1121,8 +1136,9 @@ def _eval_ood_ext(args: argparse.Namespace, ctx: dict[str, Any]) -> dict[str, An
         }
         inp["el"] = np.asarray(prep["hero_event_lens"], np.int32)
         inp["db"], inp["lc"] = np.asarray(prep["hero_desc_bk"]), lc
-        if "hero_tok_ext_u16" in prep and "hero_cand_feat_u16" in prep:
+        if "hero_tok_ext_u16" in prep:
             inp["te"] = np.asarray(prep["hero_tok_ext_u16"])
+        if "hero_cand_feat_u16" in prep:
             inp["cf"] = np.asarray(prep["hero_cand_feat_u16"])
         ch = np.asarray(
             jax.device_get(act_fn(ctx["hp"], jax.device_put(inp, ctx["sh"]), rng0)[0]), np.int32
@@ -1202,7 +1218,17 @@ def run_belief_probe(args: argparse.Namespace) -> dict[str, Any]:
     opp_paths = [s.strip() for s in str(args.opp_ckpts or "").split(",") if s.strip()]
     p_infs, p_cfgs, actor_raw, actor_sw = [], [], {}, None
     for idx, path in enumerate([args.actor_ckpt, *opp_paths]):
-        pc = rt.load_ckpt_cfg(path, wv)
+        pc = rt.load_ckpt_cfg(path, wv if idx == 0 else None)
+        if idx == 0 and int(pc.wire_version) != wv:
+            raise ValueError(
+                f"Actor checkpoint {path!r} has wire_version={int(pc.wire_version)}, "
+                f"but --wire-version={wv} was passed; pass --wire-version {int(pc.wire_version)}."
+            )
+        if idx > 0 and pc.has_tok_ext and int(pc.wire_version) != wv:
+            raise ValueError(
+                f"Opponent checkpoint {path!r} wire_version={int(pc.wire_version)} requires "
+                f"matching tok_ext encoding, incompatible with stream --wire-version={wv}."
+            )
         pr = jax.device_put(st_io.load_safetensors_params(path, pc, strict=True), sh)
         psw = rt.pack_rollout_weights(pr, pc, _ops(pc.directed_graph_bias), sh)
         if idx == 0:
@@ -1422,7 +1448,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--opp-ckpts", default="")
     ap.add_argument("--tables-dir", "--tables", dest="tables_dir", default="mahcu/assets")
     ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--wire-version", type=int, default=6, choices=(6, 7))
+    ap.add_argument("--wire-version", type=int, default=6, choices=(6, 7, 8))
     for fl, df in (("--batch-size", 512), ("--num-threads", 16), ("--train-steps", 1000)):
         ap.add_argument(fl, type=int, default=df)
     for fl, df in (("--val-batches", 32), ("--log-every", 50), ("--warmup-steps", 50)):

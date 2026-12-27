@@ -2104,11 +2104,23 @@ def _run_root_actor_batched(
             res["encoded"] = rt.unpack_encoded_b39(out.encoded, int(tok.shape[0]))
         return res
 
+    need_ext = bool(getattr(mod.hero_cfg, "has_tok_ext", False))
+    need_cf = bool(getattr(mod.hero_cfg, "has_cand_feat", False))
+    if need_ext and ("tok_ext" not in bank):
+        raise ValueError(
+            f"Hero model (wire_version={getattr(mod.hero_cfg, 'wire_version', '?')}) "
+            "requires 'tok_ext', which is missing from the root bank."
+        )
+    if need_cf and ("cand_feat" not in bank):
+        raise ValueError(
+            f"Hero model (wire_version={getattr(mod.hero_cfg, 'wire_version', '?')}) "
+            "requires 'cand_feat', which is missing from the root bank."
+        )
     s = slice(None) if idx is None else idx
     tok, ev, el = bank["tok_pub"][s], bank["events_u32"][s], bank["event_lens"][s]
     db, lc = bank["desc_bk"][s], bank["legal_counts"][s]
-    t_ext = bank["tok_ext"][s] if "tok_ext" in bank else None
-    c_feat = bank["cand_feat"][s] if "cand_feat" in bank else None
+    t_ext = bank["tok_ext"][s] if (need_ext and "tok_ext" in bank) else None
+    c_feat = bank["cand_feat"][s] if (need_cf and "cand_feat" in bank) else None
     n_tot, max_b = int(tok.shape[0]), _HERO_BUCKETS[-1]
     parts: dict[str, list[np.ndarray]] = {}
     for off in range(0, n_tot, max_b):
@@ -2124,12 +2136,61 @@ def _run_root_actor_batched(
         )
         if t_ext is not None and c_feat is not None:
             raw = (*raw, _pad_chunk(t_ext, off, end, b_sz), _pad_chunk(c_feat, off, end, b_sz))
-        fwd = _jit_fn(mod.hero_fwd_p, *jax.device_put(raw, mod.sharding))
+        elif t_ext is not None:
+            raw = (*raw, _pad_chunk(t_ext, off, end, b_sz))
+        if c_feat is not None and t_ext is None:
+            dev_base = jax.device_put(raw, mod.sharding)
+            dev_cf = jax.device_put(_pad_chunk(c_feat, off, end, b_sz), mod.sharding)
+            fwd = _jit_fn(mod.hero_fwd_p, *dev_base, None, dev_cf)
+        else:
+            fwd = _jit_fn(mod.hero_fwd_p, *jax.device_put(raw, mod.sharding))
         host = fwd if mod.sharding is None else jax.device_get(fwd)
         for k, v in host.items():
             dt = None if k == "encoded" else np.float32
             parts.setdefault(k, []).append(np.asarray(v, dtype=dt)[:m_n])
     return {k: np.concatenate(vs, axis=0) for k, vs in parts.items()}
+
+
+def _validate_bank_wire_compat(bank: Mapping[str, Any], mod: Any, *, label: str = "hero") -> None:
+    """Fail fast when a cached root bank's wire format is incompatible with `mod.hero_cfg`."""
+    hero_cfg = getattr(mod, "hero_cfg", None)
+    if hero_cfg is None:
+        return
+    need_ext = bool(getattr(hero_cfg, "has_tok_ext", False))
+    need_cf = bool(getattr(hero_cfg, "has_cand_feat", False))
+    hero_wv = int(getattr(hero_cfg, "wire_version", 6))
+    exp_ev = int(getattr(hero_cfg, "default_max_events", 96 if hero_wv == 7 else 72))
+
+    meta: dict[str, Any] = {}
+    if "meta_json" in bank:
+        raw_meta = bank["meta_json"]
+        try:
+            parsed = json.loads(str(raw_meta.item() if hasattr(raw_meta, "item") else raw_meta))
+            if isinstance(parsed, dict):
+                meta = parsed
+        except (ValueError, TypeError):
+            meta = {}
+    bank_wv_raw = meta.get("wire_version")
+    if bank_wv_raw is not None:
+        bank_wv = int(bank_wv_raw)
+        if need_ext and bank_wv != hero_wv:
+            raise ValueError(
+                f"Bank meta wire_version={bank_wv} is incompatible with {label} "
+                f"wire_version={hero_wv} (re-collect bank with --wire-version {hero_wv})."
+            )
+    if need_ext and ("tok_ext" not in bank):
+        raise ValueError(f"Bank is missing 'tok_ext' required by {label} wire_version={hero_wv}.")
+    if need_cf and ("cand_feat" not in bank):
+        raise ValueError(f"Bank is missing 'cand_feat' required by {label} wire_version={hero_wv}.")
+    if "events_u32" in bank:
+        ev_arr = bank["events_u32"]
+        if getattr(ev_arr, "ndim", 0) == 2:
+            ev_w = int(ev_arr.shape[1])
+            if (need_ext and ev_w != exp_ev) or (ev_w < exp_ev):
+                raise ValueError(
+                    f"Bank events_u32 width ({ev_w}) is incompatible with {label} "
+                    f"default_max_events ({exp_ev}) for wire_version={hero_wv}."
+                )
 
 
 def _load_models_and_pool(
@@ -2188,7 +2249,7 @@ def run_collect(args: argparse.Namespace) -> dict[str, Any]:
         args.tables_dir,
         int(args.num_threads),
     )
-    opp_v72 = rt.load_ckpt_cfg(args.opp_ckpt, wv) if opp_t == "v72" else None
+    opp_v72 = rt.load_ckpt_cfg(args.opp_ckpt, None) if opp_t == "v72" else None
     dummy_cfg = sv8.V8SearchConfig(
         args.cand_ckpt,
         args.opp_ckpt,
@@ -3138,6 +3199,8 @@ def run_compare(args: argparse.Namespace) -> dict[str, Any]:
                 infonce_ckpt=mk[2],
             )
     mod_a, mod_b = m_cache[key_a], m_cache[key_b]
+    _validate_bank_wire_compat(bank, mod_a, label="arm A")
+    _validate_bank_wire_compat(bank, mod_b, label="arm B")
     eval_norm = _pf_norm(str(args.cand_ckpt), eval_pf)
     mod_eval = next((md for mk, md in m_cache.items() if _pf_norm(mk[0], mk[1]) == eval_norm), None)
     if mod_eval is None:
@@ -3363,6 +3426,7 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
     )
     if models.infonce_jit is None or models.infonce_params is None:
         raise ValueError("--infonce-ckpt is required for calibrate-sb.")
+    _validate_bank_wire_compat(bank, models, label="hero")
     b2_is_nwm = rt.is_nwm_b2_meta(models.hero_meta)
     b2_bias = rt.resolve_b2_logit_bias(hero_meta=models.hero_meta, infonce_meta=models.infonce_meta)
     act = _run_root_actor_batched(models, bank, rii_idx, want_encoded=True)
@@ -3742,6 +3806,7 @@ def run_diagnose_gap(args: argparse.Namespace) -> dict[str, Any]:
         oracle_belief=False,
         infonce_ckpt=cfg.infonce_ckpt,
     )
+    _validate_bank_wire_compat(bank, mod, label="hero")
     run_tele = bool(args.run_telescopic)
     mod_eval = mod
     if run_tele:
@@ -4122,7 +4187,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     for p in (p_col, p_cmp, p_cal, p_gap):
         p.add_argument("--cand-ckpt", required=True)
         p.add_argument("--tables", dest="tables_dir", default="mahcu/assets")
-        p.add_argument("--wire-version", type=int, default=6, choices=(6, 7))
+        p.add_argument("--wire-version", type=int, default=6, choices=(6, 7, 8))
         p.add_argument("--num-threads", type=int, default=16)
 
     p_col.add_argument("--opp-type", default="mortal0308", choices=_VALID_OPP_TYPES)

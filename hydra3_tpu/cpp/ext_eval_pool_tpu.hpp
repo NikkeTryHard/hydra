@@ -2,8 +2,8 @@
 // Native multi-threaded C++23 External Evaluation Pool for TPU v6e-1 (ADR-V72-054).
 // Supports all 4 canonical opponents (`mortal0308`, `epsilon760`, `v71`, `v72`) against Hero v7.2
 // with strictly disjoint 2-cohort ping/pong slabs, 4 KiB-aligned zero-copy NumPy views,
-// deterministic continuous-refill duplicate-deal quads, 20-ch Tier-0++ AIVAT, and exact 15-slot
-// 1v3/3v1 combat telemetry matching `hydra3_cpp/cuda/v72/runtime/v72_eval.cu`.
+// deterministic continuous-refill duplicate-deal quads, 20-ch Tier-0++ AIVAT, and exact 31-slot
+// 1v3/3v1 combat + Deep Report #6 §18.5 Avoid4 telemetry (slots 0..14 match `v72_eval.cu`).
 
 #include <algorithm>
 #include <array>
@@ -114,11 +114,35 @@ enum ExtCombatSlot : int {
     kCombatS1_2ndTo4th = 12,
     kCombatS4_4th = 13,
     kCombatS4_4thEscape = 14,
-    kExtCombatSlots = 15,
+    // Deep Report #6 §18.5 — 5-Bucket Avoid4 Diagnostic (slots 15..30; Bucket 2 uses 13..14).
+    kCombatS1_3rd = 15,
+    kCombatS1_3rdTo4th = 16,
+    kCombatKyoku2nd3rd = 17,
+    kCombatKyoku2nd3rdTo4th = 18,
+    kCombatS4_2nd3rd = 19,
+    kCombatS4_2nd3rdTo4th = 20,
+    kCombatNon1stWins = 21,
+    kCombatWinNoRankImprove = 22,
+    kCombatOorasuNon1stWins = 23,
+    kCombatOorasuWinNoRankImprove = 24,
+    kCombatDealerKyokus = 25,
+    kCombatDealerExt = 26,
+    kCombatDealer4thKyokus = 27,
+    kCombatDealer4thExt = 28,
+    kCombatDealinRankDrop = 29,
+    kCombatDealinDropTo4th = 30,
+    kExtCombatSlots = 31,
 };
 
-inline constexpr std::uint16_t kExtHfSeenS1 = 0x0010U;
-inline constexpr std::uint16_t kExtHfSeenS4 = 0x1000U;
+// `lane_hanchan_flags` (uint32_t) bit layout:
+//   bits  0..3  : was_s1_2nd   (rank == 1 at start of South-1, round == 4)
+//   bit   4     : kExtHfSeenS1 (latched once upon entering South-1)
+//   bits  8..11 : was_s4_4th   (rank == 3 at start of South-4, round == 7)
+//   bit   12    : kExtHfSeenS4 (latched once upon entering South-4)
+//   bits 16..19 : was_s1_3rd   (rank == 2 at start of South-1, round == 4)
+//   bits 20..23 : was_s4_2nd3rd (rank == 1 or 2 at start of South-4, round == 7)
+inline constexpr std::uint32_t kExtHfSeenS1 = 0x00000010U;
+inline constexpr std::uint32_t kExtHfSeenS4 = 0x00001000U;
 inline constexpr int kExtV72MaxCands = 32;
 
 inline ExtOppKind parse_ext_opp_kind(const std::string& raw) {
@@ -352,6 +376,7 @@ struct PreStepCombatSnap {
     int kyotaku = 0;
     int live_wall = 0;
     int actor = 0;
+    int dealer = 0;
     int last_player = -1;
     std::uint8_t pend_mask = 0U;
     std::uint8_t riichi_mask = 0U;
@@ -365,6 +390,7 @@ inline PreStepCombatSnap capture_pre_step_combat(const mahcu::State& st) noexcep
     snap.kyotaku = static_cast<int>(st.round.kyotaku);
     snap.live_wall = hydra3::tpu_host::vr2_detail::compute_live_wall(st);
     snap.actor = static_cast<int>(st.current_player) & 3;
+    snap.dealer = static_cast<int>(st.round.dealer) & 3;
     snap.last_player = static_cast<int>(st.round.last_player);
     for (int p = 0; p < 4; ++p) {
         snap.scores[p] = st.round.score[p];
@@ -392,7 +418,7 @@ inline void accumulate_combat_on_kyoku_end(
     int act,
     int hero_seat,
     bool sw,
-    std::uint16_t& hanchan_flags,
+    std::uint32_t& hanchan_flags,
     std::uint64_t cb[kExtCombatSlots]
 ) noexcept {
     const bool post_term = post.terminated;
@@ -451,12 +477,18 @@ inline void accumulate_combat_on_kyoku_end(
 
     const int pre_kyotaku_u100 = pre.kyotaku * mahcu::kRiichiBetScore;
     const bool is_oorasu = (pre.round >= 7);
+    const bool is_s4 = (pre.round == 7);
+    const bool dealer_extended = !post_term && act != mahcu::kActionKyuushu &&
+        static_cast<int>(post.round.round) == pre.round &&
+        (static_cast<int>(post.round.dealer) & 3) == pre.dealer;
 
     for (int p = 0; p < 4; ++p) {
         const unsigned int pbit = 1U << static_cast<unsigned int>(p);
         if ((cand_mask & pbit) == 0U) {
             continue;
         }
+        const int pre_rk = eval_rank_4(pre.scores, pre.init_wind, p);
+        const int post_rk = eval_rank_4(post.round.score, post.round.init_wind, p);
         ++cb[kCombatKyokus];
         const bool did_riichi = ((pre.riichi_mask & pbit) != 0U);
         if (did_riichi) {
@@ -465,6 +497,24 @@ inline void accumulate_combat_on_kyoku_end(
         const bool is_concealed = ((pre.concealed_mask & pbit) != 0U);
         if (!is_concealed) {
             ++cb[kCombatCalls];
+        }
+        if (pre_rk == 1 || pre_rk == 2) {
+            ++cb[kCombatKyoku2nd3rd];
+            if (post_rk == 3) {
+                ++cb[kCombatKyoku2nd3rdTo4th];
+            }
+        }
+        if (pre.dealer == p) {
+            ++cb[kCombatDealerKyokus];
+            if (dealer_extended) {
+                ++cb[kCombatDealerExt];
+            }
+            if (pre_rk == 3) {
+                ++cb[kCombatDealer4thKyokus];
+                if (dealer_extended) {
+                    ++cb[kCombatDealer4thExt];
+                }
+            }
         }
         if ((winner_mask & pbit) != 0U) {
             ++cb[kCombatWins];
@@ -481,10 +531,23 @@ inline void accumulate_combat_on_kyoku_end(
             if (gain_u100 > 0) {
                 cb[kCombatWinPtsSum] += static_cast<std::uint64_t>(gain_u100) * 100ULL;
             }
-            if (is_oorasu && eval_rank_4(pre.scores, pre.init_wind, p) == 3) {
+            if (is_oorasu && pre_rk == 3) {
                 ++cb[kCombatOorasu4thWins];
-                if (post_term && eval_rank_4(post.round.score, post.round.init_wind, p) == 3) {
+                if (post_term && post_rk == 3) {
                     ++cb[kCombatCertBottomWins];
+                }
+            }
+            if (pre_rk > 0) {
+                ++cb[kCombatNon1stWins];
+                const bool no_improve = (post_rk >= pre_rk);
+                if (no_improve) {
+                    ++cb[kCombatWinNoRankImprove];
+                }
+                if (is_s4) {
+                    ++cb[kCombatOorasuNon1stWins];
+                    if (no_improve) {
+                        ++cb[kCombatOorasuWinNoRankImprove];
+                    }
                 }
             }
         }
@@ -492,24 +555,36 @@ inline void accumulate_combat_on_kyoku_end(
             ++cb[kCombatDealins];
             cb[kCombatDealinPtsSum] +=
                 static_cast<std::uint64_t>(pre.scores[p] - post.round.score[p]) * 100ULL;
+            if (post_rk > pre_rk) {
+                ++cb[kCombatDealinRankDrop];
+                if (pre_rk < 3 && post_rk == 3) {
+                    ++cb[kCombatDealinDropTo4th];
+                }
+            }
         }
     }
 
-    std::uint16_t hf = hanchan_flags;
+    std::uint32_t hf = hanchan_flags;
     if (!post_term) {
         if (post.round.round == 4 && (hf & kExtHfSeenS1) == 0U) {
-            hf = static_cast<std::uint16_t>(hf | kExtHfSeenS1);
+            hf |= kExtHfSeenS1;
             for (int p = 0; p < 4; ++p) {
-                if (eval_rank_4(post.round.score, post.round.init_wind, p) == 1) {
-                    hf = static_cast<std::uint16_t>(hf | (1U << static_cast<unsigned int>(p)));
+                const int rk = eval_rank_4(post.round.score, post.round.init_wind, p);
+                if (rk == 1) {
+                    hf |= (std::uint32_t{1U} << static_cast<unsigned int>(p));
+                } else if (rk == 2) {
+                    hf |= (std::uint32_t{1U} << static_cast<unsigned int>(16 + p));
                 }
             }
         }
         if (post.round.round == 7 && (hf & kExtHfSeenS4) == 0U) {
-            hf = static_cast<std::uint16_t>(hf | kExtHfSeenS4);
+            hf |= kExtHfSeenS4;
             for (int p = 0; p < 4; ++p) {
-                if (eval_rank_4(post.round.score, post.round.init_wind, p) == 3) {
-                    hf = static_cast<std::uint16_t>(hf | (1U << static_cast<unsigned int>(8 + p)));
+                const int rk = eval_rank_4(post.round.score, post.round.init_wind, p);
+                if (rk == 3) {
+                    hf |= (std::uint32_t{1U} << static_cast<unsigned int>(8 + p));
+                } else if (rk == 1 || rk == 2) {
+                    hf |= (std::uint32_t{1U} << static_cast<unsigned int>(20 + p));
                 }
             }
         }
@@ -519,9 +594,15 @@ inline void accumulate_combat_on_kyoku_end(
             if (((cand_mask >> static_cast<unsigned int>(p)) & 1U) == 0U) {
                 continue;
             }
-            const bool was_s1_2nd = ((hf & (1U << static_cast<unsigned int>(p))) != 0U);
-            const bool was_s4_4th = ((hf & (1U << static_cast<unsigned int>(8 + p))) != 0U);
-            if (was_s1_2nd || was_s4_4th) {
+            const bool was_s1_2nd =
+                ((hf & (std::uint32_t{1U} << static_cast<unsigned int>(p))) != 0U);
+            const bool was_s1_3rd =
+                ((hf & (std::uint32_t{1U} << static_cast<unsigned int>(16 + p))) != 0U);
+            const bool was_s4_4th =
+                ((hf & (std::uint32_t{1U} << static_cast<unsigned int>(8 + p))) != 0U);
+            const bool was_s4_2nd3rd =
+                ((hf & (std::uint32_t{1U} << static_cast<unsigned int>(20 + p))) != 0U);
+            if (was_s1_2nd || was_s1_3rd || was_s4_4th || was_s4_2nd3rd) {
                 const int post_rk = eval_rank_4(post.round.score, post.round.init_wind, p);
                 if (was_s1_2nd) {
                     ++cb[kCombatS1_2nd];
@@ -529,10 +610,22 @@ inline void accumulate_combat_on_kyoku_end(
                         ++cb[kCombatS1_2ndTo4th];
                     }
                 }
+                if (was_s1_3rd) {
+                    ++cb[kCombatS1_3rd];
+                    if (post_rk == 3) {
+                        ++cb[kCombatS1_3rdTo4th];
+                    }
+                }
                 if (was_s4_4th) {
                     ++cb[kCombatS4_4th];
                     if (post_rk < 3) {
                         ++cb[kCombatS4_4thEscape];
+                    }
+                }
+                if (was_s4_2nd3rd) {
+                    ++cb[kCombatS4_2nd3rd];
+                    if (post_rk == 3) {
+                        ++cb[kCombatS4_2nd3rdTo4th];
                     }
                 }
             }
@@ -1758,7 +1851,7 @@ struct ExtCohort {
     std::vector<int> lane_dir;
     std::vector<int> lane_seat;
     std::vector<std::uint8_t> latched_done;
-    std::vector<std::uint16_t> lane_hanchan_flags;
+    std::vector<std::uint32_t> lane_hanchan_flags;
     std::vector<mahcu::AivatLaneState> aivat_states;
 
     // Cold SafeBayes pre-discard snapshots: frozen post-Riichi (valid==1) and zero-branching

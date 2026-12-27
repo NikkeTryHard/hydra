@@ -45,7 +45,16 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import train_infonce_rescorer_tpu as infonce_cli  # type: ignore[import-not-found]
-from hydra3_tpu.config import PUBLIC_WIRE_WIDTH, SEQ_LEN, V72ModelConfig
+from hydra3_tpu.config import (
+    MAX_EVENTS_V72,
+    MAX_EVENTS_V73,
+    PUBLIC_WIRE_WIDTH,
+    SEQ_LEN,
+    TOK_EXT_COLS_V8,
+    WIRE_VERSION_V8,
+    WIRE_VERSION_V73,
+    V72ModelConfig,
+)
 from hydra3_tpu.infonce_rescorer import (
     InfoNCERescorerConfig,
     infonce_loss_and_metrics,
@@ -870,11 +879,159 @@ def test_score_offset_residual_safebayes_hook_and_zero_double_counting() -> None
     )
 
 
+def test_wave69b_wire_v8_infonce_save_unpack_and_cli(
+    tmp_path: Path | None = None,
+) -> None:
+    """Verify `wire_version=8` (`v6_ext16`) save/load metadata, flat_part4 unpack, view put & CLI."""
+    cfg = InfoNCERescorerConfig(actor_width=32, width=32, depth=1, heads=2, ff_dim=64, dropout=0.2)
+    params = init_infonce_rescorer_params(cfg, jax.random.PRNGKey(6908))
+
+    def _check_save_roundtrip(root: Path) -> None:
+        p_v8 = root / "rescorer_v8.safetensors"
+        save_infonce_rescorer(p_v8, params, cfg, wire_version=WIRE_VERSION_V8)
+        _, cfg_v8, meta_v8 = load_infonce_rescorer(p_v8)
+        assert cfg_v8 == cfg
+        assert meta_v8["wire_version"] == str(WIRE_VERSION_V8)
+        assert meta_v8["max_events"] == str(MAX_EVENTS_V72)
+
+        p_v8_meta = root / "rescorer_v8_meta.safetensors"
+        save_infonce_rescorer(p_v8_meta, params, cfg, meta={"wire_version": str(WIRE_VERSION_V8)})
+        _, _, meta_v8_m = load_infonce_rescorer(p_v8_meta)
+        assert meta_v8_m["wire_version"] == str(WIRE_VERSION_V8)
+        assert meta_v8_m["max_events"] == str(MAX_EVENTS_V72)
+
+        p_v7 = root / "rescorer_v7.safetensors"
+        save_infonce_rescorer(p_v7, params, cfg, wire_version=WIRE_VERSION_V73)
+        _, _, meta_v7 = load_infonce_rescorer(p_v7)
+        assert meta_v7["wire_version"] == str(WIRE_VERSION_V73)
+        assert meta_v7["max_events"] == str(MAX_EVENTS_V73)
+
+        _assert_raises(
+            ValueError,
+            "Unsupported wire_version",
+            lambda: save_infonce_rescorer(
+                root / "rescorer_bad.safetensors", params, cfg, wire_version=9
+            ),
+        )
+
+    if tmp_path is not None:
+        _check_save_roundtrip(tmp_path)
+    else:
+        with tempfile.TemporaryDirectory() as td:
+            _check_save_roundtrip(Path(td))
+
+    # Build a synthetic wire_version=8 flat_part4 buffer (tok_ext present, NO *_cand_feat keys, max_ev=72).
+    bs = (2, 1, 0, 1)
+    prefixes = ("h", "o0", "o1", "o2")
+    slices: dict[str, tuple[int, int]] = {}
+    chunks: list[np.ndarray] = []
+    cur = 0
+    expected_ext: dict[str, np.ndarray] = {}
+    expected_ev: dict[str, np.ndarray] = {}
+    meta_vals: list[int] = []
+    for idx, (b_k, pfx) in enumerate(zip(bs, prefixes)):
+        if b_k == 0:
+            continue
+        tok_u16 = np.full((b_k, SEQ_LEN, PUBLIC_WIRE_WIDTH), idx + 1, dtype=np.uint16)
+        tok_u32 = tok_u16.view(np.uint32).reshape(-1)
+        slices[f"{pfx}_tok"] = (cur, cur + tok_u32.size)
+        chunks.append(tok_u32)
+        cur += tok_u32.size
+
+        ev_u32 = np.arange(b_k * MAX_EVENTS_V72, dtype=np.uint32).reshape(
+            b_k, MAX_EVENTS_V72
+        ) + np.uint32(1000 * (idx + 1))
+        expected_ev[pfx] = ev_u32
+        slices[f"{pfx}_ev"] = (cur, cur + ev_u32.size)
+        chunks.append(ev_u32.reshape(-1))
+        cur += ev_u32.size
+
+        desc_i8 = np.full((b_k, 32, 16), idx + 2, dtype=np.int8)
+        desc_u32 = desc_i8.view(np.uint32).reshape(-1)
+        slices[f"{pfx}_desc"] = (cur, cur + desc_u32.size)
+        chunks.append(desc_u32)
+        cur += desc_u32.size
+
+        ext_u16 = np.arange(b_k * SEQ_LEN * TOK_EXT_COLS_V8, dtype=np.uint16).reshape(
+            b_k, SEQ_LEN, TOK_EXT_COLS_V8
+        ) + np.uint16(100 * (idx + 1))
+        expected_ext[pfx] = ext_u16
+        ext_u32 = ext_u16.view(np.uint32).reshape(-1)
+        slices[f"{pfx}_tok_ext"] = (cur, cur + ext_u32.size)
+        chunks.append(ext_u32)
+        cur += ext_u32.size
+
+        meta_vals.extend([10 + idx] * b_k)
+        meta_vals.extend([5 + idx] * b_k)
+
+    meta_u32 = np.asarray(meta_vals, dtype=np.int32).view(np.uint32)
+    slices["meta"] = (cur, cur + meta_u32.size)
+    chunks.append(meta_u32)
+    flat_u32 = jnp.asarray(np.concatenate(chunks, axis=0), dtype=jnp.uint32)
+
+    assert all("cand_feat" not in k for k in slices)
+    unpacked = infonce_cli._unpack_flat_part4(flat_u32, bs, slices, wire_version=WIRE_VERSION_V8)
+    for idx, (b_k, pfx, bk) in enumerate(zip(bs, prefixes, unpacked)):
+        tok_k, ev_k, el_k, desc_k, lc_k, tok_ext_k, cand_feat_k = bk
+        assert tok_k.shape == (b_k, SEQ_LEN, PUBLIC_WIRE_WIDTH)
+        assert ev_k.shape == (b_k, MAX_EVENTS_V72)
+        assert desc_k.shape == (b_k, 32, 16)
+        assert tok_ext_k is not None
+        assert tok_ext_k.shape == (b_k, SEQ_LEN, TOK_EXT_COLS_V8)
+        assert cand_feat_k is None
+        if b_k > 0:
+            assert np.array_equal(np.asarray(ev_k), expected_ev[pfx])
+            assert np.array_equal(np.asarray(tok_ext_k), expected_ext[pfx])
+            assert np.array_equal(np.asarray(el_k), np.full((b_k,), 10 + idx, dtype=np.int32))
+            assert np.array_equal(np.asarray(lc_k), np.full((b_k,), 5 + idx, dtype=np.int32))
+
+    # Verify `_BeliefRolloutRunner._put_full_view` stages `tok_ext_u16` and skips `cand_feat_u16` on v8.
+    sharding = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+    v8_cfg = V72ModelConfig(
+        preset="tiny", width=32, depth=1, heads=1, ff_dim=64, wire_version=WIRE_VERSION_V8
+    )
+    runner_v8 = infonce_cli._BeliefRolloutRunner(
+        mext=None,
+        actor_cfg=v8_cfg,
+        hero_params_dev={},
+        opp_cfgs=[],
+        opp_inf_list=[],
+        rollout_ops={},
+        batch_per_cohort=2,
+        mixed_table_frac=0.0,
+        temp_explore=0.0,
+        temp_explore_frac=0.0,
+        sharding=sharding,
+        is_cpu=True,
+    )
+    ext_view = np.arange(2 * SEQ_LEN * TOK_EXT_COLS_V8, dtype=np.uint16).reshape(
+        2, SEQ_LEN, TOK_EXT_COLS_V8
+    )
+    v8_view: dict[str, Any] = {
+        "tok_pub_pad128_u16": np.zeros((2, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16),
+        "tok_ext_u16": ext_view,
+        "events_u32": np.zeros((2, MAX_EVENTS_V72), dtype=np.uint32),
+        "event_lens": np.ones((2,), dtype=np.int32),
+        "desc_bk": np.zeros((2, 32, 16), dtype=np.int8),
+        "legal_counts": np.full((2,), 2, dtype=np.int32),
+    }
+    _, ev_d, _, _, _, tok_ext_d, cand_feat_d = runner_v8._put_full_view(v8_view)
+    assert ev_d.shape == (2, MAX_EVENTS_V72)
+    assert tok_ext_d is not None and np.array_equal(np.asarray(tok_ext_d), ext_view)
+    assert cand_feat_d is None
+
+    # Verify CLI parser accepts `--wire-version 8`.
+    ap = infonce_cli.build_arg_parser()
+    parsed = ap.parse_args(["--actor-ckpt", "a.st", "--out-ckpt", "o.st", "--wire-version", "8"])
+    assert parsed.wire_version == WIRE_VERSION_V8
+
+
 def main() -> int:
     for fn in (
         test_persistent_opponent_rotation_constant_over_200_ticks_and_diversifies,
         test_constructive_tenpai_kwarg_forwarding_cli_and_metadata,
         test_score_offset_residual_safebayes_hook_and_zero_double_counting,
+        test_wave69b_wire_v8_infonce_save_unpack_and_cli,
     ):
         fn()
         print(f"PASS: {fn.__name__}", flush=True)

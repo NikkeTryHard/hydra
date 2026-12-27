@@ -1898,7 +1898,7 @@ def ensure_tpu_import_path() -> None:
         sys.path.insert(0, tpu_pkg)
 
 
-def load_ckpt_cfg(ckpt_path: str, wire_v: int) -> Any:
+def load_ckpt_cfg(ckpt_path: str, wire_v: int | None = 6) -> Any:
     """Infer exact `V72ModelConfig` from safetensors tensor keys, shapes, and metadata."""
     from hydra3_tpu.config import infer_model_cfg_from_ckpt
     from safetensors import safe_open as st_safe_open
@@ -1907,12 +1907,13 @@ def load_ckpt_cfg(ckpt_path: str, wire_v: int) -> Any:
         keys = list(fh.keys())
         shapes = {k: tuple(int(d) for d in fh.get_slice(k).get_shape()) for k in keys}
         meta = dict(fh.metadata() or {})
+    eff_wv = int(wire_v) if (wire_v is not None and int(wire_v) >= 7) else None
     return infer_model_cfg_from_ckpt(
         keys,
         shapes,
         preset="auto",
         is_priv_qcritic=False,
-        wire_version=(wire_v if wire_v >= 7 else None),
+        wire_version=eff_wv,
         metadata=meta,
     )
 
@@ -1944,7 +1945,6 @@ def build_rollout_bucket_jits(
     """Build zero-bitcast split-view greedy rollout JITs and `(s_tail, total_words)` per bucket."""
     import jax
     import jax.numpy as jnp
-    from hydra3_tpu.config import CAND_FEAT_COLS_V73, TOK_EXT_COLS_V73
     from hydra3_tpu.eval_tpu import (
         _call_slices_fn,
         _flat_slice_span,
@@ -1954,18 +1954,40 @@ def build_rollout_bucket_jits(
     from hydra3_tpu.model import forward_model
     from jax import lax
 
-    is_v73 = int(wire_v) >= 7
-    max_ev = 96 if is_v73 else 72
+    from hydra3_tpu import config as tpu_cfg
+
+    tok_ext_cols = int(tpu_cfg.TOK_EXT_COLS_V73)
+    cand_feat_cols = int(tpu_cfg.CAND_FEAT_COLS_V73)
+    wv_i = int(wire_v)
+    max_ev_fn = getattr(tpu_cfg, "default_max_events_for_wire", lambda w: 96 if int(w) == 7 else 72)
+    has_ext_fn = getattr(tpu_cfg, "wire_has_tok_ext", lambda w: int(w) in (7, 8))
+    has_cf_fn = getattr(tpu_cfg, "wire_has_cand_feat", lambda w: int(w) == 7)
+    max_ev = int(max_ev_fn(wv_i))
+    pool_has_ext = bool(has_ext_fn(wv_i))
+    pool_has_cf = bool(has_cf_fn(wv_i))
+    cfg_has_ext = bool(getattr(model_cfg, "has_tok_ext", False))
+    cfg_has_cf = bool(getattr(model_cfg, "has_cand_feat", False))
+    cfg_wv = int(getattr(model_cfg, "wire_version", wv_i))
+    if cfg_has_ext and (not pool_has_ext or cfg_wv != wv_i):
+        raise ValueError(
+            f"Rollout model wire_version={cfg_wv} requires matching tok_ext encoding, "
+            f"but search pool wire_version={wv_i} is incompatible; pass --wire-version {cfg_wv}."
+        )
+    if cfg_has_cf and not pool_has_cf:
+        raise ValueError(
+            f"Rollout model wire_version={cfg_wv} requires cand_feat, "
+            f"but search pool wire_version={wv_i} lacks maj_cand_feat_u16."
+        )
     jits: dict[int, Callable[..., Any]] = {}
     splits: dict[int, tuple[int, int]] = {}
 
     for b in buckets:
-        sl = _call_slices_fn(mext.flat_part_slices, b, 0, wire_version=wire_v)
-        n_ext = (b * 39 * TOK_EXT_COLS_V73) // 2
-        n_cf = (b * 32 * CAND_FEAT_COLS_V73) // 2
+        sl = _call_slices_fn(mext.flat_part_slices, b, 0, wire_version=wv_i)
+        n_ext = (b * 39 * tok_ext_cols) // 2
+        n_cf = (b * 32 * cand_feat_cols) // 2
         s_mt = _flat_slice_start(sl, "maj_tok_u16") * 2
-        has_ext = is_v73 and _flat_slice_span(sl, "maj_tok_ext_u16") >= n_ext
-        has_cf = is_v73 and _flat_slice_span(sl, "maj_cand_feat_u16") >= n_cf
+        has_ext = pool_has_ext and _flat_slice_span(sl, "maj_tok_ext_u16") >= n_ext
+        has_cf = pool_has_cf and _flat_slice_span(sl, "maj_cand_feat_u16") >= n_cf
         s_ext = _flat_slice_start(sl, "maj_tok_ext_u16") * 2 if has_ext else -1
         s_cf = _flat_slice_start(sl, "maj_cand_feat_u16") * 2 if has_cf else -1
         s_me = _flat_slice_start(sl, "maj_ev_u32")
@@ -1992,10 +2014,14 @@ def build_rollout_bucket_jits(
             def _step(inf_p: Any, bf16_1d: jax.Array, tail_u32: jax.Array) -> jax.Array:
                 tok = bf16_1d[mt : mt + b0 * 39 * 128].reshape(b0, 39, 128)
                 t_ext = (
-                    bf16_1d[ext : ext + ne].reshape(b0, 39, TOK_EXT_COLS_V73) if ext >= 0 else None
+                    bf16_1d[ext : ext + ne].reshape(b0, 39, tok_ext_cols)
+                    if (ext >= 0 and cfg_has_ext)
+                    else None
                 )
                 c_f = (
-                    bf16_1d[cf : cf + ncf].reshape(b0, 32, CAND_FEAT_COLS_V73) if cf >= 0 else None
+                    bf16_1d[cf : cf + ncf].reshape(b0, 32, cand_feat_cols)
+                    if (cf >= 0 and cfg_has_cf)
+                    else None
                 )
                 ev_u = tail_u32[me : me + b0 * max_ev].reshape(b0, max_ev)
                 db_u = tail_u32[md : md + b0 * 128].reshape(b0, 32, 4)
@@ -2005,12 +2031,12 @@ def build_rollout_bucket_jits(
                     eval_infer_params_to_dict(inf_p),
                     model_cfg,
                     tok,
-                    tokens_ext_bf16=t_ext,
+                    tokens_ext_bf16=(t_ext if cfg_has_ext else None),
                     events_u32=ev_u,
                     event_lens=meta_i[:b0],
                     desc_bk=None,
                     desc_u32=db_u,
-                    cand_feat_bf16=c_f,
+                    cand_feat_bf16=(c_f if cfg_has_cf else None),
                     legal_counts=lc,
                     return_dense_bk=True,
                     skip_value_head=True,
@@ -2186,11 +2212,19 @@ def warmup_v8_tpu_buckets(
     """Pre-compile every static root, rollout, SafeBayes, and InfoNCE bucket before tick 1."""
     import jax
     import jax.numpy as jnp
-    from hydra3_tpu.config import CAND_FEAT_COLS_V73, TOK_EXT_COLS_V73
+
+    from hydra3_tpu import config as tpu_cfg
 
     bf16_dt = np.dtype(jnp.bfloat16)
-    is_v73 = int(wire_v) >= 7
-    max_ev = 96 if is_v73 else 72
+    wv_i = int(wire_v)
+    max_ev_fn = getattr(tpu_cfg, "default_max_events_for_wire", lambda w: 96 if int(w) == 7 else 72)
+    has_ext_fn = getattr(tpu_cfg, "wire_has_tok_ext", lambda w: int(w) in (7, 8))
+    has_cf_fn = getattr(tpu_cfg, "wire_has_cand_feat", lambda w: int(w) == 7)
+    max_ev = int(max_ev_fn(wv_i))
+    has_ext = bool(has_ext_fn(wv_i))
+    has_cf = bool(has_cf_fn(wv_i))
+    tok_ext_cols = int(tpu_cfg.TOK_EXT_COLS_V73)
+    cand_feat_cols = int(tpu_cfg.CAND_FEAT_COLS_V73)
 
     def _make_root_dummy(bi: int) -> tuple[Any, ...]:
         raw: tuple[np.ndarray, ...] = (
@@ -2200,10 +2234,10 @@ def warmup_v8_tpu_buckets(
             np.full((bi, 32, 16), -1, dtype=np.int8),
             np.ones((bi,), dtype=np.int32),
         )
-        if is_v73:
-            e_wu = np.zeros((bi, 39, TOK_EXT_COLS_V73), dtype=np.uint16)
-            c_wu = np.zeros((bi, 32, CAND_FEAT_COLS_V73), dtype=np.uint16)
-            raw = (*raw, e_wu, c_wu)
+        if has_ext:
+            raw = (*raw, np.zeros((bi, 39, tok_ext_cols), dtype=np.uint16))
+        if has_cf:
+            raw = (*raw, np.zeros((bi, 32, cand_feat_cols), dtype=np.uint16))
         return jax.device_put(raw, sh)
 
     hero_b_set = {int(bi) for bi in hero_buckets}
@@ -2351,7 +2385,7 @@ def load_tpu_search_models(
     for ps in portfolio_paths:
         key = str(Path(ps).resolve())
         if key not in uniq:
-            pc = load_ckpt_cfg(ps, wire_v)
+            pc = load_ckpt_cfg(ps, None)
             pr = jax.device_put(load_safetensors_params(ps, pc, strict=True), sh)
             psw = pack_rollout_weights(pr, pc, _get_ops(pc.directed_graph_bias), sh)
             pinf = jax.jit(lambda p, sw, _c=pc: pack_eval_infer_params(p, _c, sw))(pr, psw)
@@ -2579,8 +2613,8 @@ def validate_v8_config(
         raise ValueError("--cand-ckpt and --opp-ckpt are required")
     if cfg.opp_type.strip().lower() not in valid_opp_types:
         raise ValueError(f"Unsupported --opp-type={cfg.opp_type!r}; valid={valid_opp_types}")
-    if int(cfg.wire_version) not in (6, 7):
-        raise ValueError(f"--wire-version must be 6 or 7, got {cfg.wire_version}")
+    if int(cfg.wire_version) not in (6, 7, 8):
+        raise ValueError(f"--wire-version must be 6, 7, or 8, got {cfg.wire_version}")
     k_ok = cfg.k_worlds >= 0 if allow_zero_k else cfg.k_worlds > 0
     if (not k_ok) or min(cfg.games, cfg.cohort_batch, cfg.max_rollout_ply) <= 0:
         raise ValueError("--games, --cohort-batch, --k-worlds, --max-rollout-ply must be > 0")
@@ -3576,11 +3610,13 @@ class _RootActorWrapper:
     ) -> dict[str, Any]:
         import jax
 
-        args = (
-            (tok, ev, el, db, lc, te, cf)
-            if (te is not None and cf is not None)
-            else (tok, ev, el, db, lc)
-        )
+        args: tuple[np.ndarray, ...]
+        if te is not None and cf is not None:
+            args = (tok, ev, el, db, lc, te, cf)
+        elif te is not None:
+            args = (tok, ev, el, db, lc, te)
+        else:
+            args = (tok, ev, el, db, lc)
         m = self._models
         return self._jit_fn(m.hero_fwd_p, *jax.device_put(args, m.sharding))
 

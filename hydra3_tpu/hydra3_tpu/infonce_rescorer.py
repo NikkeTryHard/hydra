@@ -29,11 +29,11 @@ import numpy as np
 from safetensors.numpy import load_file as st_load_numpy
 
 from .config import (
-    MAX_EVENTS_V72,
-    MAX_EVENTS_V73,
     SEQ_LEN,
+    WIRE_VERSION_V8,
     WIRE_VERSION_V72,
     WIRE_VERSION_V73,
+    default_max_events_for_wire,
 )
 from .model import _bf16, _f32, _gemm_bf16, _gemm_bf16_to_f32, _rmsnorm_bf16
 from .safetensors_io import (
@@ -856,10 +856,10 @@ def save_infonce_rescorer(
         if wire_version is not None
         else int(meta_in.get("wire_version", WIRE_VERSION_V72))
     )
-    if wv not in (WIRE_VERSION_V72, WIRE_VERSION_V73):
+    if wv not in (WIRE_VERSION_V72, WIRE_VERSION_V73, WIRE_VERSION_V8):
         raise ValueError(
             f"Unsupported wire_version={wv!r} on InfoNCE rescorer save "
-            f"(expected {WIRE_VERSION_V72} or {WIRE_VERSION_V73})"
+            f"(expected {WIRE_VERSION_V72}, {WIRE_VERSION_V73}, or {WIRE_VERSION_V8})"
         )
     ct_bool = (
         bool(constructive_tenpai)
@@ -910,7 +910,7 @@ def save_infonce_rescorer(
     full_meta["constructive_tenpai"] = "true" if ct_bool else "false"
     full_meta["safebayes_residual_eta"] = str(eta_val)
     full_meta["wire_version"] = str(wv)
-    full_meta["max_events"] = str(MAX_EVENTS_V73 if wv >= WIRE_VERSION_V73 else MAX_EVENTS_V72)
+    full_meta["max_events"] = str(default_max_events_for_wire(wv))
     save_safetensors_numpy(path, np_dict, metadata=full_meta)
 
 
