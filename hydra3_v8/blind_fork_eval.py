@@ -25,6 +25,15 @@ if __package__ in (None, ""):
 
 from hydra3_v8 import _runtime as rt
 from hydra3_v8 import search_v8_tpu as sv8
+from hydra3_v8.joint_dfa_proposal import (
+    VALID_JOINT_DFA_MODES,
+    VALID_PROPOSAL_MODES,
+    VALID_RESAMPLERS,
+    load_lpl_calibration_cached,
+    resolve_proposal_mode,
+    resolve_resampler,
+    sample_joint_dfa_lpl_worlds,
+)
 
 FORBIDDEN_EVAL_SEEDS: frozenset[int] = frozenset({81000, 91000})
 _VALID_OPP_TYPES: tuple[str, ...] = ("mortal0308", "epsilon760", "hydra711", "v71", "v72")
@@ -2363,8 +2372,12 @@ def _sample_worlds_semi_oracle_chunk(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, float]]:
     """Sample proposal pool, score base log-weights, condition on truth mask, then resample."""
     k_w = int(cfg.k_worlds)
+    prop_mode = resolve_proposal_mode(cfg.proposal_mode, cfg.constructive_tenpai)
+    resamp_mode = resolve_resampler(cfg.resampler, cfg.cube_compress)
+    if prop_mode == "joint_dfa_lpl" and float(cfg.safebayes_eta) > 0.0:
+        raise ValueError("joint_dfa_lpl requires --safebayes-eta 0.0 (ADR-V8-KILL-SAFEBAYES)")
     use_ic = mod.infonce_jit is not None and mod.infonce_params is not None and enc_c is not None
-    use_cube = bool(cfg.cube_compress)
+    use_cube = resamp_mode == "box_split_cube"
     use_sqmc_s0 = (not use_ic) and bool(cfg.sqmc_stage0)
     k_sample = (
         max(int(cfg.k_prop), k_w)
@@ -2372,25 +2385,41 @@ def _sample_worlds_semi_oracle_chunk(
         else (int(cfg.k_prop) if (use_ic or use_sqmc_s0) else k_w)
     )
     eff_b2_nwm = rt.is_nwm_b2_meta(mod.hero_meta)
-    sw_kw: dict[str, Any] = {
-        "K": k_sample,
-        "seed": seed_c,
-        "defensive_temp": 1.35,
-        "defensive_count": 0,
-        "genbutsu_3x34": rt.extract_genbutsu_np(tok_c),
-        "b2_logit_bias": 0.0 if eff_b2_nwm else b2_bias,
-    }
-    if bool(cfg.constructive_tenpai):
-        sw_kw["constructive_tenpai"] = True
-    if eff_b2_nwm:
-        sw_kw["b2_is_nwm"] = True
-    sw = mext.sample_conserved_worlds_b1_b2_batch(
-        sp,
-        sb_c,
-        None if b1_c is None else np.ascontiguousarray(b1_c, dtype=np.float32),
-        None if b2_c is None else np.ascontiguousarray(b2_c, dtype=np.float32),
-        **sw_kw,
-    )
+    b1_in = None if b1_c is None else np.ascontiguousarray(b1_c, dtype=np.float32)
+    b2_in = None if b2_c is None else np.ascontiguousarray(b2_c, dtype=np.float32)
+    seq_lw: np.ndarray | None = None
+    if prop_mode == "joint_dfa_lpl":
+        jdfa_mode = str(cfg.joint_dfa_mode).strip().lower()
+        sw = sample_joint_dfa_lpl_worlds(
+            mext,
+            sp,
+            sb_c,
+            b1_in,
+            b2_in,
+            k_sample=k_sample,
+            seed=seed_c,
+            genbutsu_3x34=rt.extract_genbutsu_np(tok_c),
+            b2_logit_bias=0.0 if eff_b2_nwm else b2_bias,
+            b2_is_nwm=eff_b2_nwm,
+            lpl=load_lpl_calibration_cached(cfg.lpl_calib_json),
+            mode=jdfa_mode,
+        )
+        if jdfa_mode == "scarcity_seq":
+            seq_lw = np.asarray(sw["log_weight_f64"], dtype=np.float64)
+    else:
+        sw_kw: dict[str, Any] = {
+            "K": k_sample,
+            "seed": seed_c,
+            "defensive_temp": 1.35,
+            "defensive_count": 0,
+            "genbutsu_3x34": rt.extract_genbutsu_np(tok_c),
+            "b2_logit_bias": 0.0 if eff_b2_nwm else b2_bias,
+        }
+        if prop_mode == "constructive":
+            sw_kw["constructive_tenpai"] = True
+        if eff_b2_nwm:
+            sw_kw["b2_is_nwm"] = True
+        sw = mext.sample_conserved_worlds_b1_b2_batch(sp, sb_c, b1_in, b2_in, **sw_kw)
     w_raw = np.ascontiguousarray(sw["worlds_4x37"], dtype=np.uint8)
     wv_raw = np.ascontiguousarray(sw["world_valid"], dtype=np.uint8)
     phys_raw = np.ascontiguousarray(
@@ -2424,6 +2453,8 @@ def _sample_worlds_semi_oracle_chunk(
             sharding=mod.sharding,
         )
         base_lw = np.asarray(sc_ic, dtype=np.float64) / max(float(cfg.infonce_temp), 1.0e-6)
+        if seq_lw is not None:
+            base_lw = base_lw + seq_lw
         if sb_res is not None and bool(np.any(sb_res[1])):
             base_lw = rt.safebayes_temper_weights_np(
                 base_lw,
@@ -2434,6 +2465,10 @@ def _sample_worlds_semi_oracle_chunk(
                 float(cfg.safebayes_ess_floor),
                 target_k_worlds=k_w,
             )[0]
+    elif prop_mode == "joint_dfa_lpl":
+        base_lw = (
+            seq_lw if seq_lw is not None else np.zeros((len(sb_c), k_sample), dtype=np.float64)
+        )
     else:
         ll = np.clip(np.asarray(sw["log_lik_delta"], dtype=np.float64), -12.0, 12.0)
         base_lw = ll
@@ -2785,6 +2820,9 @@ def _eval_config_on_bank(
         "danger": danger,
         "capacity_stages": cap_stages,
     }
+    if engine.telemetry.joint_dfa_roots > 0:
+        td_j = engine.telemetry.to_dict()
+        diag["joint_dfa"] = {k: v for k, v in td_j.items() if k.startswith("joint_dfa_")}
     if so_stats_l:
         tot_r = sum(d["n_roots"] for d in so_stats_l)
         den_r = max(tot_r, 1.0)
@@ -2985,6 +3023,10 @@ def run_compare(args: argparse.Namespace) -> dict[str, Any]:
         wire_version=wv,
         seed=eval_seed,
         max_rollout_ply=int(args.max_rollout_ply),
+        proposal_mode=str(getattr(args, "proposal_mode", "")),
+        resampler=str(getattr(args, "resampler", "")),
+        lpl_calib_json=str(getattr(args, "lpl_calib_json", "")),
+        joint_dfa_mode=str(getattr(args, "joint_dfa_mode", "scarcity_imh")),
         num_threads=int(args.num_threads),
     )
 
@@ -3197,12 +3239,34 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
     seed, k_prop = validate_blind_fork_seed(args.seed), int(args.k_prop)
     if k_prop < 2:
         raise ValueError(f"--k-prop must be >= 2, got {k_prop}")
+    prop_mode = resolve_proposal_mode(
+        getattr(args, "proposal_mode", ""), bool(getattr(args, "constructive_tenpai", False))
+    )
+    resamp_mode = resolve_resampler(getattr(args, "resampler", ""), False)
+    jdfa_mode = str(getattr(args, "joint_dfa_mode", "scarcity_imh")).strip().lower()
+    if jdfa_mode not in VALID_JOINT_DFA_MODES:
+        raise ValueError(
+            f"Unsupported --joint-dfa-mode={jdfa_mode!r}; valid={VALID_JOINT_DFA_MODES}"
+        )
+    sb_eta_arg = getattr(args, "safebayes_eta", None)
+    if sb_eta_arg is not None and (not math.isfinite(float(sb_eta_arg)) or float(sb_eta_arg) < 0.0):
+        raise ValueError(f"--safebayes-eta must be finite and >= 0.0, got {sb_eta_arg!r}")
+    if prop_mode == "joint_dfa_lpl" and sb_eta_arg is not None and float(sb_eta_arg) > 0.0:
+        raise ValueError("joint_dfa_lpl requires --safebayes-eta 0.0 (ADR-V8-KILL-SAFEBAYES)")
+    disable_sb = (prop_mode == "joint_dfa_lpl") or (
+        sb_eta_arg is not None and float(sb_eta_arg) == 0.0
+    )
     mext, t0, bank = _tpu_ext(), time.monotonic(), _load_bank(args.bank)
     from hydra3_tpu.ext.eval_ext_tpu import atomic_write_json
 
-    rii_idx = np.flatnonzero((bank["snap_mask"] != 0) & (bank["w_true_valid"] > 0))
-    if rii_idx.size == 0:
-        raise ValueError("No Riichi-active valid roots (`snap_mask != 0`) found in root bank.")
+    if disable_sb:
+        rii_idx = np.flatnonzero(bank["w_true_valid"] > 0)
+        if rii_idx.size == 0:
+            raise ValueError("No valid roots (`w_true_valid > 0`) found in root bank.")
+    else:
+        rii_idx = np.flatnonzero((bank["snap_mask"] != 0) & (bank["w_true_valid"] > 0))
+        if rii_idx.size == 0:
+            raise ValueError("No Riichi-active valid roots (`snap_mask != 0`) found in root bank.")
     wv = int(args.wire_version)
     models, sp = _load_models_and_pool(
         mext,
@@ -3223,11 +3287,8 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
     act = _run_root_actor_batched(models, bank, rii_idx, want_encoded=True)
     sb_fn = rt.make_sb_actor_wrapper(models)
     sb_rii = [bank["state_bytes"][int(i)].tobytes() for i in rii_idx.tolist()]
-    snaps_rii, w_true_r, tok_r = (
-        bank["snaps_bytes"][rii_idx],
-        bank["w_true"][rii_idx],
-        bank["tok_pub"][rii_idx],
-    )
+    snaps_rii = None if disable_sb else bank["snaps_bytes"][rii_idx]
+    w_true_r, tok_r = bank["w_true"][rii_idx], bank["tok_pub"][rii_idx]
     s_parts, l_parts, d_parts, pf_parts, pf6_parts, vp_parts = [], [], [], [], [], []
     p_pre_parts, p_true_parts, db_parts, cs_parts, wv_parts, tk_parts = [], [], [], [], [], []
     kept_bank_idx_parts: list[np.ndarray] = []
@@ -3237,24 +3298,36 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
     for ch_i, off in enumerate(range(0, int(rii_idx.size), rt.INFONCE_G_BUCKETS[-1])):
         end = min(int(rii_idx.size), off + rt.INFONCE_G_BUCKETS[-1])
         sb_c, seed_c = sb_rii[off:end], (seed ^ ((ch_i + 1) * 0x9E3779B97F4A7C15)) & ((1 << 64) - 1)
-        sw_kw: dict[str, Any] = {
-            "K": k_prop - 1,
-            "seed": seed_c,
-            "defensive_temp": 1.35,
-            "defensive_count": 0,
-            "genbutsu_3x34": rt.extract_genbutsu_np(tok_r[off:end]),
-            "b2_logit_bias": b2_bias,
-            "constructive_tenpai": bool(args.constructive_tenpai),
-        }
-        if b2_is_nwm:
-            sw_kw["b2_is_nwm"] = True
-        sw = mext.sample_conserved_worlds_b1_b2_batch(
-            sp,
-            sb_c,
-            np.ascontiguousarray(act["b1_probs"][off:end], np.float32),
-            np.ascontiguousarray(act["b2_wait_probs"][off:end], np.float32),
-            **sw_kw,
-        )
+        b1_ch = np.ascontiguousarray(act["b1_probs"][off:end], np.float32)
+        b2_ch = np.ascontiguousarray(act["b2_wait_probs"][off:end], np.float32)
+        if prop_mode == "joint_dfa_lpl":
+            sw = sample_joint_dfa_lpl_worlds(
+                mext,
+                sp,
+                sb_c,
+                b1_ch,
+                b2_ch,
+                k_sample=k_prop - 1,
+                seed=seed_c,
+                genbutsu_3x34=rt.extract_genbutsu_np(tok_r[off:end]),
+                b2_logit_bias=0.0 if b2_is_nwm else b2_bias,
+                b2_is_nwm=b2_is_nwm,
+                lpl=load_lpl_calibration_cached(str(getattr(args, "lpl_calib_json", "") or "")),
+                mode=jdfa_mode,
+            )
+        else:
+            sw_kw: dict[str, Any] = {
+                "K": k_prop - 1,
+                "seed": seed_c,
+                "defensive_temp": 1.35,
+                "defensive_count": 0,
+                "genbutsu_3x34": rt.extract_genbutsu_np(tok_r[off:end]),
+                "b2_logit_bias": b2_bias,
+                "constructive_tenpai": prop_mode == "constructive",
+            }
+            if b2_is_nwm:
+                sw_kw["b2_is_nwm"] = True
+            sw = mext.sample_conserved_worlds_b1_b2_batch(sp, sb_c, b1_ch, b2_ch, **sw_kw)
         wp, wvp = np.asarray(sw["worlds_4x37"], np.uint8), np.asarray(sw["world_valid"], np.uint8)
         wt = w_true_r[off:end, None]
         w_all = np.ascontiguousarray(np.concatenate([wt, wp], 1))
@@ -3275,19 +3348,24 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
             use_physics=models.infonce_use_physics,
             sharding=models.sharding,
         )
-        ll_s, hrm, _, _ = rt.score_safebayes_riichi_batched(
-            mext=mext,
-            sp=sp,
-            sb_list=sb_c,
-            snaps_bytes=snaps_rii[off:end],
-            worlds_4x37=w_all,
-            world_valid=wv_all,
-            seed=seed_c,
-            root_actor_fn=sb_fn,
-            hero_buckets=_HERO_BUCKETS,
-            sharding=models.sharding,
-            eps=float(args.safebayes_eps),
-        )
+        if disable_sb:
+            ll_s = np.zeros_like(sc, dtype=np.float64)
+            hrm = np.ones((end - off,), dtype=np.uint8)
+        else:
+            assert snaps_rii is not None
+            ll_s, hrm, _, _ = rt.score_safebayes_riichi_batched(
+                mext=mext,
+                sp=sp,
+                sb_list=sb_c,
+                snaps_bytes=snaps_rii[off:end],
+                worlds_4x37=w_all,
+                world_valid=wv_all,
+                seed=seed_c,
+                root_actor_fn=sb_fn,
+                hero_buckets=_HERO_BUCKETS,
+                sharding=models.sharding,
+                eps=float(args.safebayes_eps),
+            )
         keep = hrm > 0
         if bool(np.any(keep)):
             kept_bank_idx_parts.append(rii_idx[off:end][keep])
@@ -3377,8 +3455,13 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
     cal["capacity_stages"] = cap_st
     cal["elapsed_s"], cal["constructive_tenpai"] = (
         time.monotonic() - t0,
-        bool(args.constructive_tenpai),
+        prop_mode == "constructive",
     )
+    cal["proposal_mode"] = prop_mode
+    cal["resampler"] = resamp_mode
+    cal["lpl_calib_json"] = str(getattr(args, "lpl_calib_json", "") or "")
+    cal["joint_dfa_mode"] = jdfa_mode
+    cal["safebayes_disabled"] = bool(disable_sb)
     print(
         f"[calibrate-sb] N={cal['n_roots']} cv_grouped_by={cv_grouped_by} "
         f"alpha*={cal['alpha_star']:.4f} beta*={cal['beta_star']:.4f} (t={cal['elapsed_s']:.1f}s)",
@@ -3526,6 +3609,10 @@ def run_diagnose_gap(args: argparse.Namespace) -> dict[str, Any]:
         wire_version=wv,
         seed=seed,
         max_rollout_ply=int(args.max_rollout_ply),
+        proposal_mode=str(getattr(args, "proposal_mode", "")),
+        resampler=str(getattr(args, "resampler", "")),
+        lpl_calib_json=str(getattr(args, "lpl_calib_json", "")),
+        joint_dfa_mode=str(getattr(args, "joint_dfa_mode", "scarcity_imh")),
         num_threads=int(args.num_threads),
     )
     cfg = replace(
@@ -3955,12 +4042,19 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--max-rollout-ply", type=int, default=256)
     p_cmp.add_argument("--json-out", default="")
 
+    for p in (p_cmp, p_cal, p_gap):
+        p.add_argument("--proposal-mode", default="", choices=VALID_PROPOSAL_MODES)
+        p.add_argument("--resampler", default="", choices=VALID_RESAMPLERS)
+        p.add_argument("--lpl-calib-json", default="")
+        p.add_argument("--joint-dfa-mode", default="scarcity_imh", choices=VALID_JOINT_DFA_MODES)
+
     p_cal.add_argument("--bank", required=True)
     p_cal.add_argument("--infonce-ckpt", required=True)
     p_cal.add_argument("--k-prop", type=int, default=192)
     p_cal.add_argument(
         "--constructive-tenpai", action=argparse.BooleanOptionalAction, default=False
     )
+    p_cal.add_argument("--safebayes-eta", type=float, default=None)
     p_cal.add_argument("--safebayes-eps", type=float, default=1.0e-4)
     p_cal.add_argument("--seed", type=int, default=95001)
     p_cal.add_argument("--json-out", default="")

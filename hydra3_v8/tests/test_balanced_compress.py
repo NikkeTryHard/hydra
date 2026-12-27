@@ -23,8 +23,11 @@ from hydra3_v8.balanced_compress import (  # noqa: E402
     _compress_batch_tree_fast,
     _extract_independent_rows,
     _prune_globally_collinear_cols,
+    _soft_placement_utility_np,
+    build_action_diff_compression_features_np,
     build_mahjong_compression_features_np,
     compress_worlds_two_stage_np,
+    compute_compression_ess_stats,
     randomized_moment_compress_1d,
     randomized_moment_compress_batch,
 )
@@ -1396,3 +1399,509 @@ def test_wave44b_large_span_collinear_feature_moment_preservation() -> None:
         if g >= 1:
             col1_err = abs(float(w[g] @ phi[g, idx[g], 1] - p[g] @ phi[g, :, 1]))
             assert col1_err < 1.0e-18
+
+
+def _pack_w3_mean_bp(mean_bp: int) -> np.uint32:
+    bp10 = min(max(int(mean_bp), 0) // 10, 0x3FF)
+    tier = 0 if mean_bp <= 0 else (1 if mean_bp < 800 else (2 if mean_bp < 2000 else 3))
+    return np.uint32(tier | (tier << 2) | (bp10 << 4) | (bp10 << 14) | (1 << 24))
+
+
+def test_report6_thm113_rank_cap_500_trials_and_heavy_world_bypass() -> None:
+    """Breakthrough #7 / Lean Theorem #113: 550 trials across r in {1,2,4,6,10} + heavy-world bypass."""
+    rng = np.random.default_rng(6001)
+    k_tgt = 32
+    ranks = (1, 2, 4, 6, 10)
+    trials_per_rank = 110  # 550 deterministic randomized trials
+
+    for r_nom in ranks:
+        d_nom = r_nom - 1
+        for trial in range(trials_per_rank):
+            mode = trial % 5
+            if mode == 0:
+                # Dense sharp InfoNCE-like weights (K=192).
+                k_in = 192
+                p = _sharp_weights(rng, k_in, scale=2.2)
+                phi = rng.standard_normal((k_in, d_nom)) if d_nom > 0 else np.empty((k_in, 0))
+                r_expected = r_nom
+            elif mode == 1:
+                # Sparse heavy-world bypass test: n_act <= k_tgt with p_0 = 0.91!
+                k_in = 192 if trial % 2 == 0 else 12
+                n_act = min(k_in, int(rng.choice([1, 2, 4, 10, 12, 32])))
+                p = np.zeros(k_in, dtype=np.float64)
+                if n_act == 1:
+                    p[0] = 1.0
+                else:
+                    p[0] = 0.91
+                    tail = rng.uniform(0.1, 1.0, size=n_act - 1)
+                    p[1:n_act] = 0.09 * (tail / float(np.sum(tail)))
+                phi = rng.standard_normal((k_in, d_nom)) if d_nom > 0 else np.empty((k_in, 0))
+                r_expected = min(r_nom, n_act)
+            elif mode == 2:
+                # Rank-deficient constraints: embed true rank r_true <= r_nom inside extra collinear cols.
+                k_in = 192
+                p = _skewed_infonce_p_with_heavy_world(rng, k_in=k_in, p0=0.45, target_ess=4.5)
+                r_true = max(1, r_nom // 2)
+                d_true = r_true - 1
+                if d_true > 0:
+                    base = rng.standard_normal((k_in, d_true))
+                    extra = base @ rng.standard_normal((d_true, max(2, d_nom))) + 1.5
+                    phi = np.column_stack([base, extra])
+                else:
+                    phi = np.full((k_in, max(2, d_nom)), 2.5, dtype=np.float64)
+                r_expected = r_true
+            elif mode == 3:
+                # Near-boundary rare event p_rare = 0.001 with exact indicator 1_{rare} + heavy world.
+                k_in = 128
+                p = np.empty(k_in, dtype=np.float64)
+                p[0] = 0.001
+                p[1] = 0.55
+                p[2:] = (1.0 - 0.551) / float(k_in - 2)
+                if d_nom > 0:
+                    phi = rng.standard_normal((k_in, d_nom))
+                    phi[:, 0] = 0.0
+                    phi[0, 0] = 1.0
+                else:
+                    phi = np.empty((k_in, 0), dtype=np.float64)
+                r_expected = r_nom
+            else:
+                # Uniform K=96 with exact integer/near-integer splits.
+                k_in = 96
+                p = np.full(k_in, 1.0 / k_in, dtype=np.float64)
+                phi = rng.standard_normal((k_in, d_nom)) if d_nom > 0 else np.empty((k_in, 0))
+                r_expected = r_nom
+
+            idx, w = randomized_moment_compress_1d(p, phi, k_tgt, rng, rank_cap_mode=True)
+            k0_exp = k_tgt - r_expected + 1
+            cap_exp = 1.0 / float(k0_exp)
+
+            _assert_compression_invariants(p, phi, idx, w, k_tgt, tol_moment=1.0e-11)
+            assert int(np.sum(w > 0.0)) <= k_tgt
+            assert float(np.max(w)) <= cap_exp + 1.0e-12, (
+                f"r={r_expected} mode={mode}: max(w)={float(np.max(w)):.6f} > 1/{k0_exp}={cap_exp:.6f}"
+            )
+            ess_slot, ess_hid = compute_compression_ess_stats(idx, w)
+            assert float(ess_slot) >= float(k0_exp) - 1.0e-9, (
+                f"r={r_expected} mode={mode}: ESS_slot={float(ess_slot):.4f} < {k0_exp}"
+            )
+            assert float(ess_slot) >= float(ess_hid) - 1.0e-12
+            if mode == 1 and float(p[0]) == 0.91 and r_expected < k_tgt:
+                # Heavy world p_0 = 0.91 MUST be split into >= floor(K_0 * 0.91) replica slots!
+                assert int(np.sum((idx == 0) & (w > 0.0))) >= math.floor(k0_exp * 0.91)
+                assert float(ess_slot) > 5.0 * float(ess_hid)
+            if mode == 3 and d_nom > 0:
+                assert abs(float(np.sum(w[idx == 0])) - 0.001) < 1.0e-12
+
+    # Batched verification: d_eff <= 6 per-root QR tightening + heavy-world bypass + hetero band.
+    g_b, k_b = 20, 192
+    p_b = np.empty((g_b, k_b), dtype=np.float64)
+    phi_b = np.zeros((g_b, k_b, 3), dtype=np.float64)
+    r_exp_b = np.empty(g_b, dtype=np.intp)
+    for g in range(g_b):
+        if g < 4:
+            # Quiet r_true = 1 (all constant) with heavy world.
+            p_b[g] = _skewed_infonce_p_with_heavy_world(rng, k_in=k_b, p0=0.40, target_ess=5.0)
+            phi_b[g] = 1.0
+            r_exp_b[g] = 1
+        elif g < 10:
+            # Rank-deficient d_eff = 3 <= 6: col 1 == col 2 -> r_true = 3 -> tighter K_0 = 30!
+            p_b[g] = _skewed_infonce_p_with_heavy_world(rng, k_in=k_b, p0=0.35, target_ess=6.0)
+            c0 = rng.standard_normal(k_b)
+            c1 = rng.standard_normal(k_b)
+            phi_b[g, :, 0] = c0
+            phi_b[g, :, 1] = c1
+            phi_b[g, :, 2] = 2.0 * c1 - 0.5 * c0 + 3.0
+            r_exp_b[g] = 3
+        elif g < 16:
+            # Full-rank r_true = 4 -> K_0 = 29.
+            p_b[g] = _sharp_weights(rng, k_b, scale=2.0)
+            phi_b[g] = rng.standard_normal((k_b, 3))
+            r_exp_b[g] = 4
+        else:
+            # Sparse heavy-world n_act = 8 <= k_tgt with p_0 = 0.91 -> bypass fix active!
+            p_b[g] = 0.0
+            p_b[g, 0] = 0.91
+            p_b[g, 1:8] = 0.09 / 7.0
+            phi_b[g, :8, :] = rng.standard_normal((8, 3))
+            r_exp_b[g] = 4
+
+    idx_b, w_b = randomized_moment_compress_batch(p_b, phi_b, k_tgt, seed=6002, rank_cap_mode=True)
+    es_b, eh_b = compute_compression_ess_stats(idx_b, w_b)
+    for g in range(g_b):
+        k0_g = k_tgt - int(r_exp_b[g]) + 1
+        _assert_compression_invariants(
+            p_b[g], phi_b[g], idx_b[g], w_b[g], k_tgt, tol_moment=1.0e-11
+        )
+        assert float(np.max(w_b[g])) <= 1.0 / float(k0_g) + 1.0e-12
+        assert float(es_b[g]) >= float(k0_g) - 1.0e-9
+        assert float(es_b[g]) >= float(eh_b[g]) - 1.0e-12
+        if g >= 16:
+            assert int(np.sum((idx_b[g] == 0) & (w_b[g] > 0.0))) >= math.floor(k0_g * 0.91)
+
+    # Also verify hetero band with d_eff = 9 > 6 (`r in {2, 4, 6, 10}`) in batch rank_cap_mode.
+    r_het = (2, 4, 6, 10)
+    g_h = 16
+    p_h = np.stack([_sharp_weights(rng, k_b, scale=2.1) for _ in range(g_h)], axis=0)
+    phi_h = np.zeros((g_h, k_b, 9), dtype=np.float64)
+    for g in range(g_h):
+        rg = r_het[g % len(r_het)]
+        phi_h[g, :, : rg - 1] = rng.standard_normal((k_b, rg - 1))
+    idx_h, w_h = randomized_moment_compress_batch(p_h, phi_h, k_tgt, seed=6003, rank_cap_mode=True)
+    es_h, _ = compute_compression_ess_stats(idx_h, w_h)
+    for g in range(g_h):
+        rg = r_het[g % len(r_het)]
+        k0_g = k_tgt - rg + 1
+        _assert_compression_invariants(
+            p_h[g], phi_h[g], idx_h[g], w_h[g], k_tgt, tol_moment=1.0e-11
+        )
+        assert float(np.max(w_h[g])) <= 1.0 / float(k0_g) + 1.0e-12
+        assert float(es_h[g]) >= float(k0_g) - 1.0e-9
+
+    # Monte Carlo martingale unbiasedness `|E[w] - p| <= 3.5 SE` across 4,000 draws (`k=32, r=4`).
+    k_mc, d_mc, n_mc = 64, 3, 4000
+    phi_mc = rng.standard_normal((k_mc, d_mc))
+    p_mc = np.empty(k_mc, dtype=np.float64)
+    p_mc[0] = 0.35
+    p_mc[1] = 0.001
+    p_mc[2:] = (1.0 - 0.351) / float(k_mc - 2)
+
+    m_mc = np.column_stack([np.ones(k_mc, dtype=np.float64), phi_mc])
+    q_mc, _ = np.linalg.qr(m_mc, mode="reduced")
+    u_raw = np.sin(2.0 * phi_mc[:, 0]) + 0.5 * (phi_mc[:, 1] ** 2) - np.cos(1.7 * phi_mc[:, 2])
+    u_orth = u_raw - q_mc @ (q_mc.T @ u_raw)
+    u_orth /= float(np.linalg.norm(u_orth))
+    exact_u = float(p_mc @ u_orth)
+    exact_mom = p_mc @ phi_mc
+
+    p_b_mc = np.broadcast_to(p_mc, (n_mc, k_mc)).copy()
+    phi_b_mc = np.broadcast_to(phi_mc, (n_mc, k_mc, d_mc)).copy()
+    idx_mc, w_mc = randomized_moment_compress_batch(
+        p_b_mc, phi_b_mc, k_tgt, seed=6004, rank_cap_mode=True
+    )
+    es_mc, _ = compute_compression_ess_stats(idx_mc, w_mc)
+    assert float(np.min(es_mc)) >= 29.0 - 1.0e-9
+    assert float(np.max(w_mc)) <= 1.0 / 29.0 + 1.0e-12
+    mom_mc = np.einsum("gk,gkd->gd", w_mc, phi_mc[idx_mc])
+    assert float(np.max(np.abs(mom_mc - exact_mom[None, :]))) < 1.0e-11
+
+    u_draws = np.sum(w_mc * u_orth[idx_mc], axis=1)
+    u_se = float(np.std(u_draws, ddof=1)) / math.sqrt(n_mc)
+    assert abs(float(np.mean(u_draws)) - exact_u) < 3.5 * u_se
+
+    p_acc = np.zeros(k_mc, dtype=np.float64)
+    p_sq = np.zeros(k_mc, dtype=np.float64)
+    for t in range(n_mc):
+        p_t = np.bincount(idx_mc[t], weights=w_mc[t], minlength=k_mc)
+        p_acc += p_t
+        p_sq += p_t * p_t
+    p_mean = p_acc / n_mc
+    p_se = np.sqrt(np.maximum(p_sq / n_mc - p_mean * p_mean, 0.0) / n_mc)
+    assert bool(np.all(np.abs(p_mean - p_mc) < 3.5 * p_se + 1.0e-13)), (
+        f"Max z-score {float(np.max(np.abs(p_mean - p_mc) / np.maximum(p_se, 1e-13))):.2f} >= 3.5"
+    )
+
+    # Also check sparse heavy-world (n_act=10 <= 32, p_0=0.91) 1D unbiasedness over 4,000 draws.
+    rng_sp = np.random.default_rng(6009)
+    n_sp = 4000
+    p_sp = np.zeros(10, dtype=np.float64)
+    p_sp[0] = 0.91
+    p_sp[1:] = 0.01
+    phi_sp = rng_sp.standard_normal((10, 3))
+    acc_sp = np.zeros(10, dtype=np.float64)
+    sq_sp = np.zeros(10, dtype=np.float64)
+    for _ in range(n_sp):
+        i_s, w_s = randomized_moment_compress_1d(p_sp, phi_sp, k_tgt, rng_sp, rank_cap_mode=True)
+        assert float(np.max(w_s)) <= 1.0 / 29.0 + 1.0e-12
+        p_t = np.bincount(i_s, weights=w_s, minlength=10)
+        acc_sp += p_t
+        sq_sp += p_t * p_t
+    pm_sp = acc_sp / n_sp
+    pse_sp = np.sqrt(np.maximum(sq_sp / n_sp - pm_sp * pm_sp, 0.0) / n_sp)
+    assert bool(np.all(np.abs(pm_sp - p_sp) < 3.5 * pse_sp + 1.0e-13))
+
+
+def test_report6_compute_compression_ess_stats_and_two_stage_phi_stage1() -> None:
+    """Breakthrough #7 (§14.6): ess_slot vs ess_hidden telemetry + distinct phi_stage1 two-stage."""
+    # 1. Unique indices: ess_slot == ess_hidden identically (1D and 2D).
+    idx_u = np.arange(32, dtype=np.int32)
+    w_u = np.full(32, 1.0 / 32.0, dtype=np.float64)
+    es_u, eh_u = compute_compression_ess_stats(idx_u, w_u)
+    assert es_u.shape == () and eh_u.shape == ()
+    assert math.isclose(float(es_u), 32.0, rel_tol=0.0, abs_tol=1.0e-12)
+    assert math.isclose(float(eh_u), 32.0, rel_tol=0.0, abs_tol=1.0e-12)
+
+    w_skew_u = np.array([0.5, 0.25, 0.15, 0.10, 0.0, 0.0], dtype=np.float64)
+    idx_skew_u = np.array([10, 20, 30, 40, 10, 50], dtype=np.int32)
+    es_su, eh_su = compute_compression_ess_stats(idx_skew_u, w_skew_u)
+    exp_su = 1.0 / float(np.sum(w_skew_u * w_skew_u))
+    assert math.isclose(float(es_su), exp_su, abs_tol=1.0e-12)
+    assert math.isclose(float(eh_su), exp_su, abs_tol=1.0e-12)
+
+    # 2. Replicated heavy world: 26 slots of world 7 + 3 slots of worlds {8,9,10} at 1/29 + 3 zero pads.
+    idx_rep = np.array([7] * 26 + [8, 9, 10, 11, 12, 13], dtype=np.int32)
+    w_rep = np.array([1.0 / 29.0] * 29 + [0.0, 0.0, 0.0], dtype=np.float64)
+    es_r, eh_r = compute_compression_ess_stats(idx_rep, w_rep)
+    exp_eh = 1.0 / ((26.0 / 29.0) ** 2 + 3.0 * (1.0 / 29.0) ** 2)
+    assert math.isclose(float(es_r), 29.0, abs_tol=1.0e-12)
+    assert math.isclose(float(eh_r), exp_eh, abs_tol=1.0e-12)
+    assert float(es_r) > float(eh_r)
+
+    # 3. Batched 2D including an all-zero invalid row.
+    idx_2d = np.stack([idx_u, idx_rep, np.zeros(32, dtype=np.int32)], axis=0)
+    w_2d = np.stack([w_u, w_rep, np.zeros(32, dtype=np.float64)], axis=0)
+    es_2d, eh_2d = compute_compression_ess_stats(idx_2d, w_2d)
+    assert es_2d.shape == (3,) and eh_2d.shape == (3,)
+    assert math.isclose(float(es_2d[0]), 32.0, abs_tol=1.0e-12)
+    assert math.isclose(float(eh_2d[0]), 32.0, abs_tol=1.0e-12)
+    assert math.isclose(float(es_2d[1]), 29.0, abs_tol=1.0e-12)
+    assert math.isclose(float(eh_2d[1]), exp_eh, abs_tol=1.0e-12)
+    assert float(es_2d[2]) == 0.0 and float(eh_2d[2]) == 0.0
+
+    # 4. Two-stage compression with distinct phi_stage0 (rank<=4) and phi_stage1 (rank<=2).
+    rng = np.random.default_rng(6005)
+    g_sz, k_prop = 12, 192
+    worlds = rng.integers(0, 4, size=(g_sz, k_prop, 4, 37), dtype=np.uint8)
+    wv = np.ones((g_sz, k_prop), dtype=np.uint8)
+    wv[0, :] = 0  # invalid root
+    log_w = rng.standard_normal((g_sz, k_prop)) * 2.3
+    log_w[1, 0] = 6.0  # heavy world root
+    phi0 = rng.standard_normal((g_sz, k_prop, 3))  # Stage 0: 4 actions -> 3 diffs (r <= 4)
+    phi1 = rng.standard_normal((g_sz, k_prop, 1))  # Stage 1: 2 survivors -> 1 diff (r <= 2)
+
+    res = compress_worlds_two_stage_np(
+        worlds,
+        wv,
+        log_w,
+        phi0,
+        k_stage0=32,
+        k_stage1=32,
+        seed=6006,
+        rank_cap_mode=True,
+        phi_stage1=phi1,
+    )
+    # NamedTuple arity backward-compatible (11 fields), telemetry exposed via properties.
+    assert len(res) == 11
+    assert res.ess_slot_stage0[0] == 0.0 and res.ess_hidden_stage0[0] == 0.0
+    assert res.ess_slot_stage1[0] == 0.0 and res.ess_hidden_stage1[0] == 0.0
+
+    for g in range(1, g_sz):
+        lw = log_w[g] - float(np.max(log_w[g]))
+        p_g = np.exp(np.maximum(lw, -700.0))
+        p_g /= float(np.sum(p_g))
+        _assert_compression_invariants(p_g, phi0[g], res.idx_stage0[g], res.w_stage0[g], 32)
+        _assert_compression_invariants(p_g, phi1[g], res.idx_stage1[g], res.w_stage1[g], 32)
+        assert float(np.max(res.w_stage0[g])) <= 1.0 / 29.0 + 1.0e-12
+        assert float(np.max(res.w_stage1[g])) <= 1.0 / 31.0 + 1.0e-12
+        assert float(res.ess_slot_stage0[g]) >= 29.0 - 1.0e-9
+        assert float(res.ess_slot_stage1[g]) >= 31.0 - 1.0e-9
+        assert float(res.ess_slot_stage0[g]) >= float(res.ess_hidden_stage0[g]) - 1.0e-12
+        assert float(res.ess_slot_stage1[g]) >= float(res.ess_hidden_stage1[g]) - 1.0e-12
+    # Heavy world root 1 strictly separates slot ESS from hidden-world ESS.
+    assert float(res.ess_slot_stage0[1]) > 2.0 * float(res.ess_hidden_stage0[1])
+    assert float(res.ess_slot_stage1[1]) > 2.0 * float(res.ess_hidden_stage1[1])
+
+
+def test_report6_action_diff_features_scoring_avoid4_and_rank_cap_e2e() -> None:
+    """Breakthrough #6 + #7: dealer 6x vs 4x, multi-ron, Avoid4 cliff, and rank-cap exact preservation."""
+    # Part 1: Exact dealer 6x vs non-dealer 4x, honba/kyotaku, multi-ron, high-bit face 33.
+    g_sz, k_sz = 2, 4
+    phys = np.zeros((g_sz, k_sz, 3, 4), dtype=np.uint32)
+    tok = np.zeros((g_sz, 39, 128), dtype=np.uint16)
+
+    for g in range(g_sz):
+        for s in range(4):
+            tok[g, 34 + s, 12] = _f32_to_bf16_u16(0.25)  # all 25,000 pts
+        tok[g, 38, 7] = _f32_to_bf16_u16(0.5)  # South 1
+    # Root 0: opp 0 is dealer, honba=2 (+600), kyotaku=1 (+1000).
+    tok[0, 35, 4] = _f32_to_bf16_u16(1.0)
+    tok[0, 38, 12] = _f32_to_bf16_u16(2.0 / 8.0)
+    tok[0, 38, 13] = _f32_to_bf16_u16(1.0 / 4.0)
+    # Root 1: no opp is dealer (Hero is dealer), honba=0, kyotaku=0.
+
+    shortlist = np.array([[4, 10, 33, -1], [4, 10, 33, 20]], dtype=np.int32)
+
+    # World k=0: opp 0 has legal Ron on face 4 with mean_bp=2000 (dealer 12k vs non-dealer 8k).
+    phys[:, 0, 0, 1] = np.uint32(1 << 4)
+    phys[:, 0, 0, 3] = _pack_w3_mean_bp(2000)
+
+    # World k=1: opp 1 (non-dealer on both roots) has legal Ron on face 10 with mean_bp=240 (1000 pts).
+    phys[:, 1, 1, 1] = np.uint32(1 << 10)
+    phys[:, 1, 1, 3] = _pack_w3_mean_bp(240)
+
+    # World k=2: multi-ron on face 33 (bit 3 in w2!) by opp 0 (bp=2000) AND opp 2 (bp=1000).
+    phys[:, 2, 0, 2] = np.uint32(1 << 3)
+    phys[:, 2, 0, 3] = _pack_w3_mean_bp(2000)
+    phys[:, 2, 2, 2] = np.uint32(1 << 3)
+    phys[:, 2, 2, 3] = _pack_w3_mean_bp(1000)
+
+    # World k=3: single Ron on face 33 by opp 0 alone (bp=2000) for multi-ron dominance check.
+    phys[:, 3, 0, 2] = np.uint32(1 << 3)
+    phys[:, 3, 0, 3] = _pack_w3_mean_bp(2000)
+
+    payoff = (90.0, 45.0, 0.0, -135.0)
+    pay_arr = np.asarray(payoff, dtype=np.float64)
+    phi_diff, ctrl_all = build_action_diff_compression_features_np(
+        phys, tok, shortlist, payoff=payoff, incumbent_col=0
+    )
+    assert phi_diff.shape == (g_sz, k_sz, 3) and phi_diff.dtype == np.float64
+    assert ctrl_all.shape == (g_sz, k_sz, 4) and ctrl_all.dtype == np.float64
+
+    # Non-Ron worlds & padded slot -1 have exact 0.0 control value.
+    assert ctrl_all[0, 0, 3] == 0.0
+    assert ctrl_all[0, 1, 0] == 0.0
+    assert ctrl_all[1, 0, 1] == 0.0
+
+    # Exact score-transfer verification on root 0 k=0 (dealer 6x: 12000 + 600 honba, +1000 kyotaku).
+    u_r0 = float(_soft_placement_utility_np(np.array([25000.0] * 4), np.array(0.5), pay_arr))
+    sc_r0_k0 = np.array([25000.0 - 12600.0, 25000.0 + 13600.0, 25000.0, 25000.0])
+    exp_r0_k0 = float(_soft_placement_utility_np(sc_r0_k0, np.array(0.5), pay_arr)) - u_r0
+    assert math.isclose(float(ctrl_all[0, 0, 0]), exp_r0_k0, abs_tol=1.0e-12)
+
+    # Exact score-transfer verification on root 1 k=0 (non-dealer 4x: 8000, 0 honba/kyotaku).
+    sc_r1_k0 = np.array([25000.0 - 8000.0, 25000.0 + 8000.0, 25000.0, 25000.0])
+    exp_r1_k0 = float(_soft_placement_utility_np(sc_r1_k0, np.array(0.5), pay_arr)) - u_r0
+    assert math.isclose(float(ctrl_all[1, 0, 0]), exp_r1_k0, abs_tol=1.0e-12)
+    assert ctrl_all[0, 0, 0] < ctrl_all[1, 0, 0] < 0.0  # dealer 6x + bonus strictly worse than 4x
+
+    # Exact ceil-100 non-dealer 240bp -> 1000 pts on root 1 k=1.
+    sc_r1_k1 = np.array([25000.0 - 1000.0, 25000.0, 25000.0 + 1000.0, 25000.0])
+    exp_r1_k1 = float(_soft_placement_utility_np(sc_r1_k1, np.array(0.5), pay_arr)) - u_r0
+    assert math.isclose(float(ctrl_all[1, 1, 1]), exp_r1_k1, abs_tol=1.0e-12)
+
+    # Exact multi-ron on root 0 k=2: opp 0 (dealer, first winner) gets 12000+600+1000=13600,
+    # opp 2 (non-dealer) gets 4000, Hero pays 12000+4000+600=16600.
+    sc_r0_k2 = np.array([25000.0 - 16600.0, 25000.0 + 13600.0, 25000.0, 25000.0 + 4000.0])
+    exp_r0_k2 = float(_soft_placement_utility_np(sc_r0_k2, np.array(0.5), pay_arr)) - u_r0
+    assert math.isclose(float(ctrl_all[0, 2, 2]), exp_r0_k2, abs_tol=1.0e-12)
+    assert ctrl_all[0, 2, 2] < ctrl_all[0, 3, 2] < 0.0  # double ron strictly worse than single ron
+
+    # Paired differences check (`incumbent_col=0` and `incumbent_col=2`).
+    for j, c in enumerate((1, 2, 3)):
+        assert np.allclose(phi_diff[:, :, j], ctrl_all[:, :, c] - ctrl_all[:, :, 0], atol=1.0e-12)
+    phi_inc2, _ = build_action_diff_compression_features_np(
+        phys, tok, shortlist, payoff=payoff, incumbent_col=2
+    )
+    for j, c in enumerate((0, 1, 3)):
+        assert np.allclose(phi_inc2[:, :, j], ctrl_all[:, :, c] - ctrl_all[:, :, 2], atol=1.0e-12)
+
+    # Part 2: Avoid4 placement cliff sensitivity (Report #6 §13.3):
+    # Losing 2,000 pts near 4th has strictly larger |C_m| than losing 8,000 pts safely in 2nd!
+    tok_cliff = np.zeros((2, 39, 128), dtype=np.float32)
+    # Root 0: Hero=14,500 (3rd, +1,000 above 4th), opps=[40,000, 32,000, 13,500], South 3 (0.75).
+    tok_cliff[0, 34:38, 12] = np.array([14500.0, 40000.0, 32000.0, 13500.0]) / 100000.0
+    tok_cliff[0, 38, 7] = 0.75
+    # Root 1: Hero=33,000 (safely 2nd), opps=[45,000, 12,000, 10,000], South 3 (0.75).
+    tok_cliff[1, 34:38, 12] = np.array([33000.0, 45000.0, 12000.0, 10000.0]) / 100000.0
+    tok_cliff[1, 38, 7] = 0.75
+
+    phys_cliff = np.zeros((2, 2, 3, 4), dtype=np.uint32)
+    # Root 0 k=0: lose 2,000 pts (bp=500, non-dealer) to 4th place (opp 2).
+    phys_cliff[0, 0, 2, 1] = np.uint32(1 << 5)
+    phys_cliff[0, 0, 2, 3] = _pack_w3_mean_bp(500)
+    # Root 1 k=0: lose 8,000 pts (bp=2000, non-dealer) to 1st place (opp 0).
+    phys_cliff[1, 0, 0, 1] = np.uint32(1 << 5)
+    phys_cliff[1, 0, 0, 3] = _pack_w3_mean_bp(2000)
+
+    sl_cliff = np.array([[5, 6], [5, 6]], dtype=np.int32)
+    _, ctrl_cliff = build_action_diff_compression_features_np(
+        phys_cliff, tok_cliff, sl_cliff, payoff=payoff
+    )
+    loss_2k_near_4th = abs(float(ctrl_cliff[0, 0, 0]))
+    loss_8k_safe_2nd = abs(float(ctrl_cliff[1, 0, 0]))
+    assert loss_2k_near_4th > 10.0 * loss_8k_safe_2nd, (
+        f"Expected Avoid4 cliff |C(-2k near 4th)|={loss_2k_near_4th:.2f} >> "
+        f"|C(-8k safe 2nd)|={loss_8k_safe_2nd:.2f}"
+    )
+
+    # Part 3: per_world_ron_du direct override + M=2 / M=1 / M=0 shapes.
+    rng = np.random.default_rng(6007)
+    du_ov = rng.standard_normal((2, 4, 2))
+    phi_ov, ctrl_ov = build_action_diff_compression_features_np(
+        phys, tok, np.array([[4, 10], [4, 10]], dtype=np.int32), per_world_ron_du=du_ov
+    )
+    assert np.array_equal(ctrl_ov, du_ov)
+    assert phi_ov.shape == (2, 4, 1)
+    assert np.allclose(phi_ov[:, :, 0], du_ov[:, :, 1] - du_ov[:, :, 0], atol=1.0e-12)
+
+    phi_m1, ctrl_m1 = build_action_diff_compression_features_np(
+        phys, tok, np.array([[4], [10]], dtype=np.int32)
+    )
+    assert phi_m1.shape == (2, 4, 0) and ctrl_m1.shape == (2, 4, 1)
+
+    # Part 4: End-to-end exact pathwise preservation of all 3 paired action differences
+    # C_{1b}, C_{2b}, C_{3b} under rank_cap_mode=True with ESS_slot >= 29.0 (and >= 31.0 for M=2).
+    g_e2e, k_e2e = 24, 192
+    phys_e2e = np.zeros((g_e2e, k_e2e, 3, 4), dtype=np.uint32)
+    tok_e2e = np.zeros((g_e2e, 39, 128), dtype=np.float32)
+    sl_e2e = rng.integers(0, 34, size=(g_e2e, 4), dtype=np.int32)
+    for g in range(g_e2e):
+        # Ensure 4 distinct shortlist faces per root so all 3 action differences are active.
+        sl_e2e[g] = rng.choice(34, size=4, replace=False).astype(np.int32)
+        sc = rng.uniform(12000.0, 38000.0, size=4)
+        tok_e2e[g, 34:38, 12] = (sc / 100000.0).astype(np.float32)
+        tok_e2e[g, 35 + (g % 3), 4] = 1.0
+        tok_e2e[g, 38, 7] = float(rng.uniform(0.1, 1.0))
+        tok_e2e[g, 38, 12] = float(rng.integers(0, 4)) / 8.0
+        tok_e2e[g, 38, 13] = float(rng.integers(0, 3)) / 4.0
+        for o in range(3):
+            # Populate realistic Ron events across the 4 shortlist tiles with varying bp.
+            hit_worlds = rng.random(k_e2e) < 0.18
+            for k in np.flatnonzero(hit_worlds).tolist():
+                f_pick = int(sl_e2e[g, int(rng.integers(0, 4))])
+                if f_pick < 32:
+                    phys_e2e[g, k, o, 1] |= np.uint32(1 << f_pick)
+                else:
+                    phys_e2e[g, k, o, 2] |= np.uint32(1 << (2 + (f_pick - 32)))
+                bp_pick = int(rng.choice([240, 480, 960, 2000, 3000]))
+                phys_e2e[g, k, o, 3] = _pack_w3_mean_bp(bp_pick)
+
+    phi4, ctrl4 = build_action_diff_compression_features_np(
+        phys_e2e, tok_e2e, sl_e2e, payoff=payoff
+    )
+    phi2, _ = build_action_diff_compression_features_np(
+        phys_e2e, tok_e2e, sl_e2e[:, :2], payoff=payoff
+    )
+    assert phi4.shape == (g_e2e, k_e2e, 3)
+    assert phi2.shape == (g_e2e, k_e2e, 1)
+
+    worlds_e2e = rng.integers(0, 4, size=(g_e2e, k_e2e, 4, 37), dtype=np.uint8)
+    wv_e2e = np.ones((g_e2e, k_e2e), dtype=np.uint8)
+    log_w_e2e = rng.standard_normal((g_e2e, k_e2e)) * 2.1
+    log_w_e2e[0, 0] = 6.5  # strong heavy-world peak
+
+    res_e2e = compress_worlds_two_stage_np(
+        worlds_e2e,
+        wv_e2e,
+        log_w_e2e,
+        phi4,
+        k_stage0=32,
+        k_stage1=32,
+        seed=6008,
+        rank_cap_mode=True,
+        phi_stage1=phi2,
+    )
+    for g in range(g_e2e):
+        lw = log_w_e2e[g] - float(np.max(log_w_e2e[g]))
+        p_g = np.exp(np.maximum(lw, -700.0))
+        p_g /= float(np.sum(p_g))
+
+        # Exact pathwise preservation of all 3 paired action differences C_{1b}, C_{2b}, C_{3b}!
+        for c in (1, 2, 3):
+            diff_exact = float(p_g @ (ctrl4[g, :, c] - ctrl4[g, :, 0]))
+            diff_comp = float(
+                res_e2e.w_stage0[g]
+                @ (ctrl4[g, res_e2e.idx_stage0[g], c] - ctrl4[g, res_e2e.idx_stage0[g], 0])
+            )
+            assert abs(diff_comp - diff_exact) < 1.0e-11
+        assert float(np.max(res_e2e.w_stage0[g])) <= 1.0 / 29.0 + 1.0e-12
+        assert float(res_e2e.ess_slot_stage0[g]) >= 29.0 - 1.0e-9
+
+        # Stage 1 (2 survivors -> 1 paired difference): ESS_slot >= 31.0, max_w <= 1/31!
+        diff1_exact = float(p_g @ (ctrl4[g, :, 1] - ctrl4[g, :, 0]))
+        diff1_comp = float(
+            res_e2e.w_stage1[g]
+            @ (ctrl4[g, res_e2e.idx_stage1[g], 1] - ctrl4[g, res_e2e.idx_stage1[g], 0])
+        )
+        assert abs(diff1_comp - diff1_exact) < 1.0e-11
+        assert float(np.max(res_e2e.w_stage1[g])) <= 1.0 / 31.0 + 1.0e-12
+        assert float(res_e2e.ess_slot_stage1[g]) >= 31.0 - 1.0e-9

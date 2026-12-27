@@ -30,16 +30,85 @@ import numpy as np
 from scipy.linalg import qr as sp_qr
 from scipy.linalg.blas import daxpy, dger
 
+_TOK_ALL_SEAT_SLICE: slice = slice(34, 38)
 _TOK_OPP_SEAT_SLICE: slice = slice(35, 38)
 _TOK_SEAT_COL_IS_DEALER: int = 4
+_TOK_SEAT_COL_SCORE: int = 12
 _TOK_TILE_COL_IS_OWN_WAIT: int = 16
 _TOK_TILE_COL_IS_EFFECTIVE: int = 17
+_TOK_MATCH_ROW: int = 38
+_TOK_MATCH_COL_ROUND_PROG: int = 7
+_TOK_MATCH_COL_HONBA: int = 12
+_TOK_MATCH_COL_KYOTAKU: int = 13
 _MAX_SHORTLIST: int = 4
 _CONST_FEATURE_EPS: float = 1.0e-14
 _PIVOT_REL_TOL: float = 1.0e-4
 _TABLEAU_MAX_BOUND: float = 1.0e5
 _SUM_DRIFT_TOL: float = 1.0e-6
 _ZERO_SNAP_EPS: float = 1.0e-15
+
+
+def compute_compression_ess_stats(
+    indices: np.ndarray,
+    weights: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute `(ess_slot, ess_hidden)` distinguishing rollout-slot ESS from hidden-world ESS.
+
+    Matches Deep Report #6 §14.6:
+      - `ess_slot = 1 / sum_s w_s^2` (averaging power over independent continuation rollouts).
+      - `ess_hidden = 1 / sum_h (sum_{s: idx[s] == h} w_s)^2` (effective distinct hidden worlds).
+
+    Supports both 1D `[K]` (returns 0-d float64 arrays) and 2D `[G, K]` (returns `[G]` float64).
+    """
+    idx_arr = np.asarray(indices, dtype=np.int64)
+    w_arr = np.asarray(weights, dtype=np.float64)
+    if idx_arr.shape != w_arr.shape or idx_arr.ndim not in (1, 2):
+        raise ValueError(
+            f"indices and weights must share 1D [K] or 2D [G, K] shape, "
+            f"got {idx_arr.shape} and {w_arr.shape}"
+        )
+    unbatched = idx_arr.ndim == 1
+    if unbatched:
+        idx_2d = idx_arr[None, :]
+        w_2d = w_arr[None, :]
+    else:
+        idx_2d = idx_arr
+        w_2d = w_arr
+
+    g_sz, k_sz = int(idx_2d.shape[0]), int(idx_2d.shape[1])
+    if g_sz == 0 or k_sz == 0:
+        z = np.zeros((g_sz,), dtype=np.float64)
+        if unbatched:
+            return np.asarray(0.0, dtype=np.float64), np.asarray(0.0, dtype=np.float64)
+        return z, z.copy()
+
+    w_pos = np.where(np.isfinite(w_2d) & (w_2d > 0.0), w_2d, 0.0)
+    w_sum = np.sum(w_pos, axis=1)
+    has_mass = w_sum > 0.0
+    wn = np.where(has_mass[:, None], w_pos / np.maximum(w_sum[:, None], 1.0e-300), 0.0)
+    ess_slot = np.where(has_mass, 1.0 / np.maximum(np.sum(wn * wn, axis=1), 1.0e-300), 0.0)
+
+    ord_i = np.argsort(idx_2d, axis=1)
+    s_idx = np.take_along_axis(idx_2d, ord_i, axis=1)
+    s_w = np.take_along_axis(wn, ord_i, axis=1)
+    flat_g = np.repeat(np.arange(g_sz, dtype=np.intp), k_sz)
+    flat_idx = s_idx.ravel()
+    flat_w = s_w.ravel()
+    starts = np.empty(g_sz * k_sz, dtype=bool)
+    starts[0] = True
+    starts[1:] = (flat_g[1:] != flat_g[:-1]) | (flat_idx[1:] != flat_idx[:-1])
+    start_pos = np.flatnonzero(starts)
+    grp_w = np.add.reduceat(flat_w, start_pos)
+    grp_g = flat_g[start_pos]
+    sum_h_sq = np.bincount(grp_g, weights=grp_w * grp_w, minlength=g_sz)
+    ess_hidden = np.where(has_mass, 1.0 / np.maximum(sum_h_sq, 1.0e-300), 0.0)
+
+    if unbatched:
+        return (
+            np.asarray(ess_slot[0], dtype=np.float64),
+            np.asarray(ess_hidden[0], dtype=np.float64),
+        )
+    return ess_slot, ess_hidden
 
 
 class TwoStageCompressionResult(NamedTuple):
@@ -56,6 +125,26 @@ class TwoStageCompressionResult(NamedTuple):
     ess_frac: np.ndarray
     extra_stage0: tuple[np.ndarray, ...]
     extra_stage1: tuple[np.ndarray, ...]
+
+    @property
+    def ess_slot_stage0(self) -> np.ndarray:
+        """Per-root Stage-0 rollout-slot ESS `1 / sum_s w_s^2` (`[G]` float64)."""
+        return compute_compression_ess_stats(self.idx_stage0, self.w_stage0)[0]
+
+    @property
+    def ess_hidden_stage0(self) -> np.ndarray:
+        """Per-root Stage-0 distinct-hidden-world ESS (`[G]` float64)."""
+        return compute_compression_ess_stats(self.idx_stage0, self.w_stage0)[1]
+
+    @property
+    def ess_slot_stage1(self) -> np.ndarray:
+        """Per-root Stage-1 rollout-slot ESS `1 / sum_s w_s^2` (`[G]` float64)."""
+        return compute_compression_ess_stats(self.idx_stage1, self.w_stage1)[0]
+
+    @property
+    def ess_hidden_stage1(self) -> np.ndarray:
+        """Per-root Stage-1 distinct-hidden-world ESS (`[G]` float64)."""
+        return compute_compression_ess_stats(self.idx_stage1, self.w_stage1)[1]
 
 
 def _bf16_u16_to_f32(arr: np.ndarray) -> np.ndarray:
@@ -953,21 +1042,34 @@ def _compress_box_split_1d(
     k_tgt: int,
     rng: np.random.Generator,
     tol: float,
+    *,
+    rank_cap_mode: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Exact 3-step Integer-Split + Box-Constrained `[0, 1/k]` Tillé Cube compression."""
+    """Exact 3-step Integer-Split + Box-Constrained Tillé Cube compression.
+
+    When `rank_cap_mode=True` (Deep Report #6 §14.2 / Lean Theorem #113), scales by
+    `K_0 = k_tgt - r_eff + 1` so total positive slots `<= k_tgt`, every slot weight
+    strictly satisfies `w_s <= 1 / (k_tgt - r_eff + 1)`, and `ESS_slot >= k_tgt - r_eff + 1`.
+    """
     r_eff = int(M_act.shape[0])
     if r_eff >= k_tgt or k_tgt <= 1:
         return _compress_core_1d(M_act, idx_in, p_in, k_tgt, rng, tol)
 
-    u = float(k_tgt) * p_in
+    k_scale = (k_tgt - r_eff + 1) if rank_cap_mode else k_tgt
+    inv_k = 1.0 / float(k_scale)
+    u = float(k_scale) * p_in
     m_raw = np.floor(u).astype(np.int64)
     u_rem_raw = np.maximum(u - m_raw, 0.0)
     m_tot_raw = int(np.sum(m_raw))
     rem_nz = u_rem_raw > _ZERO_SNAP_EPS
     n_rem_nz = int(np.sum(rem_nz))
-    inv_k = 1.0 / float(k_tgt)
 
-    # Exact-fit shortcut (e.g. exact integer multiples of 1/k).
+    if rank_cap_mode and m_tot_raw >= k_scale:
+        m_use = m_raw if m_tot_raw == k_scale else _cap_integer_splits_1d(u, k_scale)
+        ones_idx = np.repeat(idx_in, m_use)
+        return ones_idx, np.full(int(ones_idx.size), inv_k, dtype=np.float64)
+
+    # Exact-fit shortcut (e.g. exact integer multiples of 1/k_scale or sparse heavy-world split).
     if m_tot_raw + n_rem_nz <= k_tgt:
         ones_idx = np.repeat(idx_in, m_raw) if m_tot_raw > 0 else np.empty(0, dtype=np.intp)
         if n_rem_nz == 0:
@@ -985,8 +1087,8 @@ def _compress_box_split_1d(
         out_idx = np.concatenate([ones_0, ones_1]) if m_tot_raw > 0 else ones_1
         return out_idx, np.full(int(out_idx.size), inv_k, dtype=np.float64)
 
-    cap = k_tgt - r_eff
-    if m_tot_raw >= cap:
+    cap = k_scale if rank_cap_mode else (k_tgt - r_eff)
+    if (not rank_cap_mode) and m_tot_raw >= cap:
         # Case B: deterministic integer splits already fill `cap = k_tgt - r_eff` slots.
         m_cap = _cap_integer_splits_1d(u, cap)
         m_used = int(np.sum(m_cap))
@@ -996,7 +1098,7 @@ def _compress_box_split_1d(
         f_idx = idx_in[nz]
         f_u = u_rem[nz]
     else:
-        # Case A: lock `m_raw` deterministic copies, then run `[0, 1]` box flight up to `cap`.
+        # Case A (and always for `rank_cap_mode`): lock `m_raw` copies, then run `[0, 1]` flight.
         ones_0 = np.repeat(idx_in, m_raw) if m_tot_raw > 0 else np.empty(0, dtype=np.intp)
         ones_1, f_idx, f_u = _box_flight_1d(
             M_act, idx_in[rem_nz], u_rem_raw[rem_nz], cap - m_tot_raw, rng, tol
@@ -1005,6 +1107,8 @@ def _compress_box_split_1d(
 
     n_ones = int(ones_idx.size)
     n_f = int(f_idx.size)
+    if rank_cap_mode and n_ones >= k_scale:
+        return ones_idx[:k_scale], np.full(k_scale, inv_k, dtype=np.float64)
     if n_f == 0:
         return ones_idx, np.full(n_ones, inv_k, dtype=np.float64)
     if n_ones + n_f <= k_tgt:
@@ -1016,7 +1120,8 @@ def _compress_box_split_1d(
         )
         return out_idx, out_w
 
-    # Step 3: compress remaining fractional mass into exact `k_left >= r_eff` core slots.
+    # Step 3: compress remaining fractional mass into exact `k_left >= r_eff` core slots
+    # (defensive fallback only in `rank_cap_mode` if `max_refactors` exited early).
     k_left = max(r_eff, k_tgt - n_ones)
     f_sum = float(np.sum(f_u))
     if f_sum <= _ZERO_SNAP_EPS:
@@ -1093,6 +1198,7 @@ def randomized_moment_compress_1d(
     retain_top_m: int = 0,
     tol: float = 1.0e-12,
     box_split: bool = True,
+    rank_cap_mode: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compress a 1D discrete distribution `(p, phi)` to `<= max(k_target, rank)` support.
 
@@ -1101,8 +1207,11 @@ def randomized_moment_compress_1d(
     exact integer copy splitting (`floor(k * p_i)` independent `1/k` slots) plus a
     box-constrained `[0, 1/k]` Tillé Cube flight phase locking up to `k - rank` equal-weight
     slots before simplex core compression, maximizing stochastic-rollout ESS while keeping
-    exact `< 1e-12` moment preservation. Pass `box_split=False` for legacy unbounded-cone
-    Hayakawa tree recombination.
+    exact `< 1e-12` moment preservation. When `rank_cap_mode=True` (with `box_split=True`),
+    uses Deep Report #6 §14.2 / Lean Theorem #113 `K_0 = k_target - r_eff + 1` scaling so
+    every slot strictly obeys `w_s <= 1 / (k_target - r_eff + 1)` and `ESS_slot >= K_0`
+    (splitting heavy worlds even when `|supp(p)| <= k_target`). Pass `box_split=False` for
+    legacy unbounded-cone Hayakawa tree recombination.
 
     Args:
         p: `[K]` non-negative weights summing to a positive value (normalized to 1.0).
@@ -1116,6 +1225,8 @@ def randomized_moment_compress_1d(
         tol: Pivot and support tolerance (default `1e-12`).
         box_split: If `True` (default), use integer copy splitting + `[0, 1/k]` Tillé Cube
             box flight phase; if `False`, use legacy unbounded simplex-cone pivots.
+        rank_cap_mode: If `True` (with `box_split=True`), enforce sharp Theorem #113
+            `K_0 = k_target - r_eff + 1` box scaling and heavy-world splitting.
 
     Returns:
         `(selected_indices, weights)` with dtypes `(int32, float64)` and equal length
@@ -1151,9 +1262,12 @@ def randomized_moment_compress_1d(
         raise ValueError("p must have strictly positive total mass")
     p_norm = p_clean / p_sum
 
+    use_rank_cap = bool(box_split and rank_cap_mode)
     active = np.flatnonzero(p_norm > _ZERO_SNAP_EPS)
     n_act = int(active.size)
-    if n_act <= k_tgt:
+    if n_act <= k_tgt and (
+        (not use_rank_cap) or float(np.max(p_norm[active])) <= 1.0 / float(k_tgt) + tol_f
+    ):
         return _pad_and_sort_output(active, p_norm[active], k_tot, k_tgt)
 
     gen = _coerce_rng(rng)
@@ -1169,7 +1283,11 @@ def randomized_moment_compress_1d(
         M_act = _extract_independent_rows(M_act, tol_f)
 
     r_eff = int(M_act.shape[0])
-    if n_act <= max(k_tgt, r_eff):
+    if n_act <= max(k_tgt, r_eff) and (
+        (not use_rank_cap)
+        or r_eff > k_tgt
+        or float(np.max(p_act)) <= 1.0 / float(k_tgt - r_eff + 1) + tol_f
+    ):
         return _pad_and_sort_output(active, p_act, k_tot, k_tgt)
 
     if ret_m > 0:
@@ -1195,6 +1313,7 @@ def randomized_moment_compress_1d(
                         k_unf_target,
                         gen,
                         tol_f,
+                        rank_cap_mode=use_rank_cap,
                     )
                 else:
                     u_rel, u_p_norm = _compress_core_1d(
@@ -1219,12 +1338,18 @@ def randomized_moment_compress_1d(
 
         comb_loc = np.concatenate([frozen_loc, surv_unf_loc])
         comb_p = np.concatenate([p_act[frozen_loc], surv_unf_p])
-        if int(comb_loc.size) <= max(k_tgt, r_eff):
+        if int(comb_loc.size) <= max(k_tgt, r_eff) and (
+            (not use_rank_cap)
+            or r_eff > k_tgt
+            or float(np.max(comb_p)) <= 1.0 / float(k_tgt - r_eff + 1) + tol_f
+        ):
             return _pad_and_sort_output(active[comb_loc], comb_p, k_tot, k_tgt)
 
         # Phase 2: unfreeze so support strictly reaches `<= max(k_target, rank)`.
         if box_split:
-            s_loc, s_p = _compress_box_split_1d(M_act, comb_loc, comb_p, k_tgt, gen, tol_f)
+            s_loc, s_p = _compress_box_split_1d(
+                M_act, comb_loc, comb_p, k_tgt, gen, tol_f, rank_cap_mode=use_rank_cap
+            )
         else:
             s_loc, s_p = _compress_core_1d(M_act, comb_loc, comb_p, k_tgt, gen, tol_f)
         return _pad_and_sort_output(active[s_loc], s_p, k_tot, k_tgt)
@@ -1237,6 +1362,7 @@ def randomized_moment_compress_1d(
             k_tgt,
             gen,
             tol_f,
+            rank_cap_mode=use_rank_cap,
         )
         return _pad_and_sort_output(active[s_loc], s_p, k_tot, k_tgt)
 
@@ -2327,16 +2453,20 @@ def _compress_batch_box_split_same_r(
     k_tgt: int,
     rng: np.random.Generator,
     tol: float,
+    *,
+    rank_cap_mode: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Vectorized 3-step box-split compression for `B` roots sharing exact rank `2 <= r < k_tgt`."""
     b_sz, k_in, r = int(M_b.shape[0]), int(M_b.shape[1]), int(M_b.shape[2])
-    cap = k_tgt - r
-    inv_k = 1.0 / float(k_tgt)
+    cap_s3 = k_tgt - r
+    k_scale = (k_tgt - r + 1) if rank_cap_mode else k_tgt
+    cap = k_scale if rank_cap_mode else cap_s3
+    inv_k = 1.0 / float(k_scale)
     out_idx = np.zeros((b_sz, k_tgt), dtype=np.int32)
     out_w = np.zeros((b_sz, k_tgt), dtype=np.float64)
     ok_all = np.zeros(b_sz, dtype=bool)
 
-    u_init = float(k_tgt) * P_b
+    u_init = float(k_scale) * P_b
     m_raw = np.floor(u_init).astype(np.int64)
     u_frac_raw = np.maximum(u_init - m_raw, 0.0)
     m_tot = np.sum(m_raw, axis=1)
@@ -2348,22 +2478,29 @@ def _compress_batch_box_split_same_r(
     from_flight = np.zeros(b_sz, dtype=bool)
     ready_s3 = np.zeros(b_sz, dtype=bool)
 
-    # 1. Exact-fit roots (`m_tot + n_rem_nz <= k_tgt`) finish immediately.
+    # 1. Exact-fit roots (`m_tot + n_rem_nz <= k_tgt`, or `m_tot >= k_scale` in rank_cap_mode).
     exact_fit = (m_tot + n_rem_nz) <= k_tgt
+    if rank_cap_mode:
+        exact_fit = exact_fit | (m_tot >= k_scale)
     for b in np.flatnonzero(exact_fit).tolist():
         mt = int(m_tot[b])
-        nz = np.flatnonzero(u_frac_raw[b] > _ZERO_SNAP_EPS)
-        o_b = (
-            np.repeat(np.arange(k_in, dtype=np.int32), m_raw[b])
-            if mt > 0
-            else np.empty(0, dtype=np.int32)
-        )
-        s_idx = np.concatenate([o_b, nz.astype(np.int32)]) if mt > 0 else nz.astype(np.int32)
-        s_w = (
-            np.concatenate([np.full(mt, inv_k, dtype=np.float64), u_frac_raw[b, nz] * inv_k])
-            if mt > 0
-            else u_frac_raw[b, nz] * inv_k
-        )
+        if rank_cap_mode and mt >= k_scale:
+            m_use = m_raw[b] if mt == k_scale else _cap_integer_splits_1d(u_init[b], k_scale)
+            s_idx = np.repeat(np.arange(k_in, dtype=np.int32), m_use)
+            s_w = np.full(int(s_idx.size), inv_k, dtype=np.float64)
+        else:
+            nz = np.flatnonzero(u_frac_raw[b] > _ZERO_SNAP_EPS)
+            o_b = (
+                np.repeat(np.arange(k_in, dtype=np.int32), m_raw[b])
+                if mt > 0
+                else np.empty(0, dtype=np.int32)
+            )
+            s_idx = np.concatenate([o_b, nz.astype(np.int32)]) if mt > 0 else nz.astype(np.int32)
+            s_w = (
+                np.concatenate([np.full(mt, inv_k, dtype=np.float64), u_frac_raw[b, nz] * inv_k])
+                if mt > 0
+                else u_frac_raw[b, nz] * inv_k
+            )
         oi, ow = _pad_and_sort_output(s_idx, s_w, k_in, k_tgt)
         assert int(oi.size) <= k_tgt
         out_idx[b] = oi
@@ -2412,17 +2549,25 @@ def _compress_batch_box_split_same_r(
     rem_sums = np.sum(rem_u[s3_cand], axis=1)
     rem_nz_cnt = np.sum(rem_u[s3_cand] > _ZERO_SNAP_EPS, axis=1)
     direct_done = (rem_sums <= _ZERO_SNAP_EPS) | ((ones_cnt[s3_cand] + rem_nz_cnt) <= k_tgt)
+    if rank_cap_mode:
+        direct_done = direct_done | (ones_cnt[s3_cand] >= k_scale)
     if bool(np.any(direct_done)):
         for li in np.flatnonzero(direct_done).tolist():
             b = int(s3_cand[li])
             nc = int(ones_cnt[b])
-            nz = np.flatnonzero(rem_u[b] > _ZERO_SNAP_EPS)
-            if int(nz.size) == 0:
-                s_idx = ones_total[b, :nc]
-                s_w = np.full(nc, inv_k, dtype=np.float64)
+            if rank_cap_mode and nc >= k_scale:
+                s_idx = ones_total[b, :k_scale]
+                s_w = np.full(k_scale, inv_k, dtype=np.float64)
             else:
-                s_idx = np.concatenate([ones_total[b, :nc], nz.astype(np.int32)])
-                s_w = np.concatenate([np.full(nc, inv_k, dtype=np.float64), rem_u[b, nz] * inv_k])
+                nz = np.flatnonzero(rem_u[b] > _ZERO_SNAP_EPS)
+                if int(nz.size) == 0:
+                    s_idx = ones_total[b, :nc]
+                    s_w = np.full(nc, inv_k, dtype=np.float64)
+                else:
+                    s_idx = np.concatenate([ones_total[b, :nc], nz.astype(np.int32)])
+                    s_w = np.concatenate(
+                        [np.full(nc, inv_k, dtype=np.float64), rem_u[b, nz] * inv_k]
+                    )
             oi, ow = _pad_and_sort_output(s_idx, s_w, k_in, k_tgt)
             assert int(oi.size) <= k_tgt
             out_idx[b] = oi
@@ -2434,8 +2579,8 @@ def _compress_batch_box_split_same_r(
     if int(s3_roots_all.size) == 0:
         return out_idx, out_w, ok_all
 
-    assert bool(np.all(ones_cnt[s3_roots_all] <= cap))
-    short_cap = ones_cnt[s3_roots_all] < cap
+    assert bool(np.all(ones_cnt[s3_roots_all] <= cap_s3))
+    short_cap = ones_cnt[s3_roots_all] < cap_s3
     for b in s3_roots_all[short_cap].tolist():
         nc = int(ones_cnt[b])
         k_left = k_tgt - nc
@@ -2465,7 +2610,7 @@ def _compress_batch_box_split_same_r(
     if int(s3_roots.size) == 0:
         return out_idx, out_w, ok_all
 
-    # All `s3_roots` here strictly satisfy `ones_cnt == cap`, leaving exact `r` core slots.
+    # All `s3_roots` here strictly satisfy `ones_cnt == cap_s3`, leaving exact `r` core slots.
     s3_sums = np.sum(rem_u[s3_roots], axis=1)
     s3_p = rem_u[s3_roots] / np.maximum(s3_sums[:, None], 1.0e-300)
     c_idx, c_w_norm, c_ok = _compress_batch_tree_on_M(
@@ -2477,10 +2622,10 @@ def _compress_batch_box_split_same_r(
         g_ids = s3_roots[good_s3]
         comb_idx = np.empty((int(good_s3.size), k_tgt), dtype=np.int32)
         comb_w = np.empty((int(good_s3.size), k_tgt), dtype=np.float64)
-        comb_idx[:, :cap] = ones_total[g_ids, :cap]
-        comb_w[:, :cap] = inv_k
-        comb_idx[:, cap:] = c_idx[good_s3]
-        comb_w[:, cap:] = c_w_norm[good_s3] * (s3_sums[good_s3, None] * inv_k)
+        comb_idx[:, :cap_s3] = ones_total[g_ids, :cap_s3]
+        comb_w[:, :cap_s3] = inv_k
+        comb_idx[:, cap_s3:] = c_idx[good_s3]
+        comb_w[:, cap_s3:] = c_w_norm[good_s3] * (s3_sums[good_s3, None] * inv_k)
         w_s = np.sum(comb_w, axis=1, keepdims=True)
         comb_w = np.where(w_s > 0.0, comb_w / np.maximum(w_s, 1.0e-300), 0.0)
         ord_f = np.argsort(-comb_w, axis=1, kind="stable")
@@ -2586,6 +2731,8 @@ def _compress_batch_box_split_hetero_band(
     k_tgt: int,
     rng: np.random.Generator,
     tol: float,
+    *,
+    rank_cap_mode: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Vectorized identity-padded Step 2 + rank-grouped Step 3 for heterogeneous `2 <= r_b < k_tgt`."""
     b_sz = len(M_list)
@@ -2598,15 +2745,19 @@ def _compress_batch_box_split_hetero_band(
         M_pad[b, :, :rb] = m_g.T
 
     if bool(np.all(r_vec == r_max)):
-        return _compress_batch_box_split_same_r(P_b, M_pad, k_tgt, rng, tol)
+        return _compress_batch_box_split_same_r(
+            P_b, M_pad, k_tgt, rng, tol, rank_cap_mode=rank_cap_mode
+        )
 
-    inv_k = 1.0 / float(k_tgt)
-    cap_vec = k_tgt - r_vec
+    cap_s3_vec = k_tgt - r_vec
+    k_scale_vec = (k_tgt - r_vec + 1) if rank_cap_mode else np.full(b_sz, k_tgt, dtype=np.intp)
+    cap_vec = k_scale_vec if rank_cap_mode else cap_s3_vec
+    inv_k_vec = 1.0 / k_scale_vec.astype(np.float64)
     out_idx = np.zeros((b_sz, k_tgt), dtype=np.int32)
     out_w = np.zeros((b_sz, k_tgt), dtype=np.float64)
     ok_all = np.zeros(b_sz, dtype=bool)
 
-    u_init = float(k_tgt) * P_b
+    u_init = k_scale_vec[:, None].astype(np.float64) * P_b
     m_raw = np.floor(u_init).astype(np.int64)
     u_frac_raw = np.maximum(u_init - m_raw, 0.0)
     m_tot = np.sum(m_raw, axis=1)
@@ -2620,16 +2771,27 @@ def _compress_batch_box_split_hetero_band(
     ar_k = np.arange(k_in, dtype=np.int32)
 
     exact_fit = (m_tot + n_rem_nz) <= k_tgt
+    if rank_cap_mode:
+        exact_fit = exact_fit | (m_tot >= k_scale_vec)
     for b in np.flatnonzero(exact_fit).tolist():
         mt = int(m_tot[b])
-        nz = np.flatnonzero(u_frac_raw[b] > _ZERO_SNAP_EPS)
-        o_b = np.repeat(ar_k, m_raw[b]) if mt > 0 else np.empty(0, dtype=np.int32)
-        s_idx = np.concatenate([o_b, nz.astype(np.int32)]) if mt > 0 else nz.astype(np.int32)
-        s_w = (
-            np.concatenate([np.full(mt, inv_k, dtype=np.float64), u_frac_raw[b, nz] * inv_k])
-            if mt > 0
-            else u_frac_raw[b, nz] * inv_k
-        )
+        ks_b = int(k_scale_vec[b])
+        inv_k_b = float(inv_k_vec[b])
+        if rank_cap_mode and mt >= ks_b:
+            m_use = m_raw[b] if mt == ks_b else _cap_integer_splits_1d(u_init[b], ks_b)
+            s_idx = np.repeat(ar_k, m_use)
+            s_w = np.full(int(s_idx.size), inv_k_b, dtype=np.float64)
+        else:
+            nz = np.flatnonzero(u_frac_raw[b] > _ZERO_SNAP_EPS)
+            o_b = np.repeat(ar_k, m_raw[b]) if mt > 0 else np.empty(0, dtype=np.int32)
+            s_idx = np.concatenate([o_b, nz.astype(np.int32)]) if mt > 0 else nz.astype(np.int32)
+            s_w = (
+                np.concatenate(
+                    [np.full(mt, inv_k_b, dtype=np.float64), u_frac_raw[b, nz] * inv_k_b]
+                )
+                if mt > 0
+                else u_frac_raw[b, nz] * inv_k_b
+            )
         oi, ow = _pad_and_sort_output(s_idx, s_w, k_in, k_tgt)
         assert int(oi.size) <= k_tgt
         out_idx[b] = oi
@@ -2678,16 +2840,26 @@ def _compress_batch_box_split_hetero_band(
     rem_sums = np.sum(rem_u[s3_cand], axis=1)
     rem_nz_cnt = np.sum(rem_u[s3_cand] > _ZERO_SNAP_EPS, axis=1)
     direct_done = (rem_sums <= _ZERO_SNAP_EPS) | ((ones_cnt[s3_cand] + rem_nz_cnt) <= k_tgt)
+    if rank_cap_mode:
+        direct_done = direct_done | (ones_cnt[s3_cand] >= k_scale_vec[s3_cand])
     for li in np.flatnonzero(direct_done).tolist():
         b = int(s3_cand[li])
         nc = int(ones_cnt[b])
-        nz = np.flatnonzero(rem_u[b] > _ZERO_SNAP_EPS)
-        if int(nz.size) == 0:
-            s_idx = ones_total[b, :nc]
-            s_w = np.full(nc, inv_k, dtype=np.float64)
+        ks_b = int(k_scale_vec[b])
+        inv_k_b = float(inv_k_vec[b])
+        if rank_cap_mode and nc >= ks_b:
+            s_idx = ones_total[b, :ks_b]
+            s_w = np.full(ks_b, inv_k_b, dtype=np.float64)
         else:
-            s_idx = np.concatenate([ones_total[b, :nc], nz.astype(np.int32)])
-            s_w = np.concatenate([np.full(nc, inv_k, dtype=np.float64), rem_u[b, nz] * inv_k])
+            nz = np.flatnonzero(rem_u[b] > _ZERO_SNAP_EPS)
+            if int(nz.size) == 0:
+                s_idx = ones_total[b, :nc]
+                s_w = np.full(nc, inv_k_b, dtype=np.float64)
+            else:
+                s_idx = np.concatenate([ones_total[b, :nc], nz.astype(np.int32)])
+                s_w = np.concatenate(
+                    [np.full(nc, inv_k_b, dtype=np.float64), rem_u[b, nz] * inv_k_b]
+                )
         oi, ow = _pad_and_sort_output(s_idx, s_w, k_in, k_tgt)
         assert int(oi.size) <= k_tgt
         out_idx[b] = oi
@@ -2699,10 +2871,11 @@ def _compress_batch_box_split_hetero_band(
     if int(s3_roots_all.size) == 0:
         return out_idx, out_w, ok_all
 
-    assert bool(np.all(ones_cnt[s3_roots_all] <= cap_vec[s3_roots_all]))
-    short_cap = ones_cnt[s3_roots_all] < cap_vec[s3_roots_all]
+    assert bool(np.all(ones_cnt[s3_roots_all] <= cap_s3_vec[s3_roots_all]))
+    short_cap = ones_cnt[s3_roots_all] < cap_s3_vec[s3_roots_all]
     for b in s3_roots_all[short_cap].tolist():
         nc = int(ones_cnt[b])
+        inv_k_b = float(inv_k_vec[b])
         k_left = k_tgt - nc
         nz = np.flatnonzero(rem_u[b] > _ZERO_SNAP_EPS)
         r_sum = float(np.sum(rem_u[b, nz]))
@@ -2715,9 +2888,9 @@ def _compress_batch_box_split_hetero_band(
             else c_rel.astype(np.int32)
         )
         s_w = (
-            np.concatenate([np.full(nc, inv_k, dtype=np.float64), c_pn * (r_sum * inv_k)])
+            np.concatenate([np.full(nc, inv_k_b, dtype=np.float64), c_pn * (r_sum * inv_k_b)])
             if nc > 0
-            else c_pn * (r_sum * inv_k)
+            else c_pn * (r_sum * inv_k_b)
         )
         oi, ow = _pad_and_sort_output(s_idx, s_w, k_in, k_tgt)
         assert int(oi.size) <= k_tgt
@@ -2745,12 +2918,13 @@ def _compress_batch_box_split_hetero_band(
         b = int(s3_roots[li])
         rb = int(r_vec[b])
         cap_b = k_tgt - rb
+        inv_k_b = float(inv_k_vec[b])
         s_idx = np.empty(k_tgt, dtype=np.int32)
         s_w = np.empty(k_tgt, dtype=np.float64)
         s_idx[:cap_b] = ones_total[b, :cap_b]
-        s_w[:cap_b] = inv_k
+        s_w[:cap_b] = inv_k_b
         s_idx[cap_b:] = c_idx[li, :rb]
-        s_w[cap_b:] = c_w_norm[li, :rb] * (float(s3_sums[li]) * inv_k)
+        s_w[cap_b:] = c_w_norm[li, :rb] * (float(s3_sums[li]) * inv_k_b)
         w_sum = float(np.sum(s_w))
         if w_sum > 0.0:
             s_w /= w_sum
@@ -2765,6 +2939,7 @@ def _compress_batch_box_split_hetero_band(
             continue
         rb = int(r_vec[b])
         nc = int(ones_cnt[b])
+        inv_k_b = float(inv_k_vec[b])
         k_left = max(rb, k_tgt - nc)
         nz = np.flatnonzero(rem_u[b] > _ZERO_SNAP_EPS)
         r_sum = float(np.sum(rem_u[b, nz]))
@@ -2772,7 +2947,7 @@ def _compress_batch_box_split_hetero_band(
             M_list[b], nz, rem_u[b, nz] / max(r_sum, 1.0e-300), k_left, rng, tol
         )
         s_idx = np.concatenate([ones_total[b, :nc], c_rel.astype(np.int32)])
-        s_w = np.concatenate([np.full(nc, inv_k, dtype=np.float64), c_pn * (r_sum * inv_k)])
+        s_w = np.concatenate([np.full(nc, inv_k_b, dtype=np.float64), c_pn * (r_sum * inv_k_b)])
         oi, ow = _pad_and_sort_output(s_idx, s_w, k_in, k_tgt)
         assert int(oi.size) <= k_tgt
         out_idx[b] = oi
@@ -2816,6 +2991,7 @@ def _randomized_moment_compress_batch_prepared(
     vm: np.ndarray | None,
     box_split: bool,
     *,
+    rank_cap_mode: bool = False,
     het_cache: dict[int, np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Execute batched moment compression on pre-validated `(p_norm, phi_eff)`."""
@@ -2823,9 +2999,14 @@ def _randomized_moment_compress_batch_prepared(
     out_idx = np.zeros((g_sz, k_tgt), dtype=np.int32)
     out_w = np.zeros((g_sz, k_tgt), dtype=np.float64)
     done = ~has_mass
+    use_rank_cap = bool(box_split and rank_cap_mode)
 
-    # Fast path for roots already within target support.
-    small_g = np.flatnonzero(has_mass & (n_act <= k_tgt))
+    # Fast path for roots already within target support (never bypass heavy worlds in rank_cap_mode).
+    if use_rank_cap:
+        max_p = np.max(p_norm, axis=1)
+        small_g = np.flatnonzero(has_mass & (n_act <= k_tgt) & (max_p <= 1.0 / float(k_tgt) + tol))
+    else:
+        small_g = np.flatnonzero(has_mass & (n_act <= k_tgt))
     for g in small_g.tolist():
         act = np.flatnonzero(p_norm[g] > _ZERO_SNAP_EPS)
         pool = np.flatnonzero(vm[g]) if vm is not None else None
@@ -2857,6 +3038,7 @@ def _randomized_moment_compress_batch_prepared(
                         k_tgt,
                         gen,
                         tol,
+                        rank_cap_mode=use_rank_cap,
                     )
                     pool = np.flatnonzero(vm[g]) if vm is not None else None
                     oi, ow = _pad_and_sort_output(act[s_loc], s_w, k_in, k_tgt, valid_pool=pool)
@@ -2883,8 +3065,10 @@ def _randomized_moment_compress_batch_prepared(
                     out_w[quiet_g] = q_w
                     done[quiet_g] = True
 
-                # Full-varying roots (`all_var_b`): batch directly at `r = d_eff + 1`.
-                if bool(np.any(all_var_b)):
+                # Full-varying roots (`all_var_b`): batch directly at `r = d_eff + 1`, EXCEPT
+                # when `rank_cap_mode=True` and `d_eff <= 6`, where per-root QR extraction in
+                # Step 3 discovers rank-deficient roots (`r_true < d_eff + 1`) for tighter K_0!
+                if bool(np.any(all_var_b)) and not (use_rank_cap and d_eff <= 6):
                     full_loc = np.flatnonzero(all_var_b)
                     full_g = batch_g[full_loc]
                     if d_eff + 1 == k_tgt:
@@ -2905,7 +3089,12 @@ def _randomized_moment_compress_batch_prepared(
                         np.subtract(phi_eff[full_g], mid_f, out=M_full[:, :, 1:])
                         M_full[:, :, 1:] *= inv_h_f
                         b_idx, b_w, b_ok = _compress_batch_box_split_same_r(
-                            p_norm[full_g], M_full, k_tgt, gen, tol
+                            p_norm[full_g],
+                            M_full,
+                            k_tgt,
+                            gen,
+                            tol,
+                            rank_cap_mode=use_rank_cap,
                         )
                         if bool(np.any(b_ok)):
                             good_g = full_g[b_ok]
@@ -2964,7 +3153,12 @@ def _randomized_moment_compress_batch_prepared(
                         g_ids = np.asarray([it[0] for it in band], dtype=np.intp)
                         m_list = [it[1] for it in band]
                         b_idx, b_w, b_ok = _compress_batch_box_split_hetero_band(
-                            p_norm[g_ids], m_list, k_tgt, gen, tol
+                            p_norm[g_ids],
+                            m_list,
+                            k_tgt,
+                            gen,
+                            tol,
+                            rank_cap_mode=use_rank_cap,
                         )
                         if bool(np.any(b_ok)):
                             good_g = g_ids[b_ok]
@@ -2974,7 +3168,13 @@ def _randomized_moment_compress_batch_prepared(
                         for li in np.flatnonzero(~b_ok).tolist():
                             g_f, M_f = band[li]
                             s_loc, s_w = _compress_box_split_1d(
-                                M_f, ar_k, p_norm[g_f], k_tgt, gen, tol
+                                M_f,
+                                ar_k,
+                                p_norm[g_f],
+                                k_tgt,
+                                gen,
+                                tol,
+                                rank_cap_mode=use_rank_cap,
                             )
                             oi, ow = _pad_and_sort_output(s_loc, s_w, k_in, k_tgt)
                             assert int(oi.size) <= k_tgt
@@ -2984,7 +3184,13 @@ def _randomized_moment_compress_batch_prepared(
                     else:
                         for g_f, M_f in band:
                             s_loc, s_w = _compress_box_split_1d(
-                                M_f, ar_k, p_norm[g_f], k_tgt, gen, tol
+                                M_f,
+                                ar_k,
+                                p_norm[g_f],
+                                k_tgt,
+                                gen,
+                                tol,
+                                rank_cap_mode=use_rank_cap,
                             )
                             oi, ow = _pad_and_sort_output(s_loc, s_w, k_in, k_tgt)
                             assert int(oi.size) <= k_tgt
@@ -3020,6 +3226,7 @@ def _randomized_moment_compress_batch_prepared(
             retain_top_m=ret_m,
             tol=tol,
             box_split=box_split,
+            rank_cap_mode=use_rank_cap,
         )
         if vm is not None and int(oi.size) == k_tgt:
             pool = np.flatnonzero(vm[g])
@@ -3067,14 +3274,16 @@ def randomized_moment_compress_batch(
     tol: float = 1.0e-12,
     valid_mask: np.ndarray | None = None,
     box_split: bool = True,
+    rank_cap_mode: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Batched randomized moment-preserving compression over `[G, K]` distributions.
 
     When `box_split=True` (default), uses integer copy splitting + vectorized
     chunked `[0, 1/k]` Tillé Cube box flight phase + Hayakawa tree core compression
     (plus exact `O(log K)`-round pivotal sampling for `r_eff == 1` quiet roots and
-    identity-padded banding for heterogeneous Mahjong batches). Pass `box_split=False`
-    for legacy unbounded simplex-cone compression.
+    identity-padded banding for heterogeneous Mahjong batches). Pass `rank_cap_mode=True`
+    for Deep Report #6 §14.2 sharp `K_0 = k_target - r_eff + 1` cap guarantees. Pass
+    `box_split=False` for legacy unbounded simplex-cone compression.
 
     Returns:
         `(indices, weights)` with shapes `([G, k_out], [G, k_out])` and dtypes
@@ -3115,15 +3324,27 @@ def randomized_moment_compress_batch(
     n_act = np.sum(p_norm > _ZERO_SNAP_EPS, axis=1)
     phi_eff = _prepare_batch_phi(phi_arr, vm, tol)
     return _randomized_moment_compress_batch_prepared(
-        p_norm, has_mass, n_act, phi_eff, k_tgt, gen, ret_m, tol, vm, box_split
+        p_norm,
+        has_mass,
+        n_act,
+        phi_eff,
+        k_tgt,
+        gen,
+        ret_m,
+        tol,
+        vm,
+        box_split,
+        rank_cap_mode=rank_cap_mode,
     )
 
 
 def _coerce_shortlist_faces(
     shortlist_tile_faces: np.ndarray | Sequence[Sequence[int] | np.ndarray],
     g_sz: int,
+    *,
+    max_m: int | None = _MAX_SHORTLIST,
 ) -> np.ndarray:
-    """Coerce `shortlist_tile_faces` to `[G, M]` int32 (`M <= 4`, `-1` for non-discard/pad)."""
+    """Coerce `shortlist_tile_faces` to `[G, M]` int32 (`-1` for non-discard/pad)."""
     if isinstance(shortlist_tile_faces, np.ndarray):
         arr = np.asarray(shortlist_tile_faces, dtype=np.int32)
         if arr.ndim == 1:
@@ -3132,11 +3353,13 @@ def _coerce_shortlist_faces(
             return arr[:, None]
         if arr.ndim != 2 or arr.shape[0] != g_sz:
             raise ValueError(f"shortlist_tile_faces must have shape ({g_sz}, M), got {arr.shape}")
-        return np.ascontiguousarray(arr[:, :_MAX_SHORTLIST], dtype=np.int32)
+        sliced = arr if max_m is None else arr[:, :max_m]
+        return np.ascontiguousarray(sliced, dtype=np.int32)
 
     if len(shortlist_tile_faces) != g_sz:
         raise ValueError(f"shortlist_tile_faces length {len(shortlist_tile_faces)} != G={g_sz}")
-    m_max = min(_MAX_SHORTLIST, max((len(row) for row in shortlist_tile_faces), default=0))
+    raw_max = max((len(row) for row in shortlist_tile_faces), default=0)
+    m_max = raw_max if max_m is None else min(max_m, raw_max)
     out = np.full((g_sz, m_max), -1, dtype=np.int32)
     for g, row in enumerate(shortlist_tile_faces):
         r_arr = np.asarray(row, dtype=np.int32).reshape(-1)
@@ -3328,6 +3551,198 @@ def build_mahjong_compression_features_np(
     return np.ascontiguousarray(feats, dtype=np.float64)
 
 
+def _soft_placement_utility_np(
+    scores_4: np.ndarray,
+    round_prog: np.ndarray,
+    payoff: np.ndarray,
+) -> np.ndarray:
+    """Compute smooth Hero (`seat 0`) placement utility via pairwise logistic rank probabilities.
+
+    For each opponent `j in {1, 2, 3}`, models `p_j = sigmoid((s_j - s_0) / sigma(round_prog))`
+    and aggregates exact Poisson-binomial rank probabilities `P(rank = 0..3)` against `payoff`.
+    The temperature `sigma = 1500 + 4500 * (1 - clip(round_prog, 0, 1))` sharpens toward Oorasu,
+    capturing Avoid4 placement-cliff sensitivity (Deep Report #6 §13.3).
+    """
+    prog = np.clip(round_prog, 0.0, 1.0)
+    sigma = 1500.0 + 4500.0 * (1.0 - prog)
+    diff = (scores_4[..., 1:] - scores_4[..., 0:1]) / sigma[..., None]
+    z = np.exp(-np.abs(diff))
+    p = np.where(diff >= 0.0, 1.0, z) / (1.0 + z)
+    q = 1.0 - p
+    p1, p2, p3 = p[..., 0], p[..., 1], p[..., 2]
+    q1, q2, q3 = q[..., 0], q[..., 1], q[..., 2]
+    r0 = q1 * q2 * q3
+    r1 = p1 * q2 * q3 + q1 * p2 * q3 + q1 * q2 * p3
+    r2 = p1 * p2 * q3 + p1 * q2 * p3 + q1 * p2 * p3
+    r3 = p1 * p2 * p3
+    return payoff[0] * r0 + payoff[1] * r1 + payoff[2] * r2 + payoff[3] * r3
+
+
+def build_action_diff_compression_features_np(
+    phys_u32: np.ndarray,
+    tok_h: np.ndarray,
+    shortlist_tile_faces: np.ndarray | Sequence[Sequence[int] | np.ndarray],
+    *,
+    payoff: tuple[float, float, float, float] = (90.0, 45.0, 0.0, -135.0),
+    per_world_ron_du: np.ndarray | None = None,
+    incumbent_col: int = 0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build cheap settlement placement control differences `C_{ab}(H)` (Deep Report #6 §13 & §14.5).
+
+    Returns `(phi_diff [G, K, max(M-1, 0)] f64, ctrl_all [G, K, M] f64)`:
+      - When `per_world_ron_du` (`[G, K, M]`) is provided, uses it directly as `ctrl_all`.
+      - Otherwise computes exact vectorized post-Ron 4-player score transfers (multi-ron with
+        turn-order atamahane for honba/kyotaku, dealer 6x vs non-dealer 4x ceil-100 payment)
+        from `phys_u32 [G, K, 3, 4]` and `tok_h [G, 39, 128]` and maps to smooth placement
+        utility delta `1_{any_ron(m)} * (U_soft(sc_post, round_prog) - U_soft(sc_root, round_prog))`.
+      - Forms paired control differences `phi_diff[..., j] = ctrl_all[..., c] - ctrl_all[..., inc]`
+        for every `c != incumbent_col` (`M=4 -> 3` cols, rank `<= 4`; `M=2 -> 1` col, rank `<= 2`).
+    """
+    p_u = np.asarray(phys_u32, dtype=np.uint32)
+    if p_u.ndim != 4 or p_u.shape[2:] != (3, 4):
+        raise ValueError(f"phys_u32 must have shape (G, K, 3, 4), got {p_u.shape}")
+    g_sz, k_sz = int(p_u.shape[0]), int(p_u.shape[1])
+
+    tok = np.asarray(tok_h)
+    if tok.ndim >= 1 and int(tok.shape[0]) != g_sz:
+        raise ValueError(f"tok_h leading dim {tok.shape[0]} != G={g_sz}")
+
+    pay = np.asarray(payoff, dtype=np.float64)
+    if pay.shape != (4,) or not bool(np.all(np.isfinite(pay))):
+        raise ValueError(f"payoff must be 4 finite floats, got {payoff}")
+
+    faces = _coerce_shortlist_faces(shortlist_tile_faces, g_sz, max_m=None)
+    m_sz = int(faces.shape[1])
+
+    if per_world_ron_du is not None:
+        ctrl_in = np.asarray(per_world_ron_du, dtype=np.float64)
+        if ctrl_in.ndim != 3 or ctrl_in.shape != (g_sz, k_sz, m_sz):
+            raise ValueError(
+                f"per_world_ron_du must have shape ({g_sz}, {k_sz}, {m_sz}), got {ctrl_in.shape}"
+            )
+        if not bool(np.all(np.isfinite(ctrl_in))):
+            raise ValueError("per_world_ron_du must contain only finite values")
+        ctrl_all = np.ascontiguousarray(ctrl_in, dtype=np.float64)
+    else:
+        if m_sz == 0:
+            return (
+                np.zeros((g_sz, k_sz, 0), dtype=np.float64),
+                np.zeros((g_sz, k_sz, 0), dtype=np.float64),
+            )
+        inc = int(incumbent_col)
+        if not (0 <= inc < m_sz):
+            raise ValueError(f"incumbent_col {incumbent_col} out of range for M={m_sz}")
+        if g_sz == 0 or k_sz == 0:
+            return (
+                np.zeros((g_sz, k_sz, max(m_sz - 1, 0)), dtype=np.float64),
+                np.zeros((g_sz, k_sz, m_sz), dtype=np.float64),
+            )
+
+        tok_rows = int(tok.shape[1]) if tok.ndim == 3 else 0
+        tok_cols = int(tok.shape[2]) if tok.ndim == 3 else 0
+        if tok_rows >= 38 and tok_cols > _TOK_SEAT_COL_SCORE:
+            scores_4 = (
+                _bf16_u16_to_f32(tok[:, _TOK_ALL_SEAT_SLICE, _TOK_SEAT_COL_SCORE]).astype(
+                    np.float64
+                )
+                * 100000.0
+            )
+        else:
+            scores_4 = np.full((g_sz, 4), 25000.0, dtype=np.float64)
+        if tok_rows >= 38 and tok_cols > _TOK_SEAT_COL_IS_DEALER:
+            opp_is_dealer = (
+                _bf16_u16_to_f32(tok[:, _TOK_OPP_SEAT_SLICE, _TOK_SEAT_COL_IS_DEALER]) > 0.5
+            )
+        else:
+            opp_is_dealer = np.zeros((g_sz, 3), dtype=bool)
+        if tok_rows > _TOK_MATCH_ROW and tok_cols > _TOK_MATCH_COL_HONBA:
+            honba = np.rint(
+                np.maximum(
+                    _bf16_u16_to_f32(tok[:, _TOK_MATCH_ROW, _TOK_MATCH_COL_HONBA]).astype(
+                        np.float64
+                    )
+                    * 8.0,
+                    0.0,
+                )
+            )
+        else:
+            honba = np.zeros((g_sz,), dtype=np.float64)
+        if tok_rows > _TOK_MATCH_ROW and tok_cols > _TOK_MATCH_COL_KYOTAKU:
+            kyotaku = np.rint(
+                np.maximum(
+                    _bf16_u16_to_f32(tok[:, _TOK_MATCH_ROW, _TOK_MATCH_COL_KYOTAKU]).astype(
+                        np.float64
+                    )
+                    * 4.0,
+                    0.0,
+                )
+            )
+        else:
+            kyotaku = np.zeros((g_sz,), dtype=np.float64)
+        if tok_rows > _TOK_MATCH_ROW and tok_cols > _TOK_MATCH_COL_ROUND_PROG:
+            round_prog = np.clip(
+                _bf16_u16_to_f32(tok[:, _TOK_MATCH_ROW, _TOK_MATCH_COL_ROUND_PROG]).astype(
+                    np.float64
+                ),
+                0.0,
+                1.0,
+            )
+        else:
+            round_prog = np.full((g_sz,), 0.5, dtype=np.float64)
+
+        w1 = p_u[:, :, :, 1].astype(np.uint64)
+        w2 = p_u[:, :, :, 2]
+        w3 = p_u[:, :, :, 3]
+        lr_hi = ((w2 >> np.uint32(2)) & np.uint32(3)).astype(np.uint64)
+        legal_ron_64 = w1 | (lr_hi << np.uint64(32))
+        bp_i64 = ((w3 >> np.uint32(14)) & np.uint32(0x3FF)).astype(np.int64) * 10
+        mult_i64 = np.where(opp_is_dealer[:, None, :], 6, 4).astype(np.int64)
+        ron_pts = (((bp_i64 * mult_i64 + 99) // 100) * 100).astype(np.float64)
+
+        valid_f = (faces >= 0) & (faces < 34)
+        safe_f_u64 = np.where(valid_f, faces, 0).astype(np.uint64)
+        bit_m = np.where(valid_f, np.uint64(1) << safe_f_u64, np.uint64(0))
+        ron_hit = (legal_ron_64[:, :, :, None] & bit_m[:, None, None, :]) != 0
+        any_ron = np.any(ron_hit, axis=2)
+
+        # Turn-order atamahane (`o = 0, 1, 2` = shimocha, toimen, kamicha) for honba + kyotaku.
+        fr0 = ron_hit[:, :, 0, :]
+        fr1 = ron_hit[:, :, 1, :] & (~fr0)
+        fr2 = ron_hit[:, :, 2, :] & (~fr0) & (~ron_hit[:, :, 1, :])
+        first_ron = np.stack((fr0, fr1, fr2), axis=2)
+
+        honba_pts = (honba * 300.0)[:, None, None]
+        kyo_pts = (kyotaku * 1000.0)[:, None, None]
+        opp_base_gain = np.where(ron_hit, ron_pts[:, :, :, None], 0.0)
+        hero_pay = np.sum(opp_base_gain, axis=2) + np.where(any_ron, honba_pts, 0.0)
+        opp_gain = opp_base_gain + np.where(
+            first_ron, honba_pts[:, :, None, :] + kyo_pts[:, :, None, :], 0.0
+        )
+
+        sc_post = np.empty((g_sz, k_sz, m_sz, 4), dtype=np.float64)
+        sc_post[:, :, :, 0] = scores_4[:, None, None, 0] - hero_pay
+        sc_post[:, :, :, 1:] = scores_4[:, None, None, 1:] + np.swapaxes(opp_gain, 2, 3)
+
+        u_root = _soft_placement_utility_np(scores_4, round_prog, pay)
+        u_post = _soft_placement_utility_np(sc_post, round_prog[:, None, None], pay)
+        ctrl_all = np.ascontiguousarray(
+            np.where(any_ron, u_post - u_root[:, None, None], 0.0), dtype=np.float64
+        )
+
+    if m_sz == 0:
+        return np.zeros((g_sz, k_sz, 0), dtype=np.float64), ctrl_all
+    inc = int(incumbent_col)
+    if not (0 <= inc < m_sz):
+        raise ValueError(f"incumbent_col {incumbent_col} out of range for M={m_sz}")
+    other_cols = [c for c in range(m_sz) if c != inc]
+    if not other_cols:
+        return np.zeros((g_sz, k_sz, 0), dtype=np.float64), ctrl_all
+    phi_diff = np.ascontiguousarray(
+        ctrl_all[:, :, other_cols] - ctrl_all[:, :, inc : inc + 1], dtype=np.float64
+    )
+    return phi_diff, ctrl_all
+
+
 def compress_worlds_two_stage_np(
     worlds: np.ndarray,
     wv: np.ndarray,
@@ -3342,13 +3757,16 @@ def compress_worlds_two_stage_np(
     tol: float = 1.0e-12,
     extra_arrays: Sequence[np.ndarray] | None = None,
     box_split: bool = True,
+    rank_cap_mode: bool = False,
+    phi_stage1: np.ndarray | None = None,
 ) -> TwoStageCompressionResult:
     """Produce two independent randomized moment-preserving compressions (`Stage 0` + `Stage 1`).
 
     Matches Deep Report #3 §2's `192 -> 32 + 32` architecture: Stage 0 screens all `M`
     candidates on `(idx_stage0, w_stage0)` and Stage 1 evaluates surviving candidates on
     an independent moment-preserving draw `(idx_stage1, w_stage1)`, eliminating Stage-0
-    winner's curse while preserving every feature moment in `phi` pathwise on both stages.
+    winner's curse while preserving every feature moment in `phi` (and optionally a distinct
+    `phi_stage1` for the 2-survivor stage) pathwise on both stages.
 
     Preserves arbitrary trailing payload shapes and dtypes on `worlds` and every array
     in `extra_arrays` (matching `infonce_systematic_resample_np`).
@@ -3367,6 +3785,14 @@ def compress_worlds_two_stage_np(
         raise ValueError(f"log_w must have shape ({g_sz}, {k_prop}), got {lw_in.shape}")
     if phi_in.ndim != 3 or phi_in.shape[:2] != (g_sz, k_prop):
         raise ValueError(f"phi must have shape ({g_sz}, {k_prop}, D), got {phi_in.shape}")
+
+    phi1_in: np.ndarray | None = None
+    if phi_stage1 is not None:
+        phi1_in = np.asarray(phi_stage1, dtype=np.float64)
+        if phi1_in.ndim != 3 or phi1_in.shape[:2] != (g_sz, k_prop):
+            raise ValueError(
+                f"phi_stage1 must have shape ({g_sz}, {k_prop}, D), got {phi1_in.shape}"
+            )
 
     extras: tuple[np.ndarray, ...] = ()
     if extra_arrays is not None:
@@ -3429,39 +3855,48 @@ def compress_worlds_two_stage_np(
     ret_m = int(retain_top_m)
     if ret_m < 0:
         raise ValueError(f"retain_top_m must be >= 0, got {retain_top_m}")
-    # Pre-validate and prune `phi` once for both stages (saves ~50% feature overhead).
+    # Pre-validate and prune `phi` once when shared across both stages.
     row_sums = np.sum(p_eff, axis=1)
     has_mass = row_sums > 0.0
     p_norm = np.where(has_mass[:, None], p_eff / np.maximum(row_sums[:, None], 1.0e-300), 0.0)
     n_act = np.sum(p_norm > _ZERO_SNAP_EPS, axis=1)
-    phi_eff = _prepare_batch_phi(phi_in, valid, tol)
+    phi_eff0 = _prepare_batch_phi(phi_in, valid, tol)
+    if phi1_in is not None:
+        phi_eff1 = _prepare_batch_phi(phi1_in, valid, tol)
+        het_cache0: dict[int, np.ndarray] | None = None
+        het_cache1: dict[int, np.ndarray] | None = None
+    else:
+        phi_eff1 = phi_eff0
+        het_cache0 = {}
+        het_cache1 = het_cache0
 
-    het_cache: dict[int, np.ndarray] = {}
     idx0, w0 = _randomized_moment_compress_batch_prepared(
         p_norm,
         has_mass,
         n_act,
-        phi_eff,
+        phi_eff0,
         k0,
         rng0,
         ret_m,
         tol,
         valid,
         box_split,
-        het_cache=het_cache,
+        rank_cap_mode=rank_cap_mode,
+        het_cache=het_cache0,
     )
     idx1, w1 = _randomized_moment_compress_batch_prepared(
         p_norm,
         has_mass,
         n_act,
-        phi_eff,
+        phi_eff1,
         k1,
         rng1,
         ret_m,
         tol,
         valid,
         box_split,
-        het_cache=het_cache,
+        rank_cap_mode=rank_cap_mode,
+        het_cache=het_cache1,
     )
 
     g_ar = np.arange(g_sz, dtype=np.intp)[:, None]

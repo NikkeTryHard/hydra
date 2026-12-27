@@ -53,6 +53,8 @@ using u32 = std::uint32_t;
 using u64 = std::uint64_t;
 using i32 = std::int32_t;
 
+using UnifiedTenpaiDfa = hydra3::v8_dfa::UnifiedTenpaiAutomaton;
+
 inline constexpr int kTileFaces = hydra3::v8_dfa::kTileFaces;
 inline constexpr int kSuitRanks = hydra3::v8_dfa::kSuitRanks;
 inline constexpr int kHonorFaces = hydra3::v8_dfa::kHonorFaces;
@@ -152,6 +154,38 @@ inline double logaddexp(double a, double b) noexcept {
         return b + std::log1p(std::exp(a - b));
     }
     return a + std::log1p(std::exp(b - a));
+}
+
+inline double log_expm1_pos(double b) noexcept {
+    if (b <= 0.0) {
+        return kNegInf;
+    }
+    if (b > 36.0) {
+        return b + std::log1p(-std::exp(-b));
+    }
+    return std::log(std::expm1(b));
+}
+
+inline bool is_valid_bias(double b) noexcept {
+    return !std::isnan(b) && !(std::isinf(b) && b > 0.0);
+}
+
+inline double dot_theta_hand(
+    const std::array<double, kTileFaces>& theta,
+    const u8 h34[kTileFaces]
+) noexcept {
+    double dot = 0.0;
+    for (int t = 0; t < kTileFaces; ++t) {
+        const u8 c = h34[t];
+        if (c > 0U) {
+            const double th = theta[static_cast<std::size_t>(t)];
+            if (!std::isfinite(th)) {
+                return kNegInf;
+            }
+            dot += static_cast<double>(c) * th;
+        }
+    }
+    return dot;
 }
 
 inline bool is_valid_order(const std::array<u8, kOpponents>& order) noexcept {
@@ -611,6 +645,11 @@ struct SeatSpec {
     bool allow_chiitoi = true;
     bool allow_kokushi = true;
     u64 genbutsu_mask = 0ULL;
+    bool use_tenpai_mixture = false;
+    bool mix_shared_theta = true;
+    double mix_b0 = 0.0;
+    double mix_b1 = 0.0;
+    std::array<double, kTileFaces> theta_tenpai{};
 
     bool set_odds(const double odds34[kTileFaces]) noexcept {
         if (odds34 == nullptr) {
@@ -632,6 +671,8 @@ struct JointTableSpec {
     std::array<u8, kTileFaces> supply{};
     std::array<SeatSpec, kOpponents> seats{};
 };
+
+using Joint3SeatSpec = JointTableSpec;
 
 struct JointWorldSample {
     std::array<std::array<u8, kTileFaces>, kOpponents> hands{};
@@ -3008,42 +3049,517 @@ private:
     }
 };
 
-inline bool seat_accepts(const SeatSpec& spec, const u8 h34[kTileFaces]) noexcept {
-    if (h34 == nullptr) {
-        return false;
+inline constexpr int kHalfSuitLeftCount = 625;
+inline constexpr int kHalfSuitRightCount = 3125;
+
+struct HalfSuitEntry {
+    u16 c0 = 0U;
+    u16 c1 = 0U;
+    u16 w0 = 0U;
+    u16 w1 = 0U;
+};
+
+static_assert(sizeof(HalfSuitEntry) == 8U, "HalfSuitEntry must be a 64-bit record");
+
+struct SuitWitnessResult {
+    bool has_complete_0 = false;
+    bool has_complete_1 = false;
+    bool has_any_wait_0 = false;
+    bool has_any_wait_1 = false;
+    bool has_forb_wait_0 = false;
+    bool has_forb_wait_1 = false;
+    u8 std_cls = kMStdDead;
+};
+
+namespace detail {
+
+inline constexpr int kPow5[5] = {1, 5, 25, 125, 625};
+
+inline u16 reverse_seam_mask_9(u16 mask) noexcept {
+    u16 out = 0U;
+    for (int a = 0; a < 3; ++a) {
+        for (int b = 0; b < 3; ++b) {
+            if (((mask >> static_cast<unsigned>(a * 3 + b)) & 1U) != 0U) {
+                out = static_cast<u16>(out | (1U << static_cast<unsigned>(b * 3 + a)));
+            }
+        }
     }
-    if (!detail::is_valid_theta_array(spec.theta)) {
-        return false;
+    return out;
+}
+
+}  // namespace detail
+
+// 29.30 KiB 4+5 half-suit meet-in-the-middle exact genbutsu witness (Report #5 section 13,
+// Theorem 91): precomputes 5^4 = 625 left 4-rank and 5^5 = 3,125 right 5-rank 64-bit seam-carry
+// records (30,000 bytes total, L1-resident, zero external binary assets) to evaluate exact
+// non-furiten tenpai across Standard U Chiitoitsu U Kokushi in ~30-50 nanoseconds.
+class HalfSuitGenbutsuWitness {
+public:
+    HalfSuitGenbutsuWitness() {
+        build_tables();
+    }
+
+    static const HalfSuitGenbutsuWitness& global() {
+        static const HalfSuitGenbutsuWitness instance;
+        return instance;
+    }
+
+    std::size_t used_table_bytes() const noexcept {
+        return sizeof(left_) + sizeof(right_);
+    }
+
+    SuitWitnessResult classify_suit(const u8 x9[kSuitRanks], u16 g_mask) const noexcept {
+        SuitWitnessResult res{};
+        if (x9 == nullptr) {
+            return res;
+        }
+        int tot = 0;
+        for (int r = 0; r < kSuitRanks; ++r) {
+            if (x9[r] > 4U) {
+                return res;
+            }
+            tot += static_cast<int>(x9[r]);
+        }
+        if (tot == 0) {
+            res.has_complete_0 = true;
+            res.std_cls = kMStdC0;
+            return res;
+        }
+
+        const int idx_l = static_cast<int>(x9[0]) + 5 * static_cast<int>(x9[1]) +
+            25 * static_cast<int>(x9[2]) + 125 * static_cast<int>(x9[3]);
+        const int idx_r = static_cast<int>(x9[4]) + 5 * static_cast<int>(x9[5]) +
+            25 * static_cast<int>(x9[6]) + 125 * static_cast<int>(x9[7]) +
+            625 * static_cast<int>(x9[8]);
+        const HalfSuitEntry& l = left_[static_cast<std::size_t>(idx_l)];
+        const HalfSuitEntry& r = right_[static_cast<std::size_t>(idx_r)];
+
+        res.has_complete_0 = (l.c0 & r.c0) != 0U;
+        res.has_complete_1 = ((l.c0 & r.c1) | (l.c1 & r.c0)) != 0U;
+        res.has_any_wait_0 = ((l.w0 & r.c0) | (l.c0 & r.w0)) != 0U;
+        res.has_any_wait_1 = ((l.w0 & r.c1) | (l.w1 & r.c0) | (l.c0 & r.w1) | (l.c1 & r.w0)) != 0U;
+
+        if (g_mask != 0U) {
+            u16 fl0 = 0U;
+            u16 fl1 = 0U;
+            u32 gl = static_cast<u32>(g_mask & 0x0FU);
+            while (gl != 0U) {
+                const int rk = std::countr_zero(gl);
+                gl &= (gl - 1U);
+                if (x9[rk] < 4U) {
+                    const HalfSuitEntry& e =
+                        left_[static_cast<std::size_t>(idx_l + detail::kPow5[rk])];
+                    fl0 = static_cast<u16>(fl0 | e.c0);
+                    fl1 = static_cast<u16>(fl1 | e.c1);
+                }
+            }
+            u16 fr0 = 0U;
+            u16 fr1 = 0U;
+            u32 gr = static_cast<u32>((g_mask >> 4U) & 0x1FU);
+            while (gr != 0U) {
+                const int j = std::countr_zero(gr);
+                gr &= (gr - 1U);
+                if (x9[4 + j] < 4U) {
+                    const HalfSuitEntry& e =
+                        right_[static_cast<std::size_t>(idx_r + detail::kPow5[j])];
+                    fr0 = static_cast<u16>(fr0 | e.c0);
+                    fr1 = static_cast<u16>(fr1 | e.c1);
+                }
+            }
+            res.has_forb_wait_0 = ((fl0 & r.c0) | (l.c0 & fr0)) != 0U;
+            res.has_forb_wait_1 = ((fl0 & r.c1) | (fl1 & r.c0) | (l.c0 & fr1) | (l.c1 & fr0)) != 0U;
+        }
+
+        const unsigned rm3 = static_cast<unsigned>(tot) % 3U;
+        if (rm3 == 0U) {
+            res.std_cls = res.has_complete_0 ? kMStdC0 : kMStdDead;
+        } else if (rm3 == 1U) {
+            if (!res.has_any_wait_1) {
+                res.std_cls = kMStdDead;
+            } else {
+                res.std_cls = res.has_forb_wait_1 ? kMStdWpForb : kMStdWpOk;
+            }
+        } else {
+            if (!res.has_complete_1 && !res.has_any_wait_0) {
+                res.std_cls = kMStdDead;
+            } else if (res.has_complete_1 && !res.has_any_wait_0) {
+                res.std_cls = kMStdCpOnly;
+            } else if (!res.has_complete_1) {
+                res.std_cls = res.has_forb_wait_0 ? kMStdW0Forb : kMStdW0Ok;
+            } else {
+                res.std_cls = res.has_forb_wait_0 ? kMStdCpW0Forb : kMStdCpW0Ok;
+            }
+        }
+        return res;
+    }
+
+    bool accepts(
+        const u8 h34[kTileFaces],
+        int rc_o,
+        u64 genbutsu_mask,
+        bool allow_chiitoi = true,
+        bool allow_kokushi = true
+    ) const noexcept {
+        if (h34 == nullptr || !hydra3::v8_dfa::detail::is_valid_rc_o(rc_o)) {
+            return false;
+        }
+        int total_tiles = 0;
+        const bool track_chii = (rc_o == 13) && allow_chiitoi;
+        int chii_pairs = 0;
+        int chii_singles = 0;
+        int chii_single_face = -1;
+        bool chii_alive = track_chii;
+
+        u8 sa = kMSaC0;
+        for (int m = 0; m < 3; ++m) {
+            const u8* const x9 = h34 + m * 9;
+            int tot_m = 0;
+            for (int r = 0; r < kSuitRanks; ++r) {
+                const u8 c = x9[r];
+                if (c > 4U) {
+                    return false;
+                }
+                tot_m += static_cast<int>(c);
+                if (chii_alive && c != 0U) {
+                    if (c == 2U) {
+                        ++chii_pairs;
+                    } else if (c == 1U) {
+                        ++chii_singles;
+                        chii_single_face = m * 9 + r;
+                        if (chii_singles > 1) {
+                            chii_alive = false;
+                        }
+                    } else {
+                        chii_alive = false;
+                    }
+                }
+            }
+            total_tiles += tot_m;
+            if (sa == kMSaDead || tot_m == 0) {
+                continue;
+            }
+
+            const int idx_l = static_cast<int>(x9[0]) + 5 * static_cast<int>(x9[1]) +
+                25 * static_cast<int>(x9[2]) + 125 * static_cast<int>(x9[3]);
+            const int idx_r = static_cast<int>(x9[4]) + 5 * static_cast<int>(x9[5]) +
+                25 * static_cast<int>(x9[6]) + 125 * static_cast<int>(x9[7]) +
+                625 * static_cast<int>(x9[8]);
+            const HalfSuitEntry& l = left_[static_cast<std::size_t>(idx_l)];
+            const HalfSuitEntry& r = right_[static_cast<std::size_t>(idx_r)];
+            const u16 gm =
+                static_cast<u16>((genbutsu_mask >> static_cast<unsigned>(m * 9)) & 0x1FFU);
+
+            const unsigned rm3 = static_cast<unsigned>(tot_m) % 3U;
+            u8 scls = kMStdDead;
+            if (rm3 == 0U) {
+                scls = ((l.c0 & r.c0) != 0U) ? kMStdC0 : kMStdDead;
+            } else if (rm3 == 1U) {
+                const bool has_w1 =
+                    ((l.w0 & r.c1) | (l.w1 & r.c0) | (l.c0 & r.w1) | (l.c1 & r.w0)) != 0U;
+                if (has_w1) {
+                    bool has_forb_w1 = false;
+                    if (gm != 0U) {
+                        u16 fl0 = 0U;
+                        u16 fl1 = 0U;
+                        u32 gl = static_cast<u32>(gm & 0x0FU);
+                        while (gl != 0U) {
+                            const int rk = std::countr_zero(gl);
+                            gl &= (gl - 1U);
+                            if (x9[rk] < 4U) {
+                                const HalfSuitEntry& e =
+                                    left_[static_cast<std::size_t>(idx_l + detail::kPow5[rk])];
+                                fl0 = static_cast<u16>(fl0 | e.c0);
+                                fl1 = static_cast<u16>(fl1 | e.c1);
+                            }
+                        }
+                        u16 fr0 = 0U;
+                        u16 fr1 = 0U;
+                        u32 gr = static_cast<u32>((gm >> 4U) & 0x1FU);
+                        while (gr != 0U) {
+                            const int j = std::countr_zero(gr);
+                            gr &= (gr - 1U);
+                            if (x9[4 + j] < 4U) {
+                                const HalfSuitEntry& e =
+                                    right_[static_cast<std::size_t>(idx_r + detail::kPow5[j])];
+                                fr0 = static_cast<u16>(fr0 | e.c0);
+                                fr1 = static_cast<u16>(fr1 | e.c1);
+                            }
+                        }
+                        has_forb_w1 =
+                            ((fl0 & r.c1) | (fl1 & r.c0) | (l.c0 & fr1) | (l.c1 & fr0)) != 0U;
+                    }
+                    scls = has_forb_w1 ? kMStdWpForb : kMStdWpOk;
+                }
+            } else {
+                const bool has_c1 = ((l.c0 & r.c1) | (l.c1 & r.c0)) != 0U;
+                const bool has_w0 = ((l.w0 & r.c0) | (l.c0 & r.w0)) != 0U;
+                if (has_c1 && !has_w0) {
+                    scls = kMStdCpOnly;
+                } else if (has_w0) {
+                    bool has_forb_w0 = false;
+                    if (gm != 0U) {
+                        u16 fl0 = 0U;
+                        u32 gl = static_cast<u32>(gm & 0x0FU);
+                        while (gl != 0U) {
+                            const int rk = std::countr_zero(gl);
+                            gl &= (gl - 1U);
+                            if (x9[rk] < 4U) {
+                                fl0 = static_cast<u16>(
+                                    fl0 |
+                                    left_[static_cast<std::size_t>(idx_l + detail::kPow5[rk])].c0
+                                );
+                            }
+                        }
+                        u16 fr0 = 0U;
+                        u32 gr = static_cast<u32>((gm >> 4U) & 0x1FU);
+                        while (gr != 0U) {
+                            const int j = std::countr_zero(gr);
+                            gr &= (gr - 1U);
+                            if (x9[4 + j] < 4U) {
+                                fr0 = static_cast<u16>(
+                                    fr0 |
+                                    right_[static_cast<std::size_t>(idx_r + detail::kPow5[j])].c0
+                                );
+                            }
+                        }
+                        has_forb_w0 = ((fl0 & r.c0) | (l.c0 & fr0)) != 0U;
+                    }
+                    if (!has_c1) {
+                        scls = has_forb_w0 ? kMStdW0Forb : kMStdW0Ok;
+                    } else {
+                        scls = has_forb_w0 ? kMStdCpW0Forb : kMStdCpW0Ok;
+                    }
+                }
+            }
+            sa = detail::merge_marked_std_agg(sa, scls);
+        }
+
+        u8 sh = 0U;
+        for (int h = 0; h < kHonorFaces; ++h) {
+            const u8 c = h34[27 + h];
+            if (c > 4U) {
+                return false;
+            }
+            total_tiles += static_cast<int>(c);
+            if (chii_alive && c != 0U) {
+                if (c == 2U) {
+                    ++chii_pairs;
+                } else if (c == 1U) {
+                    ++chii_singles;
+                    chii_single_face = 27 + h;
+                    if (chii_singles > 1) {
+                        chii_alive = false;
+                    }
+                } else {
+                    chii_alive = false;
+                }
+            }
+            if (sa != kMSaDead && sh != 5U) {
+                const bool is_forb =
+                    ((genbutsu_mask >> static_cast<unsigned>(27 + h)) & 1ULL) != 0ULL;
+                sh = detail::step_marked_hon_std(sh, static_cast<int>(c), is_forb);
+            }
+        }
+        if (total_tiles != rc_o) {
+            return false;
+        }
+        if (sa != kMSaDead) {
+            sa = detail::merge_marked_std_agg(sa, detail::classify_marked_hon_std(sh));
+        }
+
+        const bool std_any = (sa == kMSaDoneOk || sa == kMSaDoneForb);
+        const bool std_forb = (sa == kMSaDoneForb);
+        const bool chii_any = chii_alive && (chii_pairs == 6) && (chii_singles == 1);
+        const bool chii_forb = chii_any &&
+            (((genbutsu_mask >> static_cast<unsigned>(chii_single_face)) & 1ULL) != 0ULL);
+
+        if (std_any || chii_any) {
+            return !std_forb && !chii_forb;
+        }
+        return (rc_o == 13) && allow_kokushi &&
+            detail::accepts_kokushi_genbutsu_checked(h34, genbutsu_mask);
+    }
+
+private:
+    std::array<HalfSuitEntry, kHalfSuitLeftCount> left_{};
+    std::array<HalfSuitEntry, kHalfSuitRightCount> right_{};
+
+    void build_tables() noexcept {
+        using hydra3::v8_dfa::detail::step_melds_9;
+
+        for (int idx = 0; idx < kHalfSuitLeftCount; ++idx) {
+            int tmp = idx;
+            int x[4];
+            for (int r = 0; r < 4; ++r) {
+                x[r] = tmp % 5;
+                tmp /= 5;
+            }
+            u16 c0 = 1U;
+            u16 c1 = 0U;
+            for (int r = 0; r < 4; ++r) {
+                const int c = x[r];
+                const u16 nc0 = step_melds_9(c0, c);
+                u16 nc1 = step_melds_9(c1, c);
+                if (c >= 2) {
+                    nc1 = static_cast<u16>(nc1 | step_melds_9(c0, c - 2));
+                }
+                c0 = nc0;
+                c1 = nc1;
+            }
+            left_[static_cast<std::size_t>(idx)].c0 = c0;
+            left_[static_cast<std::size_t>(idx)].c1 = c1;
+        }
+
+        for (int idx = 0; idx < kHalfSuitLeftCount; ++idx) {
+            int tmp = idx;
+            u16 w0 = 0U;
+            u16 w1 = 0U;
+            for (int r = 0; r < 4; ++r) {
+                const int c = tmp % 5;
+                tmp /= 5;
+                if (c < 4) {
+                    const HalfSuitEntry& e =
+                        left_[static_cast<std::size_t>(idx + detail::kPow5[r])];
+                    w0 = static_cast<u16>(w0 | e.c0);
+                    w1 = static_cast<u16>(w1 | e.c1);
+                }
+            }
+            left_[static_cast<std::size_t>(idx)].w0 = w0;
+            left_[static_cast<std::size_t>(idx)].w1 = w1;
+        }
+
+        for (int idx = 0; idx < kHalfSuitRightCount; ++idx) {
+            int tmp = idx;
+            int x[5];
+            for (int j = 0; j < 5; ++j) {
+                x[j] = tmp % 5;
+                tmp /= 5;
+            }
+            u16 c0 = 1U;
+            u16 c1 = 0U;
+            for (int j = 4; j >= 0; --j) {
+                const int c = x[j];
+                const u16 nc0 = step_melds_9(c0, c);
+                u16 nc1 = step_melds_9(c1, c);
+                if (c >= 2) {
+                    nc1 = static_cast<u16>(nc1 | step_melds_9(c0, c - 2));
+                }
+                c0 = nc0;
+                c1 = nc1;
+            }
+            right_[static_cast<std::size_t>(idx)].c0 = detail::reverse_seam_mask_9(c0);
+            right_[static_cast<std::size_t>(idx)].c1 = detail::reverse_seam_mask_9(c1);
+        }
+
+        for (int idx = 0; idx < kHalfSuitRightCount; ++idx) {
+            int tmp = idx;
+            u16 w0 = 0U;
+            u16 w1 = 0U;
+            for (int j = 0; j < 5; ++j) {
+                const int c = tmp % 5;
+                tmp /= 5;
+                if (c < 4) {
+                    const HalfSuitEntry& e =
+                        right_[static_cast<std::size_t>(idx + detail::kPow5[j])];
+                    w0 = static_cast<u16>(w0 | e.c0);
+                    w1 = static_cast<u16>(w1 | e.c1);
+                }
+            }
+            right_[static_cast<std::size_t>(idx)].w0 = w0;
+            right_[static_cast<std::size_t>(idx)].w1 = w1;
+        }
+    }
+};
+
+inline bool fast_exact_non_furiten_tenpai(
+    const u8 h34[kTileFaces],
+    int rc_o,
+    u64 genbutsu_mask,
+    bool allow_chiitoi = true,
+    bool allow_kokushi = true
+) noexcept {
+    return HalfSuitGenbutsuWitness::global()
+        .accepts(h34, rc_o, genbutsu_mask, allow_chiitoi, allow_kokushi);
+}
+
+// Exact log-potential log a_i(h) for standard bag/tenpai seats and Primitive A2 additive
+// Bag+Tenpai mixtures (Report #6 section 4.1-4.2):
+//   - Standard bag/tenpai: theta^T h (with T(h) gate if tenpai_required),
+//   - Shared-theta mixture: theta^T h + mix_b1 * 1_{T(h)},
+//   - Two-branch mixture: logaddexp(mix_b0 + theta^T h, mix_b1 + theta_tenpai^T h) if T(h)
+//                         else mix_b0 + theta^T h.
+// Returns -inf if h34 violates tile counts/size or structural/support constraints.
+inline double seat_log_potential(const SeatSpec& s, const u8 h34[kTileFaces]) noexcept {
+    if (h34 == nullptr || s.rc_o < 0 || s.rc_o > kMaxConcealed) {
+        return detail::kNegInf;
+    }
+    if (!detail::is_valid_theta_array(s.theta)) {
+        return detail::kNegInf;
     }
     int tot = 0;
     for (int t = 0; t < kTileFaces; ++t) {
         if (h34[t] > 4U) {
-            return false;
-        }
-        if (h34[t] > 0U && !std::isfinite(spec.theta[static_cast<std::size_t>(t)])) {
-            return false;
+            return detail::kNegInf;
         }
         tot += static_cast<int>(h34[t]);
     }
-    if (!spec.tenpai_required) {
-        return spec.rc_o >= 0 && spec.rc_o <= kMaxConcealed && tot == spec.rc_o;
+    if (tot != s.rc_o) {
+        return detail::kNegInf;
     }
-    if (!hydra3::v8_dfa::detail::is_valid_rc_o(spec.rc_o) || tot != spec.rc_o) {
-        return false;
+    if (s.use_tenpai_mixture) {
+        if (!detail::is_valid_bias(s.mix_b1)) {
+            return detail::kNegInf;
+        }
+        const bool is_t =
+            HalfSuitGenbutsuWitness::global()
+                .accepts(h34, s.rc_o, s.genbutsu_mask, s.allow_chiitoi, s.allow_kokushi);
+        if (s.mix_shared_theta) {
+            const double dot0 = detail::dot_theta_hand(s.theta, h34);
+            if (!std::isfinite(dot0)) {
+                return detail::kNegInf;
+            }
+            if (!is_t) {
+                return dot0;
+            }
+            return std::isfinite(s.mix_b1) ? (dot0 + s.mix_b1) : detail::kNegInf;
+        }
+        if (!detail::is_valid_bias(s.mix_b0) || !detail::is_valid_theta_array(s.theta_tenpai)) {
+            return detail::kNegInf;
+        }
+        const double dot0 = detail::dot_theta_hand(s.theta, h34);
+        const double term0 =
+            (std::isfinite(s.mix_b0) && std::isfinite(dot0)) ? (s.mix_b0 + dot0) : detail::kNegInf;
+        if (!is_t) {
+            return term0;
+        }
+        const double dot1 = detail::dot_theta_hand(s.theta_tenpai, h34);
+        const double term1 =
+            (std::isfinite(s.mix_b1) && std::isfinite(dot1)) ? (s.mix_b1 + dot1) : detail::kNegInf;
+        return detail::logaddexp(term0, term1);
     }
-    const bool use_fast = (spec.genbutsu_mask == 0ULL) &&
-        (spec.rc_o != 13 || (spec.allow_chiitoi && spec.allow_kokushi));
-    if (use_fast) {
-        return hydra3::v8_dfa::UnifiedTenpaiAutomaton::global().accepts(h34, spec.rc_o);
+    const double dot0 = detail::dot_theta_hand(s.theta, h34);
+    if (!std::isfinite(dot0)) {
+        return detail::kNegInf;
     }
-    return MarkedGenbutsuAutomaton::global()
-        .accepts(h34, spec.rc_o, spec.genbutsu_mask, spec.allow_chiitoi, spec.allow_kokushi);
+    if (!s.tenpai_required) {
+        return dot0;
+    }
+    if (!HalfSuitGenbutsuWitness::global()
+             .accepts(h34, s.rc_o, s.genbutsu_mask, s.allow_chiitoi, s.allow_kokushi)) {
+        return detail::kNegInf;
+    }
+    return dot0;
+}
+
+inline bool seat_accepts(const SeatSpec& spec, const u8 h34[kTileFaces]) noexcept {
+    return std::isfinite(seat_log_potential(spec, h34));
 }
 
 // Unified single-seat workspace automatically dispatching to:
-//   - UnconstrainedBagWorkspace when !tenpai_required,
+//   - UnconstrainedBagWorkspace when !use_tenpai_mixture && !tenpai_required,
 //   - fast 22.09 KiB UnifiedTenpaiDfaWorkspace when tenpai_required without genbutsu/toggles,
-//   - MarkedGenbutsuWorkspace when genbutsu_mask != 0 or custom chiitoi/kokushi toggles.
+//   - MarkedGenbutsuWorkspace when genbutsu_mask != 0 or custom chiitoi/kokushi toggles,
+//   - exact additive Bag+Tenpai mixture (kModeMixture, Report #6 section 4) when use_tenpai_mixture.
 class SeatModelWorkspace {
 public:
     bool prepare(
@@ -3051,11 +3567,39 @@ public:
         const u8 avail34[kTileFaces],
         bool include_copy_multiplicity = true
     ) {
+        return prepare_with_automata(
+            UnifiedTenpaiDfa::global(),
+            MarkedGenbutsuAutomaton::global(),
+            spec,
+            avail34,
+            include_copy_multiplicity
+        );
+    }
+
+    bool prepare_with_automata(
+        const UnifiedTenpaiDfa& fast_dfa,
+        const MarkedGenbutsuAutomaton& marked_aut,
+        const SeatSpec& spec,
+        const u8 avail34[kTileFaces],
+        bool include_copy_multiplicity = true
+    ) {
         mode_ = kModeNone;
         rc_o_ = 0;
         theta_shift_ = 0.0;
+        fast_dfa_ = &fast_dfa;
+        marked_aut_ = &marked_aut;
+        mix_bag_valid_ = false;
+        mix_tenpai_valid_ = false;
+        mix_tenpai_submode_ = kModeNone;
+        mix_log_z_bag_ = detail::kNegInf;
+        mix_log_z_tenpai_ = detail::kNegInf;
+        mix_log_z_total_ = detail::kNegInf;
+
         if (avail34 == nullptr || !detail::is_valid_theta_array(spec.theta)) {
             return false;
+        }
+        if (spec.use_tenpai_mixture) {
+            return prepare_mixture(fast_dfa, marked_aut, spec, avail34, include_copy_multiplicity);
         }
         if (!spec.tenpai_required) {
             if (!bag_ws_.prepare(spec.rc_o, avail34, spec.theta, include_copy_multiplicity)) {
@@ -3077,9 +3621,13 @@ public:
             if (!detail::shift_theta_to_odds(spec.theta, avail34, shifted_odds, shift)) {
                 return false;
             }
-            const auto& dfa = hydra3::v8_dfa::UnifiedTenpaiAutomaton::global();
-            if (!fast_ws_
-                     .prepare(dfa, spec.rc_o, avail34, shifted_odds, include_copy_multiplicity)) {
+            if (!fast_ws_.prepare(
+                    fast_dfa,
+                    spec.rc_o,
+                    avail34,
+                    shifted_odds,
+                    include_copy_multiplicity
+                )) {
                 return false;
             }
             const double lz = fast_ws_.log_z_total();
@@ -3091,9 +3639,8 @@ public:
             theta_shift_ = shift;
             return true;
         }
-        const auto& mdfa = MarkedGenbutsuAutomaton::global();
         if (!marked_ws_.prepare(
-                mdfa,
+                marked_aut,
                 spec.rc_o,
                 avail34,
                 spec.theta,
@@ -3119,6 +3666,9 @@ public:
         if (mode_ == kModeMarkedTenpai) {
             return marked_ws_.has_valid_hand();
         }
+        if (mode_ == kModeMixture) {
+            return std::isfinite(mix_log_z_total_);
+        }
         return false;
     }
 
@@ -3134,6 +3684,9 @@ public:
         if (mode_ == kModeMarkedTenpai) {
             return marked_ws_.log_z_total();
         }
+        if (mode_ == kModeMixture) {
+            return mix_log_z_total_;
+        }
         return detail::kNegInf;
     }
 
@@ -3142,15 +3695,13 @@ public:
             return bag_ws_.sample(rng, out_h34, out_log_q_fb);
         }
         if (mode_ == kModeFastTenpai) {
-            return fast_ws_.sample(
-                hydra3::v8_dfa::UnifiedTenpaiAutomaton::global(),
-                rng,
-                out_h34,
-                out_log_q_fb
-            );
+            return fast_ws_.sample(*fast_dfa_, rng, out_h34, out_log_q_fb);
         }
         if (mode_ == kModeMarkedTenpai) {
-            return marked_ws_.sample(MarkedGenbutsuAutomaton::global(), rng, out_h34, out_log_q_fb);
+            return marked_ws_.sample(*marked_aut_, rng, out_h34, out_log_q_fb);
+        }
+        if (mode_ == kModeMixture) {
+            return sample_mixture(rng, out_h34, out_log_q_fb);
         }
         return false;
     }
@@ -3160,10 +3711,13 @@ public:
             return bag_ws_.eval_log_q(h34);
         }
         if (mode_ == kModeFastTenpai) {
-            return fast_ws_.eval_log_q(hydra3::v8_dfa::UnifiedTenpaiAutomaton::global(), h34);
+            return fast_ws_.eval_log_q(*fast_dfa_, h34);
         }
         if (mode_ == kModeMarkedTenpai) {
-            return marked_ws_.eval_log_q(MarkedGenbutsuAutomaton::global(), h34);
+            return marked_ws_.eval_log_q(*marked_aut_, h34);
+        }
+        if (mode_ == kModeMixture) {
+            return eval_log_q_mixture(h34);
         }
         return detail::kNegInf;
     }
@@ -3173,15 +3727,49 @@ public:
             return bag_ws_.compute_face_marginals(out_e_cnt);
         }
         if (mode_ == kModeFastTenpai) {
-            return fast_ws_.compute_face_marginals(
-                hydra3::v8_dfa::UnifiedTenpaiAutomaton::global(),
-                out_e_cnt
-            );
+            return fast_ws_.compute_face_marginals(*fast_dfa_, out_e_cnt);
         }
         if (mode_ == kModeMarkedTenpai) {
-            return marked_ws_.compute_face_marginals(MarkedGenbutsuAutomaton::global(), out_e_cnt);
+            return marked_ws_.compute_face_marginals(*marked_aut_, out_e_cnt);
+        }
+        if (mode_ == kModeMixture) {
+            return compute_face_marginals_mixture(out_e_cnt);
         }
         return false;
+    }
+
+    bool is_mixture_mode() const noexcept {
+        return mode_ == kModeMixture;
+    }
+
+    bool mix_bag_valid() const noexcept {
+        return mode_ == kModeMixture && mix_bag_valid_;
+    }
+
+    bool mix_tenpai_valid() const noexcept {
+        return mode_ == kModeMixture && mix_tenpai_valid_;
+    }
+
+    double mix_log_z_bag() const noexcept {
+        return (mode_ == kModeMixture && mix_bag_valid_) ? mix_log_z_bag_ : detail::kNegInf;
+    }
+
+    double mix_log_z_tenpai() const noexcept {
+        return (mode_ == kModeMixture && mix_tenpai_valid_) ? mix_log_z_tenpai_ : detail::kNegInf;
+    }
+
+    bool compute_mix_bag_marginals(double out_e_cnt[kTileFaces]) const noexcept {
+        if (mode_ != kModeMixture || !mix_bag_valid_) {
+            return false;
+        }
+        return bag_ws_.compute_face_marginals(out_e_cnt);
+    }
+
+    bool compute_mix_tenpai_marginals(double out_e_cnt[kTileFaces]) const noexcept {
+        if (mode_ != kModeMixture || !mix_tenpai_valid_) {
+            return false;
+        }
+        return compute_tenpai_sub_marginals(out_e_cnt);
     }
 
 private:
@@ -3189,14 +3777,452 @@ private:
     static constexpr int kModeBag = 1;
     static constexpr int kModeFastTenpai = 2;
     static constexpr int kModeMarkedTenpai = 3;
+    static constexpr int kModeMixture = 4;
+
+    bool prepare_mixture(
+        const UnifiedTenpaiDfa& fast_dfa,
+        const MarkedGenbutsuAutomaton& marked_aut,
+        const SeatSpec& spec,
+        const u8 avail34[kTileFaces],
+        bool include_copy_multiplicity
+    ) {
+        if (spec.rc_o < 0 || spec.rc_o > kMaxConcealed || !detail::is_valid_bias(spec.mix_b1)) {
+            return false;
+        }
+        if (!spec.mix_shared_theta &&
+            (!detail::is_valid_bias(spec.mix_b0) ||
+             !detail::is_valid_theta_array(spec.theta_tenpai))) {
+            return false;
+        }
+
+        mix_spec_ = spec;
+        mix_include_copy_mult_ = include_copy_multiplicity;
+        for (int t = 0; t < kTileFaces; ++t) {
+            mix_avail_[t] = (avail34[t] > 4U) ? 4U : avail34[t];
+        }
+
+        if (spec.mix_shared_theta || std::isfinite(spec.mix_b0)) {
+            if (bag_ws_.prepare(spec.rc_o, avail34, spec.theta, include_copy_multiplicity)) {
+                mix_bag_valid_ = true;
+                mix_log_z_bag_ = bag_ws_.log_z_total();
+            }
+        }
+
+        const bool want_tenpai = hydra3::v8_dfa::detail::is_valid_rc_o(spec.rc_o) &&
+            (spec.mix_shared_theta ? mix_bag_valid_ : std::isfinite(spec.mix_b1));
+        if (want_tenpai) {
+            const std::array<double, kTileFaces>& theta_t =
+                spec.mix_shared_theta ? spec.theta : spec.theta_tenpai;
+            const bool use_fast = (spec.genbutsu_mask == 0ULL) &&
+                (spec.rc_o != 13 || (spec.allow_chiitoi && spec.allow_kokushi)) &&
+                !detail::theta_span_exceeds_odds_range(theta_t, avail34);
+            if (use_fast) {
+                double shifted_odds[kTileFaces] = {};
+                double shift = 0.0;
+                if (detail::shift_theta_to_odds(theta_t, avail34, shifted_odds, shift) &&
+                    fast_ws_.prepare(
+                        fast_dfa,
+                        spec.rc_o,
+                        avail34,
+                        shifted_odds,
+                        include_copy_multiplicity
+                    )) {
+                    const double lz =
+                        fast_ws_.log_z_total() + static_cast<double>(spec.rc_o) * shift;
+                    if (std::isfinite(lz)) {
+                        mix_tenpai_valid_ = true;
+                        mix_tenpai_submode_ = kModeFastTenpai;
+                        theta_shift_ = shift;
+                        mix_log_z_tenpai_ = lz;
+                    }
+                }
+            } else if (
+                marked_ws_.prepare(
+                    marked_aut,
+                    spec.rc_o,
+                    avail34,
+                    theta_t,
+                    spec.genbutsu_mask,
+                    spec.allow_chiitoi,
+                    spec.allow_kokushi,
+                    include_copy_multiplicity
+                )
+            ) {
+                const double lz = marked_ws_.log_z_total();
+                if (std::isfinite(lz)) {
+                    mix_tenpai_valid_ = true;
+                    mix_tenpai_submode_ = kModeMarkedTenpai;
+                    mix_log_z_tenpai_ = lz;
+                }
+            }
+        }
+
+        if (!spec.mix_shared_theta) {
+            const double lt0 = mix_bag_valid_ ? (spec.mix_b0 + mix_log_z_bag_) : detail::kNegInf;
+            const double lt1 =
+                mix_tenpai_valid_ ? (spec.mix_b1 + mix_log_z_tenpai_) : detail::kNegInf;
+            mix_log_z_total_ = detail::logaddexp(lt0, lt1);
+        } else {
+            if (!mix_bag_valid_) {
+                return false;
+            }
+            if (!mix_tenpai_valid_ || spec.mix_b1 == 0.0) {
+                mix_log_z_total_ = mix_log_z_bag_;
+            } else if (spec.mix_b1 > 0.0) {
+                mix_log_z_total_ = detail::logaddexp(
+                    mix_log_z_bag_,
+                    detail::log_expm1_pos(spec.mix_b1) + mix_log_z_tenpai_
+                );
+            } else {
+                const double diff = mix_log_z_tenpai_ - mix_log_z_bag_;
+                if (diff >= 0.0) {
+                    mix_log_z_total_ = std::isfinite(spec.mix_b1)
+                        ? (mix_log_z_tenpai_ + spec.mix_b1)
+                        : detail::kNegInf;
+                } else {
+                    const double log_z_nontenpai = mix_log_z_bag_ + std::log(-std::expm1(diff));
+                    const double log_z_tenpai_scaled = std::isfinite(spec.mix_b1)
+                        ? (mix_log_z_tenpai_ + spec.mix_b1)
+                        : detail::kNegInf;
+                    mix_log_z_total_ = detail::logaddexp(log_z_nontenpai, log_z_tenpai_scaled);
+                }
+            }
+        }
+        if (!std::isfinite(mix_log_z_total_)) {
+            return false;
+        }
+        mode_ = kModeMixture;
+        rc_o_ = spec.rc_o;
+        return true;
+    }
+
+    bool sample_tenpai_sub(u64& rng, u8 out_h34[kTileFaces]) const noexcept {
+        if (mix_tenpai_submode_ == kModeFastTenpai) {
+            return fast_ws_.sample(*fast_dfa_, rng, out_h34, nullptr);
+        }
+        if (mix_tenpai_submode_ == kModeMarkedTenpai) {
+            return marked_ws_.sample(*marked_aut_, rng, out_h34, nullptr);
+        }
+        return false;
+    }
+
+    bool compute_tenpai_sub_marginals(double out_e_cnt[kTileFaces]) const noexcept {
+        if (mix_tenpai_submode_ == kModeFastTenpai) {
+            return fast_ws_.compute_face_marginals(*fast_dfa_, out_e_cnt);
+        }
+        if (mix_tenpai_submode_ == kModeMarkedTenpai) {
+            return marked_ws_.compute_face_marginals(*marked_aut_, out_e_cnt);
+        }
+        return false;
+    }
+
+    double eval_log_q_mixture(const u8 h34[kTileFaces]) const noexcept {
+        if (h34 == nullptr || !std::isfinite(mix_log_z_total_)) {
+            return detail::kNegInf;
+        }
+        int tot = 0;
+        double log_mult = 0.0;
+        for (int t = 0; t < kTileFaces; ++t) {
+            const u8 c = h34[t];
+            if (c > mix_avail_[t]) {
+                return detail::kNegInf;
+            }
+            tot += static_cast<int>(c);
+            if (mix_include_copy_mult_ && c > 0U) {
+                log_mult += hydra3::v8_dfa::detail::kLogBinom[mix_avail_[t]][c];
+            }
+        }
+        if (tot != rc_o_) {
+            return detail::kNegInf;
+        }
+        const double lp = seat_log_potential(mix_spec_, h34);
+        if (!std::isfinite(lp)) {
+            return detail::kNegInf;
+        }
+        return lp + log_mult - mix_log_z_total_;
+    }
+
+    bool sample_mixture(u64& rng, u8 out_h34[kTileFaces], double* out_log_q_fb) const noexcept {
+        if (out_h34 == nullptr || !std::isfinite(mix_log_z_total_)) {
+            return false;
+        }
+        bool ok = false;
+        if (!mix_spec_.mix_shared_theta) {
+            if (!mix_tenpai_valid_) {
+                ok = bag_ws_.sample(rng, out_h34, nullptr);
+            } else if (!mix_bag_valid_) {
+                ok = sample_tenpai_sub(rng, out_h34);
+            } else {
+                const double pi_1 =
+                    std::exp((mix_spec_.mix_b1 + mix_log_z_tenpai_) - mix_log_z_total_);
+                const double u = hydra3::v8_dfa::detail::uniform_unit(rng);
+                ok = (u < pi_1) ? sample_tenpai_sub(rng, out_h34)
+                                : bag_ws_.sample(rng, out_h34, nullptr);
+            }
+        } else if (mix_spec_.mix_b1 >= 0.0) {
+            if (!mix_tenpai_valid_ || mix_spec_.mix_b1 == 0.0) {
+                ok = bag_ws_.sample(rng, out_h34, nullptr);
+            } else {
+                const double p_bonus = std::exp(
+                    detail::log_expm1_pos(mix_spec_.mix_b1) + mix_log_z_tenpai_ - mix_log_z_total_
+                );
+                const double u = hydra3::v8_dfa::detail::uniform_unit(rng);
+                ok = (u < p_bonus) ? sample_tenpai_sub(rng, out_h34)
+                                   : bag_ws_.sample(rng, out_h34, nullptr);
+            }
+        } else {
+            if (!mix_tenpai_valid_ ||
+                (mix_spec_.rc_o == 1 && mix_spec_.genbutsu_mask == 0ULL &&
+                 std::isfinite(mix_spec_.mix_b1))) {
+                ok = bag_ws_.sample(rng, out_h34, nullptr);
+            } else {
+                const double keep_prob =
+                    std::isfinite(mix_spec_.mix_b1) ? std::exp(mix_spec_.mix_b1) : 0.0;
+                constexpr int kMaxNegRetries = 1000000;
+                for (int att = 0; att < kMaxNegRetries; ++att) {
+                    if (!bag_ws_.sample(rng, out_h34, nullptr)) {
+                        return false;
+                    }
+                    const bool is_t = HalfSuitGenbutsuWitness::global().accepts(
+                        out_h34,
+                        mix_spec_.rc_o,
+                        mix_spec_.genbutsu_mask,
+                        mix_spec_.allow_chiitoi,
+                        mix_spec_.allow_kokushi
+                    );
+                    if (!is_t ||
+                        (keep_prob > 0.0 &&
+                         hydra3::v8_dfa::detail::uniform_unit(rng) < keep_prob)) {
+                        ok = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!ok) {
+            return false;
+        }
+        if (out_log_q_fb != nullptr) {
+            *out_log_q_fb = eval_log_q_mixture(out_h34);
+        }
+        return true;
+    }
+
+    bool compute_face_marginals_mixture(double out_e_cnt[kTileFaces]) const noexcept {
+        if (out_e_cnt == nullptr || !std::isfinite(mix_log_z_total_)) {
+            return false;
+        }
+        if (!mix_spec_.mix_shared_theta) {
+            if (!mix_tenpai_valid_) {
+                return bag_ws_.compute_face_marginals(out_e_cnt);
+            }
+            if (!mix_bag_valid_) {
+                return compute_tenpai_sub_marginals(out_e_cnt);
+            }
+            double e_bag[kTileFaces] = {};
+            double e_t[kTileFaces] = {};
+            if (!bag_ws_.compute_face_marginals(e_bag) || !compute_tenpai_sub_marginals(e_t)) {
+                return false;
+            }
+            const double pi_0 = std::exp((mix_spec_.mix_b0 + mix_log_z_bag_) - mix_log_z_total_);
+            const double pi_1 = std::exp((mix_spec_.mix_b1 + mix_log_z_tenpai_) - mix_log_z_total_);
+            for (int f = 0; f < kTileFaces; ++f) {
+                out_e_cnt[f] = pi_0 * e_bag[f] + pi_1 * e_t[f];
+            }
+            return true;
+        }
+        if (!mix_tenpai_valid_ || mix_spec_.mix_b1 == 0.0) {
+            return bag_ws_.compute_face_marginals(out_e_cnt);
+        }
+        double e_bag[kTileFaces] = {};
+        double e_t[kTileFaces] = {};
+        if (!bag_ws_.compute_face_marginals(e_bag) || !compute_tenpai_sub_marginals(e_t)) {
+            return false;
+        }
+        if (mix_spec_.mix_b1 > 0.0) {
+            const double w_bag = std::exp(mix_log_z_bag_ - mix_log_z_total_);
+            const double w_bonus = std::exp(
+                detail::log_expm1_pos(mix_spec_.mix_b1) + mix_log_z_tenpai_ - mix_log_z_total_
+            );
+            for (int f = 0; f < kTileFaces; ++f) {
+                out_e_cnt[f] = w_bag * e_bag[f] + w_bonus * e_t[f];
+            }
+            return true;
+        }
+        if (mix_log_z_tenpai_ >= mix_log_z_bag_) {
+            for (int f = 0; f < kTileFaces; ++f) {
+                out_e_cnt[f] = e_t[f];
+            }
+            return true;
+        }
+        const double w_bag = std::exp(mix_log_z_bag_ - mix_log_z_total_);
+        const double one_minus_eb =
+            std::isfinite(mix_spec_.mix_b1) ? (-std::expm1(mix_spec_.mix_b1)) : 1.0;
+        const double w_neg = one_minus_eb * std::exp(mix_log_z_tenpai_ - mix_log_z_total_);
+        for (int f = 0; f < kTileFaces; ++f) {
+            const double val = w_bag * e_bag[f] - w_neg * e_t[f];
+            out_e_cnt[f] = (val > 0.0) ? val : 0.0;
+        }
+        return true;
+    }
 
     int mode_ = kModeNone;
     int rc_o_ = 0;
     double theta_shift_ = 0.0;
+    const UnifiedTenpaiDfa* fast_dfa_ = nullptr;
+    const MarkedGenbutsuAutomaton* marked_aut_ = nullptr;
+    SeatSpec mix_spec_{};
+    u8 mix_avail_[kTileFaces] = {};
+    bool mix_include_copy_mult_ = true;
+    bool mix_bag_valid_ = false;
+    bool mix_tenpai_valid_ = false;
+    int mix_tenpai_submode_ = kModeNone;
+    double mix_log_z_bag_ = detail::kNegInf;
+    double mix_log_z_tenpai_ = detail::kNegInf;
+    double mix_log_z_total_ = detail::kNegInf;
     UnconstrainedBagWorkspace bag_ws_{};
     hydra3::v8_dfa::UnifiedTenpaiDfaWorkspace fast_ws_{};
     MarkedGenbutsuWorkspace marked_ws_{};
 };
+
+// Exact single-seat mixture pseudolikelihood loss & analytical gradients (Report #6 §4.1-§4.2):
+//   - Two-branch: grad_b0 = pi_0 - rho_0, grad_b1 = pi_1 - rho_1,
+//                 grad_theta0 = pi_0 * E_bag[H] - rho_0 * h*,
+//                 grad_theta1 = pi_1 * E_T[H] - rho_1 * h*.
+//   - Shared-theta: grad_b0 = 0, grad_b1 = P(T | r) - 1_{T(h*)},
+//                   grad_theta0 = E_mix[H] - h*, grad_theta1 = 0.
+struct SeatMixturePlGrad {
+    double nll = 0.0;
+    double pi_tenpai_branch = 0.0;
+    double rho_tenpai_branch = 0.0;
+    double grad_b0 = 0.0;
+    double grad_b1 = 0.0;
+    std::array<double, kTileFaces> grad_theta0{};
+    std::array<double, kTileFaces> grad_theta1{};
+    bool valid = false;
+};
+
+inline bool eval_seat_mixture_pl_grad(
+    const UnifiedTenpaiDfa& fast_dfa,
+    const MarkedGenbutsuAutomaton& marked_aut,
+    const SeatSpec& seat,
+    const u8 r34[kTileFaces],
+    const u8 h_true34[kTileFaces],
+    SeatModelWorkspace& ws,
+    SeatMixturePlGrad& out
+) {
+    out = SeatMixturePlGrad{};
+    if (r34 == nullptr || h_true34 == nullptr) {
+        return false;
+    }
+    if (!ws.prepare_with_automata(fast_dfa, marked_aut, seat, r34, true)) {
+        return false;
+    }
+    const double log_q = ws.eval_log_q(h_true34);
+    if (!std::isfinite(log_q)) {
+        return false;
+    }
+    out.nll = -log_q;
+
+    if (seat.use_tenpai_mixture && !seat.mix_shared_theta) {
+        const double lzt = ws.log_z_total();
+        const double pi_0 =
+            ws.mix_bag_valid() ? std::exp((seat.mix_b0 + ws.mix_log_z_bag()) - lzt) : 0.0;
+        const double pi_1 =
+            ws.mix_tenpai_valid() ? std::exp((seat.mix_b1 + ws.mix_log_z_tenpai()) - lzt) : 0.0;
+
+        const bool is_t = HalfSuitGenbutsuWitness::global().accepts(
+            h_true34,
+            seat.rc_o,
+            seat.genbutsu_mask,
+            seat.allow_chiitoi,
+            seat.allow_kokushi
+        );
+        const double dot0 = detail::dot_theta_hand(seat.theta, h_true34);
+        const double term0 = (std::isfinite(seat.mix_b0) && std::isfinite(dot0))
+            ? (seat.mix_b0 + dot0)
+            : detail::kNegInf;
+        const double dot1 =
+            is_t ? detail::dot_theta_hand(seat.theta_tenpai, h_true34) : detail::kNegInf;
+        const double term1 = (is_t && std::isfinite(seat.mix_b1) && std::isfinite(dot1))
+            ? (seat.mix_b1 + dot1)
+            : detail::kNegInf;
+        const double log_a = detail::logaddexp(term0, term1);
+        const double rho_0 = std::isfinite(term0) ? std::exp(term0 - log_a) : 0.0;
+        const double rho_1 = std::isfinite(term1) ? std::exp(term1 - log_a) : 0.0;
+
+        double e_bag[kTileFaces] = {};
+        double e_tenpai[kTileFaces] = {};
+        if (ws.mix_bag_valid() && !ws.compute_mix_bag_marginals(e_bag)) {
+            return false;
+        }
+        if (ws.mix_tenpai_valid() && !ws.compute_mix_tenpai_marginals(e_tenpai)) {
+            return false;
+        }
+        out.pi_tenpai_branch = pi_1;
+        out.rho_tenpai_branch = rho_1;
+        out.grad_b0 = pi_0 - rho_0;
+        out.grad_b1 = pi_1 - rho_1;
+        for (int f = 0; f < kTileFaces; ++f) {
+            const auto fi = static_cast<std::size_t>(f);
+            const double hf = static_cast<double>(h_true34[f]);
+            out.grad_theta0[fi] = pi_0 * e_bag[f] - rho_0 * hf;
+            out.grad_theta1[fi] = pi_1 * e_tenpai[f] - rho_1 * hf;
+        }
+        out.valid = true;
+        return true;
+    }
+
+    if (seat.use_tenpai_mixture && seat.mix_shared_theta) {
+        const bool is_t = HalfSuitGenbutsuWitness::global().accepts(
+            h_true34,
+            seat.rc_o,
+            seat.genbutsu_mask,
+            seat.allow_chiitoi,
+            seat.allow_kokushi
+        );
+        double p_t = 0.0;
+        if (ws.mix_tenpai_valid() && std::isfinite(seat.mix_b1)) {
+            p_t = std::exp((seat.mix_b1 + ws.mix_log_z_tenpai()) - ws.log_z_total());
+            if (p_t < 0.0) {
+                p_t = 0.0;
+            } else if (p_t > 1.0) {
+                p_t = 1.0;
+            }
+        }
+        double e_mix[kTileFaces] = {};
+        if (!ws.compute_face_marginals(e_mix)) {
+            return false;
+        }
+        out.pi_tenpai_branch = p_t;
+        out.rho_tenpai_branch = is_t ? 1.0 : 0.0;
+        out.grad_b0 = 0.0;
+        out.grad_b1 = p_t - (is_t ? 1.0 : 0.0);
+        for (int f = 0; f < kTileFaces; ++f) {
+            const auto fi = static_cast<std::size_t>(f);
+            out.grad_theta0[fi] = e_mix[f] - static_cast<double>(h_true34[f]);
+            out.grad_theta1[fi] = 0.0;
+        }
+        out.valid = true;
+        return true;
+    }
+
+    double e_cnt[kTileFaces] = {};
+    if (!ws.compute_face_marginals(e_cnt)) {
+        return false;
+    }
+    out.pi_tenpai_branch = seat.tenpai_required ? 1.0 : 0.0;
+    out.rho_tenpai_branch = seat.tenpai_required ? 1.0 : 0.0;
+    out.grad_b0 = 0.0;
+    out.grad_b1 = 0.0;
+    for (int f = 0; f < kTileFaces; ++f) {
+        const auto fi = static_cast<std::size_t>(f);
+        out.grad_theta0[fi] = e_cnt[f] - static_cast<double>(h_true34[f]);
+        out.grad_theta1[fi] = 0.0;
+    }
+    out.valid = true;
+    return true;
+}
 
 class JointDfaWorkspace {
 public:
@@ -3215,8 +4241,8 @@ private:
 };
 
 // Exact unnormalized joint log-target:
-//   log gamma(H) = sum_f log(c_f! / (w_f! * h0_f! * h1_f! * h2_f!)) + sum_i <theta_i, h_i>
-// Returns -inf if conservation or any seat predicate F_i(h_i) fails.
+//   log gamma(H) = sum_f log(c_f! / (w_f! * h0_f! * h1_f! * h2_f!)) + sum_i log a_i(h_i)
+// Returns -inf if conservation or any seat predicate/potential fails.
 inline double eval_joint_log_target(
     const JointTableSpec& spec,
     const std::array<std::array<u8, kTileFaces>, kOpponents>& hands
@@ -3224,16 +4250,18 @@ inline double eval_joint_log_target(
     if (!detail::is_valid_supply(spec.supply)) {
         return detail::kNegInf;
     }
+    double log_pot = 0.0;
     for (int i = 0; i < kOpponents; ++i) {
-        if (!seat_accepts(
-                spec.seats[static_cast<std::size_t>(i)],
-                hands[static_cast<std::size_t>(i)].data()
-            )) {
+        const double lp = seat_log_potential(
+            spec.seats[static_cast<std::size_t>(i)],
+            hands[static_cast<std::size_t>(i)].data()
+        );
+        if (!std::isfinite(lp)) {
             return detail::kNegInf;
         }
+        log_pot += lp;
     }
     double log_mult = 0.0;
-    double log_pot = 0.0;
     for (int f = 0; f < kTileFaces; ++f) {
         const auto fi = static_cast<std::size_t>(f);
         const u8 c = spec.supply[fi];
@@ -3247,13 +4275,6 @@ inline double eval_joint_log_target(
         const u8 w = static_cast<u8>(static_cast<int>(c) - used);
         log_mult += detail::kLogFact[c] - detail::kLogFact[w] - detail::kLogFact[h0] -
             detail::kLogFact[h1] - detail::kLogFact[h2];
-        for (int i = 0; i < kOpponents; ++i) {
-            const u8 hi = hands[static_cast<std::size_t>(i)][fi];
-            if (hi > 0U) {
-                log_pot +=
-                    static_cast<double>(hi) * spec.seats[static_cast<std::size_t>(i)].theta[fi];
-            }
-        }
     }
     return log_mult + log_pot;
 }
@@ -3417,6 +4438,45 @@ inline double compute_esym_top_copies_log_bound(
     const std::array<u8, kTileFaces>& supply,
     int remaining_copies
 ) noexcept {
+    if (seat.use_tenpai_mixture) {
+        if (!detail::is_valid_bias(seat.mix_b1)) {
+            return detail::kNegInf;
+        }
+        SeatSpec bag_only = seat;
+        bag_only.use_tenpai_mixture = false;
+        bag_only.tenpai_required = false;
+        if (seat.mix_shared_theta) {
+            const double b_bag =
+                compute_esym_top_copies_log_bound(bag_only, supply, remaining_copies);
+            if (!std::isfinite(b_bag)) {
+                return detail::kNegInf;
+            }
+            return (seat.mix_b1 > 0.0) ? (b_bag + seat.mix_b1) : b_bag;
+        }
+        if (!detail::is_valid_bias(seat.mix_b0)) {
+            return detail::kNegInf;
+        }
+        double lu0 = detail::kNegInf;
+        if (std::isfinite(seat.mix_b0)) {
+            const double b0 = compute_esym_top_copies_log_bound(bag_only, supply, remaining_copies);
+            if (std::isfinite(b0)) {
+                lu0 = seat.mix_b0 + b0;
+            }
+        }
+        double lu1 = detail::kNegInf;
+        if (std::isfinite(seat.mix_b1) && hydra3::v8_dfa::detail::is_valid_rc_o(seat.rc_o)) {
+            SeatSpec tenpai_only = seat;
+            tenpai_only.use_tenpai_mixture = false;
+            tenpai_only.tenpai_required = true;
+            tenpai_only.theta = seat.theta_tenpai;
+            const double b1 =
+                compute_esym_top_copies_log_bound(tenpai_only, supply, remaining_copies);
+            if (std::isfinite(b1)) {
+                lu1 = seat.mix_b1 + b1;
+            }
+        }
+        return detail::logaddexp(lu0, lu1);
+    }
     if (seat.rc_o == 0) {
         return 0.0;
     }
@@ -3792,43 +4852,7 @@ inline bool eval_3seat_pseudolikelihood_grad(
     return true;
 }
 
-inline constexpr int kHalfSuitLeftCount = 625;
-inline constexpr int kHalfSuitRightCount = 3125;
-
-struct HalfSuitEntry {
-    u16 c0 = 0U;
-    u16 c1 = 0U;
-    u16 w0 = 0U;
-    u16 w1 = 0U;
-};
-
-static_assert(sizeof(HalfSuitEntry) == 8U, "HalfSuitEntry must be a 64-bit record");
-
-struct SuitWitnessResult {
-    bool has_complete_0 = false;
-    bool has_complete_1 = false;
-    bool has_any_wait_0 = false;
-    bool has_any_wait_1 = false;
-    bool has_forb_wait_0 = false;
-    bool has_forb_wait_1 = false;
-    u8 std_cls = kMStdDead;
-};
-
 namespace detail {
-
-inline constexpr int kPow5[5] = {1, 5, 25, 125, 625};
-
-inline u16 reverse_seam_mask_9(u16 mask) noexcept {
-    u16 out = 0U;
-    for (int a = 0; a < 3; ++a) {
-        for (int b = 0; b < 3; ++b) {
-            if (((mask >> static_cast<unsigned>(a * 3 + b)) & 1U) != 0U) {
-                out = static_cast<u16>(out | (1U << static_cast<unsigned>(b * 3 + a)));
-            }
-        }
-    }
-    return out;
-}
 
 inline u64 mix_u64(u64 h, u64 v) noexcept {
     h ^= v + 0x9E3779B97F4A7C15ULL + (h << 6U) + (h >> 2U);
@@ -5259,403 +6283,11 @@ inline double combine_4block_max_sum_marked_log(
 
 }  // namespace detail
 
-// 29.30 KiB 4+5 half-suit meet-in-the-middle exact genbutsu witness (Report #5 section 13,
-// Theorem 91): precomputes 5^4 = 625 left 4-rank and 5^5 = 3,125 right 5-rank 64-bit seam-carry
-// records (30,000 bytes total, L1-resident, zero external binary assets) to evaluate exact
-// non-furiten tenpai across Standard U Chiitoitsu U Kokushi in ~30-50 nanoseconds.
-class HalfSuitGenbutsuWitness {
-public:
-    HalfSuitGenbutsuWitness() {
-        build_tables();
-    }
-
-    static const HalfSuitGenbutsuWitness& global() {
-        static const HalfSuitGenbutsuWitness instance;
-        return instance;
-    }
-
-    std::size_t used_table_bytes() const noexcept {
-        return sizeof(left_) + sizeof(right_);
-    }
-
-    SuitWitnessResult classify_suit(const u8 x9[kSuitRanks], u16 g_mask) const noexcept {
-        SuitWitnessResult res{};
-        if (x9 == nullptr) {
-            return res;
-        }
-        int tot = 0;
-        for (int r = 0; r < kSuitRanks; ++r) {
-            if (x9[r] > 4U) {
-                return res;
-            }
-            tot += static_cast<int>(x9[r]);
-        }
-        if (tot == 0) {
-            res.has_complete_0 = true;
-            res.std_cls = kMStdC0;
-            return res;
-        }
-
-        const int idx_l = static_cast<int>(x9[0]) + 5 * static_cast<int>(x9[1]) +
-            25 * static_cast<int>(x9[2]) + 125 * static_cast<int>(x9[3]);
-        const int idx_r = static_cast<int>(x9[4]) + 5 * static_cast<int>(x9[5]) +
-            25 * static_cast<int>(x9[6]) + 125 * static_cast<int>(x9[7]) +
-            625 * static_cast<int>(x9[8]);
-        const HalfSuitEntry& l = left_[static_cast<std::size_t>(idx_l)];
-        const HalfSuitEntry& r = right_[static_cast<std::size_t>(idx_r)];
-
-        res.has_complete_0 = (l.c0 & r.c0) != 0U;
-        res.has_complete_1 = ((l.c0 & r.c1) | (l.c1 & r.c0)) != 0U;
-        res.has_any_wait_0 = ((l.w0 & r.c0) | (l.c0 & r.w0)) != 0U;
-        res.has_any_wait_1 = ((l.w0 & r.c1) | (l.w1 & r.c0) | (l.c0 & r.w1) | (l.c1 & r.w0)) != 0U;
-
-        if (g_mask != 0U) {
-            u16 fl0 = 0U;
-            u16 fl1 = 0U;
-            u32 gl = static_cast<u32>(g_mask & 0x0FU);
-            while (gl != 0U) {
-                const int rk = std::countr_zero(gl);
-                gl &= (gl - 1U);
-                if (x9[rk] < 4U) {
-                    const HalfSuitEntry& e =
-                        left_[static_cast<std::size_t>(idx_l + detail::kPow5[rk])];
-                    fl0 = static_cast<u16>(fl0 | e.c0);
-                    fl1 = static_cast<u16>(fl1 | e.c1);
-                }
-            }
-            u16 fr0 = 0U;
-            u16 fr1 = 0U;
-            u32 gr = static_cast<u32>((g_mask >> 4U) & 0x1FU);
-            while (gr != 0U) {
-                const int j = std::countr_zero(gr);
-                gr &= (gr - 1U);
-                if (x9[4 + j] < 4U) {
-                    const HalfSuitEntry& e =
-                        right_[static_cast<std::size_t>(idx_r + detail::kPow5[j])];
-                    fr0 = static_cast<u16>(fr0 | e.c0);
-                    fr1 = static_cast<u16>(fr1 | e.c1);
-                }
-            }
-            res.has_forb_wait_0 = ((fl0 & r.c0) | (l.c0 & fr0)) != 0U;
-            res.has_forb_wait_1 = ((fl0 & r.c1) | (fl1 & r.c0) | (l.c0 & fr1) | (l.c1 & fr0)) != 0U;
-        }
-
-        const unsigned rm3 = static_cast<unsigned>(tot) % 3U;
-        if (rm3 == 0U) {
-            res.std_cls = res.has_complete_0 ? kMStdC0 : kMStdDead;
-        } else if (rm3 == 1U) {
-            if (!res.has_any_wait_1) {
-                res.std_cls = kMStdDead;
-            } else {
-                res.std_cls = res.has_forb_wait_1 ? kMStdWpForb : kMStdWpOk;
-            }
-        } else {
-            if (!res.has_complete_1 && !res.has_any_wait_0) {
-                res.std_cls = kMStdDead;
-            } else if (res.has_complete_1 && !res.has_any_wait_0) {
-                res.std_cls = kMStdCpOnly;
-            } else if (!res.has_complete_1) {
-                res.std_cls = res.has_forb_wait_0 ? kMStdW0Forb : kMStdW0Ok;
-            } else {
-                res.std_cls = res.has_forb_wait_0 ? kMStdCpW0Forb : kMStdCpW0Ok;
-            }
-        }
-        return res;
-    }
-
-    bool accepts(
-        const u8 h34[kTileFaces],
-        int rc_o,
-        u64 genbutsu_mask,
-        bool allow_chiitoi = true,
-        bool allow_kokushi = true
-    ) const noexcept {
-        if (h34 == nullptr || !hydra3::v8_dfa::detail::is_valid_rc_o(rc_o)) {
-            return false;
-        }
-        int total_tiles = 0;
-        const bool track_chii = (rc_o == 13) && allow_chiitoi;
-        int chii_pairs = 0;
-        int chii_singles = 0;
-        int chii_single_face = -1;
-        bool chii_alive = track_chii;
-
-        u8 sa = kMSaC0;
-        for (int m = 0; m < 3; ++m) {
-            const u8* const x9 = h34 + m * 9;
-            int tot_m = 0;
-            for (int r = 0; r < kSuitRanks; ++r) {
-                const u8 c = x9[r];
-                if (c > 4U) {
-                    return false;
-                }
-                tot_m += static_cast<int>(c);
-                if (chii_alive && c != 0U) {
-                    if (c == 2U) {
-                        ++chii_pairs;
-                    } else if (c == 1U) {
-                        ++chii_singles;
-                        chii_single_face = m * 9 + r;
-                        if (chii_singles > 1) {
-                            chii_alive = false;
-                        }
-                    } else {
-                        chii_alive = false;
-                    }
-                }
-            }
-            total_tiles += tot_m;
-            if (sa == kMSaDead || tot_m == 0) {
-                continue;
-            }
-
-            const int idx_l = static_cast<int>(x9[0]) + 5 * static_cast<int>(x9[1]) +
-                25 * static_cast<int>(x9[2]) + 125 * static_cast<int>(x9[3]);
-            const int idx_r = static_cast<int>(x9[4]) + 5 * static_cast<int>(x9[5]) +
-                25 * static_cast<int>(x9[6]) + 125 * static_cast<int>(x9[7]) +
-                625 * static_cast<int>(x9[8]);
-            const HalfSuitEntry& l = left_[static_cast<std::size_t>(idx_l)];
-            const HalfSuitEntry& r = right_[static_cast<std::size_t>(idx_r)];
-            const u16 gm =
-                static_cast<u16>((genbutsu_mask >> static_cast<unsigned>(m * 9)) & 0x1FFU);
-
-            const unsigned rm3 = static_cast<unsigned>(tot_m) % 3U;
-            u8 scls = kMStdDead;
-            if (rm3 == 0U) {
-                scls = ((l.c0 & r.c0) != 0U) ? kMStdC0 : kMStdDead;
-            } else if (rm3 == 1U) {
-                const bool has_w1 =
-                    ((l.w0 & r.c1) | (l.w1 & r.c0) | (l.c0 & r.w1) | (l.c1 & r.w0)) != 0U;
-                if (has_w1) {
-                    bool has_forb_w1 = false;
-                    if (gm != 0U) {
-                        u16 fl0 = 0U;
-                        u16 fl1 = 0U;
-                        u32 gl = static_cast<u32>(gm & 0x0FU);
-                        while (gl != 0U) {
-                            const int rk = std::countr_zero(gl);
-                            gl &= (gl - 1U);
-                            if (x9[rk] < 4U) {
-                                const HalfSuitEntry& e =
-                                    left_[static_cast<std::size_t>(idx_l + detail::kPow5[rk])];
-                                fl0 = static_cast<u16>(fl0 | e.c0);
-                                fl1 = static_cast<u16>(fl1 | e.c1);
-                            }
-                        }
-                        u16 fr0 = 0U;
-                        u16 fr1 = 0U;
-                        u32 gr = static_cast<u32>((gm >> 4U) & 0x1FU);
-                        while (gr != 0U) {
-                            const int j = std::countr_zero(gr);
-                            gr &= (gr - 1U);
-                            if (x9[4 + j] < 4U) {
-                                const HalfSuitEntry& e =
-                                    right_[static_cast<std::size_t>(idx_r + detail::kPow5[j])];
-                                fr0 = static_cast<u16>(fr0 | e.c0);
-                                fr1 = static_cast<u16>(fr1 | e.c1);
-                            }
-                        }
-                        has_forb_w1 =
-                            ((fl0 & r.c1) | (fl1 & r.c0) | (l.c0 & fr1) | (l.c1 & fr0)) != 0U;
-                    }
-                    scls = has_forb_w1 ? kMStdWpForb : kMStdWpOk;
-                }
-            } else {
-                const bool has_c1 = ((l.c0 & r.c1) | (l.c1 & r.c0)) != 0U;
-                const bool has_w0 = ((l.w0 & r.c0) | (l.c0 & r.w0)) != 0U;
-                if (has_c1 && !has_w0) {
-                    scls = kMStdCpOnly;
-                } else if (has_w0) {
-                    bool has_forb_w0 = false;
-                    if (gm != 0U) {
-                        u16 fl0 = 0U;
-                        u32 gl = static_cast<u32>(gm & 0x0FU);
-                        while (gl != 0U) {
-                            const int rk = std::countr_zero(gl);
-                            gl &= (gl - 1U);
-                            if (x9[rk] < 4U) {
-                                fl0 = static_cast<u16>(
-                                    fl0 |
-                                    left_[static_cast<std::size_t>(idx_l + detail::kPow5[rk])].c0
-                                );
-                            }
-                        }
-                        u16 fr0 = 0U;
-                        u32 gr = static_cast<u32>((gm >> 4U) & 0x1FU);
-                        while (gr != 0U) {
-                            const int j = std::countr_zero(gr);
-                            gr &= (gr - 1U);
-                            if (x9[4 + j] < 4U) {
-                                fr0 = static_cast<u16>(
-                                    fr0 |
-                                    right_[static_cast<std::size_t>(idx_r + detail::kPow5[j])].c0
-                                );
-                            }
-                        }
-                        has_forb_w0 = ((fl0 & r.c0) | (l.c0 & fr0)) != 0U;
-                    }
-                    if (!has_c1) {
-                        scls = has_forb_w0 ? kMStdW0Forb : kMStdW0Ok;
-                    } else {
-                        scls = has_forb_w0 ? kMStdCpW0Forb : kMStdCpW0Ok;
-                    }
-                }
-            }
-            sa = detail::merge_marked_std_agg(sa, scls);
-        }
-
-        u8 sh = 0U;
-        for (int h = 0; h < kHonorFaces; ++h) {
-            const u8 c = h34[27 + h];
-            if (c > 4U) {
-                return false;
-            }
-            total_tiles += static_cast<int>(c);
-            if (chii_alive && c != 0U) {
-                if (c == 2U) {
-                    ++chii_pairs;
-                } else if (c == 1U) {
-                    ++chii_singles;
-                    chii_single_face = 27 + h;
-                    if (chii_singles > 1) {
-                        chii_alive = false;
-                    }
-                } else {
-                    chii_alive = false;
-                }
-            }
-            if (sa != kMSaDead && sh != 5U) {
-                const bool is_forb =
-                    ((genbutsu_mask >> static_cast<unsigned>(27 + h)) & 1ULL) != 0ULL;
-                sh = detail::step_marked_hon_std(sh, static_cast<int>(c), is_forb);
-            }
-        }
-        if (total_tiles != rc_o) {
-            return false;
-        }
-        if (sa != kMSaDead) {
-            sa = detail::merge_marked_std_agg(sa, detail::classify_marked_hon_std(sh));
-        }
-
-        const bool std_any = (sa == kMSaDoneOk || sa == kMSaDoneForb);
-        const bool std_forb = (sa == kMSaDoneForb);
-        const bool chii_any = chii_alive && (chii_pairs == 6) && (chii_singles == 1);
-        const bool chii_forb = chii_any &&
-            (((genbutsu_mask >> static_cast<unsigned>(chii_single_face)) & 1ULL) != 0ULL);
-
-        if (std_any || chii_any) {
-            return !std_forb && !chii_forb;
-        }
-        return (rc_o == 13) && allow_kokushi &&
-            detail::accepts_kokushi_genbutsu_checked(h34, genbutsu_mask);
-    }
-
-private:
-    std::array<HalfSuitEntry, kHalfSuitLeftCount> left_{};
-    std::array<HalfSuitEntry, kHalfSuitRightCount> right_{};
-
-    void build_tables() noexcept {
-        using hydra3::v8_dfa::detail::step_melds_9;
-
-        for (int idx = 0; idx < kHalfSuitLeftCount; ++idx) {
-            int tmp = idx;
-            int x[4];
-            for (int r = 0; r < 4; ++r) {
-                x[r] = tmp % 5;
-                tmp /= 5;
-            }
-            u16 c0 = 1U;
-            u16 c1 = 0U;
-            for (int r = 0; r < 4; ++r) {
-                const int c = x[r];
-                const u16 nc0 = step_melds_9(c0, c);
-                u16 nc1 = step_melds_9(c1, c);
-                if (c >= 2) {
-                    nc1 = static_cast<u16>(nc1 | step_melds_9(c0, c - 2));
-                }
-                c0 = nc0;
-                c1 = nc1;
-            }
-            left_[static_cast<std::size_t>(idx)].c0 = c0;
-            left_[static_cast<std::size_t>(idx)].c1 = c1;
-        }
-
-        for (int idx = 0; idx < kHalfSuitLeftCount; ++idx) {
-            int tmp = idx;
-            u16 w0 = 0U;
-            u16 w1 = 0U;
-            for (int r = 0; r < 4; ++r) {
-                const int c = tmp % 5;
-                tmp /= 5;
-                if (c < 4) {
-                    const HalfSuitEntry& e =
-                        left_[static_cast<std::size_t>(idx + detail::kPow5[r])];
-                    w0 = static_cast<u16>(w0 | e.c0);
-                    w1 = static_cast<u16>(w1 | e.c1);
-                }
-            }
-            left_[static_cast<std::size_t>(idx)].w0 = w0;
-            left_[static_cast<std::size_t>(idx)].w1 = w1;
-        }
-
-        for (int idx = 0; idx < kHalfSuitRightCount; ++idx) {
-            int tmp = idx;
-            int x[5];
-            for (int j = 0; j < 5; ++j) {
-                x[j] = tmp % 5;
-                tmp /= 5;
-            }
-            u16 c0 = 1U;
-            u16 c1 = 0U;
-            for (int j = 4; j >= 0; --j) {
-                const int c = x[j];
-                const u16 nc0 = step_melds_9(c0, c);
-                u16 nc1 = step_melds_9(c1, c);
-                if (c >= 2) {
-                    nc1 = static_cast<u16>(nc1 | step_melds_9(c0, c - 2));
-                }
-                c0 = nc0;
-                c1 = nc1;
-            }
-            right_[static_cast<std::size_t>(idx)].c0 = detail::reverse_seam_mask_9(c0);
-            right_[static_cast<std::size_t>(idx)].c1 = detail::reverse_seam_mask_9(c1);
-        }
-
-        for (int idx = 0; idx < kHalfSuitRightCount; ++idx) {
-            int tmp = idx;
-            u16 w0 = 0U;
-            u16 w1 = 0U;
-            for (int j = 0; j < 5; ++j) {
-                const int c = tmp % 5;
-                tmp /= 5;
-                if (c < 4) {
-                    const HalfSuitEntry& e =
-                        right_[static_cast<std::size_t>(idx + detail::kPow5[j])];
-                    w0 = static_cast<u16>(w0 | e.c0);
-                    w1 = static_cast<u16>(w1 | e.c1);
-                }
-            }
-            right_[static_cast<std::size_t>(idx)].w0 = w0;
-            right_[static_cast<std::size_t>(idx)].w1 = w1;
-        }
-    }
-};
-
-inline bool fast_exact_non_furiten_tenpai(
-    const u8 h34[kTileFaces],
-    int rc_o,
-    u64 genbutsu_mask,
-    bool allow_chiitoi = true,
-    bool allow_kokushi = true
-) noexcept {
-    return HalfSuitGenbutsuWitness::global()
-        .accepts(h34, rc_o, genbutsu_mask, allow_chiitoi, allow_kokushi);
-}
-
 // Certified Max-Sum Deletion-Budget Envelope (Report #5 section 12, Theorem 95):
 // Computes a mathematically certified upper bound
 //   log_U >= max_{0 <= d <= supply, sum_f d_f == k_del} [ log Z_seat(supply - d) - sum_f d_f * log_p[f] ]
-// for unconstrained bag seats, base 4-block tenpai+Kokushi DFA seats, and marked genbutsu DFA seats.
+// for unconstrained bag seats, base 4-block tenpai+Kokushi DFA seats, marked genbutsu DFA seats,
+// and additive Bag+Tenpai mixture seats.
 // Uses shifted linear-space DP on the fast path and exact log-space fallback on extreme potentials.
 inline double compute_max_sum_deletion_bound(
     const SeatSpec& seat,
@@ -5663,6 +6295,53 @@ inline double compute_max_sum_deletion_bound(
     const std::array<double, kTileFaces>& log_p,
     int k_del
 ) {
+    if (seat.use_tenpai_mixture) {
+        if (!detail::is_valid_bias(seat.mix_b1)) {
+            return detail::kNegInf;
+        }
+        SeatSpec bag_only = seat;
+        bag_only.use_tenpai_mixture = false;
+        bag_only.tenpai_required = false;
+        if (seat.mix_shared_theta) {
+            const double lu_bag = compute_max_sum_deletion_bound(bag_only, supply, log_p, k_del);
+            if (!std::isfinite(lu_bag)) {
+                return detail::kNegInf;
+            }
+            if (!(seat.mix_b1 > 0.0) || !hydra3::v8_dfa::detail::is_valid_rc_o(seat.rc_o)) {
+                return lu_bag;
+            }
+            SeatSpec tenpai_only = seat;
+            tenpai_only.use_tenpai_mixture = false;
+            tenpai_only.tenpai_required = true;
+            const double lu_t = compute_max_sum_deletion_bound(tenpai_only, supply, log_p, k_del);
+            if (!std::isfinite(lu_t)) {
+                return lu_bag;
+            }
+            return detail::logaddexp(lu_bag, detail::log_expm1_pos(seat.mix_b1) + lu_t);
+        }
+        if (!detail::is_valid_bias(seat.mix_b0)) {
+            return detail::kNegInf;
+        }
+        double lu0 = detail::kNegInf;
+        if (std::isfinite(seat.mix_b0)) {
+            const double b0 = compute_max_sum_deletion_bound(bag_only, supply, log_p, k_del);
+            if (std::isfinite(b0)) {
+                lu0 = seat.mix_b0 + b0;
+            }
+        }
+        double lu1 = detail::kNegInf;
+        if (std::isfinite(seat.mix_b1) && hydra3::v8_dfa::detail::is_valid_rc_o(seat.rc_o)) {
+            SeatSpec tenpai_only = seat;
+            tenpai_only.use_tenpai_mixture = false;
+            tenpai_only.tenpai_required = true;
+            tenpai_only.theta = seat.theta_tenpai;
+            const double b1 = compute_max_sum_deletion_bound(tenpai_only, supply, log_p, k_del);
+            if (std::isfinite(b1)) {
+                lu1 = seat.mix_b1 + b1;
+            }
+        }
+        return detail::logaddexp(lu0, lu1);
+    }
     if (!detail::is_valid_supply(supply) || !detail::is_valid_theta_array(seat.theta)) {
         return detail::kNegInf;
     }
@@ -6094,6 +6773,19 @@ struct ScarcityPlan {
 namespace detail {
 
 inline u64 hash_scarcity_plan(const ScarcityPlan& plan) noexcept {
+    auto mix_seat_meta = [](u64 h, const SeatSpec& s) noexcept -> u64 {
+        const u64 flags = (s.tenpai_required ? 1ULL : 0ULL) | (s.allow_chiitoi ? 2ULL : 0ULL) |
+            (s.allow_kokushi ? 4ULL : 0ULL) | (s.use_tenpai_mixture ? 8ULL : 0ULL) |
+            (s.mix_shared_theta ? 16ULL : 0ULL);
+        h = mix_u64(h, static_cast<u64>(s.rc_o));
+        h = mix_u64(h, flags);
+        h = mix_u64(h, s.genbutsu_mask);
+        if (s.use_tenpai_mixture) {
+            h = mix_double(h, s.mix_b0);
+            h = mix_double(h, s.mix_b1);
+        }
+        return h;
+    };
     u64 h = 0xD1B54A32D192ED03ULL;
     for (int i = 0; i < kOpponents; ++i) {
         h = mix_u64(h, static_cast<u64>(plan.order[static_cast<std::size_t>(i)]));
@@ -6102,12 +6794,9 @@ inline u64 hash_scarcity_plan(const ScarcityPlan& plan) noexcept {
     h = mix_double(h, plan.log_A0_c);
     h = mix_double(h, plan.log_A1_c);
     h = mix_double(h, plan.log_Z2_c);
-    h = mix_u64(h, static_cast<u64>(plan.seat0_tilted.rc_o));
-    h = mix_u64(h, static_cast<u64>(plan.seat1_tilted.rc_o));
-    h = mix_u64(h, static_cast<u64>(plan.seat2_orig.rc_o));
-    h = mix_u64(h, plan.seat0_tilted.genbutsu_mask);
-    h = mix_u64(h, plan.seat1_tilted.genbutsu_mask);
-    h = mix_u64(h, plan.seat2_orig.genbutsu_mask);
+    h = mix_seat_meta(h, plan.seat0_tilted);
+    h = mix_seat_meta(h, plan.seat1_tilted);
+    h = mix_seat_meta(h, plan.seat2_orig);
     for (int f = 0; f < kTileFaces; ++f) {
         const auto fi = static_cast<std::size_t>(f);
         h = mix_u64(h, static_cast<u64>(plan.supply[fi]));
@@ -6116,6 +6805,15 @@ inline u64 hash_scarcity_plan(const ScarcityPlan& plan) noexcept {
         h = mix_double(h, plan.seat0_tilted.theta[fi]);
         h = mix_double(h, plan.seat1_tilted.theta[fi]);
         h = mix_double(h, plan.seat2_orig.theta[fi]);
+        if (plan.seat0_tilted.use_tenpai_mixture && !plan.seat0_tilted.mix_shared_theta) {
+            h = mix_double(h, plan.seat0_tilted.theta_tenpai[fi]);
+        }
+        if (plan.seat1_tilted.use_tenpai_mixture && !plan.seat1_tilted.mix_shared_theta) {
+            h = mix_double(h, plan.seat1_tilted.theta_tenpai[fi]);
+        }
+        if (plan.seat2_orig.use_tenpai_mixture && !plan.seat2_orig.mix_shared_theta) {
+            h = mix_double(h, plan.seat2_orig.theta_tenpai[fi]);
+        }
     }
     return h | 1ULL;
 }
@@ -6149,7 +6847,10 @@ inline bool prepare_scarcity_envelope(const JointTableSpec& spec, ScarcityPlan& 
 
 // Prepares exact reverse-order scarcity prices (p2, p1) via exact face marginals (Theorem 92)
 // and caches the prepared tilted seat-0 workspace ONCE per root (Report #5 section 11).
-inline bool prepare_scarcity_plan(
+// Supports standard bag/tenpai seats and Primitive A2 additive Bag+Tenpai mixture seats.
+inline bool prepare_scarcity_plan_with_automata(
+    const UnifiedTenpaiDfa& fast_dfa,
+    const MarkedGenbutsuAutomaton& marked_aut,
     const JointTableSpec& spec,
     JointDfaWorkspace& ws,
     ScarcityPlan& plan,
@@ -6168,7 +6869,13 @@ inline bool prepare_scarcity_plan(
     const auto u2 = static_cast<std::size_t>(order[2]);
 
     // Step 1: Prepare seat s2 on full supply c, extract exact face marginals mu_2, set p2.
-    if (!ws.seat(2).prepare(spec.seats[u2], spec.supply.data(), true)) {
+    if (!ws.seat(2).prepare_with_automata(
+            fast_dfa,
+            marked_aut,
+            spec.seats[u2],
+            spec.supply.data(),
+            true
+        )) {
         return false;
     }
     if (!ws.seat(2).compute_face_marginals(plan.mu_2.data())) {
@@ -6192,15 +6899,26 @@ inline bool prepare_scarcity_plan(
         }
     }
 
-    // Step 2: Tilt seat s1 by log_p2, prepare on full supply c, extract mu_1, set p1.
+    // Step 2: Tilt seat s1 by log_p2 (both theta and theta_tenpai for two-branch mixture),
+    // prepare on full supply c, extract mu_1, set p1.
     plan.seat1_tilted = spec.seats[u1];
     for (int f = 0; f < kTileFaces; ++f) {
         const auto fi = static_cast<std::size_t>(f);
         if (std::isfinite(plan.seat1_tilted.theta[fi])) {
             plan.seat1_tilted.theta[fi] += plan.log_p2[fi];
         }
+        if (plan.seat1_tilted.use_tenpai_mixture && !plan.seat1_tilted.mix_shared_theta &&
+            std::isfinite(plan.seat1_tilted.theta_tenpai[fi])) {
+            plan.seat1_tilted.theta_tenpai[fi] += plan.log_p2[fi];
+        }
     }
-    if (!ws.seat(1).prepare(plan.seat1_tilted, spec.supply.data(), true)) {
+    if (!ws.seat(1).prepare_with_automata(
+            fast_dfa,
+            marked_aut,
+            plan.seat1_tilted,
+            spec.supply.data(),
+            true
+        )) {
         return false;
     }
     if (!ws.seat(1).compute_face_marginals(plan.mu_1.data())) {
@@ -6228,11 +6946,22 @@ inline bool prepare_scarcity_plan(
     plan.seat0_tilted = spec.seats[u0];
     for (int f = 0; f < kTileFaces; ++f) {
         const auto fi = static_cast<std::size_t>(f);
+        const double tilt = plan.log_p1[fi] + plan.log_p2[fi];
         if (std::isfinite(plan.seat0_tilted.theta[fi])) {
-            plan.seat0_tilted.theta[fi] += plan.log_p1[fi] + plan.log_p2[fi];
+            plan.seat0_tilted.theta[fi] += tilt;
+        }
+        if (plan.seat0_tilted.use_tenpai_mixture && !plan.seat0_tilted.mix_shared_theta &&
+            std::isfinite(plan.seat0_tilted.theta_tenpai[fi])) {
+            plan.seat0_tilted.theta_tenpai[fi] += tilt;
         }
     }
-    if (!plan.seat0_ws.prepare(plan.seat0_tilted, spec.supply.data(), true)) {
+    if (!plan.seat0_ws.prepare_with_automata(
+            fast_dfa,
+            marked_aut,
+            plan.seat0_tilted,
+            spec.supply.data(),
+            true
+        )) {
         return false;
     }
     plan.log_A0_c = plan.seat0_ws.log_z_total();
@@ -6247,6 +6976,26 @@ inline bool prepare_scarcity_plan(
         return prepare_scarcity_envelope(spec, plan);
     }
     return true;
+}
+
+inline bool prepare_scarcity_plan(
+    const JointTableSpec& spec,
+    JointDfaWorkspace& ws,
+    ScarcityPlan& plan,
+    const std::array<u8, kOpponents>& order = {0U, 1U, 2U},
+    double delta = 0.05,
+    bool compute_envelope = false
+) {
+    return prepare_scarcity_plan_with_automata(
+        UnifiedTenpaiDfa::global(),
+        MarkedGenbutsuAutomaton::global(),
+        spec,
+        ws,
+        plan,
+        order,
+        delta,
+        compute_envelope
+    );
 }
 
 // Evaluates exact scarcity-tilted proposal probability log_q_seq and exact tilted ratio
@@ -6654,7 +7403,7 @@ inline bool oneshot_filtered_gibbs_seat_step(
         reservoir[fi] = static_cast<u8>(r);
     }
 
-    if (!sspec.tenpai_required) {
+    if (sspec.use_tenpai_mixture || !sspec.tenpai_required) {
         if (!ws.seat(seat_idx).prepare(sspec, reservoir.data(), true)) {
             return false;
         }

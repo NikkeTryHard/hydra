@@ -66,6 +66,13 @@ from hydra3_v8._runtime import (
     warmup_loaded_tpu_models,
     weighted_pair_se_np,
 )
+from hydra3_v8.joint_dfa_proposal import (
+    VALID_JOINT_DFA_MODES,
+    VALID_PROPOSAL_MODES,
+    VALID_RESAMPLERS,
+    resolve_proposal_mode,
+    resolve_resampler,
+)
 
 _VALID_OPP_TYPES: tuple[str, ...] = ("mortal0308", "epsilon760", "hydra711", "v72")
 _XPROF_START_TICK: int = 25
@@ -137,6 +144,10 @@ class V8SearchConfig:
     sqmc_stage0: bool = False
     cube_compress: bool = False
     constructive_tenpai: bool = False
+    proposal_mode: str = ""
+    resampler: str = ""
+    lpl_calib_json: str = ""
+    joint_dfa_mode: str = "scarcity_imh"
     adaptive_k: bool = False
     adaptive_alpha: float = 0.05
     adaptive_k_min: int = 32
@@ -208,6 +219,10 @@ class V8SearchTelemetry:
     safebayes_ess_ratio_sum: float = 0.0
     safebayes_eta_eff_sum: float = 0.0
     safebayes_invalid_cidx: int = 0
+    joint_dfa_roots: int = 0
+    joint_dfa_accept_rate_sum: float = 0.0
+    joint_dfa_fallbacks: int = 0
+    joint_dfa_active_modes_total: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         dec, hard = max(self.decision_turns, 1), max(self.hard_turns, 1)
@@ -215,7 +230,12 @@ class V8SearchTelemetry:
         eval_hard_d = max(eval_hard, 1)
         lanes, waves = max(self.total_lanes, 1), max(self.rollout_waves, 1)
         sb_r = self.safebayes_riichi_roots
-        out = {k: v for k, v in asdict(self).items() if not k.endswith("_sum")}
+        jdfa_r = self.joint_dfa_roots
+        out = {
+            k: v
+            for k, v in asdict(self).items()
+            if (not k.endswith("_sum")) and (jdfa_r > 0 or not k.startswith("joint_dfa_"))
+        }
         out.update(
             hard_turn_rate=self.hard_turns / float(dec),
             search_override_rate=self.search_overrides / float(hard),
@@ -234,6 +254,11 @@ class V8SearchTelemetry:
             safebayes_ess_ratio=(self.safebayes_ess_ratio_sum / float(sb_r) if sb_r > 0 else 1.0),
             safebayes_eta_eff=(self.safebayes_eta_eff_sum / float(sb_r) if sb_r > 0 else 0.0),
         )
+        if jdfa_r > 0:
+            out.update(
+                joint_dfa_accept_rate=self.joint_dfa_accept_rate_sum / float(jdfa_r),
+                joint_dfa_active_modes_mean=self.joint_dfa_active_modes_total / float(jdfa_r),
+            )
         return out
 
 
@@ -410,8 +435,14 @@ class V8SearchEngine:
         self._has_fused_step_pack = hasattr(self.sp, "step_wave_and_pack_pub")
         if (not self.is_cpu) and (self.sharding is not None):
             self._h2d_exec = ThreadPoolExecutor(max_workers=2, thread_name_prefix="v8-h2d")
+        use_cube = (
+            resolve_resampler(
+                getattr(self.cfg, "resampler", ""), bool(getattr(self.cfg, "cube_compress", False))
+            )
+            == "box_split_cube"
+        )
         has_dep_g = bool(self.cfg.dep_phys_gamma) and any(x != 0.0 for x in self.cfg.dep_phys_gamma)
-        if (self.infonce_use_physics or has_dep_g or bool(self.cfg.cube_compress)) and float(
+        if (self.infonce_use_physics or has_dep_g or use_cube) and float(
             self.cfg.safebayes_eta
         ) > 0.0:
             self._phys_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v8-phys")
@@ -1396,11 +1427,13 @@ def evaluate_search_v8_tpu(
         )
     )
     sp_cpp.load_vgrp(str(vgrp_path))
+    prop_mode = resolve_proposal_mode(cfg.proposal_mode, cfg.constructive_tenpai)
+    resamp_mode = resolve_resampler(cfg.resampler, cfg.cube_compress)
     print(
         f"[search-v8] V_GRP={vgrp_path} portfolio={len(portfolio_paths)} k={cfg.k_worlds} "
         f"M={cfg.shortlist_m} tau={cfg.tau} sh={cfg.seq_halving} ak={cfg.adaptive_k} "
-        f"cert={cfg.agari_certified} sqmc0={cfg.sqmc_stage0} cube={cfg.cube_compress} "
-        f"ctenp={cfg.constructive_tenpai} "
+        f"cert={cfg.agari_certified} sqmc0={cfg.sqmc_stage0} prop={prop_mode} "
+        f"resamp={resamp_mode} jdfa={cfg.joint_dfa_mode} "
         f"sb_eta={cfg.safebayes_eta} t_thr={cfg.threat_margin_thr} "
         f"safe_sl={cfg.inject_safe_shortlist} strat_def={cfg.stratify_defensive} "
         f"red5_dom={cfg.collapse_red5_dominated} kl_fl={cfg.prior_kl_floor} "
@@ -1540,6 +1573,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--sqmc-stage0", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--cube-compress", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--constructive-tenpai", action=argparse.BooleanOptionalAction, default=False)
+    ap.add_argument("--proposal-mode", default="", choices=VALID_PROPOSAL_MODES)
+    ap.add_argument("--resampler", default="", choices=VALID_RESAMPLERS)
+    ap.add_argument("--lpl-calib-json", default="")
+    ap.add_argument("--joint-dfa-mode", default="scarcity_imh", choices=VALID_JOINT_DFA_MODES)
     ap.add_argument("--adaptive-k", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--adaptive-alpha", type=float, default=0.05)
     ap.add_argument("--adaptive-k-min", type=int, default=32)

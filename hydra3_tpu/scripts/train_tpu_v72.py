@@ -15,6 +15,7 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import atexit
 import contextlib
 import dataclasses
 import hashlib
@@ -5136,6 +5137,7 @@ def main() -> None:
             ap_kl_ref if (rl_cfg.kl_ref_frozen_bc or rl_cfg.ref_reset_every > 0) else None
         ),
     )
+    atexit.register(trainer.close)
     if rl_cfg.kl_ref_frozen_bc:
         print(
             f"[KL-BC-ANCHOR] Frozen Reverse-KL anchor locked to {init_kl_ref_path} "
@@ -6119,17 +6121,25 @@ def main() -> None:
                     )
                 break
     finally:
-        if xprof_active:
-            with contextlib.suppress(Exception):
-                jax.block_until_ready((state.actor, state.privq))
+        try:
+            if xprof_active:
+                with contextlib.suppress(Exception):
+                    jax.block_until_ready((state.actor, state.privq))
+                try:
+                    jax.profiler.stop_trace()
+                    print(
+                        f"[XPROF] Stopped live TPU trace in finally -> {args.xprof_dir}", flush=True
+                    )
+                finally:
+                    xprof_active = False
+            if pending_save is not None:
+                pending_save.result()
+        finally:
             try:
-                jax.profiler.stop_trace()
-                print(f"[XPROF] Stopped live TPU trace in finally -> {args.xprof_dir}", flush=True)
+                save_executor.shutdown(wait=True)
             finally:
-                xprof_active = False
-        if pending_save is not None:
-            pending_save.result()
-        save_executor.shutdown(wait=True)
+                atexit.unregister(trainer.close)
+                trainer.close()
 
 
 if __name__ == "__main__":

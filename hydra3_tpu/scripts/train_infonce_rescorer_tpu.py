@@ -200,6 +200,110 @@ def _apply_b2_logit_bias_probs_np(probs: np.ndarray, logit_bias: float) -> np.nd
     return np.ascontiguousarray(1.0 / (1.0 + np.exp(-logits)), dtype=np.float32)
 
 
+_DEFAULT_LPL_ALPHA_BAG: float = 0.9785
+_DEFAULT_LPL_ALPHA_TENPAI: float = 0.4271
+_LPL_ORPHANS_13: tuple[int, ...] = (0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33)
+_LPL_IS_ORPHAN_34: np.ndarray = np.isin(np.arange(34, dtype=np.int32), _LPL_ORPHANS_13)
+
+
+def _parse_optional_beta34(val: Any, name: str) -> np.ndarray | None:
+    if val is None:
+        return None
+    if isinstance(val, dict):
+        s_val = val.get("simples", val.get("simple"))
+        o_val = val.get("orphans", val.get("orphan"))
+        if s_val is None or o_val is None:
+            raise ValueError(f"{name} group dict must define simples/orphans, got {sorted(val)}")
+        arr = np.where(_LPL_IS_ORPHAN_34, float(o_val), float(s_val)).astype(np.float64)
+    else:
+        arr = np.asarray(val, dtype=np.float64)
+        if arr.shape == (2,):
+            arr = np.where(_LPL_IS_ORPHAN_34, float(arr[1]), float(arr[0])).astype(np.float64)
+        elif arr.shape != (34,):
+            raise ValueError(f"Expected shape-(34,) or (2,) array for {name}, got {arr.shape}")
+    if not bool(np.all(np.isfinite(arr))):
+        raise ValueError(f"Non-finite values in {name}")
+    return np.ascontiguousarray(arr - float(np.mean(arr)), dtype=np.float64)
+
+
+def _load_lpl_calib_json(path: str) -> dict[str, Any]:
+    """Load L_PL calibration params from flat JSON or `probe_joint_dfa_lpl.py` output."""
+    clean = str(path or "").strip()
+    if not clean:
+        return {
+            "alpha_bag": _DEFAULT_LPL_ALPHA_BAG,
+            "alpha_tenpai": _DEFAULT_LPL_ALPHA_TENPAI,
+            "beta_bag_34": None,
+            "beta_tenpai_34": None,
+        }
+    raw = json.loads(Path(clean).expanduser().read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise TypeError(f"Expected JSON object in {clean}, got {type(raw).__name__}")
+    src: dict[str, Any] = raw
+    fit_blk = raw.get("fit")
+    arms_blk = raw.get("arms")
+    params_blk = raw.get("params")
+    if isinstance(fit_blk, dict) and isinstance(fit_blk.get("params"), dict):
+        pmap = fit_blk["params"]
+        arm = str(fit_blk.get("best_calibrated") or "lpl_linear")
+        picked = pmap.get(arm) or pmap.get("lpl_linear") or pmap.get("lpl_affine")
+        if isinstance(picked, dict):
+            src = picked
+    elif isinstance(arms_blk, dict):
+        arm = str(raw.get("best_calibrated") or "lpl_linear")
+        entry = arms_blk.get(arm) or arms_blk.get("lpl_linear") or arms_blk.get("lpl_affine")
+        if isinstance(entry, dict):
+            inner = entry.get("fitted_params", entry.get("params", entry))
+            if isinstance(inner, dict):
+                src = inner
+    elif isinstance(params_blk, dict):
+        if "alpha_bag" in params_blk and "alpha_tenpai" in params_blk:
+            src = params_blk
+        else:
+            arm = str(raw.get("best_calibrated") or "lpl_linear")
+            picked = (
+                params_blk.get(arm) or params_blk.get("lpl_linear") or params_blk.get("lpl_affine")
+            )
+            if isinstance(picked, dict):
+                src = picked
+    if "alpha_bag" not in src or "alpha_tenpai" not in src:
+        raise ValueError(f"Missing alpha_bag/alpha_tenpai in L_PL calib JSON {clean}")
+    alpha_bag = float(src["alpha_bag"])
+    alpha_tenpai = float(src["alpha_tenpai"])
+    if not (math.isfinite(alpha_bag) and math.isfinite(alpha_tenpai)):
+        raise ValueError(
+            f"Non-finite alpha_bag={alpha_bag!r} or alpha_tenpai={alpha_tenpai!r} in {clean}"
+        )
+    bm_raw = src.get("beta_mode")
+    bm0: Any = None
+    bm1: Any = None
+    if bm_raw is not None:
+        if not isinstance(bm_raw, (list, tuple, np.ndarray)) or len(bm_raw) != 2:
+            raise ValueError(f"beta_mode in {clean} must have 2 entries (bag, tenpai)")
+        bm0, bm1 = bm_raw[0], bm_raw[1]
+
+    def _pick_beta(mode_name: str, bm_fb: Any) -> np.ndarray | None:
+        k34 = f"beta_{mode_name}_34"
+        if k34 in src:
+            return _parse_optional_beta34(src[k34], k34)
+        if bm_fb is not None:
+            return _parse_optional_beta34(bm_fb, k34)
+        kgrp = f"beta_{mode_name}_group"
+        if kgrp in src:
+            return _parse_optional_beta34(src[kgrp], k34)
+        ks, ko = f"beta_{mode_name}_mean_simple", f"beta_{mode_name}_mean_orphan"
+        if ks in src and ko in src:
+            return _parse_optional_beta34({"simples": src[ks], "orphans": src[ko]}, k34)
+        return None
+
+    return {
+        "alpha_bag": alpha_bag,
+        "alpha_tenpai": alpha_tenpai,
+        "beta_bag_34": _pick_beta("bag", bm0),
+        "beta_tenpai_34": _pick_beta("tenpai", bm1),
+    }
+
+
 def sample_worlds_batch_b1b2(
     mext: Any,
     sp: Any,
@@ -215,17 +319,57 @@ def sample_worlds_batch_b1b2(
     b2_logit_bias: float,
     constructive_tenpai: bool = False,
     b2_is_nwm: bool = False,
+    proposal_mode: str = "",
+    lpl_calib: dict[str, Any] | None = None,
+    joint_dfa_mode: str = "scarcity_imh",
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Call `_mahcu_tpu_ext.sample_conserved_worlds_b1_b2_batch` with `b2_logit_bias` fallback."""
+    """Dispatch proposal sampling (`joint_dfa_lpl` or `sample_conserved_worlds_b1_b2_batch`)."""
+    pmode = str(proposal_mode or "").strip().lower()
+    if pmode not in ("", "legacy", "constructive", "joint_dfa_lpl"):
+        raise ValueError(f"Unsupported proposal_mode={pmode!r}")
     b1_c = np.ascontiguousarray(b1_probs, dtype=np.float32)
     b2_c = np.ascontiguousarray(b2_wait_probs, dtype=np.float32)
     gb_c = np.ascontiguousarray(genbutsu_3x34, dtype=np.uint8)
+    eff_bias = 0.0 if bool(b2_is_nwm) else float(b2_logit_bias)
+    if pmode == "joint_dfa_lpl":
+        jmode = str(joint_dfa_mode or "scarcity_imh").strip().lower()
+        if jmode not in ("scarcity_imh", "scarcity_seq"):
+            raise ValueError(f"Unsupported joint_dfa_mode={jmode!r}")
+        calib = _load_lpl_calib_json("") if lpl_calib is None else lpl_calib
+        alpha_bag = float(calib.get("alpha_bag", _DEFAULT_LPL_ALPHA_BAG))
+        alpha_tenpai = float(calib.get("alpha_tenpai", _DEFAULT_LPL_ALPHA_TENPAI))
+        beta_bag_34 = _parse_optional_beta34(calib.get("beta_bag_34"), "beta_bag_34")
+        beta_tenpai_34 = _parse_optional_beta34(calib.get("beta_tenpai_34"), "beta_tenpai_34")
+        sw = mext.sample_joint_dfa_worlds_batch(
+            sp,
+            state_bytes_list,
+            b1_c,
+            b2_c,
+            K=int(k_worlds),
+            seed=int(seed) & ((1 << 64) - 1),
+            genbutsu_3x34=gb_c,
+            b2_logit_bias=eff_bias,
+            b2_is_nwm=bool(b2_is_nwm),
+            alpha_bag=alpha_bag,
+            alpha_tenpai=alpha_tenpai,
+            beta_bag_34=beta_bag_34,
+            beta_tenpai_34=beta_tenpai_34,
+            mode=jmode,
+            burn_in=8,
+            n_chains=16,
+            delta=0.25,
+            non_riichi_genbutsu=True,
+        )
+        return (
+            np.ascontiguousarray(sw["worlds_4x37"], dtype=np.uint8),
+            np.ascontiguousarray(sw["world_valid"], dtype=np.uint8),
+        )
+    eff_constructive = bool(constructive_tenpai) or (pmode == "constructive")
     extra_kw: dict[str, Any] = {}
-    if bool(constructive_tenpai):
+    if eff_constructive:
         extra_kw["constructive_tenpai"] = True
     if bool(b2_is_nwm):
         extra_kw["b2_is_nwm"] = True
-    eff_bias = 0.0 if bool(b2_is_nwm) else float(b2_logit_bias)
     try:
         sw = mext.sample_conserved_worlds_b1_b2_batch(
             sp,
@@ -242,7 +386,7 @@ def sample_worlds_batch_b1b2(
             **extra_kw,
         )
     except TypeError:
-        if bool(constructive_tenpai) or bool(b2_is_nwm):
+        if eff_constructive or bool(b2_is_nwm):
             raise
         b2_adj = _apply_b2_logit_bias_probs_np(b2_c, eff_bias)
         sw = mext.sample_conserved_worlds_b1_b2_batch(
@@ -1374,6 +1518,9 @@ def _finalize_root_chunk(
     use_physics_feats: bool = False,
     constructive_tenpai: bool = False,
     b2_is_nwm: bool = False,
+    proposal_mode: str = "",
+    lpl_calib: dict[str, Any] | None = None,
+    joint_dfa_mode: str = "scarcity_imh",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
     """Extract `w_true`, propose `K_neg` valid negatives, and run frozen Actor encode."""
     g_n = len(sb_list)
@@ -1411,6 +1558,9 @@ def _finalize_root_chunk(
         b2_logit_bias=b2_logit_bias,
         constructive_tenpai=constructive_tenpai,
         b2_is_nwm=b2_is_nwm,
+        proposal_mode=proposal_mode,
+        lpl_calib=lpl_calib,
+        joint_dfa_mode=joint_dfa_mode,
     )
 
     worlds_all = np.concatenate([w_true, w_neg], axis=1)  # [G, 1 + K_neg, 4, 37]
@@ -1514,6 +1664,9 @@ def collect_infonce_roots(
     min_live_wall: int = 0,
     constructive_tenpai: bool = False,
     b2_is_nwm: bool = False,
+    proposal_mode: str = "",
+    lpl_calib: dict[str, Any] | None = None,
+    joint_dfa_mode: str = "scarcity_imh",
     episode_idx: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, jax.Array, int]:
     """Synchronously collect `target_roots` mid-kyoku roots with tactical oversampling."""
@@ -1564,6 +1717,9 @@ def collect_infonce_roots(
             use_physics_feats=use_physics_feats,
             constructive_tenpai=constructive_tenpai,
             b2_is_nwm=b2_is_nwm,
+            proposal_mode=proposal_mode,
+            lpl_calib=lpl_calib,
+            joint_dfa_mode=joint_dfa_mode,
         )
         tok_buf.clear()
         tok_ext_buf.clear()
@@ -1807,10 +1963,12 @@ def _init_clearml_task(args: argparse.Namespace, meta_cfg: dict[str, Any]) -> An
             )
         )
         ct_meta = bool(meta_cfg.get("constructive_tenpai", False))
+        pmode_meta = str(meta_cfg.get("proposal_mode", "constructive" if ct_meta else "legacy"))
         task.set_comment(
             f"Path C1 InfoNCE World-Plausibility Rescorer ({meta_cfg['rescorer_params']:,} params, "
             f"wire_version={wv_meta}, max_events={max_ev_meta}, "
-            f"use_physics_feats={use_phys_meta}, constructive_tenpai={ct_meta}, "
+            f"use_physics_feats={use_phys_meta}, proposal_mode={pmode_meta}, "
+            f"constructive_tenpai={ct_meta}, "
             f"dropout={args.dropout:.2f}, K_neg={args.k_neg}, val_K_prop={args.val_k_prop}, "
             f"b2_pos_weight={float(meta_cfg['b2_pos_weight']):.2f}, "
             f"b2_logit_bias={meta_cfg['b2_logit_bias']:.4f}, "
@@ -1824,6 +1982,7 @@ def _init_clearml_task(args: argparse.Namespace, meta_cfg: dict[str, Any]) -> An
             wire_version=str(wv_meta),
             max_events=str(max_ev_meta),
             use_physics_feats=str(use_phys_meta),
+            proposal_mode=pmode_meta,
             constructive_tenpai=str(ct_meta),
             rescorer_params=str(meta_cfg["rescorer_params"]),
             dropout=f"{float(args.dropout):.3f}",
@@ -1958,6 +2117,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "`sample_conserved_worlds_b1_b2_batch` so training proposals match constructive-"
             "tenpai search proposals (`q_train == q_test`)."
         ),
+    )
+    ap.add_argument(
+        "--proposal-mode",
+        choices=("", "legacy", "constructive", "joint_dfa_lpl"),
+        default="",
+        help=(
+            "Proposal sampler mode (`''` falls back to 'constructive' when "
+            "--constructive-tenpai is set else 'legacy'; 'joint_dfa_lpl' uses "
+            "L_PL-calibrated Scarcity 3-Seat Joint DFA proposals)."
+        ),
+    )
+    ap.add_argument(
+        "--lpl-calib-json",
+        type=str,
+        default="",
+        help=(
+            "Optional L_PL calibration JSON path (flat schema or probe_joint_dfa_lpl.py "
+            "output) used when --proposal-mode=joint_dfa_lpl."
+        ),
+    )
+    ap.add_argument(
+        "--joint-dfa-mode",
+        choices=("scarcity_imh", "scarcity_seq"),
+        default="scarcity_imh",
+        help="Sampling mode for --proposal-mode=joint_dfa_lpl (default: scarcity_imh).",
     )
     ap.add_argument("--label-smoothing", type=float, default=0.0)
     ap.add_argument("--k-neg", type=int, default=63, help="Proposed negatives per training root.")
@@ -2101,7 +2285,30 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
     frozen_actor_dev = _pack_model_for_rollout(base_actor_host, actor_packer, sharding)
 
     use_physics_feats = bool(getattr(args, "use_physics_feats", False))
-    constructive_tenpai = bool(getattr(args, "constructive_tenpai", False))
+    raw_proposal_mode = str(getattr(args, "proposal_mode", "") or "").strip().lower()
+    constructive_flag = bool(getattr(args, "constructive_tenpai", False))
+    if not raw_proposal_mode:
+        proposal_mode = "constructive" if constructive_flag else "legacy"
+    else:
+        if raw_proposal_mode not in ("legacy", "constructive", "joint_dfa_lpl"):
+            raise ValueError(f"Unsupported proposal_mode={raw_proposal_mode!r}")
+        proposal_mode = raw_proposal_mode
+    constructive_tenpai = proposal_mode == "constructive"
+    joint_dfa_mode = (
+        str(getattr(args, "joint_dfa_mode", "scarcity_imh") or "scarcity_imh").strip().lower()
+    )
+    if joint_dfa_mode not in ("scarcity_imh", "scarcity_seq"):
+        raise ValueError(f"Unsupported joint_dfa_mode={joint_dfa_mode!r}")
+    lpl_calib_json = str(getattr(args, "lpl_calib_json", "") or "").strip()
+    lpl_calib: dict[str, Any] | None = (
+        _load_lpl_calib_json(lpl_calib_json) if proposal_mode == "joint_dfa_lpl" else None
+    )
+    lpl_alpha_bag: float | None = float(lpl_calib["alpha_bag"]) if lpl_calib is not None else None
+    lpl_alpha_tenpai: float | None = (
+        float(lpl_calib["alpha_tenpai"]) if lpl_calib is not None else None
+    )
+    meta_joint_dfa_mode = joint_dfa_mode if proposal_mode == "joint_dfa_lpl" else ""
+    meta_lpl_calib_json = lpl_calib_json if proposal_mode == "joint_dfa_lpl" else ""
 
     rescorer_cfg = InfoNCERescorerConfig(
         actor_width=actor_cfg.width,
@@ -2159,6 +2366,11 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         "min_live_wall": min_live_wall,
         "use_physics_feats": use_physics_feats,
         "constructive_tenpai": constructive_tenpai,
+        "proposal_mode": proposal_mode,
+        "joint_dfa_mode": meta_joint_dfa_mode,
+        "lpl_calib_json": meta_lpl_calib_json,
+        "lpl_alpha_bag": lpl_alpha_bag,
+        "lpl_alpha_tenpai": lpl_alpha_tenpai,
         "rescorer_params": rescorer_param_cnt,
         "b2_is_nwm": b2_is_nwm,
         "b2_pos_weight": b2_pos_weight,
@@ -2288,9 +2500,19 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
 
     ema_jit = jax.jit(lambda e, p: update_ema(e, p, float(args.ema_beta)))
 
+    lpl_log = (
+        f" joint_dfa_mode={joint_dfa_mode} lpl_alpha=({lpl_alpha_bag:.4f},{lpl_alpha_tenpai:.4f})"
+        if (
+            proposal_mode == "joint_dfa_lpl"
+            and lpl_alpha_bag is not None
+            and lpl_alpha_tenpai is not None
+        )
+        else ""
+    )
     print(
         f"[train_infonce] arch={actor_arch} wire_v={wire_version} max_ev={max_events} "
-        f"use_physics_feats={use_physics_feats} constructive_tenpai={constructive_tenpai} "
+        f"use_physics_feats={use_physics_feats} proposal_mode={proposal_mode}{lpl_log} "
+        f"constructive_tenpai={constructive_tenpai} "
         f"rescorer_params={rescorer_param_cnt:,} "
         f"cfg=(W={rescorer_cfg.width},D={rescorer_cfg.depth},H={rescorer_cfg.heads},"
         f"F={rescorer_cfg.ff_dim},do={rescorer_cfg.dropout:.2f},"
@@ -2353,6 +2575,9 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         min_live_wall=min_live_wall,
         constructive_tenpai=constructive_tenpai,
         b2_is_nwm=b2_is_nwm,
+        proposal_mode=proposal_mode,
+        lpl_calib=lpl_calib,
+        joint_dfa_mode=joint_dfa_mode,
     )
     val_data = InfoNCEValDataset(
         encoded_hero_u16=v_enc,
@@ -2452,6 +2677,9 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         min_live_wall=min_live_wall,
         constructive_tenpai=constructive_tenpai,
         b2_is_nwm=b2_is_nwm,
+        proposal_mode=proposal_mode,
+        lpl_calib=lpl_calib,
+        joint_dfa_mode=joint_dfa_mode,
     )
     ring.append_batch(p_enc, p_w, p_wv, p_tf, p_phys)
     tick_total += p_ticks
@@ -2507,6 +2735,9 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             min_live_wall=min_live_wall,
             constructive_tenpai=constructive_tenpai,
             b2_is_nwm=b2_is_nwm,
+            proposal_mode=proposal_mode,
+            lpl_calib=lpl_calib,
+            joint_dfa_mode=joint_dfa_mode,
         )
         ring.append_batch(g_enc, g_w, g_wv, g_tf, g_phys)
         tick_total += g_ticks
@@ -2662,6 +2893,11 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             "b2_pos_weight": f"{b2_pos_weight:.4f}",
             "b2_logit_bias": f"{b2_logit_bias:.8f}",
             "b2_is_nwm": "true" if b2_is_nwm else "false",
+            "proposal_mode": proposal_mode,
+            "joint_dfa_mode": meta_joint_dfa_mode,
+            "lpl_calib_json": meta_lpl_calib_json,
+            "lpl_alpha_bag": (f"{lpl_alpha_bag:.6f}" if lpl_alpha_bag is not None else ""),
+            "lpl_alpha_tenpai": (f"{lpl_alpha_tenpai:.6f}" if lpl_alpha_tenpai is not None else ""),
             "defensive_frac": f"{float(args.defensive_frac):.6f}",
             "defensive_temp": f"{float(args.defensive_temp):.6f}",
             "k_neg": str(args.k_neg),
@@ -2692,6 +2928,11 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         "max_events": max_events,
         "use_physics_feats": use_physics_feats,
         "constructive_tenpai": constructive_tenpai,
+        "proposal_mode": proposal_mode,
+        "joint_dfa_mode": meta_joint_dfa_mode,
+        "lpl_calib_json": meta_lpl_calib_json,
+        "lpl_alpha_bag": lpl_alpha_bag,
+        "lpl_alpha_tenpai": lpl_alpha_tenpai,
         "rescorer_params": rescorer_param_cnt,
         "b2_is_nwm": b2_is_nwm,
         "b2_pos_weight": b2_pos_weight,

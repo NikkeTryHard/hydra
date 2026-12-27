@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -17,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -100,6 +102,9 @@ using hydra3::tpu_host::Stage2WaveInput;
 using hydra3::tpu_host::Stage2WaveRaggedInput;
 using hydra3::tpu_host::StepAndPackResult;
 using hydra3::tpu_host::StepEncodeOpts;
+using hydra3::tpu_host::StepPack3OppArgs;
+using hydra3::tpu_host::StepPackFlat4Result;
+using hydra3::tpu_host::StepPackFlat4SplitResult;
 using hydra3::tpu_host::StepPackFlatResult;
 using hydra3::tpu_host::StepPackFlatSplitResult;
 using hydra3::tpu_host::StepStatsOut;
@@ -782,8 +787,76 @@ inline void write_opt_ev_trunc_cnt(const nb::object& obj, std::uint32_t ev_trunc
     }
 }
 
+inline const std::int32_t* parse_opt_seat_opp_slot(
+    const nb::object& obj,
+    int expected_batch,
+    const char* name,
+    nb::ndarray<const std::int32_t, nb::shape<-1, 4>, nb::c_contig, nb::device::cpu>& hold
+) {
+    if (obj.is_none()) {
+        return nullptr;
+    }
+    hold =
+        nb::cast<nb::ndarray<const std::int32_t, nb::shape<-1, 4>, nb::c_contig, nb::device::cpu>>(
+            obj
+        );
+    if (static_cast<int>(hold.shape(0)) != expected_batch) {
+        throw std::invalid_argument(std::string(name) + " shape must be (batch_per_cohort, 4)");
+    }
+    return hold.data();
+}
+
+inline std::uint8_t* parse_opt_out_u8_1d(
+    const nb::object& obj,
+    int expected_len,
+    const char* name,
+    nb::ndarray<std::uint8_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>& hold
+) {
+    if (obj.is_none()) {
+        return nullptr;
+    }
+    hold = nb::cast<nb::ndarray<std::uint8_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>>(obj);
+    if (static_cast<int>(hold.shape(0)) != expected_len) {
+        throw std::invalid_argument(std::string(name) + " length must equal batch_per_cohort");
+    }
+    return hold.data();
+}
+
+inline std::int32_t* parse_opt_out_i32_1d(
+    const nb::object& obj,
+    int expected_len,
+    const char* name,
+    nb::ndarray<std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>& hold
+) {
+    if (obj.is_none()) {
+        return nullptr;
+    }
+    hold = nb::cast<nb::ndarray<std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>>(obj);
+    if (static_cast<int>(hold.shape(0)) != expected_len) {
+        throw std::invalid_argument(std::string(name) + " length must equal batch_per_cohort");
+    }
+    return hold.data();
+}
+
+inline std::array<std::int32_t, 3> parse_opt_default_palette(const nb::object& obj) {
+    if (obj.is_none()) {
+        return {0, 0, 0};
+    }
+    auto seq = nb::cast<nb::sequence>(obj);
+    if (nb::len(seq) != 3U) {
+        throw std::invalid_argument("default_palette must have length 3");
+    }
+    return {
+        nb::cast<std::int32_t>(seq[0]),
+        nb::cast<std::int32_t>(seq[1]),
+        nb::cast<std::int32_t>(seq[2])
+    };
+}
+
 // Python-lifetime-safe wrapper around TvHostRingBridge: keeps nb::object references to all
 // currently bound NumPy arrays (zero overhead on capture/commit; updated only on bind/rebind).
+// Integrates with CPython cyclic GC via Py_tp_traverse/Py_tp_clear and exposes unbind() so
+// owners can release bound array references deterministically on close().
 struct PyTvHostRingBridge {
     TvHostRingBridge bridge;
     std::vector<nb::object> pool_refs;
@@ -793,6 +866,16 @@ struct PyTvHostRingBridge {
         if (!default_u4_obj.is_none()) {
             set_default_u4(default_u4_obj);
         }
+    }
+
+    void unbind() {
+        bridge.unbind();
+        // Move to locals before decref so re-entrant Python destructors/GC never observe
+        // partially cleared vectors.
+        auto old_pool = std::move(pool_refs);
+        auto old_ring = std::move(ring_refs);
+        pool_refs.clear();
+        ring_refs.clear();
     }
 
     void set_default_u4(const nb::object& u4_obj) {
@@ -1246,8 +1329,16 @@ struct PyTvHostRingBridge {
             args.mu_k = static_cast<int>(mu_hold.shape(0));
         }
 
-        nb::gil_scoped_release release;
-        return bridge.capture_direct(pool, args);
+        // Keep the GIL held for small captures (<= 32 rows, ~5-15 us) to avoid GIL-hijack stalls
+        // from background H2D threads; release the GIL only for large captures (> 32 rows).
+        constexpr int kSmallCaptureGilThreshold = 32;
+        return bridge.capture_direct_with_runner(pool, args, [](int n_cap, auto&& do_copy) {
+            std::optional<nb::gil_scoped_release> release;
+            if (n_cap > kSmallCaptureGilThreshold) {
+                release.emplace();
+            }
+            do_copy();
+        });
     }
 
     int commit_slots_direct(
@@ -1306,11 +1397,44 @@ struct PyTvHostRingBridge {
         }
 
         const auto* src_ptr = src_slots.data();
-        nb::gil_scoped_release release;
+        constexpr int kSmallCommitGilThreshold = 32;
+        std::optional<nb::gil_scoped_release> release;
+        if (n_rows > kSmallCommitGilThreshold) {
+            release.emplace();
+        }
         return bridge
             .commit_slots_direct(src_ptr, dst_ptr, n_rows, to_calib, r4_ptr, dst_start_ptr);
     }
 };
+
+int py_tv_bridge_tp_traverse(PyObject* self, visitproc visit, void* arg) {
+    Py_VISIT(Py_TYPE(self));
+    if (!nb::inst_ready(self)) {
+        return 0;
+    }
+    auto* obj = nb::inst_ptr<PyTvHostRingBridge>(self);
+    if (obj == nullptr) {
+        return 0;
+    }
+    for (const auto& ref : obj->pool_refs) {
+        Py_VISIT(ref.ptr());
+    }
+    for (const auto& ref : obj->ring_refs) {
+        Py_VISIT(ref.ptr());
+    }
+    return 0;
+}
+
+int py_tv_bridge_tp_clear(PyObject* self) {
+    if (!nb::inst_ready(self)) {
+        return 0;
+    }
+    auto* obj = nb::inst_ptr<PyTvHostRingBridge>(self);
+    if (obj != nullptr) {
+        obj->unbind();
+    }
+    return 0;
+}
 
 nb::ndarray<nb::numpy, std::int32_t> select_tv_capture_py(
     const MahCuTpuPool& pool,
@@ -3247,6 +3371,784 @@ nb::ndarray<nb::numpy, std::uint8_t> fast_exact_non_furiten_tenpai_batch_py(
     return wrap_owned_nd(accept_buf, {nu});
 }
 
+inline void parse_opt_f64_34(
+    const nb::object& obj,
+    const char* name,
+    std::array<double, kJointDfaFaces>& out
+) {
+    out.fill(0.0);
+    if (obj.is_none()) {
+        return;
+    }
+    auto arr = nb::cast<nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>>(obj);
+    std::size_t tot = 1U;
+    for (std::size_t d = 0U; d < arr.ndim(); ++d) {
+        tot *= static_cast<std::size_t>(arr.shape(d));
+    }
+    if (tot != static_cast<std::size_t>(kJointDfaFaces)) {
+        throw std::invalid_argument(
+            std::string(name) + " must have 34 elements (got " + std::to_string(tot) + ")"
+        );
+    }
+    const auto dt = arr.dtype();
+    if (dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Float) && dt.bits == 64U) {
+        const auto* p = static_cast<const double*>(arr.data());
+        for (int f = 0; f < kJointDfaFaces; ++f) {
+            if (!std::isfinite(p[f])) {
+                throw std::invalid_argument(std::string(name) + " contains non-finite value");
+            }
+            out[static_cast<std::size_t>(f)] = p[f];
+        }
+        return;
+    }
+    if (dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Float) && dt.bits == 32U) {
+        const auto* p = static_cast<const float*>(arr.data());
+        for (int f = 0; f < kJointDfaFaces; ++f) {
+            if (!std::isfinite(p[f])) {
+                throw std::invalid_argument(std::string(name) + " contains non-finite value");
+            }
+            out[static_cast<std::size_t>(f)] = static_cast<double>(p[f]);
+        }
+        return;
+    }
+    throw std::invalid_argument(
+        std::string(name) + " must be contiguous float64[34] or float32[34]"
+    );
+}
+
+inline std::uint64_t derive_joint_mode_seed(
+    std::uint64_t base_seed,
+    int root_g,
+    int mode_idx
+) noexcept {
+    std::uint64_t s = derive_joint_root_seed(base_seed, root_g) ^
+        (static_cast<std::uint64_t>(mode_idx) * 0xD6E8FEB86659FD93ULL + 0xA0761D6478BD642FULL);
+    return hydra3::v8_dfa::detail::splitmix64_next(s);
+}
+
+inline std::uint64_t derive_joint_lift_seed(std::uint64_t mode_seed, int local_k) noexcept {
+    std::uint64_t s = mode_seed ^
+        (static_cast<std::uint64_t>(local_k) * 0xE7037ED1A0B428DBULL + 0x517CC1B727220A95ULL);
+    return hydra3::v8_dfa::detail::splitmix64_next(s);
+}
+
+inline void allocate_mode_counts(
+    const double (&p_ten)[kJointDfaOpps],
+    int riichi_mask,
+    int K,
+    int (&k_mode)[8]
+) noexcept {
+    double pm[8] = {};
+    double pm_sum = 0.0;
+    for (int m = 0; m < 8; ++m) {
+        double w = 1.0;
+        for (int s = 0; s < kJointDfaOpps; ++s) {
+            w *= (((m >> s) & 1) != 0) ? p_ten[s] : (1.0 - p_ten[s]);
+        }
+        pm[m] = w;
+        pm_sum += w;
+    }
+    if (pm_sum > 0.0) {
+        for (int m = 0; m < 8; ++m) {
+            pm[m] /= pm_sum;
+        }
+    } else {
+        pm[riichi_mask & 7] = 1.0;
+    }
+
+    double rem[8] = {};
+    int assigned = 0;
+    for (int m = 0; m < 8; ++m) {
+        const double exact = pm[m] * static_cast<double>(K);
+        const int fl = std::min(static_cast<int>(std::floor(exact)), K - assigned);
+        k_mode[m] = fl;
+        rem[m] = exact - static_cast<double>(fl);
+        assigned += fl;
+    }
+    const int left = K - assigned;
+    if (left <= 0) {
+        return;
+    }
+    std::array<int, 8> order = {0, 1, 2, 3, 4, 5, 6, 7};
+    std::sort(order.begin(), order.end(), [&](int a, int b) {
+        const bool pos_a = (pm[a] > 0.0);
+        const bool pos_b = (pm[b] > 0.0);
+        if (pos_a != pos_b) {
+            return pos_a;
+        }
+        if (rem[a] != rem[b]) {
+            return rem[a] > rem[b];
+        }
+        if (pm[a] != pm[b]) {
+            return pm[a] > pm[b];
+        }
+        return a < b;
+    });
+    for (int i = 0; i < left; ++i) {
+        ++k_mode[order[static_cast<std::size_t>(i % 8)]];
+    }
+}
+
+struct JointDfaWorldsBatchWorker {
+    const mahcu::State* roots = nullptr;
+    const mahcu::RuleConfig* rules = nullptr;
+    const float* b1_ptr = nullptr;
+    const float* b2_ptr = nullptr;
+    const std::uint8_t* gb_ptr = nullptr;
+    std::uint8_t* out_worlds = nullptr;
+    std::uint8_t* out_valid = nullptr;
+    double* out_log_weight = nullptr;
+    double* out_accept_rate = nullptr;
+    std::atomic<std::int64_t>* fallback_total = nullptr;
+    std::atomic<std::int64_t>* active_modes_total = nullptr;
+    std::atomic<std::int64_t>* raw_riichi_invalid_total = nullptr;
+    int K = 0;
+    std::uint64_t seed = 0ULL;
+    float b2_logit_bias = 0.0F;
+    bool b2_is_nwm = false;
+    double alpha_bag = 0.9785;
+    double alpha_tenpai = 0.4271;
+    std::array<double, kJointDfaFaces> beta_bag{};
+    std::array<double, kJointDfaFaces> beta_tenpai{};
+    bool use_seq_mode = false;
+    int burn_in = 8;
+    int n_chains = 16;
+    double delta = 0.25;
+    bool non_riichi_genbutsu = true;
+
+    void set_seat_theta(
+        hydra3::v8_joint_dfa::SeatSpec& seat,
+        const double (&base_theta_s)[kJointDfaFaces]
+    ) const noexcept {
+        const double alpha = seat.tenpai_required ? alpha_tenpai : alpha_bag;
+        const auto& beta = seat.tenpai_required ? beta_tenpai : beta_bag;
+        for (int f = 0; f < kJointDfaFaces; ++f) {
+            const auto fu = static_cast<std::size_t>(f);
+            seat.theta[fu] = alpha * base_theta_s[f] + beta[fu];
+        }
+    }
+
+    bool prepare_plan(
+        const hydra3::v8_joint_dfa::JointTableSpec& spec,
+        ThreadLocalJointDfaState& tls
+    ) const {
+        const auto order = choose_scarcity_seat_order(spec);
+        return hydra3::v8_joint_dfa::prepare_scarcity_plan(
+            spec,
+            tls.ws,
+            tls.plan,
+            order,
+            delta,
+            false
+        );
+    }
+
+    bool relax_one_step_joint(
+        hydra3::v8_joint_dfa::JointTableSpec& spec,
+        const bool (&is_rii)[kJointDfaOpps],
+        const double (&base_theta)[kJointDfaOpps][kJointDfaFaces],
+        std::int64_t& loc_fallback,
+        bool& riichi_dropped
+    ) const noexcept {
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool target_rii = (pass == 1);
+            for (int s = 0; s < kJointDfaOpps; ++s) {
+                const auto su = static_cast<std::size_t>(s);
+                if (spec.seats[su].tenpai_required && is_rii[s] == target_rii &&
+                    spec.seats[su].genbutsu_mask != 0ULL) {
+                    spec.seats[su].genbutsu_mask = 0ULL;
+                    ++loc_fallback;
+                    return true;
+                }
+            }
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool target_rii = (pass == 1);
+            for (int s = 0; s < kJointDfaOpps; ++s) {
+                const auto su = static_cast<std::size_t>(s);
+                if (spec.seats[su].tenpai_required && is_rii[s] == target_rii) {
+                    spec.seats[su].tenpai_required = false;
+                    spec.seats[su].genbutsu_mask = 0ULL;
+                    set_seat_theta(spec.seats[su], base_theta[s]);
+                    ++loc_fallback;
+                    if (target_rii) {
+                        riichi_dropped = true;
+                    }
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool prepare_with_relaxation(
+        hydra3::v8_joint_dfa::JointTableSpec& spec,
+        const bool (&is_rii)[kJointDfaOpps],
+        const double (&base_theta)[kJointDfaOpps][kJointDfaFaces],
+        ThreadLocalJointDfaState& tls,
+        std::int64_t& loc_fallback,
+        bool& riichi_dropped
+    ) const {
+        if (prepare_plan(spec, tls)) {
+            return true;
+        }
+        bool relaxed_any = false;
+        for (int s = 0; s < kJointDfaOpps; ++s) {
+            const auto su = static_cast<std::size_t>(s);
+            if (!spec.seats[su].tenpai_required || spec.seats[su].genbutsu_mask == 0ULL) {
+                continue;
+            }
+            if (!tls.ws.seat(0).prepare(spec.seats[su], spec.supply.data(), true)) {
+                spec.seats[su].genbutsu_mask = 0ULL;
+                ++loc_fallback;
+                relaxed_any = true;
+            }
+        }
+        if (relaxed_any && prepare_plan(spec, tls)) {
+            return true;
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool target_rii = (pass == 1);
+            relaxed_any = false;
+            for (int s = 0; s < kJointDfaOpps; ++s) {
+                const auto su = static_cast<std::size_t>(s);
+                if (!spec.seats[su].tenpai_required || is_rii[s] != target_rii) {
+                    continue;
+                }
+                if (!tls.ws.seat(0).prepare(spec.seats[su], spec.supply.data(), true)) {
+                    spec.seats[su].tenpai_required = false;
+                    spec.seats[su].genbutsu_mask = 0ULL;
+                    set_seat_theta(spec.seats[su], base_theta[s]);
+                    ++loc_fallback;
+                    if (target_rii) {
+                        riichi_dropped = true;
+                    }
+                    relaxed_any = true;
+                }
+            }
+            if (relaxed_any && prepare_plan(spec, tls)) {
+                return true;
+            }
+        }
+        while (relax_one_step_joint(spec, is_rii, base_theta, loc_fallback, riichi_dropped)) {
+            if (prepare_plan(spec, tls)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void write_lifted_world(
+        int g,
+        int world_k,
+        const hydra3::v8_joint_dfa::JointWorldSample& sample,
+        double log_w,
+        const hydra3::tpu_host::belief_detail::BeliefGameMeta& meta,
+        const double (&red5_mult)[3][4],
+        std::uint64_t lift_rng
+    ) const noexcept {
+        static constexpr int kRed5Faces[3] = {4, 13, 22};
+        const std::size_t gk = static_cast<std::size_t>(g) * static_cast<std::size_t>(K) +
+            static_cast<std::size_t>(world_k);
+        std::uint8_t* dst = out_worlds + gk * 148U;
+
+        for (int s = 0; s < kJointDfaOpps; ++s) {
+            std::uint8_t* row = dst + static_cast<std::size_t>(s) * 37U;
+            std::memcpy(
+                row,
+                sample.hands[static_cast<std::size_t>(s)].data(),
+                static_cast<std::size_t>(kJointDfaFaces)
+            );
+            row[34] = 0U;
+            row[35] = 0U;
+            row[36] = 0U;
+        }
+        std::uint8_t* wall_row = dst + 3U * 37U;
+        std::memcpy(wall_row, sample.wall.data(), static_cast<std::size_t>(kJointDfaFaces));
+        wall_row[34] = 0U;
+        wall_row[35] = 0U;
+        wall_row[36] = 0U;
+
+        for (int r = 0; r < 3; ++r) {
+            const int f = kRed5Faces[r];
+            const int red_idx = 34 + r;
+            const int n_red = meta.unseen_37[red_idx];
+            for (int copy = 0; copy < n_red; ++copy) {
+                double w[4] = {};
+                double w_sum = 0.0;
+                int fallback_z = -1;
+                for (int z = 0; z < 4; ++z) {
+                    const std::uint8_t nz = dst[static_cast<std::size_t>(z * 37 + f)];
+                    if (nz > 0U) {
+                        if (fallback_z < 0) {
+                            fallback_z = z;
+                        }
+                        w[z] = static_cast<double>(nz) * red5_mult[r][z];
+                        w_sum += w[z];
+                    }
+                }
+                if (fallback_z < 0) {
+                    break;
+                }
+                int chosen_z = fallback_z;
+                if (w_sum > 0.0) {
+                    const double u = hydra3::v8_dfa::detail::uniform_unit(lift_rng) * w_sum;
+                    double acc = 0.0;
+                    for (int z = 0; z < 4; ++z) {
+                        if (w[z] <= 0.0) {
+                            continue;
+                        }
+                        acc += w[z];
+                        chosen_z = z;
+                        if (u < acc) {
+                            break;
+                        }
+                    }
+                }
+                --dst[static_cast<std::size_t>(chosen_z * 37 + f)];
+                ++dst[static_cast<std::size_t>(chosen_z * 37 + red_idx)];
+            }
+        }
+        out_log_weight[gk] = log_w;
+        out_valid[gk] = 1U;
+    }
+
+    int sample_mode_worlds(
+        int g,
+        int slot_base,
+        int k_m,
+        std::uint64_t mode_seed,
+        const hydra3::v8_joint_dfa::JointTableSpec& spec,
+        const hydra3::tpu_host::belief_detail::BeliefGameMeta& meta,
+        const double (&red5_mult)[3][4],
+        ThreadLocalJointDfaState& tls,
+        double& out_mode_acc
+    ) const {
+        using hydra3::v8_joint_dfa::JointWorldSample;
+        const std::size_t gk0 = static_cast<std::size_t>(g) * static_cast<std::size_t>(K);
+        const double init_lw = use_seq_mode ? -std::numeric_limits<double>::infinity() : 0.0;
+        for (int j = 0; j < k_m; ++j) {
+            const std::size_t gk = gk0 + static_cast<std::size_t>(slot_base + j);
+            out_valid[gk] = 0U;
+            out_log_weight[gk] = init_lw;
+        }
+        out_mode_acc = 0.0;
+
+        if (use_seq_mode) {
+            std::uint64_t rng = mode_seed;
+            int n_ok = 0;
+            for (int j = 0; j < k_m; ++j) {
+                JointWorldSample sample{};
+                if (hydra3::v8_joint_dfa::sample_3seat_scarcity_tilted(
+                        spec,
+                        tls.plan,
+                        tls.ws,
+                        rng,
+                        sample
+                    ) &&
+                    sample.valid) {
+                    write_lifted_world(
+                        g,
+                        slot_base + j,
+                        sample,
+                        sample.log_weight,
+                        meta,
+                        red5_mult,
+                        derive_joint_lift_seed(mode_seed, j)
+                    );
+                    ++n_ok;
+                }
+            }
+            out_mode_acc = static_cast<double>(n_ok) / static_cast<double>(k_m);
+            return n_ok;
+        }
+
+        const int eff_chains = std::min(n_chains, k_m);
+        const int base_per_chain = k_m / eff_chains;
+        const int extra = k_m % eff_chains;
+        constexpr int kMaxInitAttempts = 256;
+
+        std::uint64_t mh_steps = 0ULL;
+        std::uint64_t mh_accepted = 0ULL;
+        int n_valid = 0;
+        int local_slot = 0;
+        for (int c = 0; c < eff_chains; ++c) {
+            const int count_c = base_per_chain + ((c < extra) ? 1 : 0);
+            std::uint64_t rng = derive_joint_chain_seed(mode_seed, c);
+
+            JointWorldSample cur{};
+            for (int att = 0; att < kMaxInitAttempts && !cur.valid; ++att) {
+                hydra3::v8_joint_dfa::sample_3seat_scarcity_tilted(
+                    spec,
+                    tls.plan,
+                    tls.ws,
+                    rng,
+                    cur
+                );
+            }
+            if (!cur.valid) {
+                if (c == 0) {
+                    return 0;
+                }
+                local_slot += count_c;
+                continue;
+            }
+
+            for (int b = 0; b < burn_in; ++b) {
+                hydra3::v8_joint_dfa::indep_mh_3seat_scarcity_step(
+                    spec,
+                    tls.plan,
+                    tls.ws,
+                    rng,
+                    cur
+                );
+            }
+
+            for (int j = 0; j < count_c; ++j) {
+                const bool acc = hydra3::v8_joint_dfa::indep_mh_3seat_scarcity_step(
+                    spec,
+                    tls.plan,
+                    tls.ws,
+                    rng,
+                    cur
+                );
+                ++mh_steps;
+                if (acc) {
+                    ++mh_accepted;
+                }
+                write_lifted_world(
+                    g,
+                    slot_base + local_slot + j,
+                    cur,
+                    0.0,
+                    meta,
+                    red5_mult,
+                    derive_joint_lift_seed(mode_seed, local_slot + j)
+                );
+                ++n_valid;
+            }
+            local_slot += count_c;
+        }
+        out_mode_acc = (mh_steps > 0ULL)
+            ? (static_cast<double>(mh_accepted) / static_cast<double>(mh_steps))
+            : 0.0;
+        return n_valid;
+    }
+
+    void run_root(
+        int g,
+        ThreadLocalJointDfaState& tls,
+        std::int64_t& loc_fallback,
+        std::int64_t& loc_active_modes,
+        std::int64_t& loc_raw_riichi_invalid
+    ) const {
+        using hydra3::tpu_host::belief_detail::BeliefGameMeta;
+        using hydra3::tpu_host::belief_detail::build_belief_game_meta;
+        using hydra3::tpu_host::belief_detail::compute_non_riichi_tenpai_prob;
+        using hydra3::tpu_host::belief_detail::hoist_belief_game_meta_caches;
+        using hydra3::tpu_host::belief_detail::red_slot;
+        using hydra3::v8_joint_dfa::JointTableSpec;
+
+        const auto gu = static_cast<std::size_t>(g);
+        const float* b1_g = (b1_ptr != nullptr) ? (b1_ptr + gu * 148U) : nullptr;
+        const float* b2_g = (b2_ptr != nullptr) ? (b2_ptr + gu * 102U) : nullptr;
+        const std::uint8_t* gb_g = (gb_ptr != nullptr) ? (gb_ptr + gu * 102U) : nullptr;
+
+        BeliefGameMeta meta{};
+        build_belief_game_meta(roots[gu], *rules, gb_g, nullptr, meta);
+        hoist_belief_game_meta_caches(meta, b1_g, b2_g, b2_logit_bias, b2_is_nwm);
+
+        std::array<std::uint8_t, kJointDfaFaces> supply34{};
+        for (int f = 0; f < kJointDfaFaces; ++f) {
+            const int rf = red_slot(f);
+            const int cnt = meta.unseen_37[f] + ((rf >= 0) ? meta.unseen_37[rf] : 0);
+            supply34[static_cast<std::size_t>(f)] =
+                static_cast<std::uint8_t>(std::clamp(cnt, 0, 4));
+        }
+
+        int rc_o[kJointDfaOpps] = {};
+        bool is_rii[kJointDfaOpps] = {};
+        double p_ten[kJointDfaOpps] = {};
+        for (int s = 0; s < kJointDfaOpps; ++s) {
+            int rc = meta.zone_sz[s];
+            if (!hydra3::v8_dfa::detail::is_valid_rc_o(rc)) {
+                rc = 13 - 3 * std::clamp(meta.opp_melds[s], 0, 4);
+            }
+            rc_o[s] = rc;
+            is_rii[s] = (((meta.riichi_mask >> s) & 1) != 0);
+            if (is_rii[s]) {
+                p_ten[s] = 1.0;
+            } else if (b2_is_nwm) {
+                p_ten[s] = std::clamp(static_cast<double>(meta.p_b2_tenpai[s]), 0.0, 1.0);
+            } else {
+                const float pt = compute_non_riichi_tenpai_prob(
+                    meta.opp_melds[s],
+                    meta.opp_disc_cnt[s],
+                    meta.p_b2_tenpai[s],
+                    false
+                );
+                p_ten[s] = std::clamp(static_cast<double>(pt), 0.0, 1.0);
+            }
+        }
+
+        double base_theta[kJointDfaOpps][kJointDfaFaces] = {};
+        double red5_mult[3][4] = {{1.0, 1.0, 1.0, 1.0}, {1.0, 1.0, 1.0, 1.0}, {1.0, 1.0, 1.0, 1.0}};
+        if (b1_g != nullptr) {
+            auto safe_b1 = [](float v) noexcept -> double {
+                return std::isfinite(v) ? static_cast<double>(v) : 0.0;
+            };
+            for (int f = 0; f < kJointDfaFaces; ++f) {
+                if (supply34[static_cast<std::size_t>(f)] == 0U) {
+                    continue;
+                }
+                const int rf = red_slot(f);
+                const double cb = static_cast<double>(meta.unseen_37[f]);
+                const double cr = (rf >= 0) ? static_cast<double>(meta.unseen_37[rf]) : 0.0;
+                const double tot = cb + cr;
+                double p34[4] = {};
+                for (int z = 0; z < 4; ++z) {
+                    const float* b1_z = b1_g + static_cast<std::size_t>(z) * 37U;
+                    double pf = safe_b1(b1_z[f]);
+                    if (rf >= 0) {
+                        pf = (tot > 0.0) ? ((cb * safe_b1(b1_z[f]) + cr * safe_b1(b1_z[rf])) / tot)
+                                         : 0.25;
+                    }
+                    p34[z] = std::clamp(pf, 1.0e-6, 1.0);
+                }
+                for (int s = 0; s < kJointDfaOpps; ++s) {
+                    base_theta[s][f] = std::clamp(std::log(p34[s] / p34[3]), -12.0, 12.0);
+                }
+            }
+            static constexpr int kRed5Faces[3] = {4, 13, 22};
+            for (int r = 0; r < 3; ++r) {
+                const int f = kRed5Faces[r];
+                for (int z = 0; z < 4; ++z) {
+                    const float* b1_z = b1_g + static_cast<std::size_t>(z) * 37U;
+                    const double p_red = std::max(safe_b1(b1_z[34 + r]), 0.0);
+                    const double p_blk = std::max(safe_b1(b1_z[f]), 1.0e-6);
+                    red5_mult[r][z] = std::clamp(p_red / p_blk, 0.05, 20.0);
+                }
+            }
+        }
+
+        int k_mode[8] = {};
+        allocate_mode_counts(p_ten, meta.riichi_mask, K, k_mode);
+
+        double acc_weighted_sum = 0.0;
+        int acc_weight_total = 0;
+        int slot_base = 0;
+        for (int m = 0; m < 8; ++m) {
+            const int k_m = k_mode[m];
+            if (k_m <= 0) {
+                continue;
+            }
+            ++loc_active_modes;
+
+            JointTableSpec spec{};
+            spec.supply = supply34;
+            for (int s = 0; s < kJointDfaOpps; ++s) {
+                const auto su = static_cast<std::size_t>(s);
+                const bool tenpai = (((m >> s) & 1) != 0);
+                spec.seats[su].rc_o = rc_o[s];
+                spec.seats[su].tenpai_required = tenpai;
+                spec.seats[su].allow_chiitoi = true;
+                spec.seats[su].allow_kokushi = true;
+                spec.seats[su].genbutsu_mask = (tenpai && (is_rii[s] || non_riichi_genbutsu))
+                    ? (meta.genb[s] & kJointDfaMask34)
+                    : 0ULL;
+                set_seat_theta(spec.seats[su], base_theta[s]);
+            }
+
+            const std::uint64_t mode_seed = derive_joint_mode_seed(seed, g, m);
+            bool riichi_dropped = false;
+            bool ok = prepare_with_relaxation(
+                spec,
+                is_rii,
+                base_theta,
+                tls,
+                loc_fallback,
+                riichi_dropped
+            );
+            double mode_acc = 0.0;
+            while (ok) {
+                const int n_valid_mode = sample_mode_worlds(
+                    g,
+                    slot_base,
+                    k_m,
+                    mode_seed,
+                    spec,
+                    meta,
+                    red5_mult,
+                    tls,
+                    mode_acc
+                );
+                if (n_valid_mode > 0) {
+                    break;
+                }
+                if (!relax_one_step_joint(spec, is_rii, base_theta, loc_fallback, riichi_dropped)) {
+                    break;
+                }
+                ok = prepare_with_relaxation(
+                    spec,
+                    is_rii,
+                    base_theta,
+                    tls,
+                    loc_fallback,
+                    riichi_dropped
+                );
+            }
+            if (riichi_dropped) {
+                loc_raw_riichi_invalid += static_cast<std::int64_t>(k_m);
+            }
+            acc_weighted_sum += static_cast<double>(k_m) * mode_acc;
+            acc_weight_total += k_m;
+            slot_base += k_m;
+        }
+        out_accept_rate[gu] = (acc_weight_total > 0)
+            ? (acc_weighted_sum / static_cast<double>(acc_weight_total))
+            : 0.0;
+    }
+
+    void operator()(int lo, int hi) const {
+        ThreadLocalJointDfaState& tls = get_tls_joint_dfa_state();
+        std::int64_t loc_fallback = 0;
+        std::int64_t loc_active_modes = 0;
+        std::int64_t loc_raw_riichi_invalid = 0;
+        for (int g = lo; g < hi; ++g) {
+            run_root(g, tls, loc_fallback, loc_active_modes, loc_raw_riichi_invalid);
+        }
+        fallback_total->fetch_add(loc_fallback, std::memory_order_relaxed);
+        active_modes_total->fetch_add(loc_active_modes, std::memory_order_relaxed);
+        raw_riichi_invalid_total->fetch_add(loc_raw_riichi_invalid, std::memory_order_relaxed);
+    }
+};
+
+nb::dict sample_joint_dfa_worlds_batch_py(
+    BeliefSearchPool& sp,
+    const nb::object& state_bytes_list,
+    const nb::object& b1_probs,
+    const nb::object& b2_probs,
+    int K,
+    std::uint64_t seed,
+    const nb::object& genbutsu_3x34,
+    float b2_logit_bias,
+    bool b2_is_nwm,
+    double alpha_bag,
+    double alpha_tenpai,
+    const nb::object& beta_bag_34,
+    const nb::object& beta_tenpai_34,
+    const std::string& mode,
+    int burn_in,
+    int n_chains,
+    double delta,
+    bool non_riichi_genbutsu
+) {
+    const std::vector<mahcu::State> roots =
+        parse_state_bytes_list(state_bytes_list, "sample_joint_dfa_worlds_batch");
+    const int G = static_cast<int>(roots.size());
+    const auto gu = static_cast<std::size_t>(G);
+
+    if (K < 0) {
+        throw std::invalid_argument("sample_joint_dfa_worlds_batch: K must be >= 0");
+    }
+    if (burn_in < 0) {
+        throw std::invalid_argument("sample_joint_dfa_worlds_batch: burn_in must be >= 0");
+    }
+    if (n_chains <= 0) {
+        throw std::invalid_argument("sample_joint_dfa_worlds_batch: n_chains must be > 0");
+    }
+    if (!std::isfinite(delta) || delta <= 0.0 || delta > 1.0) {
+        throw std::invalid_argument("sample_joint_dfa_worlds_batch: delta must be in (0, 1]");
+    }
+    if (!std::isfinite(b2_logit_bias) || !std::isfinite(alpha_bag) ||
+        !std::isfinite(alpha_tenpai)) {
+        throw std::invalid_argument(
+            "sample_joint_dfa_worlds_batch: b2_logit_bias, alpha_bag, and alpha_tenpai must be "
+            "finite"
+        );
+    }
+    bool use_seq_mode = false;
+    if (mode == "scarcity_imh") {
+        use_seq_mode = false;
+    } else if (mode == "scarcity_seq") {
+        use_seq_mode = true;
+    } else {
+        throw std::invalid_argument(
+            "sample_joint_dfa_worlds_batch: unsupported mode '" + mode +
+            "' (expected 'scarcity_imh' or 'scarcity_seq')"
+        );
+    }
+
+    nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> h_b1, h_b2, h_gb;
+    const float* p_b1 = parse_opt_f32_flat(b1_probs, gu * 148U, "b1_probs", h_b1);
+    const float* p_b2 = parse_opt_f32_flat(b2_probs, gu * 102U, "b2_probs", h_b2);
+    const std::uint8_t* p_gb = parse_opt_u8_flat(genbutsu_3x34, gu * 102U, "genbutsu_3x34", h_gb);
+
+    std::array<double, kJointDfaFaces> beta_bag{};
+    std::array<double, kJointDfaFaces> beta_tenpai{};
+    parse_opt_f64_34(beta_bag_34, "beta_bag_34", beta_bag);
+    parse_opt_f64_34(beta_tenpai_34, "beta_tenpai_34", beta_tenpai);
+
+    const auto ku = static_cast<std::size_t>(K);
+    const std::size_t gk = gu * ku;
+    auto worlds_buf = std::make_unique<std::uint8_t[]>(std::max<std::size_t>(1U, gk * 148U));
+    auto valid_buf = std::make_unique<std::uint8_t[]>(std::max<std::size_t>(1U, gk));
+    auto log_w_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gk));
+    auto acc_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu));
+
+    std::atomic<std::int64_t> fallback_total{0};
+    std::atomic<std::int64_t> active_modes_total{0};
+    std::atomic<std::int64_t> raw_riichi_invalid_total{0};
+
+    if (G > 0 && K > 0) {
+        JointDfaWorldsBatchWorker worker{};
+        worker.roots = roots.data();
+        worker.rules = &sp.rules();
+        worker.b1_ptr = p_b1;
+        worker.b2_ptr = p_b2;
+        worker.gb_ptr = p_gb;
+        worker.out_worlds = worlds_buf.get();
+        worker.out_valid = valid_buf.get();
+        worker.out_log_weight = log_w_buf.get();
+        worker.out_accept_rate = acc_buf.get();
+        worker.fallback_total = &fallback_total;
+        worker.active_modes_total = &active_modes_total;
+        worker.raw_riichi_invalid_total = &raw_riichi_invalid_total;
+        worker.K = K;
+        worker.seed = seed;
+        worker.b2_logit_bias = b2_logit_bias;
+        worker.b2_is_nwm = b2_is_nwm;
+        worker.alpha_bag = alpha_bag;
+        worker.alpha_tenpai = alpha_tenpai;
+        worker.beta_bag = beta_bag;
+        worker.beta_tenpai = beta_tenpai;
+        worker.use_seq_mode = use_seq_mode;
+        worker.burn_in = burn_in;
+        worker.n_chains = n_chains;
+        worker.delta = delta;
+        worker.non_riichi_genbutsu = non_riichi_genbutsu;
+
+        nb::gil_scoped_release release;
+        (void)hydra3::v8_dfa::UnifiedTenpaiAutomaton::global();
+        (void)hydra3::v8_joint_dfa::MarkedGenbutsuAutomaton::global();
+        if (sp.num_threads() <= 1 || G <= 1) {
+            worker(0, G);
+        } else {
+            sp.pool().parallel_for_dynamic(G, 1, worker);
+        }
+    }
+
+    nb::dict out;
+    out["worlds_4x37"] = wrap_owned_nd(worlds_buf, {gu, ku, 4U, 37U});
+    out["world_valid"] = wrap_owned_nd(valid_buf, {gu, ku});
+    out["log_weight_f64"] = wrap_owned_nd(log_w_buf, {gu, ku});
+    out["accept_rate_f64"] = wrap_owned_nd(acc_buf, {gu});
+    out["fallback_count"] = nb::int_(fallback_total.load(std::memory_order_relaxed));
+    out["active_modes_total"] = nb::int_(active_modes_total.load(std::memory_order_relaxed));
+    out["raw_riichi_invalid"] = nb::int_(raw_riichi_invalid_total.load(std::memory_order_relaxed));
+    return out;
+}
+
 }  // namespace
 
 NB_MODULE(_mahcu_tpu_ext, m) {
@@ -3834,6 +4736,161 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("hero_seat_mask") = nb::none(),
             nb::arg("out_step_stats_u32") = nb::none(),
             nb::arg("out_ev_trunc_cnt") = nb::none()
+        )
+        .def(
+            "step_encode_and_pack_flat_3opp_split",
+            [](MahCuTpuPool& pool,
+               int cohort,
+               nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>
+                   actions,
+               int b_h,
+               int b_o0,
+               int b_o1,
+               int b_o2,
+               nb::ndarray<const std::int32_t, nb::shape<-1, 4>, nb::c_contig, nb::device::cpu>
+                   seat_opp_slot,
+               const nb::object& default_palette_obj,
+               bool encode_priv,
+               bool auto_reset,
+               bool skip_compact,
+               bool stop_at_kyoku,
+               bool compute_aivat,
+               bool encode_belief,
+               int stage_buf_slot,
+               int stage_k_slot,
+               int stage_k_steps,
+               bool skip_belief_targets,
+               const nb::object& comb_out_obj,
+               bool ch_local_input,
+               const nb::object& replacement_seat_opp_slot_obj,
+               const nb::object& hero_seat_mask_obj,
+               const nb::object& out_step_stats_u32_obj,
+               const nb::object& out_ev_trunc_cnt_obj,
+               const nb::object& out_bucket_id_u8_obj,
+               const nb::object& out_seat_slot_i32_obj) {
+                const int batch = pool.batch_per_cohort();
+                if (static_cast<int>(actions.shape(0)) != batch) {
+                    throw std::invalid_argument("actions length must equal batch_per_cohort");
+                }
+                if (static_cast<int>(seat_opp_slot.shape(0)) != batch) {
+                    throw std::invalid_argument(
+                        "seat_opp_slot shape must be (batch_per_cohort, 4)"
+                    );
+                }
+                nb::ndarray<const std::int32_t, nb::shape<-1, 4>, nb::c_contig, nb::device::cpu>
+                    repl_hold;
+                const auto* repl_ptr = parse_opt_seat_opp_slot(
+                    replacement_seat_opp_slot_obj,
+                    batch,
+                    "replacement_seat_opp_slot",
+                    repl_hold
+                );
+                nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> hm_hold;
+                const auto* hm_ptr = parse_opt_hero_seat_mask(hero_seat_mask_obj, batch, hm_hold);
+                nb::ndarray<std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> comb_hold;
+                auto* comb_ptr = parse_opt_comb_out(comb_out_obj, batch, comb_hold);
+                nb::ndarray<std::uint32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> st_hold;
+                auto* st_ptr = parse_opt_out_step_stats_u32(out_step_stats_u32_obj, st_hold);
+                nb::ndarray<std::uint8_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> bid_hold;
+                auto* bid_ptr =
+                    parse_opt_out_u8_1d(out_bucket_id_u8_obj, batch, "out_bucket_id_u8", bid_hold);
+                nb::ndarray<std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> ss_hold;
+                auto* ss_ptr = parse_opt_out_i32_1d(
+                    out_seat_slot_i32_obj,
+                    batch,
+                    "out_seat_slot_i32",
+                    ss_hold
+                );
+                const bool want_stats = (st_ptr != nullptr) || (!out_ev_trunc_cnt_obj.is_none());
+                StepStatsOut stats{};
+                StepPack3OppArgs args{};
+                args.actions_ext = actions.data();
+                args.seat_opp_slot = seat_opp_slot.data();
+                args.replacement_seat_opp_slot = repl_ptr;
+                args.default_palette = parse_opt_default_palette(default_palette_obj);
+                args.b_h = b_h;
+                args.b_o0 = b_o0;
+                args.b_o1 = b_o1;
+                args.b_o2 = b_o2;
+                args.step_opts = StepEncodeOpts{
+                    encode_priv,
+                    auto_reset,
+                    skip_compact,
+                    stop_at_kyoku,
+                    compute_aivat,
+                    encode_belief,
+                    ch_local_input
+                };
+                args.stage =
+                    RawKStageSpec{stage_buf_slot, stage_k_slot, stage_k_steps, skip_belief_targets};
+                args.comb_out = comb_ptr;
+                args.hero_seat_mask = hm_ptr;
+                args.out_stats = want_stats ? &stats : nullptr;
+                args.out_bucket_id_u8 = bid_ptr;
+                args.out_seat_slot_i32 = ss_ptr;
+
+                StepPackFlat4SplitResult res{};
+                {
+                    nb::gil_scoped_release release;
+                    res = pool.step_encode_and_pack_flat_3opp_split(cohort, args);
+                }
+                if (st_ptr != nullptr) {
+                    stats.store_to_u32(st_ptr);
+                }
+                write_opt_ev_trunc_cnt(out_ev_trunc_cnt_obj, stats.ev_trunc_cnt);
+                auto& fb = *res.view.fb;
+                return nb::make_tuple(
+                    nb::int_(res.actual_tc),
+                    view_shared_nd_or_empty(
+                        res.view.bf16_u16,
+                        fb.flat_u32.owner,
+                        {res.view.bf16_u16_len}
+                    ),
+                    view_shared_nd_or_empty(
+                        res.view.tail_u32,
+                        fb.flat_u32.owner,
+                        {res.view.tail_u32_len}
+                    ),
+                    view_nd(fb.counts, {4U}),
+                    nb::bool_(fb.last_overflow),
+                    nb::make_tuple(
+                        nb::int_(res.b_slots[0]),
+                        nb::int_(res.b_slots[1]),
+                        nb::int_(res.b_slots[2])
+                    ),
+                    nb::int_(res.n_strag),
+                    view_nd_or_empty(fb.gids[0], {static_cast<std::size_t>(b_h)}),
+                    view_nd_or_empty(fb.gids[1], {static_cast<std::size_t>(b_o0)}),
+                    view_nd_or_empty(fb.gids[2], {static_cast<std::size_t>(b_o1)}),
+                    view_nd_or_empty(fb.gids[3], {static_cast<std::size_t>(b_o2)})
+                );
+            },
+            nb::arg("cohort"),
+            nb::arg("actions"),
+            nb::arg("b_h"),
+            nb::arg("b_o0"),
+            nb::arg("b_o1"),
+            nb::arg("b_o2"),
+            nb::arg("seat_opp_slot"),
+            nb::arg("default_palette") = nb::none(),
+            nb::arg("encode_priv") = true,
+            nb::arg("auto_reset") = true,
+            nb::arg("skip_compact") = true,
+            nb::arg("stop_at_kyoku") = false,
+            nb::arg("compute_aivat") = true,
+            nb::arg("encode_belief") = true,
+            nb::arg("stage_buf_slot") = -1,
+            nb::arg("stage_k_slot") = 0,
+            nb::arg("stage_k_steps") = 0,
+            nb::arg("skip_belief_targets") = false,
+            nb::arg("comb_out") = nb::none(),
+            nb::arg("ch_local_input") = false,
+            nb::arg("replacement_seat_opp_slot") = nb::none(),
+            nb::arg("hero_seat_mask") = nb::none(),
+            nb::arg("out_step_stats_u32") = nb::none(),
+            nb::arg("out_ev_trunc_cnt") = nb::none(),
+            nb::arg("out_bucket_id_u8") = nb::none(),
+            nb::arg("out_seat_slot_i32") = nb::none()
         )
         .def(
             "encode_priv_only",
@@ -4725,6 +5782,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("cohort"),
             nb::arg("game_idx")
         )
+        .def("set_rollout_spin_us", &MahCuTpuPool::set_rollout_spin_us, nb::arg("us"))
+        .def_prop_ro("rollout_spin_us", &MahCuTpuPool::rollout_spin_us)
         .def_prop_ro("batch_per_cohort", &MahCuTpuPool::batch_per_cohort)
         .def_prop_ro("num_cohorts", &MahCuTpuPool::num_cohorts)
         .def_prop_ro("num_threads", &MahCuTpuPool::num_threads)
@@ -6830,6 +7889,33 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         "using the 29.30 KiB 4+5 half-suit meet-in-the-middle witness."
     );
 
+    m.def(
+        "sample_joint_dfa_worlds_batch",
+        &sample_joint_dfa_worlds_batch_py,
+        nb::arg("sp"),
+        nb::arg("state_bytes_list"),
+        nb::arg("b1_probs") = nb::none(),
+        nb::arg("b2_probs") = nb::none(),
+        nb::kw_only(),
+        nb::arg("K") = 192,
+        nb::arg("seed") = 0ULL,
+        nb::arg("genbutsu_3x34") = nb::none(),
+        nb::arg("b2_logit_bias") = 0.0F,
+        nb::arg("b2_is_nwm") = false,
+        nb::arg("alpha_bag") = 0.9785,
+        nb::arg("alpha_tenpai") = 0.4271,
+        nb::arg("beta_bag_34") = nb::none(),
+        nb::arg("beta_tenpai_34") = nb::none(),
+        nb::arg("mode") = "scarcity_imh",
+        nb::arg("burn_in") = 8,
+        nb::arg("n_chains") = 16,
+        nb::arg("delta") = 0.25,
+        nb::arg("non_riichi_genbutsu") = true,
+        "Sample Stage-7 L_PL-calibrated Scarcity 3-Seat Joint DFA worlds [G, K, 4, 37] with "
+        "stratified <=8-mode P(tenpai) mixtures, automatic empty-support furiten relaxation, "
+        "and B1-weighted red-five 34->37 physical lifting."
+    );
+
     m.attr("STEP_STATS_EXT_COUNT") = nb::int_(kStepStatsExtCount);
     {
         nb::dict idx;
@@ -6862,8 +7948,14 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         m.attr("STEP_STATS_EXT_IDX") = std::move(idx);
     }
 
-    nb::class_<PyTvHostRingBridge>(m, "TvHostRingBridge")
+    static PyType_Slot tv_bridge_slots[] = {
+        {Py_tp_traverse, reinterpret_cast<void*>(py_tv_bridge_tp_traverse)},
+        {Py_tp_clear, reinterpret_cast<void*>(py_tv_bridge_tp_clear)},
+        {0, nullptr},
+    };
+    nb::class_<PyTvHostRingBridge>(m, "TvHostRingBridge", nb::type_slots(tv_bridge_slots))
         .def(nb::init<const nb::object&>(), nb::arg("u4") = nb::none())
+        .def("unbind", &PyTvHostRingBridge::unbind)
         .def("set_default_u4", &PyTvHostRingBridge::set_default_u4, nb::arg("u4"))
         .def(
             "bind_pending_pool",

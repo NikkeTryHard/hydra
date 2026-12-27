@@ -19,6 +19,14 @@ from typing import Any, NamedTuple
 
 import numpy as np
 
+from hydra3_v8.joint_dfa_proposal import (
+    VALID_JOINT_DFA_MODES,
+    load_lpl_calibration_cached,
+    resolve_proposal_mode,
+    resolve_resampler,
+    sample_joint_dfa_lpl_worlds,
+)
+
 ROLLOUT_BUCKETS: tuple[int, ...] = (
     24,
     48,
@@ -2424,12 +2432,29 @@ def validate_v8_config(
         raise ValueError(f"--adaptive-alpha must lie in (0.0, 1.0), got {cfg.adaptive_alpha}")
     if int(cfg.adaptive_k_min) < 2:
         raise ValueError(f"--adaptive-k-min must be >= 2, got {cfg.adaptive_k_min}")
+    prop_mode = resolve_proposal_mode(
+        getattr(cfg, "proposal_mode", ""), bool(getattr(cfg, "constructive_tenpai", False))
+    )
+    resamp_mode = resolve_resampler(
+        getattr(cfg, "resampler", ""), bool(getattr(cfg, "cube_compress", False))
+    )
+    jdfa_mode = str(getattr(cfg, "joint_dfa_mode", "scarcity_imh")).strip().lower()
+    if jdfa_mode not in VALID_JOINT_DFA_MODES:
+        raise ValueError(
+            f"Unsupported --joint-dfa-mode={getattr(cfg, 'joint_dfa_mode', '')!r}; "
+            f"valid={VALID_JOINT_DFA_MODES}"
+        )
+    if prop_mode == "joint_dfa_lpl" and float(cfg.safebayes_eta) > 0.0:
+        raise ValueError("joint_dfa_lpl requires --safebayes-eta 0.0 (ADR-V8-KILL-SAFEBAYES)")
     if (
-        bool(getattr(cfg, "cube_compress", False))
+        resamp_mode == "box_split_cube"
         and int(cfg.k_worlds) > 0
         and (int(cfg.k_worlds) < 32 or (int(cfg.k_worlds) % 2) != 0)
     ):
-        raise ValueError(f"--cube-compress requires even --k-worlds >= 32, got {cfg.k_worlds}")
+        raise ValueError(
+            f"--cube-compress / --resampler box_split_cube requires even --k-worlds >= 32, "
+            f"got {cfg.k_worlds}"
+        )
     if (
         int(cfg.k_worlds) > 0
         and (cfg.infonce_ckpt.strip() or cfg.sqmc_stage0)
@@ -2803,6 +2828,14 @@ def sample_hard_worlds(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Sample `[G, K, 4, 37]` opponent worlds via oracle, SWAR b1+b2, SQMC, Cube, SafeBayes, or InfoNCE."""
     g_cnt, k_w = len(sb_list), int(cfg.k_worlds)
+    prop_mode = resolve_proposal_mode(
+        getattr(cfg, "proposal_mode", ""), bool(getattr(cfg, "constructive_tenpai", False))
+    )
+    resamp_mode = resolve_resampler(
+        getattr(cfg, "resampler", ""), bool(getattr(cfg, "cube_compress", False))
+    )
+    if prop_mode == "joint_dfa_lpl" and float(getattr(cfg, "safebayes_eta", 0.0)) > 0.0:
+        raise ValueError("joint_dfa_lpl requires --safebayes-eta 0.0 (ADR-V8-KILL-SAFEBAYES)")
     if cfg.oracle_belief:
         tw = mext.extract_true_worlds_batch(sb_list)
         wt = np.asarray(tw["worlds_4x37"], dtype=np.uint8)
@@ -2818,7 +2851,7 @@ def sample_hard_worlds(
         and infonce_params is not None
         and enc_h is not None
     )
-    use_cube = bool(getattr(cfg, "cube_compress", False))
+    use_cube = resamp_mode == "box_split_cube"
     use_sqmc_s0 = (not use_ic) and bool(getattr(cfg, "sqmc_stage0", False))
     k_sample = (
         max(int(cfg.k_prop), k_w)
@@ -2830,20 +2863,47 @@ def sample_hard_worlds(
     eff_b2_is_nwm = (
         bool(getattr(root_actor_fn, "b2_is_nwm", False)) if b2_is_nwm is None else bool(b2_is_nwm)
     )
-    sw_kw: dict[str, Any] = {
-        "K": k_sample,
-        "seed": seed_u64,
-        "defensive_temp": 1.35,
-        "defensive_count": 0,
-        "genbutsu_3x34": extract_genbutsu_np(tok_h),
-        "b2_logit_bias": 0.0 if eff_b2_is_nwm else b2_logit_bias,
-    }
-    if bool(getattr(cfg, "constructive_tenpai", False)):
-        sw_kw["constructive_tenpai"] = True
-    if eff_b2_is_nwm:
-        sw_kw["b2_is_nwm"] = True
-    sw = mext.sample_conserved_worlds_b1_b2_batch(sp, sb_list, b1_in, b2_in, **sw_kw)
-    telemetry.riichi_invalid_worlds += int(sw.get("raw_riichi_invalid", 0))
+    seq_lw: np.ndarray | None = None
+    if prop_mode == "joint_dfa_lpl":
+        jdfa_mode = str(getattr(cfg, "joint_dfa_mode", "scarcity_imh")).strip().lower()
+        lpl = load_lpl_calibration_cached(str(getattr(cfg, "lpl_calib_json", "") or ""))
+        sw = sample_joint_dfa_lpl_worlds(
+            mext,
+            sp,
+            sb_list,
+            b1_in,
+            b2_in,
+            k_sample=k_sample,
+            seed=seed_u64,
+            genbutsu_3x34=extract_genbutsu_np(tok_h),
+            b2_logit_bias=0.0 if eff_b2_is_nwm else b2_logit_bias,
+            b2_is_nwm=eff_b2_is_nwm,
+            lpl=lpl,
+            mode=jdfa_mode,
+        )
+        telemetry.riichi_invalid_worlds += int(sw["raw_riichi_invalid"])
+        if hasattr(telemetry, "joint_dfa_roots"):
+            telemetry.joint_dfa_roots += g_cnt
+            telemetry.joint_dfa_accept_rate_sum += float(np.sum(sw["accept_rate_f64"]))
+            telemetry.joint_dfa_fallbacks += int(sw["fallback_count"])
+            telemetry.joint_dfa_active_modes_total += int(sw["active_modes_total"])
+        if jdfa_mode == "scarcity_seq":
+            seq_lw = np.asarray(sw["log_weight_f64"], dtype=np.float64)
+    else:
+        sw_kw: dict[str, Any] = {
+            "K": k_sample,
+            "seed": seed_u64,
+            "defensive_temp": 1.35,
+            "defensive_count": 0,
+            "genbutsu_3x34": extract_genbutsu_np(tok_h),
+            "b2_logit_bias": 0.0 if eff_b2_is_nwm else b2_logit_bias,
+        }
+        if prop_mode == "constructive":
+            sw_kw["constructive_tenpai"] = True
+        if eff_b2_is_nwm:
+            sw_kw["b2_is_nwm"] = True
+        sw = mext.sample_conserved_worlds_b1_b2_batch(sp, sb_list, b1_in, b2_in, **sw_kw)
+        telemetry.riichi_invalid_worlds += int(sw.get("raw_riichi_invalid", 0))
     w_raw = np.ascontiguousarray(sw["worlds_4x37"], dtype=np.uint8)
     wv_raw = np.ascontiguousarray(sw["world_valid"], dtype=np.uint8)
 
@@ -2940,10 +3000,16 @@ def sample_hard_worlds(
                 )
             lw_final: np.ndarray = log_w_out
             resamp_temp = 1.0
-        elif has_dep_gamma:
+        elif has_dep_gamma or seq_lw is not None:
             base_lw_ic = np.asarray(sc_ic, dtype=np.float64) / max(float(cfg.infonce_temp), 1.0e-6)
-            lw_final = apply_dep_phys_residual_np(
-                base_lw_ic, wv_raw, phys, tok_h, dep_gamma, cand_tile_mask=cand_tile_mask
+            if seq_lw is not None:
+                base_lw_ic = base_lw_ic + seq_lw
+            lw_final = (
+                apply_dep_phys_residual_np(
+                    base_lw_ic, wv_raw, phys, tok_h, dep_gamma, cand_tile_mask=cand_tile_mask
+                )
+                if has_dep_gamma
+                else base_lw_ic
             )
             resamp_temp = 1.0
         else:
@@ -2983,7 +3049,10 @@ def sample_hard_worlds(
         raw_p = mext.compute_world_physics_batch(sp, sb_list, w_raw, wv_raw, True)
         phys = np.ascontiguousarray(raw_p, dtype=np.uint32)
 
-    ll = np.clip(np.asarray(sw["log_lik_delta"], dtype=np.float64), -12.0, 12.0)
+    if prop_mode == "joint_dfa_lpl":
+        ll = seq_lw if seq_lw is not None else np.zeros((g_cnt, k_sample), dtype=np.float64)
+    else:
+        ll = np.clip(np.asarray(sw["log_lik_delta"], dtype=np.float64), -12.0, 12.0)
     scores_s0 = ll
     if sb_res is not None and bool(np.any(sb_res[1])):
         log_l_sum, hrm, post_pen, _ = sb_res
@@ -3059,7 +3128,7 @@ def sample_hard_worlds(
         ll = apply_dep_phys_residual_np(
             ll, wv_raw, phys, tok_h, dep_gamma, cand_tile_mask=cand_tile_mask
         )
-    vb = wv_raw > 0
+    vb = (wv_raw > 0) & np.isfinite(ll)
     mx = np.max(np.where(vb, ll, -1.0e30), axis=-1, keepdims=True)
     return (
         w_raw,
@@ -3105,12 +3174,24 @@ def build_v8_summary_dict(
         "k_prop",
         "infonce_temp",
     )
+    prop_mode = resolve_proposal_mode(
+        getattr(cfg, "proposal_mode", ""), bool(getattr(cfg, "constructive_tenpai", False))
+    )
+    resamp_mode = resolve_resampler(
+        getattr(cfg, "resampler", ""), bool(getattr(cfg, "cube_compress", False))
+    )
+    has_jdfa = int(tel.get("joint_dfa_roots", 0)) > 0
+    tel_eff = {k: v for k, v in tel.items() if has_jdfa or not k.startswith("joint_dfa_")}
     return {
         **raw_eval,
-        **tel,
+        **tel_eff,
         **{f"search_{k}": getattr(cfg, k) for k in meta_k},
         "agari_certified": bool(getattr(cfg, "agari_certified", True)),
-        "search_cube_compress": bool(getattr(cfg, "cube_compress", False)),
+        "search_cube_compress": bool(resamp_mode == "box_split_cube"),
+        "search_proposal_mode": prop_mode,
+        "search_resampler": resamp_mode,
+        "search_lpl_calib_json": str(getattr(cfg, "lpl_calib_json", "")),
+        "search_joint_dfa_mode": str(getattr(cfg, "joint_dfa_mode", "scarcity_imh")),
         "search_oorasu_4th_kl_guard": bool(getattr(cfg, "oorasu_4th_kl_guard", False)),
         "search_mode": "v8_god_eq",
         "search_vgrp_ckpt": str(vgrp_path),
@@ -3118,7 +3199,7 @@ def build_v8_summary_dict(
         "search_infonce_use_physics": bool(infonce_use_physics),
         "search_b2_logit_bias": float(b2_bias),
         "search_dep_phys_gamma": list(parse_dep_phys_gamma(getattr(cfg, "dep_phys_gamma", ()))),
-        "search_telemetry": tel,
+        "search_telemetry": tel_eff,
     }
 
 
@@ -3330,11 +3411,18 @@ def print_tick_progress(tick: int, elapsed_s: float, td: Mapping[str, Any]) -> N
         if sb_n > 0
         else ""
     )
+    jdfa_n = int(td.get("joint_dfa_roots", 0))
+    jdfa_s = (
+        f" jdfa={jdfa_n}(acc={100.0 * float(td.get('joint_dfa_accept_rate', 0.0)):.1f}%,"
+        f"fb={int(td.get('joint_dfa_fallbacks', 0))})"
+        if jdfa_n > 0
+        else ""
+    )
     print(
         f"[search-v8] tick={tick} t={elapsed_s:.1f}s dec={td['decision_turns']} "
         f"hard={100.0 * td['hard_turn_rate']:.1f}% ov={100.0 * td['search_override_rate']:.1f}% "
         f"latch={100.0 * td['latch_frac']:.2f}% ess={td['ess_ratio']:.3f} "
-        f"jensen={td['jensen_gap']:.4f}{sb_s} ms/tick={1000.0 * elapsed_s / tick:.1f}",
+        f"jensen={td['jensen_gap']:.4f}{sb_s}{jdfa_s} ms/tick={1000.0 * elapsed_s / tick:.1f}",
         flush=True,
     )
 
@@ -3358,12 +3446,19 @@ def print_v8_summary(rec: Mapping[str, Any]) -> None:
         if sb_n > 0
         else ""
     )
+    jdfa_n = int(rec.get("joint_dfa_roots", 0))
+    jdfa_s = (
+        f" jdfa={jdfa_n}(acc={100.0 * float(rec.get('joint_dfa_accept_rate', 0.0)):.1f}%,"
+        f"fb={int(rec.get('joint_dfa_fallbacks', 0))})"
+        if jdfa_n > 0
+        else ""
+    )
     print(
         f"[search-v8] DONE PL120={pl120:+.2f} +/- {se:.2f} (1v3={p1:+.2f}, 3v1={p3:+.2f}) "
         f"hard={100.0 * float(rec.get('hard_turn_rate', 0.0)):.1f}% "
         f"ov={100.0 * float(rec.get('search_override_rate', 0.0)):.2f}% "
         f"latch={100.0 * float(rec.get('latch_frac', 0.0)):.2f}% "
         f"ess={float(rec.get('ess_ratio', 1.0)):.3f} jensen={float(rec.get('jensen_gap', 0.0)):.5f}"
-        f"{sb_s}",
+        f"{sb_s}{jdfa_s}",
         flush=True,
     )

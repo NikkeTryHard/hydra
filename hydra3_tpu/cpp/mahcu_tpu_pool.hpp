@@ -12,6 +12,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -25,6 +26,10 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef __linux__
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 #include "h3grp2_mlp.hpp"
 #include "mahcu/aivat.hpp"
@@ -2991,6 +2996,29 @@ inline void reshuffle_opening_deal_state(
 
 }  // namespace vr2_detail
 
+// Best-effort transparent hugepages hint for >= 2 MiB slabs on Linux (reduces 4 KiB TLB misses
+// when VM THP is madvise-only; ignores return value so restricted kernels never fail).
+inline void advise_hugepage(void* ptr, std::size_t bytes) noexcept {
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    constexpr std::size_t kMinHugepageBytes = 2U * 1024U * 1024U;
+    if (ptr == nullptr || bytes < kMinHugepageBytes) {
+        return;
+    }
+    static const std::size_t kPageSize = []() noexcept -> std::size_t {
+        const long ps = ::sysconf(_SC_PAGESIZE);
+        return (ps > 0) ? static_cast<std::size_t>(ps) : 4096U;
+    }();
+    const std::uintptr_t raw_addr = reinterpret_cast<std::uintptr_t>(ptr);
+    const std::uintptr_t aligned_addr = raw_addr & ~(kPageSize - 1U);
+    const std::size_t delta = static_cast<std::size_t>(raw_addr - aligned_addr);
+    const std::size_t aligned_len = ((bytes + delta + kPageSize - 1U) / kPageSize) * kPageSize;
+    (void)::madvise(reinterpret_cast<void*>(aligned_addr), aligned_len, MADV_HUGEPAGE);
+#else
+    (void)ptr;
+    (void)bytes;
+#endif
+}
+
 template <typename T>
 struct AlignedSlab {
     std::shared_ptr<void> owner;
@@ -3030,12 +3058,22 @@ struct AlignedSlab {
         if (n == 0) {
             return;
         }
+        constexpr std::size_t kHugepageAlign = 2U * 1024U * 1024U;
         const std::size_t bytes = ((n * sizeof(T) + 4095U) / 4096U) * 4096U;
         void* p = nullptr;
-        if (posix_memalign(&p, 4096U, bytes) != 0 || p == nullptr) {
+        int rc = 1;
+        if (bytes >= kHugepageAlign) {
+            rc = posix_memalign(&p, kHugepageAlign, bytes);
+        }
+        if (rc != 0 || p == nullptr) {
+            p = nullptr;
+            rc = posix_memalign(&p, 4096U, bytes);
+        }
+        if (rc != 0 || p == nullptr) {
             count = 0;
             throw std::bad_alloc();
         }
+        advise_hugepage(p, bytes);
         std::memset(p, 0, bytes);
         try {
             owner = std::shared_ptr<void>(p, [](void* q) noexcept {
@@ -3562,6 +3600,39 @@ struct StepPackFlatResult {
 struct StepPackFlatSplitResult {
     int actual_tc = 0;
     FlatPartSplitView view{};
+};
+
+// Input/output bundle for single-barrier 2-phase 4-bucket (3-opponent) step + stage + pack.
+struct StepPack3OppArgs {
+    const i32* actions_ext = nullptr;
+    const i32* seat_opp_slot = nullptr;
+    const i32* replacement_seat_opp_slot = nullptr;
+    std::array<i32, 3> default_palette{0, 0, 0};
+    int b_h = 0;
+    int b_o0 = 0;
+    int b_o1 = 0;
+    int b_o2 = 0;
+    StepEncodeOpts step_opts{};
+    RawKStageSpec stage{};
+    i32* comb_out = nullptr;
+    const u8* hero_seat_mask = nullptr;
+    StepStatsOut* out_stats = nullptr;
+    u8* out_bucket_id_u8 = nullptr;
+    i32* out_seat_slot_i32 = nullptr;
+};
+
+struct StepPackFlat4Result {
+    int actual_tc = 0;
+    FlatPart4Buffer* fb = nullptr;
+    std::array<i32, 3> b_slots{0, 0, 0};
+    int n_strag = 0;
+};
+
+struct StepPackFlat4SplitResult {
+    int actual_tc = 0;
+    FlatPart4SplitView view{};
+    std::array<i32, 3> b_slots{0, 0, 0};
+    int n_strag = 0;
 };
 
 // Raw pointer descriptors for zero-copy 1-copy TvHostRingBridge pending pool and verified rings.
@@ -4233,6 +4304,18 @@ public:
         cpu_pause();
     }
 
+    // Rollout-scoped adaptive busy-spin window in microseconds (clamped [0, 5000]).
+    // When 0 (default for update/eval/tests/idle), workers keep the short 512-iter pause spin
+    // then park via futex. When > 0 during tight rollout loops, workers spin in 64-pause batches
+    // checking steady_clock once per batch to bridge inter-tick gaps without kernel futex stalls.
+    void set_rollout_spin_us(int us) noexcept {
+        rollout_spin_us_.store(std::clamp(us, 0, kMaxRolloutSpinUs), std::memory_order_release);
+    }
+
+    [[nodiscard]] int rollout_spin_us() const noexcept {
+        return rollout_spin_us_.load(std::memory_order_acquire);
+    }
+
     [[nodiscard]] int num_threads() const noexcept {
         return n_;
     }
@@ -4269,6 +4352,8 @@ private:
     static constexpr int kWorkerSpinPauseIters = 512;
     static constexpr int kWorkerSpinYieldIters = 2;
     static constexpr int kMainSpinPauseIters = 512;
+    static constexpr int kAdaptiveSpinBatchIters = 64;
+    static constexpr int kMaxRolloutSpinUs = 5000;
 
     static void cpu_pause() noexcept {
 #if defined(__x86_64__) || defined(__i386__)
@@ -4283,9 +4368,42 @@ private:
     void wait_workers(int want_workers) {
         int done = done_count_.load(std::memory_order_acquire);
         if (done < want_workers) {
-            for (int spin = 0; spin < kMainSpinPauseIters && done < want_workers; ++spin) {
-                cpu_pause();
-                done = done_count_.load(std::memory_order_acquire);
+            const int spin_us = rollout_spin_us_.load(std::memory_order_acquire);
+            if (spin_us <= 0) {
+                for (int spin = 0; spin < kMainSpinPauseIters && done < want_workers; ++spin) {
+                    cpu_pause();
+                    done = done_count_.load(std::memory_order_acquire);
+                }
+            } else {
+                for (int spin = 0; spin < kAdaptiveSpinBatchIters && done < want_workers; ++spin) {
+                    cpu_pause();
+                    done = done_count_.load(std::memory_order_acquire);
+                }
+                if (done < want_workers) {
+                    const auto t_start = std::chrono::steady_clock::now();
+                    while (done < want_workers) {
+                        const int cur_spin_us = rollout_spin_us_.load(std::memory_order_relaxed);
+                        if (cur_spin_us <= 0) {
+                            break;
+                        }
+                        for (int spin = 0; spin < kAdaptiveSpinBatchIters && done < want_workers;
+                             ++spin) {
+                            cpu_pause();
+                            done = done_count_.load(std::memory_order_acquire);
+                        }
+                        if (done >= want_workers) {
+                            break;
+                        }
+                        const auto elapsed_us =
+                            std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - t_start
+                            )
+                                .count();
+                        if (elapsed_us >= static_cast<std::int64_t>(cur_spin_us)) {
+                            break;
+                        }
+                    }
+                }
             }
             if (done < want_workers) {
                 main_parked_.store(true, std::memory_order_seq_cst);
@@ -4308,19 +4426,54 @@ private:
         while (true) {
             std::uint64_t cur = slot.wake_gen.load(std::memory_order_acquire);
             if (cur == seen_gen) {
-                for (int spin = 0; spin < kWorkerSpinPauseIters && cur == seen_gen; ++spin) {
-                    cpu_pause();
-                    cur = slot.wake_gen.load(std::memory_order_acquire);
-                }
-                if constexpr (kWorkerSpinYieldIters > 0) {
-                    for (int y = 0; y < kWorkerSpinYieldIters && cur == seen_gen; ++y) {
-                        std::this_thread::yield();
+                const int spin_us = rollout_spin_us_.load(std::memory_order_acquire);
+                if (spin_us <= 0) {
+                    for (int spin = 0; spin < kWorkerSpinPauseIters && cur == seen_gen; ++spin) {
+                        cpu_pause();
                         cur = slot.wake_gen.load(std::memory_order_acquire);
                     }
+                    if constexpr (kWorkerSpinYieldIters > 0) {
+                        for (int y = 0; y < kWorkerSpinYieldIters && cur == seen_gen; ++y) {
+                            std::this_thread::yield();
+                            cur = slot.wake_gen.load(std::memory_order_acquire);
+                        }
+                    }
+                } else {
+                    for (int spin = 0; spin < kAdaptiveSpinBatchIters && cur == seen_gen; ++spin) {
+                        cpu_pause();
+                        cur = slot.wake_gen.load(std::memory_order_acquire);
+                    }
+                    if (cur == seen_gen && !stop_.load(std::memory_order_acquire)) {
+                        const auto t_start = std::chrono::steady_clock::now();
+                        while (cur == seen_gen) {
+                            const int cur_spin_us =
+                                rollout_spin_us_.load(std::memory_order_relaxed);
+                            if (cur_spin_us <= 0 || stop_.load(std::memory_order_acquire)) {
+                                break;
+                            }
+                            for (int spin = 0; spin < kAdaptiveSpinBatchIters && cur == seen_gen;
+                                 ++spin) {
+                                cpu_pause();
+                                cur = slot.wake_gen.load(std::memory_order_acquire);
+                            }
+                            if (cur != seen_gen || stop_.load(std::memory_order_acquire)) {
+                                break;
+                            }
+                            const auto elapsed_us =
+                                std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now() - t_start
+                                )
+                                    .count();
+                            if (elapsed_us >= static_cast<std::int64_t>(cur_spin_us)) {
+                                break;
+                            }
+                        }
+                    }
                 }
-                if (cur == seen_gen) {
+                if (cur == seen_gen && !stop_.load(std::memory_order_acquire)) {
                     slot.parked.store(true, std::memory_order_seq_cst);
-                    while ((cur = slot.wake_gen.load(std::memory_order_seq_cst)) == seen_gen) {
+                    while ((cur = slot.wake_gen.load(std::memory_order_seq_cst)) == seen_gen &&
+                           !stop_.load(std::memory_order_acquire)) {
                         slot.wake_gen.wait(seen_gen, std::memory_order_acquire);
                     }
                     slot.parked.store(false, std::memory_order_relaxed);
@@ -4389,6 +4542,7 @@ private:
     alignas(64) std::atomic<int> done_count_{0};
     alignas(64) std::atomic<bool> main_parked_{false};
     alignas(64) std::atomic<int> next_{0};
+    alignas(64) std::atomic<int> rollout_spin_us_{0};
     std::atomic<bool> stop_{false};
     std::atomic<bool> busy_{false};
     std::mutex exc_mu_;
@@ -4861,6 +5015,36 @@ public:
             out_stats
         );
         return StepPackFlatSplitResult{r.actual_tc, make_flat_part_split_view(r.fb)};
+    }
+
+    // Single-barrier 2-phase step + in-L1d raw-K staging + deterministic 4-bucket (3-opp) flat
+    // pack matching _try_pack_flat_part_3opp_host bit-for-bit (eliminates the 2nd WorkPool barrier
+    // and Python np.flatnonzero/sorted overhead once multi-opponent FCP league activates).
+    StepPackFlat4Result step_encode_and_pack_flat_3opp_u32(
+        int cohort,
+        const StepPack3OppArgs& args
+    ) {
+        check_cohort(cohort);
+        auto& bf = bufs_[cohort];
+        auto& fb = bf.get_flat_part4_buf(args.b_h, args.b_o0, args.b_o1, args.b_o2);
+        std::array<i32, 3> b_slots = args.default_palette;
+        int n_strag = 0;
+        const int actual_tc =
+            step_and_encode_two_phase_flat_part4_impl(cohort, fb, args, b_slots, n_strag);
+        return StepPackFlat4Result{actual_tc, &fb, b_slots, n_strag};
+    }
+
+    StepPackFlat4SplitResult step_encode_and_pack_flat_3opp_split(
+        int cohort,
+        const StepPack3OppArgs& args
+    ) {
+        const StepPackFlat4Result r = step_encode_and_pack_flat_3opp_u32(cohort, args);
+        return StepPackFlat4SplitResult{
+            r.actual_tc,
+            make_flat_part4_split_view(r.fb),
+            r.b_slots,
+            r.n_strag
+        };
     }
 
 private:
@@ -5595,7 +5779,7 @@ private:
         }
         std::atomic<int> total_tc{frozen_tc};
         const int work_chunk =
-            (n_work <= 128) ? 4 : std::clamp(n_work / std::max(1, pool_.num_threads() * 2), 4, 16);
+            (n_work <= 128) ? 2 : std::clamp(n_work / std::max(1, pool_.num_threads() * 2), 4, 16);
 
         pool_.parallel_for_dynamic(n_work, work_chunk, [&](int lo, int hi) {
             u32 loc_stats[kStepStatsExtCount] = {};
@@ -5814,7 +5998,7 @@ private:
         }
 
         const int work_chunk_p1 =
-            (n_work <= 128) ? 4 : std::clamp(n_work / std::max(1, pool_.num_threads() * 2), 4, 16);
+            (n_work <= 128) ? 2 : std::clamp(n_work / std::max(1, pool_.num_threads() * 2), 4, 16);
         const int n_chunks_p1 = (n_work + work_chunk_p1 - 1) / work_chunk_p1;
         const int est_pack_chunks = std::max(1, (b_maj + b_min + 7) / 8);
         const int n_thr =
@@ -6001,6 +6185,486 @@ private:
                 }
                 const int hi = std::min(lo + p2_chunk, p2_total_work);
                 pack_flat_part_slot_range_no_stage(bf, fb, p2_n_maj, p2_n_min, p2_work_maj, lo, hi);
+            }
+        });
+
+        if (saved_exc) {
+            std::rethrow_exception(saved_exc);
+        }
+        return bf.actual_tc;
+    }
+
+    // TRUE single-WorkPool-dispatch 2-phase step + stage + 4-bucket (3-opponent) flat pack:
+    //   Phase 1 (dynamic chunks across all awake threads): step + encode + raw-K stage + stats
+    //   In-pool spin barrier (0 futex syscalls): thread 0 resolves post-step opponent slot per
+    //     lane (with replacement_seat_opp_slot on term_done), sorts distinct opp slots descending
+    //     by (count, slot_id), and assigns buckets 0..3 / 255 bit-identically to Python.
+    //   Phase 2 (same awake threads, L2/L3-hot bf): packs buckets 0..3 into fb.flat_u32 if !overflow
+    int step_and_encode_two_phase_flat_part4_impl(
+        int cohort,
+        FlatPart4Buffer& fb,
+        const StepPack3OppArgs& args,
+        std::array<i32, 3>& out_b_slots,
+        int& out_n_strag
+    ) {
+        if (args.actions_ext == nullptr) {
+            throw std::invalid_argument(
+                "step_encode_and_pack_flat_3opp: actions_ext must not be null"
+            );
+        }
+        if (args.seat_opp_slot == nullptr) {
+            throw std::invalid_argument(
+                "step_encode_and_pack_flat_3opp: seat_opp_slot must not be null"
+            );
+        }
+        const bool skip_compact = args.step_opts.skip_compact;
+        const bool stop_at_kyoku = args.step_opts.stop_at_kyoku;
+        const bool compute_aivat = args.step_opts.compute_aivat;
+
+        RawKFlatBuffer* rk = (args.stage.buf_slot >= 0) ? prepare_raw_k_slot(args.stage) : nullptr;
+        u32* rk_base = (rk != nullptr) ? rk->flat_u32.ptr : nullptr;
+        const FlatRawKLayout* rk_layout = (rk != nullptr) ? &rk->layout : nullptr;
+        const std::size_t tick_base_g = (rk != nullptr)
+            ? static_cast<std::size_t>(args.stage.tick_in_k) * static_cast<std::size_t>(batch_)
+            : 0U;
+
+        auto& bf = bufs_[cohort];
+        const int b_caps[4] = {fb.layout.b[0], fb.layout.b[1], fb.layout.b[2], fb.layout.b[3]};
+
+        StepLaneCtx ctx{};
+        ctx.cohort = cohort;
+        ctx.actions_ext = args.actions_ext;
+        ctx.hero_seat_mask = args.hero_seat_mask;
+        ctx.opts = args.step_opts;
+        ctx.do_aivat20 = enable_aivat_vr2_ && compute_aivat;
+        ctx.do_aivat28 = aivat_v28_ && compute_aivat;
+        ctx.do_aivat = ctx.do_aivat20 || ctx.do_aivat28;
+        ctx.do_draw37 = emit_draw_cv37_;
+
+        int n_work = 0;
+        int frozen_tc = 0;
+        u32 skipped_ev_trunc = 0U;
+        i32* work_gids = bf.work_gids.ptr;
+        const u8* dead_clr = bf.dead_cleared.ptr;
+        const u8* is_term = bf.is_terminated.ptr;
+        const u8* f_froz = bf.fork_frozen.ptr;
+        const i32* lc_ptr = bf.legal_counts.ptr;
+        for (int g = 0; g < batch_; ++g) {
+            if (dead_clr[g] != 0U) {
+                if (is_term[g] != 0U) {
+                    if (bf.event_lens.ptr[g] >= max_events_) {
+                        ++skipped_ev_trunc;
+                    }
+                    if (rk_base != nullptr) {
+                        const std::size_t gu = static_cast<std::size_t>(g);
+                        stage_single_game_into_raw_k(
+                            bf,
+                            rk_base,
+                            *rk_layout,
+                            tick_base_g + gu,
+                            gu,
+                            args.stage.skip_belief_targets
+                        );
+                    }
+                    continue;
+                }
+                if (stop_at_kyoku && f_froz[g] != 0U) {
+                    frozen_tc += lc_ptr[g];
+                    if (bf.event_lens.ptr[g] >= max_events_) {
+                        ++skipped_ev_trunc;
+                    }
+                    if (rk_base != nullptr) {
+                        const std::size_t gu = static_cast<std::size_t>(g);
+                        stage_single_game_into_raw_k(
+                            bf,
+                            rk_base,
+                            *rk_layout,
+                            tick_base_g + gu,
+                            gu,
+                            args.stage.skip_belief_targets
+                        );
+                    }
+                    continue;
+                }
+            }
+            work_gids[n_work++] = g;
+        }
+
+        constexpr int kStackBatchCap = 1024;
+        i32 stack_seat_slot[kStackBatchCap];
+        std::vector<i32> heap_seat_slot;
+        i32* seat_slot_tmp = stack_seat_slot;
+        if (batch_ > kStackBatchCap) {
+            heap_seat_slot.resize(static_cast<std::size_t>(batch_));
+            seat_slot_tmp = heap_seat_slot.data();
+        }
+
+        auto run_prefix_sum_4 = [&]() -> bool {
+            struct OppSlotCount {
+                i32 sk = 0;
+                int cnt = 0;
+            };
+            constexpr int kStackDistinctCap = 32;
+            OppSlotCount stack_slots[kStackDistinctCap];
+            std::vector<OppSlotCount> heap_slots;
+            int n_distinct = 0;
+
+            for (int g = 0; g < batch_; ++g) {
+                const i32* active_slots =
+                    (args.replacement_seat_opp_slot != nullptr && bf.term_done.ptr[g] != 0U)
+                    ? args.replacement_seat_opp_slot
+                    : args.seat_opp_slot;
+                const int seat = static_cast<int>(bf.actor_seat.ptr[g]) & 3;
+                const i32 sk =
+                    active_slots[static_cast<std::size_t>(g) * 4U + static_cast<std::size_t>(seat)];
+                seat_slot_tmp[g] = sk;
+                if (args.out_seat_slot_i32 != nullptr) {
+                    args.out_seat_slot_i32[g] = sk;
+                }
+                if (sk == -1) {
+                    continue;
+                }
+                bool found = false;
+                if (heap_slots.empty()) {
+                    for (int i = 0; i < n_distinct; ++i) {
+                        if (stack_slots[i].sk == sk) {
+                            ++stack_slots[i].cnt;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        if (n_distinct < kStackDistinctCap) {
+                            stack_slots[n_distinct++] = OppSlotCount{sk, 1};
+                        } else {
+                            heap_slots.assign(stack_slots, stack_slots + kStackDistinctCap);
+                            heap_slots.push_back(OppSlotCount{sk, 1});
+                            n_distinct = static_cast<int>(heap_slots.size());
+                        }
+                    }
+                } else {
+                    for (auto& e : heap_slots) {
+                        if (e.sk == sk) {
+                            ++e.cnt;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (!found) {
+                        heap_slots.push_back(OppSlotCount{sk, 1});
+                        n_distinct = static_cast<int>(heap_slots.size());
+                    }
+                }
+            }
+
+            OppSlotCount* slot_arr = heap_slots.empty() ? stack_slots : heap_slots.data();
+            if (n_distinct > 1) {
+                std::sort(
+                    slot_arr,
+                    slot_arr + n_distinct,
+                    [](const OppSlotCount& a, const OppSlotCount& b) noexcept {
+                        return (a.cnt != b.cnt) ? (a.cnt > b.cnt) : (a.sk > b.sk);
+                    }
+                );
+            }
+
+            std::array<i32, 3> b_slots = args.default_palette;
+            if (n_distinct == 1) {
+                b_slots = {slot_arr[0].sk, slot_arr[0].sk, slot_arr[0].sk};
+            } else if (n_distinct == 2) {
+                b_slots = {slot_arr[0].sk, slot_arr[1].sk, slot_arr[0].sk};
+            } else if (n_distinct >= 3) {
+                b_slots = {slot_arr[0].sk, slot_arr[1].sk, slot_arr[2].sk};
+            }
+
+            int n[4] = {0, 0, 0, 0};
+            int n_strag = 0;
+            int m0 = 0;
+            for (int g = 0; g < batch_; ++g) {
+                const i32 sk = seat_slot_tmp[g];
+                u8 bid = 0U;
+                if (sk == -1) {
+                    const int j = n[0]++;
+                    if (j < b_caps[0]) {
+                        fb.gids[0].ptr[j] = g;
+                    }
+                    bid = 0U;
+                } else if (n_distinct == 1) {
+                    const int bk = 1 + (m0 % 3);
+                    ++m0;
+                    if (n[bk] < b_caps[bk]) {
+                        fb.gids[bk].ptr[n[bk]++] = g;
+                        bid = static_cast<u8>(bk);
+                    } else {
+                        bid = 255U;
+                        ++n_strag;
+                    }
+                } else if (n_distinct == 2) {
+                    if (sk == b_slots[0]) {
+                        const int bk = ((m0 & 1) == 0) ? 1 : 3;
+                        ++m0;
+                        if (n[bk] < b_caps[bk]) {
+                            fb.gids[bk].ptr[n[bk]++] = g;
+                            bid = static_cast<u8>(bk);
+                        } else {
+                            bid = 255U;
+                            ++n_strag;
+                        }
+                    } else {
+                        if (n[2] < b_caps[2]) {
+                            fb.gids[2].ptr[n[2]++] = g;
+                            bid = 2U;
+                        } else {
+                            bid = 255U;
+                            ++n_strag;
+                        }
+                    }
+                } else {
+                    int bk = -1;
+                    if (sk == b_slots[0]) {
+                        bk = 1;
+                    } else if (sk == b_slots[1]) {
+                        bk = 2;
+                    } else if (sk == b_slots[2]) {
+                        bk = 3;
+                    }
+                    if (bk > 0 && n[bk] < b_caps[bk]) {
+                        fb.gids[bk].ptr[n[bk]++] = g;
+                        bid = static_cast<u8>(bk);
+                    } else {
+                        bid = 255U;
+                        ++n_strag;
+                    }
+                }
+                if (args.out_bucket_id_u8 != nullptr) {
+                    args.out_bucket_id_u8[g] = bid;
+                }
+            }
+
+            const bool overflow = (n[0] > b_caps[0]) || (n[1] > b_caps[1]) || (n[2] > b_caps[2]) ||
+                (n[3] > b_caps[3]);
+            for (int k = 0; k < 4; ++k) {
+                fb.last_counts[k] = n[k];
+                fb.counts.ptr[k] = static_cast<i32>(n[k]);
+                const int fill_from = std::min(n[k], b_caps[k]);
+                for (int j = fill_from; j < b_caps[k]; ++j) {
+                    fb.gids[k].ptr[j] = -1;
+                }
+            }
+            fb.last_n_alive = batch_ - n_strag;
+            fb.last_overflow = overflow;
+            out_b_slots = b_slots;
+            out_n_strag = n_strag;
+            if (!overflow && args.comb_out != nullptr) {
+                std::fill_n(args.comb_out, static_cast<std::size_t>(batch_), static_cast<i32>(0));
+                const int base_off[4] =
+                    {0, b_caps[0], b_caps[0] + b_caps[1], b_caps[0] + b_caps[1] + b_caps[2]};
+                for (int k = 0; k < 4; ++k) {
+                    for (int j = 0; j < n[k]; ++j) {
+                        args.comb_out[fb.gids[k].ptr[j]] = static_cast<i32>(base_off[k] + j);
+                    }
+                }
+            }
+            return overflow;
+        };
+
+        if (n_work == 0) {
+            std::memset(bf.step_stats_u32.ptr, 0, 10U * sizeof(u32));
+            std::memset(bf.step_stats_ext_u32.ptr, 0, kStepStatsExtCount * sizeof(u32));
+            bf.step_stats_ext_u32.ptr[kStepStatEvTrunc] = skipped_ev_trunc;
+            if (args.out_stats != nullptr) {
+                args.out_stats->load_from_u32(bf.step_stats_ext_u32.ptr);
+            }
+            if (!skip_compact) {
+                compact_descriptors(cohort);
+            } else {
+                bf.actual_tc = frozen_tc;
+                bf.overflow_count = 0;
+            }
+            if (!run_prefix_sum_4()) {
+                pack_flat_part4_payload(bf, fb, fb.last_counts);
+            }
+            return bf.actual_tc;
+        }
+
+        const int work_chunk_p1 =
+            (n_work <= 128) ? 2 : std::clamp(n_work / std::max(1, pool_.num_threads() * 2), 4, 16);
+        const int n_chunks_p1 = (n_work + work_chunk_p1 - 1) / work_chunk_p1;
+        const int est_pack_chunks =
+            std::max(1, (b_caps[0] + b_caps[1] + b_caps[2] + b_caps[3] + 7) / 8);
+        const int n_thr =
+            std::clamp(std::max(n_chunks_p1, est_pack_chunks), 1, pool_.num_threads());
+
+        alignas(64) std::atomic<int> p1_next{0};
+        alignas(64) std::atomic<int> p1_arrived{0};
+        alignas(64) std::atomic<int> p2_go{0};
+        alignas(64) std::atomic<int> p2_next{0};
+        alignas(64) std::atomic<bool> p1_aborted{false};
+
+        std::atomic<u32> sum_stats[kStepStatsExtCount];
+        for (std::size_t i = 0; i < kStepStatsExtCount; ++i) {
+            sum_stats[i].store(0U, std::memory_order_relaxed);
+        }
+        if (skipped_ev_trunc != 0U) {
+            sum_stats[kStepStatEvTrunc].store(skipped_ev_trunc, std::memory_order_relaxed);
+        }
+        std::atomic<int> total_tc{frozen_tc};
+
+        std::mutex err_mu;
+        std::exception_ptr saved_exc = nullptr;
+        int p2_n[4] = {0, 0, 0, 0};
+        int p2_off[4] = {0, 0, 0, 0};
+        int p2_total_work = 0;
+        int p2_chunk = 8;
+
+        pool_.parallel_run_all(n_thr, [&](int tid, int active_thr) {
+            u32 loc_stats[kStepStatsExtCount] = {};
+            int chunk_tc = 0;
+            try {
+                while (true) {
+                    const int lo = p1_next.fetch_add(work_chunk_p1, std::memory_order_relaxed);
+                    if (lo >= n_work) {
+                        break;
+                    }
+                    const int hi = std::min(lo + work_chunk_p1, n_work);
+                    for (int idx = lo; idx < hi; ++idx) {
+                        const int g = work_gids[idx];
+                        step_one_lane_impl(ctx, g, loc_stats, chunk_tc);
+                        if (bf.event_lens.ptr[g] >= max_events_) {
+                            ++loc_stats[kStepStatEvTrunc];
+                        }
+                        if (rk_base != nullptr) {
+                            const std::size_t gu = static_cast<std::size_t>(g);
+                            stage_single_game_into_raw_k(
+                                bf,
+                                rk_base,
+                                *rk_layout,
+                                tick_base_g + gu,
+                                gu,
+                                args.stage.skip_belief_targets
+                            );
+                        }
+                    }
+                }
+                for (std::size_t i = 0; i < kStepStatsExtCount; ++i) {
+                    if (loc_stats[i] != 0U) {
+                        sum_stats[i].fetch_add(loc_stats[i], std::memory_order_relaxed);
+                    }
+                }
+                if (chunk_tc != 0) {
+                    total_tc.fetch_add(chunk_tc, std::memory_order_relaxed);
+                }
+            } catch (...) {
+                p1_next.store(n_work, std::memory_order_relaxed);
+                {
+                    const std::lock_guard<std::mutex> lock(err_mu);
+                    if (!saved_exc) {
+                        saved_exc = std::current_exception();
+                    }
+                }
+                p1_aborted.store(true, std::memory_order_release);
+            }
+
+            p1_arrived.fetch_add(1, std::memory_order_acq_rel);
+
+            int go = 0;
+            if (tid == 0) {
+                int spin = 0;
+                while (p1_arrived.load(std::memory_order_acquire) < active_thr) {
+                    WorkPool::spin_pause();
+                    if ((++spin & 4095) == 0) {
+                        std::this_thread::yield();
+                    }
+                }
+                if (p1_aborted.load(std::memory_order_acquire)) {
+                    p2_go.store(-1, std::memory_order_release);
+                    return;
+                }
+                try {
+                    for (std::size_t i = 0; i < kStepStatsExtCount; ++i) {
+                        bf.step_stats_ext_u32.ptr[i] = sum_stats[i].load(std::memory_order_relaxed);
+                    }
+                    for (int i = 0; i < 10; ++i) {
+                        bf.step_stats_u32.ptr[i] = bf.step_stats_ext_u32.ptr[i];
+                    }
+                    if (args.out_stats != nullptr) {
+                        args.out_stats->load_from_u32(bf.step_stats_ext_u32.ptr);
+                    }
+                    if (!skip_compact) {
+                        compact_descriptors(cohort);
+                    } else {
+                        bf.actual_tc = total_tc.load(std::memory_order_relaxed);
+                        bf.overflow_count = 0;
+                    }
+
+                    const bool overflow = run_prefix_sum_4();
+                    if (!overflow) {
+                        u32* flat = fb.flat_u32.ptr;
+                        if (flat != nullptr) {
+                            int total_pack = 0;
+                            u32* meta = flat + fb.layout.meta_i32.start;
+                            std::size_t moff = 0U;
+                            for (int k = 0; k < 4; ++k) {
+                                const int nk = fb.last_counts[k];
+                                p2_n[k] = nk;
+                                p2_off[k] = total_pack;
+                                total_pack += std::max(nk, fb.dirty[k]);
+                                const auto bk = static_cast<std::size_t>(b_caps[k]);
+                                u32* el_k = meta + moff;
+                                u32* lc_k = meta + moff + bk;
+                                moff += 2U * bk;
+                                for (int j = nk; j < b_caps[k]; ++j) {
+                                    const std::size_t ju = static_cast<std::size_t>(j);
+                                    el_k[ju] = 0U;
+                                    lc_k[ju] = 1U;
+                                }
+                                fb.dirty[k] = nk;
+                            }
+                            p2_total_work = total_pack;
+                            p2_chunk = mem_copy_chunk(p2_total_work);
+                            go = (p2_total_work > 0) ? 1 : -1;
+                        } else {
+                            for (int k = 0; k < 4; ++k) {
+                                fb.dirty[k] = 0;
+                            }
+                            go = -1;
+                        }
+                    } else {
+                        go = -1;
+                    }
+                    p2_go.store(go, std::memory_order_release);
+                } catch (...) {
+                    {
+                        const std::lock_guard<std::mutex> lock(err_mu);
+                        if (!saved_exc) {
+                            saved_exc = std::current_exception();
+                        }
+                    }
+                    p2_go.store(-1, std::memory_order_release);
+                    return;
+                }
+            } else {
+                int spin = 0;
+                while ((go = p2_go.load(std::memory_order_acquire)) == 0) {
+                    WorkPool::spin_pause();
+                    if ((++spin & 4095) == 0) {
+                        std::this_thread::yield();
+                    }
+                }
+            }
+
+            if (go <= 0) {
+                return;
+            }
+
+            // Phase 2: same awake workers pack L2/L3-hot CohortBuffers into 4-bucket fb.flat_u32!
+            while (true) {
+                const int lo = p2_next.fetch_add(p2_chunk, std::memory_order_relaxed);
+                if (lo >= p2_total_work) {
+                    break;
+                }
+                const int hi = std::min(lo + p2_chunk, p2_total_work);
+                pack_flat_part4_slot_range_no_stage(bf, fb, p2_n, p2_off, lo, hi);
             }
         });
 
@@ -7739,6 +8403,14 @@ public:
         return pool_.num_threads();
     }
 
+    void set_rollout_spin_us(int us) noexcept {
+        pool_.set_rollout_spin_us(us);
+    }
+
+    [[nodiscard]] int rollout_spin_us() const noexcept {
+        return pool_.rollout_spin_us();
+    }
+
     bool privq_factorization_a() const noexcept {
         return meta_.privq_factorization_a;
     }
@@ -8940,6 +9612,101 @@ private:
         pack_flat_part_payload_impl<false>(bf, fb, n_maj, n_min, nullptr, 0U, false);
     }
 
+    static void pack_flat_part4_slot_range_no_stage(
+        const CohortBuffers& bf,
+        FlatPart4Buffer& fb,
+        const int n[4],
+        const int off[4],
+        int lo,
+        int hi
+    ) noexcept {
+        const auto& L = fb.layout;
+        u32* flat = fb.flat_u32.ptr;
+        const std::size_t evu = static_cast<std::size_t>(L.max_events);
+        const bool has_ext = wire_has_tok_ext(L.wire_version);
+        const bool has_cf = wire_has_cand_feat(L.wire_version);
+
+        u32* meta = flat + L.meta_i32.start;
+        u32* el_ptr[4] = {};
+        u32* lc_ptr[4] = {};
+        std::size_t moff = 0U;
+        for (int k = 0; k < 4; ++k) {
+            const auto bk = static_cast<std::size_t>(L.b[k]);
+            el_ptr[k] = meta + moff;
+            lc_ptr[k] = meta + moff + bk;
+            moff += 2U * bk;
+        }
+
+        for (int slot = lo; slot < hi; ++slot) {
+            int k = 0;
+            while (k < 3 && slot >= off[k + 1]) {
+                ++k;
+            }
+            const int j = slot - off[k];
+            const std::size_t ju = static_cast<std::size_t>(j);
+            if (j < n[k]) {
+                const std::size_t gu = static_cast<std::size_t>(fb.gids[k].ptr[j]);
+                std::memcpy(
+                    flat + L.tok_u16[k].start + ju * 39U * 64U,
+                    bf.tok_pub_pad128.ptr + gu * 39U * 128U,
+                    39U * 128U * sizeof(u16)
+                );
+                if (has_ext) {
+                    std::memcpy(
+                        flat + L.tok_ext_u16[k].start +
+                            ju * 39U * static_cast<std::size_t>(kTpuTokExtColsV73 / 2),
+                        bf.tok_ext.ptr + gu * static_cast<std::size_t>(kTpuTokExtFloatsV73),
+                        static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(u16)
+                    );
+                }
+                if (has_cf) {
+                    std::memcpy(
+                        flat + L.cand_feat_u16[k].start +
+                            ju * 32U * static_cast<std::size_t>(kTpuCandFeatColsV73 / 2),
+                        bf.cand_feat.ptr + gu * static_cast<std::size_t>(kTpuCandFeatFloatsV73),
+                        static_cast<std::size_t>(kTpuCandFeatFloatsV73) * sizeof(u16)
+                    );
+                }
+                std::memcpy(
+                    flat + L.ev_u32[k].start + ju * evu,
+                    bf.events_u32.ptr + gu * evu,
+                    evu * sizeof(u32)
+                );
+                std::memcpy(
+                    flat + L.desc_bk_i8[k].start + ju * 32U * 4U,
+                    bf.desc_bk.ptr + gu * 32U * 16U,
+                    32U * 16U
+                );
+                el_ptr[k][ju] = static_cast<u32>(bf.event_lens.ptr[gu]);
+                lc_ptr[k][ju] = static_cast<u32>(bf.legal_counts.ptr[gu]);
+            } else {
+                std::memset(
+                    flat + L.tok_u16[k].start + ju * 39U * 64U,
+                    0,
+                    39U * 128U * sizeof(u16)
+                );
+                if (has_ext) {
+                    std::memset(
+                        flat + L.tok_ext_u16[k].start +
+                            ju * 39U * static_cast<std::size_t>(kTpuTokExtColsV73 / 2),
+                        0,
+                        static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(u16)
+                    );
+                }
+                if (has_cf) {
+                    std::memset(
+                        flat + L.cand_feat_u16[k].start +
+                            ju * 32U * static_cast<std::size_t>(kTpuCandFeatColsV73 / 2),
+                        0,
+                        static_cast<std::size_t>(kTpuCandFeatFloatsV73) * sizeof(u16)
+                    );
+                }
+                std::memset(flat + L.ev_u32[k].start + ju * evu, 0, evu * sizeof(u32));
+                std::memset(flat + L.desc_bk_i8[k].start + ju * 32U * 4U, 0, 32U * 16U);
+            }
+        }
+    }
+
     template <bool HasStage>
     void pack_flat_part4_payload_impl(
         const CohortBuffers& bf,
@@ -9781,6 +10548,14 @@ public:
         }
     }
 
+    void unbind() noexcept {
+        pool_ = TvPendingPoolPointers{};
+        v_ring_ = TvVerifiedRingPointers{};
+        u_ring_ = TvVerifiedRingPointers{};
+        pool_bound_ = false;
+        rings_bound_ = false;
+    }
+
     void bind_pending_pool(const TvPendingPoolPointers& ptrs) {
         if (ptrs.cap <= 0 || ptrs.max_events <= 0) {
             throw std::invalid_argument(
@@ -9796,6 +10571,38 @@ public:
         if (rings_bound_ && ptrs.max_events != v_ring_.max_events) {
             throw std::invalid_argument(
                 "TvHostRingBridge::bind_pending_pool: max_events mismatch with bound verified rings"
+            );
+        }
+        const std::size_t capu = static_cast<std::size_t>(ptrs.cap);
+        const std::size_t evu = static_cast<std::size_t>(ptrs.max_events);
+        advise_hugepage(
+            ptrs.tok_pub,
+            capu * static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16)
+        );
+        advise_hugepage(
+            ptrs.priv_extra,
+            capu * static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72) * sizeof(u16)
+        );
+        advise_hugepage(ptrs.events, capu * evu * sizeof(u32));
+        advise_hugepage(ptrs.event_lens, capu * sizeof(i32));
+        advise_hugepage(ptrs.ch_desc, capu * 16U * sizeof(i8));
+        advise_hugepage(ptrs.seat, capu * sizeof(i8));
+        if (ptrs.weight != nullptr) {
+            advise_hugepage(ptrs.weight, capu * sizeof(float));
+        }
+        if (ptrs.u4 != nullptr) {
+            advise_hugepage(ptrs.u4, capu * 4U * sizeof(float));
+        }
+        if (ptrs.tok_ext != nullptr) {
+            advise_hugepage(
+                ptrs.tok_ext,
+                capu * static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(u16)
+            );
+        }
+        if (ptrs.ch_cand_feat != nullptr) {
+            advise_hugepage(
+                ptrs.ch_cand_feat,
+                capu * static_cast<std::size_t>(kTpuCandFeatColsV73) * sizeof(u16)
             );
         }
         pool_ = ptrs;
@@ -9834,6 +10641,54 @@ public:
                 "TvHostRingBridge::bind_verified_rings: max_events mismatch with bound pending pool"
             );
         }
+        auto advise_ring = [](const TvVerifiedRingPointers& r) noexcept {
+            const std::size_t capu = static_cast<std::size_t>(r.cap);
+            const std::size_t evu = static_cast<std::size_t>(r.max_events);
+            advise_hugepage(
+                r.tok_pub,
+                capu * static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16)
+            );
+            advise_hugepage(
+                r.priv_extra,
+                capu * static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72) *
+                    sizeof(u16)
+            );
+            advise_hugepage(r.events, capu * evu * sizeof(u32));
+            advise_hugepage(r.event_lens, capu * sizeof(i32));
+            advise_hugepage(r.ch_desc, capu * 16U * sizeof(i8));
+            if (r.ret != nullptr) {
+                advise_hugepage(r.ret, capu * sizeof(float));
+            }
+            if (r.rk4 != nullptr) {
+                advise_hugepage(r.rk4, capu * 16U * sizeof(float));
+            }
+            if (r.seat != nullptr) {
+                advise_hugepage(r.seat, capu * sizeof(i8));
+            }
+            if (r.rank4 != nullptr) {
+                advise_hugepage(r.rank4, capu * 4U * sizeof(i8));
+            }
+            if (r.weight != nullptr) {
+                advise_hugepage(r.weight, capu * sizeof(float));
+            }
+            if (r.u4 != nullptr) {
+                advise_hugepage(r.u4, capu * 4U * sizeof(float));
+            }
+            if (r.tok_ext != nullptr) {
+                advise_hugepage(
+                    r.tok_ext,
+                    capu * static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(u16)
+                );
+            }
+            if (r.ch_cand_feat != nullptr) {
+                advise_hugepage(
+                    r.ch_cand_feat,
+                    capu * static_cast<std::size_t>(kTpuCandFeatColsV73) * sizeof(u16)
+                );
+            }
+        };
+        advise_ring(v_ptrs);
+        advise_ring(u_ptrs);
         v_ring_ = v_ptrs;
         u_ring_ = u_ptrs;
         rings_bound_ = true;
@@ -9843,11 +10698,13 @@ public:
     }
 
     // Direct 1-copy capture from MahCuTpuPool::buffers(cohort) -> bound pending pool slots.
-    // Returns number of captured lanes `n_sel >= 0`, or `-1` (with ZERO pool mutations) if
-    // `n_sel > args.n_free_avail` so the caller can grow + rebind the pending pool and retry.
-    [[nodiscard]] int capture_direct(
+    // `run_copy(n_sel, do_copy)` allows Python bindings to keep the GIL held for small captures
+    // (avoiding GIL-hijack stalls from background H2D threads) while releasing it for large batches.
+    template <typename CopyRunner>
+    [[nodiscard]] int capture_direct_with_runner(
         const MahCuTpuPool& pool,
-        const TvDirectCaptureArgs& args
+        const TvDirectCaptureArgs& args,
+        CopyRunner&& run_copy
     ) const {
         if (!pool_bound_) {
             throw std::logic_error(
@@ -9944,93 +10801,112 @@ public:
         constexpr std::size_t kExtFloats = static_cast<std::size_t>(kTpuTokExtFloatsV73);
         constexpr std::size_t kCfCols = static_cast<std::size_t>(kTpuCandFeatColsV73);
 
-        for (int k = 0; k < n_sel; ++k) {
-            const int g = sel_g[k];
-            const int slot_pos = args.pop_from_back ? (args.n_free_avail - 1 - k) : k;
-            const i32 slot = args.free_slots[slot_pos];
-            if (slot < 0 || slot >= pool_.cap) {
-                throw std::out_of_range(
-                    "TvHostRingBridge::capture_direct: free_slots entry out of [0, pool_cap)"
-                );
-            }
-            const int ch = static_cast<int>(args.ch_local[g]);
-            if (ch < 0 || ch >= 32) {
-                throw std::out_of_range(
-                    "TvHostRingBridge::capture_direct: ch_local[g] must be in [0, 32)"
-                );
-            }
-            const std::size_t gu = static_cast<std::size_t>(g);
-            const std::size_t su = static_cast<std::size_t>(slot);
-            const std::size_t chu = static_cast<std::size_t>(ch);
+        auto do_copy = [&]() {
+            for (int k = 0; k < n_sel; ++k) {
+                const int g = sel_g[k];
+                const int slot_pos = args.pop_from_back ? (args.n_free_avail - 1 - k) : k;
+                const i32 slot = args.free_slots[slot_pos];
+                if (slot < 0 || slot >= pool_.cap) {
+                    throw std::out_of_range(
+                        "TvHostRingBridge::capture_direct: free_slots entry out of [0, pool_cap)"
+                    );
+                }
+                const int ch = static_cast<int>(args.ch_local[g]);
+                if (ch < 0 || ch >= 32) {
+                    throw std::out_of_range(
+                        "TvHostRingBridge::capture_direct: ch_local[g] must be in [0, 32)"
+                    );
+                }
+                const std::size_t gu = static_cast<std::size_t>(g);
+                const std::size_t su = static_cast<std::size_t>(slot);
+                const std::size_t chu = static_cast<std::size_t>(ch);
 
-            std::memcpy(
-                pool_.tok_pub + su * kTokFloats,
-                bf.tok_pub.ptr + gu * kTokFloats,
-                kTokFloats * sizeof(u16)
-            );
-            std::memcpy(
-                pool_.priv_extra + su * kPrivFloats,
-                bf.priv_extra.ptr + gu * kPrivFloats,
-                kPrivFloats * sizeof(u16)
-            );
-            std::memcpy(pool_.events + su * evu, bf.events_u32.ptr + gu * evu, evu * sizeof(u32));
-            pool_.event_lens[su] = bf.event_lens.ptr[gu];
-            std::memcpy(pool_.ch_desc + su * 16U, bf.desc_bk.ptr + (gu * 32U + chu) * 16U, 16U);
-            const i8 seat_i8 = static_cast<i8>(bf.actor_seat.ptr[gu]);
-            pool_.seat[su] = seat_i8;
-            if (pool_.weight != nullptr) {
-                pool_.weight[su] = sel_w[k];
-            }
-            if (pool_.u4 != nullptr) {
-                if (args.u4_act != nullptr) {
-                    std::memcpy(pool_.u4 + su * 4U, args.u4_act + gu * 4U, 4U * sizeof(float));
-                } else if (
-                    args.u4_seat_prof != nullptr && args.mu_u4_table != nullptr && args.mu_k > 0
-                ) {
-                    const int seat_mod = static_cast<int>(seat_i8) & 3;
-                    const int prof = static_cast<int>(
-                        args.u4_seat_prof[gu * 4U + static_cast<std::size_t>(seat_mod)]
-                    );
-                    if (prof < 0 || prof >= args.mu_k) {
-                        throw std::out_of_range(
-                            "TvHostRingBridge::capture_direct: u4_seat_prof out of [0, mu_k)"
+                std::memcpy(
+                    pool_.tok_pub + su * kTokFloats,
+                    bf.tok_pub.ptr + gu * kTokFloats,
+                    kTokFloats * sizeof(u16)
+                );
+                std::memcpy(
+                    pool_.priv_extra + su * kPrivFloats,
+                    bf.priv_extra.ptr + gu * kPrivFloats,
+                    kPrivFloats * sizeof(u16)
+                );
+                std::memcpy(
+                    pool_.events + su * evu,
+                    bf.events_u32.ptr + gu * evu,
+                    evu * sizeof(u32)
+                );
+                pool_.event_lens[su] = bf.event_lens.ptr[gu];
+                std::memcpy(pool_.ch_desc + su * 16U, bf.desc_bk.ptr + (gu * 32U + chu) * 16U, 16U);
+                const i8 seat_i8 = static_cast<i8>(bf.actor_seat.ptr[gu]);
+                pool_.seat[su] = seat_i8;
+                if (pool_.weight != nullptr) {
+                    pool_.weight[su] = sel_w[k];
+                }
+                if (pool_.u4 != nullptr) {
+                    if (args.u4_act != nullptr) {
+                        std::memcpy(pool_.u4 + su * 4U, args.u4_act + gu * 4U, 4U * sizeof(float));
+                    } else if (
+                        args.u4_seat_prof != nullptr && args.mu_u4_table != nullptr && args.mu_k > 0
+                    ) {
+                        const int seat_mod = static_cast<int>(seat_i8) & 3;
+                        const int prof = static_cast<int>(
+                            args.u4_seat_prof[gu * 4U + static_cast<std::size_t>(seat_mod)]
                         );
+                        if (prof < 0 || prof >= args.mu_k) {
+                            throw std::out_of_range(
+                                "TvHostRingBridge::capture_direct: u4_seat_prof out of [0, mu_k)"
+                            );
+                        }
+                        std::memcpy(
+                            pool_.u4 + su * 4U,
+                            args.mu_u4_table + static_cast<std::size_t>(prof) * 4U,
+                            4U * sizeof(float)
+                        );
+                    } else {
+                        std::memcpy(pool_.u4 + su * 4U, default_u4_.data(), 4U * sizeof(float));
                     }
-                    std::memcpy(
-                        pool_.u4 + su * 4U,
-                        args.mu_u4_table + static_cast<std::size_t>(prof) * 4U,
-                        4U * sizeof(float)
-                    );
-                } else {
-                    std::memcpy(pool_.u4 + su * 4U, default_u4_.data(), 4U * sizeof(float));
                 }
-            }
-            if (pool_.tok_ext != nullptr) {
-                if (has_ext && bf.tok_ext.ptr != nullptr) {
-                    std::memcpy(
-                        pool_.tok_ext + su * kExtFloats,
-                        bf.tok_ext.ptr + gu * kExtFloats,
-                        kExtFloats * sizeof(u16)
-                    );
-                } else {
-                    std::memset(pool_.tok_ext + su * kExtFloats, 0, kExtFloats * sizeof(u16));
+                if (pool_.tok_ext != nullptr) {
+                    if (has_ext && bf.tok_ext.ptr != nullptr) {
+                        std::memcpy(
+                            pool_.tok_ext + su * kExtFloats,
+                            bf.tok_ext.ptr + gu * kExtFloats,
+                            kExtFloats * sizeof(u16)
+                        );
+                    } else {
+                        std::memset(pool_.tok_ext + su * kExtFloats, 0, kExtFloats * sizeof(u16));
+                    }
                 }
-            }
-            if (pool_.ch_cand_feat != nullptr) {
-                if (has_cf && bf.cand_feat.ptr != nullptr) {
-                    std::memcpy(
-                        pool_.ch_cand_feat + su * kCfCols,
-                        bf.cand_feat.ptr + (gu * 32U + chu) * kCfCols,
-                        kCfCols * sizeof(u16)
-                    );
-                } else {
-                    std::memset(pool_.ch_cand_feat + su * kCfCols, 0, kCfCols * sizeof(u16));
+                if (pool_.ch_cand_feat != nullptr) {
+                    if (has_cf && bf.cand_feat.ptr != nullptr) {
+                        std::memcpy(
+                            pool_.ch_cand_feat + su * kCfCols,
+                            bf.cand_feat.ptr + (gu * 32U + chu) * kCfCols,
+                            kCfCols * sizeof(u16)
+                        );
+                    } else {
+                        std::memset(pool_.ch_cand_feat + su * kCfCols, 0, kCfCols * sizeof(u16));
+                    }
                 }
+                args.out_gids[k] = static_cast<i32>(g);
+                args.out_used_slots[k] = slot;
             }
-            args.out_gids[k] = static_cast<i32>(g);
-            args.out_used_slots[k] = slot;
-        }
+        };
+        run_copy(n_sel, do_copy);
         return n_sel;
+    }
+
+    // Direct 1-copy capture from MahCuTpuPool::buffers(cohort) -> bound pending pool slots.
+    // Returns number of captured lanes `n_sel >= 0`, or `-1` (with ZERO pool mutations) if
+    // `n_sel > args.n_free_avail` so the caller can grow + rebind the pending pool and retry.
+    [[nodiscard]] int capture_direct(
+        const MahCuTpuPool& pool,
+        const TvDirectCaptureArgs& args
+    ) const {
+        return capture_direct_with_runner(pool, args, [](int, auto&& do_copy) {
+            do_copy();
+        });
     }
 
     [[nodiscard]] int capture_uniform_direct(

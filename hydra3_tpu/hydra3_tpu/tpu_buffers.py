@@ -13,11 +13,14 @@
 
 from __future__ import annotations
 
+import atexit
+import contextlib
 import math
 import queue
 import threading
+import weakref
 from collections.abc import Mapping, Sequence
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, Self
 
 import jax
 import jax.numpy as jnp
@@ -73,39 +76,77 @@ _SINGLE_DEV_PUT_CACHE: dict[
     int, tuple[Any, jax.sharding.SingleDeviceSharding, list[Any], bool]
 ] = {}
 _SHAPED_ARRAY_CACHE: dict[tuple[tuple[int, ...], np.dtype[Any]], Any] = {}
+_DTYPE_I32: np.dtype[Any] = np.dtype(np.int32)
+_DTYPE_I8: np.dtype[Any] = np.dtype(np.int8)
+_DTYPE_F32: np.dtype[Any] = np.dtype(np.float32)
+_LIVE_TV_RING_REFS: set[weakref.ReferenceType[TerminalVerifiedRing]] = set()
 _WORKER_STOP = object()
 VR3_MAX_RIDGE_DIM: int = 64
 VR3_AIVAT_V28_CHANNELS: int = 28
 VR3_OTB_STATE_DIM: int = 11
 
 
+def _close_all_tv_rings_atexit() -> None:
+    """Release all live TvHostRingBridge bindings before nanobind interpreter teardown."""
+    for ref in list(_LIVE_TV_RING_REFS):
+        ring = ref()
+        if ring is not None:
+            with contextlib.suppress(BaseException):
+                ring.close()
+    _LIVE_TV_RING_REFS.clear()
+
+
+atexit.register(_close_all_tv_rings_atexit)
+
+
 class _SlotFuture:
-    """Ultra-lightweight Future for `_FastSerialWorker` with zero Condition/WorkItem lock bloat."""
+    """Ultra-lightweight Future for `_FastSerialWorker` with lazy `threading.Event` creation.
 
-    __slots__ = ("_done", "_event", "_exc", "_result")
+    >96% of rollout/H2D futures complete before `.result()` is called. Sharing the worker's
+    single `threading.Lock` and allocating `threading.Event` lazily ONLY on the blocking path
+    eliminates >96% of per-tick `Event`/`Condition`/`Lock` allocations with zero pooling risk.
+    """
 
-    def __init__(self) -> None:
-        self._event = threading.Event()
-        self._done = False
+    __slots__ = ("_done", "_event", "_exc", "_lock", "_result")
+
+    def __init__(self, lock: threading.Lock | None = None) -> None:
+        self._lock: threading.Lock = lock if lock is not None else threading.Lock()
+        self._event: threading.Event | None = None
+        self._done: bool = False
         self._result: Any = None
         self._exc: BaseException | None = None
 
     def _set_result(self, val: Any) -> None:
-        self._result = val
-        self._done = True
-        self._event.set()
+        with self._lock:
+            self._result = val
+            self._done = True
+            ev = self._event
+        if ev is not None:
+            ev.set()
 
     def _set_exception(self, exc: BaseException) -> None:
-        self._exc = exc
-        self._done = True
-        self._event.set()
+        with self._lock:
+            self._exc = exc
+            self._done = True
+            ev = self._event
+        if ev is not None:
+            ev.set()
 
     def done(self) -> bool:
         return self._done
 
     def result(self, timeout: float | None = None) -> Any:
-        if not self._done and not self._event.wait(timeout):
-            raise TimeoutError("_SlotFuture timed out")
+        if not self._done:
+            with self._lock:
+                if not self._done:
+                    ev = self._event
+                    if ev is None:
+                        ev = threading.Event()
+                        self._event = ev
+                else:
+                    ev = None
+            if ev is not None and not ev.wait(timeout):
+                raise TimeoutError("_SlotFuture timed out")
         if self._exc is not None:
             raise self._exc
         return self._result
@@ -121,6 +162,7 @@ class _FastSerialWorker:
 
     def __init__(self, *, name: str = "hydra_worker") -> None:
         self._q: queue.SimpleQueue[Any] = queue.SimpleQueue()
+        self._lock: threading.Lock = threading.Lock()
         self._closed = False
         self._thread = threading.Thread(target=self._loop, name=name, daemon=True)
         self._thread.start()
@@ -143,7 +185,7 @@ class _FastSerialWorker:
     def submit(self, fn: Any, *args: Any, **kwargs: Any) -> _SlotFuture:
         if self._closed:
             raise RuntimeError("cannot schedule new futures after shutdown")
-        fut = _SlotFuture()
+        fut = _SlotFuture(self._lock)
         self._q.put((fut, fn, args, kwargs if kwargs else None))
         return fut
 
@@ -799,6 +841,12 @@ class TerminalVerifiedRing:
         self._cpp_tv_gid: np.ndarray = np.empty((self.Bc,), dtype=np.int32)
         self._cpp_tv_slots: np.ndarray = np.empty((self.Bc,), dtype=np.int32)
         self._cpp_tv_weight: np.ndarray = np.ones((self.Bc,), dtype=np.float32)
+        # Preallocated C-contiguous scratch buffers for zero-alloc commit_terminals
+        self._commit_buf_cap: int = max(64, self.Bc)
+        self._commit_tr_slots: np.ndarray = np.empty((self._commit_buf_cap,), dtype=np.int32)
+        self._commit_tr_rk4: np.ndarray = np.empty((self._commit_buf_cap, 4), dtype=np.int8)
+        self._commit_ho_slots: np.ndarray = np.empty((self._commit_buf_cap,), dtype=np.int32)
+        self._commit_ho_rk4: np.ndarray = np.empty((self._commit_buf_cap, 4), dtype=np.int8)
         # Lazily allocated `[Bc, ...]` C-contiguous scratch for legacy fallback `select_tv_uniform_into`
         self._cpp_tv_tok: np.ndarray | None = None
         self._cpp_tv_priv: np.ndarray | None = None
@@ -808,6 +856,10 @@ class TerminalVerifiedRing:
         self._cpp_tv_seat: np.ndarray | None = None
         self._cpp_tv_tok_ext: np.ndarray | None = None
         self._cpp_tv_ch_cf: np.ndarray | None = None
+        self._bound_bridge: Any = None
+        self._bridge_pool_bound: bool = False
+        self._bridge_rings_bound: bool = False
+        self._self_wref: weakref.ReferenceType[TerminalVerifiedRing] | None = None
         self._cpp_bridge: Any = (
             _TvHostRingBridge(self.u4)
             if (use_cpp_bridge and _TvHostRingBridge is not None)
@@ -816,6 +868,47 @@ class TerminalVerifiedRing:
         if self._cpp_bridge is not None:
             self._bind_cpp_bridge_pool()
             self._bind_cpp_bridge_rings()
+            wref = weakref.ref(self, _LIVE_TV_RING_REFS.discard)
+            self._self_wref = wref
+            _LIVE_TV_RING_REFS.add(wref)
+
+    def _ensure_commit_buf_cap(self, need: int) -> None:
+        new_cap = max(int(need), self._commit_buf_cap * 2)
+        self._commit_buf_cap = new_cap
+        self._commit_tr_slots = np.empty((new_cap,), dtype=np.int32)
+        self._commit_tr_rk4 = np.empty((new_cap, 4), dtype=np.int8)
+        self._commit_ho_slots = np.empty((new_cap,), dtype=np.int32)
+        self._commit_ho_rk4 = np.empty((new_cap, 4), dtype=np.int8)
+
+    def unbind(self) -> None:
+        """Release C++ TvHostRingBridge array references cleanly (prevents nanobind leak warnings)."""
+        bridge = self._cpp_bridge
+        if bridge is not None:
+            unbind_fn = getattr(bridge, "unbind", None)
+            if unbind_fn is not None:
+                unbind_fn()
+            self._cpp_bridge = None
+        self._bound_bridge = None
+        self._bridge_pool_bound = False
+        self._bridge_rings_bound = False
+        wref = self._self_wref
+        if wref is not None:
+            _LIVE_TV_RING_REFS.discard(wref)
+            self._self_wref = None
+
+    def close(self) -> None:
+        """Release C++ TvHostRingBridge bindings; idempotent."""
+        self.unbind()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        with contextlib.suppress(BaseException):
+            self.unbind()
 
     def _bind_cpp_bridge_pool(self) -> None:
         if self._cpp_bridge is None:
@@ -847,6 +940,8 @@ class TerminalVerifiedRing:
             pool_tok_ext=self._pool_tok_ext,
             pool_ch_cand_feat=self._pool_ch_cf,
         )
+        self._bound_bridge = self._cpp_bridge
+        self._bridge_pool_bound = True
 
     def _bind_cpp_bridge_rings(self) -> None:
         if self._cpp_bridge is None:
@@ -900,6 +995,8 @@ class TerminalVerifiedRing:
             u_ch_cand_feat=self.u_ch_cf,
             default_u4=np.ascontiguousarray(self.u4, dtype=np.float32).reshape(4),
         )
+        self._bound_bridge = self._cpp_bridge
+        self._bridge_rings_bound = True
 
     @property
     def p_valid(self) -> np.ndarray:
@@ -1233,7 +1330,7 @@ class TerminalVerifiedRing:
         """
         ch_arg = (
             ch_local
-            if (ch_local.dtype == np.int32 and ch_local.flags.c_contiguous)
+            if (ch_local.dtype == _DTYPE_I32 and ch_local.flags.c_contiguous)
             else np.ascontiguousarray(ch_local, dtype=np.int32)
         )
         hero_arg = (
@@ -1245,39 +1342,32 @@ class TerminalVerifiedRing:
         bridge = self._cpp_bridge
         if (
             bridge is not None
-            and bridge.is_pool_bound
+            and (
+                self._bridge_pool_bound
+                if bridge is self._bound_bridge
+                else bool(bridge.is_pool_bound)
+            )
             and _MahCuTpuPool is not None
-            and isinstance(pool, _MahCuTpuPool)
+            and (type(pool) is _MahCuTpuPool or isinstance(pool, _MahCuTpuPool))
         ):
-            has_mu_args = (u4_seat_prof_c is not None) and (mu_u4_table is not None)
-            if has_mu_args and (not self.has_multi_utility):
-                self._enable_multi_utility()
-            prof_arg = (
-                None
-                if not has_mu_args
-                else (
+            if u4_seat_prof_c is not None and mu_u4_table is not None:
+                if not self.has_multi_utility:
+                    self._enable_multi_utility()
+                prof_arg: np.ndarray | None = (
                     u4_seat_prof_c
-                    if (
-                        u4_seat_prof_c is not None
-                        and u4_seat_prof_c.dtype == np.int32
-                        and u4_seat_prof_c.flags.c_contiguous
-                    )
+                    if (u4_seat_prof_c.dtype == _DTYPE_I32 and u4_seat_prof_c.flags.c_contiguous)
                     else np.ascontiguousarray(u4_seat_prof_c, dtype=np.int32)
                 )
-            )
-            mu_arg = (
-                None
-                if not has_mu_args
-                else (
+                mu_arg: np.ndarray | None = (
                     mu_u4_table
-                    if (
-                        mu_u4_table is not None
-                        and mu_u4_table.dtype == np.float32
-                        and mu_u4_table.flags.c_contiguous
-                    )
+                    if (mu_u4_table.dtype == _DTYPE_F32 and mu_u4_table.flags.c_contiguous)
                     else np.ascontiguousarray(mu_u4_table, dtype=np.float32)
                 )
-            )
+            else:
+                prof_arg = None
+                mu_arg = None
+            gid_arr = self._cpp_tv_gid
+            slot_arr = self._cpp_tv_slots
             n_sel = int(
                 bridge.capture_uniform_direct(
                     pool,
@@ -1292,12 +1382,12 @@ class TerminalVerifiedRing:
                     None,
                     self._free_stack,
                     self._free_top,
-                    self._cpp_tv_gid,
-                    self._cpp_tv_slots,
-                    uniform_train=self.uniform_train,
-                    u4_seat_prof=prof_arg,
-                    mu_u4_table=mu_arg,
-                    pop_from_back=True,
+                    gid_arr,
+                    slot_arr,
+                    self.uniform_train,
+                    prof_arg,
+                    mu_arg,
+                    True,
                 )
             )
             if n_sel < 0:
@@ -1316,12 +1406,12 @@ class TerminalVerifiedRing:
                         None,
                         self._free_stack,
                         self._free_top,
-                        self._cpp_tv_gid,
-                        self._cpp_tv_slots,
-                        uniform_train=self.uniform_train,
-                        u4_seat_prof=prof_arg,
-                        mu_u4_table=mu_arg,
-                        pop_from_back=True,
+                        gid_arr,
+                        slot_arr,
+                        self.uniform_train,
+                        prof_arg,
+                        mu_arg,
+                        True,
                     )
                 )
                 assert n_sel >= 0, (
@@ -1333,10 +1423,13 @@ class TerminalVerifiedRing:
             self._free_top -= n_sel
             base = cohort * self.Bc
             pend = self._pend_by_lane
-            for g_i, sl_i in zip(
-                self._cpp_tv_gid[:n_sel].tolist(), self._cpp_tv_slots[:n_sel].tolist()
-            ):
-                pend[base + g_i].append(sl_i)
+            if n_sel == 1:
+                pend[base + int(gid_arr.item(0))].append(int(slot_arr.item(0)))
+            else:
+                gid_item = gid_arr.item
+                slot_item = slot_arr.item
+                for i in range(n_sel):
+                    pend[base + int(gid_item(i))].append(int(slot_item(i)))
             return n_sel
 
         self._ensure_cpp_tv_scratch()
@@ -1457,19 +1550,22 @@ class TerminalVerifiedRing:
         is_u_ring = dst_tok is self.u_tok_pub
         if (
             bridge is not None
-            and bridge.is_pool_bound
-            and bridge.is_rings_bound
             and (is_v_ring or is_u_ring)
+            and (
+                (self._bridge_pool_bound and self._bridge_rings_bound)
+                if bridge is self._bound_bridge
+                else bool(bridge.is_pool_bound and bridge.is_rings_bound)
+            )
         ):
             src_i32 = (
                 pool_slots
-                if (pool_slots.dtype == np.int32 and pool_slots.flags.c_contiguous)
+                if (pool_slots.dtype == _DTYPE_I32 and pool_slots.flags.c_contiguous)
                 else np.ascontiguousarray(pool_slots, dtype=np.int32)
             )
             rk4_arg = (
                 ranks_per_entry
                 if (
-                    ranks_per_entry.dtype in (np.int8, np.int32)
+                    (ranks_per_entry.dtype == _DTYPE_I8 or ranks_per_entry.dtype == _DTYPE_I32)
                     and ranks_per_entry.flags.c_contiguous
                 )
                 else np.ascontiguousarray(ranks_per_entry, dtype=np.int8)
@@ -1480,7 +1576,7 @@ class TerminalVerifiedRing:
                 n_all,
                 is_u_ring,
                 rk4_arg,
-                dst_start_ptr=cur_ptr,
+                cur_ptr,
             )
             new_ptr = (cur_ptr + n_all) % ring_cap
             new_fill = min(cur_fill + n_all, ring_cap)
@@ -1565,39 +1661,106 @@ class TerminalVerifiedRing:
     def commit_terminals(self, cohort: int, term_done: np.ndarray, term_rank4: np.ndarray) -> int:
         """Stamp exact terminal 4-seat ranks onto all pending snapshots of finished hanchans."""
         done_local = np.flatnonzero(term_done)
-        if done_local.size == 0:
+        n_done = done_local.size
+        if n_done == 0:
             return 0
         base = cohort * self.Bc
-        ranks_done = np.clip(term_rank4[done_local], 0, 3).astype(np.int8, copy=False)
+        pend = self._pend_by_lane
+        done_item = done_local.item
 
-        ho_slots: list[int] = []
-        ho_rank_idx: list[int] = []
-        tr_slots: list[int] = []
-        tr_rank_idx: list[int] = []
+        active_g: list[int] | None = None
+        if n_done == 1:
+            g0 = int(done_item(0))
+            if not pend[base + g0]:
+                return 0
+            active_g = [g0]
+        else:
+            for i in range(n_done):
+                g_i = int(done_item(i))
+                if pend[base + g_i]:
+                    if active_g is None:
+                        active_g = [g_i]
+                    else:
+                        active_g.append(g_i)
+            if active_g is None:
+                return 0
 
-        for pos, g_loc in enumerate(done_local):
-            gl = base + int(g_loc)
-            lane_slots = self._pend_by_lane[gl]
-            if not lane_slots:
-                continue
-            if self.is_heldout_lane(gl):
-                ho_slots.extend(lane_slots)
-                ho_rank_idx.extend([pos] * len(lane_slots))
+        ho_mask = self._heldout_mask_cohort(cohort)
+        ho_item = ho_mask.item
+        n_ho = 0
+        n_tr = 0
+        for g_loc in active_g:
+            n_l = len(pend[base + g_loc])
+            if ho_item(g_loc):
+                n_ho += n_l
             else:
-                tr_slots.extend(lane_slots)
-                tr_rank_idx.extend([pos] * len(lane_slots))
+                n_tr += n_l
+        max_need = max(n_ho, n_tr)
+        if max_need > self._commit_buf_cap:
+            self._ensure_commit_buf_cap(max_need)
+
+        tr_slots_buf = self._commit_tr_slots
+        tr_rk4_buf = self._commit_tr_rk4
+        ho_slots_buf = self._commit_ho_slots
+        ho_rk4_buf = self._commit_ho_rk4
+        free_stack = self._free_stack
+        free_top = self._free_top
+        rk_item = term_rank4.item
+        ho_off = 0
+        tr_off = 0
+
+        for g_loc in active_g:
+            lane_slots = pend[base + g_loc]
             n_l = len(lane_slots)
-            self._free_stack[self._free_top : self._free_top + n_l] = lane_slots
-            self._free_top += n_l
+            r0 = max(0, min(3, int(rk_item(g_loc, 0))))
+            r1 = max(0, min(3, int(rk_item(g_loc, 1))))
+            r2 = max(0, min(3, int(rk_item(g_loc, 2))))
+            r3 = max(0, min(3, int(rk_item(g_loc, 3))))
+            if ho_item(g_loc):
+                end_h = ho_off + n_l
+                if n_l == 1:
+                    sl0 = lane_slots[0]
+                    ho_slots_buf[ho_off] = sl0
+                    free_stack[free_top] = sl0
+                    ho_rk4_buf[ho_off, 0] = r0
+                    ho_rk4_buf[ho_off, 1] = r1
+                    ho_rk4_buf[ho_off, 2] = r2
+                    ho_rk4_buf[ho_off, 3] = r3
+                else:
+                    ho_slots_buf[ho_off:end_h] = lane_slots
+                    free_stack[free_top : free_top + n_l] = ho_slots_buf[ho_off:end_h]
+                    ho_rk4_buf[ho_off:end_h, 0] = r0
+                    ho_rk4_buf[ho_off:end_h, 1] = r1
+                    ho_rk4_buf[ho_off:end_h, 2] = r2
+                    ho_rk4_buf[ho_off:end_h, 3] = r3
+                ho_off = end_h
+            else:
+                end_t = tr_off + n_l
+                if n_l == 1:
+                    sl0 = lane_slots[0]
+                    tr_slots_buf[tr_off] = sl0
+                    free_stack[free_top] = sl0
+                    tr_rk4_buf[tr_off, 0] = r0
+                    tr_rk4_buf[tr_off, 1] = r1
+                    tr_rk4_buf[tr_off, 2] = r2
+                    tr_rk4_buf[tr_off, 3] = r3
+                else:
+                    tr_slots_buf[tr_off:end_t] = lane_slots
+                    free_stack[free_top : free_top + n_l] = tr_slots_buf[tr_off:end_t]
+                    tr_rk4_buf[tr_off:end_t, 0] = r0
+                    tr_rk4_buf[tr_off:end_t, 1] = r1
+                    tr_rk4_buf[tr_off:end_t, 2] = r2
+                    tr_rk4_buf[tr_off:end_t, 3] = r3
+                tr_off = end_t
+            free_top += n_l
             lane_slots.clear()
+        self._free_top = free_top
 
         committed = 0
-        if ho_slots:
-            hs_arr = np.asarray(ho_slots, dtype=np.int32)
-            hr_arr = ranks_done[np.asarray(ho_rank_idx, dtype=np.int32)]
+        if ho_off > 0:
             self.u_ptr, self.u_fill, n_u = self._write_ring_batch(
-                hs_arr,
-                hr_arr,
+                ho_slots_buf[:ho_off],
+                ho_rk4_buf[:ho_off],
                 self.u_tok_pub,
                 self.u_priv_ex,
                 self.u_events,
@@ -1615,13 +1778,11 @@ class TerminalVerifiedRing:
             self.u_committed_total += n_u
             committed += n_u
 
-        if tr_slots:
-            ts_arr = np.asarray(tr_slots, dtype=np.int32)
-            tr_arr = ranks_done[np.asarray(tr_rank_idx, dtype=np.int32)]
+        if tr_off > 0:
             wp_before = self.v_ptr
             self.v_ptr, self.v_fill, n_v = self._write_ring_batch(
-                ts_arr,
-                tr_arr,
+                tr_slots_buf[:tr_off],
+                tr_rk4_buf[:tr_off],
                 self.v_tok_pub,
                 self.v_priv_ex,
                 self.v_events,
