@@ -997,6 +997,8 @@ def run_stage0_identity_gate(
     total_exact_resume = 0
     total_forced_checked = 0
     total_forced_exact = 0
+    total_forced_vs_base_exact = 0
+    total_forced_vs_base_total = 0
     total_hero_decisions = 0
     total_mh_disagreements = 0
 
@@ -1019,6 +1021,7 @@ def run_stage0_identity_gate(
         forced_snap_lanes: np.ndarray | None = None
         forced_snap_sids: np.ndarray | None = None
         forced_raw_acts: np.ndarray | None = None
+        forced_best0: np.ndarray | None = None
 
         tick = 0
         while (not bool(prep.get("cohort_done", False))) and tick < max_ticks:
@@ -1074,6 +1077,7 @@ def run_stage0_identity_gate(
                     forced_snap_lanes = h_lanes.copy()
                     forced_snap_sids = f_sids.copy()
                     forced_raw_acts = f_acts.copy()
+                    forced_best0 = best_0.copy()
                 h_np = best_0.astype(np.int32)
 
             prep = _step_pool_cohort(pool, opp_type, 0, h_np, o_np, p2_np, buckets)
@@ -1150,14 +1154,87 @@ def run_stage0_identity_gate(
                 f"{n_eq}/{wave_n} exact (first mismatched lanes={bad_lanes})"
             )
 
-        # Resume B: verify force_first_actions raw MahCu action path reproduces identical terminal.
+        # Resume B: verify force_first_actions via matched-cohort n_f-lane unforced reference
+        # (B-ref) vs C++ force_first_actions (B-forced). Hero 3-game odd-stride-39 K=256 MXU
+        # packing can differ by 1 ULP on ~1-2% near-tied deals across different cohort sizes
+        # (n_f vs wave_n), so 100% bit-identity is enforced on matched n_f-lane cohorts while
+        # retaining a >=95% cross-cohort sanity guardrail against the wave_n Baseline.
         if (
             forced_snap_lanes is not None
             and forced_snap_sids is not None
             and forced_raw_acts is not None
+            and forced_best0 is not None
             and forced_snap_lanes.size > 0
         ):
             n_f = int(forced_snap_lanes.size)
+
+            # Step B-ref: matched n_f-lane unforced reference.
+            prep_bref = pool.load_hanchan_snaps(
+                0,
+                forced_snap_sids,
+                force_first_actions=None,
+                b_hero_bucket=buckets,
+                b_opp_bucket=buckets,
+            )
+            if not bool(pool.disable_refill):
+                raise RuntimeError(
+                    "STAGE 0 GATE FAILED: pool.disable_refill not enabled after Resume B-ref load"
+                )
+            bref_tick = 0
+            bref_tick0_verified = False
+            while (not bool(prep_bref.get("cohort_done", False))) and bref_tick < max_ticks:
+                best_m, _, o_np, p2_np = _eval_hero_multihead_and_opp_tick(
+                    prep_bref,
+                    hero_cfg=hero_cfg,
+                    hero_inf=hero_inf,
+                    hero_mh_jit=hero_mh_jit,
+                    w_readouts_d=w_readouts_d,
+                    b_out_d=b_out_d,
+                    opp_adapter=opp_adapter,
+                    opp_type=opp_type,
+                    pool=pool,
+                    p2_buckets=p2_buckets,
+                    sharding=sharding,
+                    is_cpu=is_cpu,
+                )
+                if bref_tick == 0:
+                    if (
+                        best_m is None
+                        or int(best_m.shape[0]) != n_f
+                        or not np.array_equal(best_m[:, 0], forced_best0)
+                    ):
+                        got_n = 0 if best_m is None else int(best_m.shape[0])
+                        mm0 = (
+                            int(np.sum(best_m[:, 0] != forced_best0))
+                            if (best_m is not None and got_n == n_f)
+                            else n_f
+                        )
+                        raise RuntimeError(
+                            f"STAGE 0 GATE FAILED: Resume B-ref tick-0 hero action mismatch "
+                            f"on wave {w_idx}: got_n={got_n}, expected_n={n_f}, "
+                            f"disagreements={mm0}"
+                        )
+                    bref_tick0_verified = True
+                h_np = best_m[:, 0].astype(np.int32) if best_m is not None else None
+                prep_bref = _step_pool_cohort(pool, opp_type, 0, h_np, o_np, p2_np, buckets)
+                bref_tick += 1
+            if not bref_tick0_verified:
+                raise RuntimeError(
+                    f"STAGE 0 GATE FAILED: Resume B-ref wave {w_idx} finished before "
+                    "tick-0 hero observation restore verification"
+                )
+            if not bool(prep_bref.get("cohort_done", False)):
+                raise RuntimeError(f"STAGE 0 GATE FAILED: Resume B-ref wave {w_idx} timed out")
+            res_bref = pool.get_cohort_terminal_results(0)
+            bref_term = np.asarray(res_bref["terminated"], dtype=np.uint8)[:n_f].copy()
+            bref_rank4 = np.asarray(res_bref["rank4"], dtype=np.uint8)[:n_f].copy()
+            bref_score4 = np.asarray(res_bref["score4"], dtype=np.int32)[:n_f].copy()
+            if not bool(np.all(bref_term == 1)):
+                raise RuntimeError(
+                    f"STAGE 0 GATE FAILED: Resume B-ref wave {w_idx} has unterminated lanes"
+                )
+
+            # Step B-forced: matched n_f-lane C++ force_first_actions.
             prep_fb = pool.load_hanchan_snaps(
                 0,
                 forced_snap_sids,
@@ -1165,6 +1242,11 @@ def run_stage0_identity_gate(
                 b_hero_bucket=buckets,
                 b_opp_bucket=buckets,
             )
+            if not bool(pool.disable_refill):
+                raise RuntimeError(
+                    "STAGE 0 GATE FAILED: pool.disable_refill not enabled after "
+                    "Resume B-forced load"
+                )
             fb_tick = 0
             while (not bool(prep_fb.get("cohort_done", False))) and fb_tick < max_ticks:
                 best_m, _, o_np, p2_np = _eval_hero_multihead_and_opp_tick(
@@ -1192,21 +1274,52 @@ def run_stage0_identity_gate(
             fb_term = np.asarray(res_fb["terminated"], dtype=np.uint8)[:n_f]
             fb_rank4 = np.asarray(res_fb["rank4"], dtype=np.uint8)[:n_f]
             fb_score4 = np.asarray(res_fb["score4"], dtype=np.int32)[:n_f]
-            exp_rank4 = base_rank4[forced_snap_lanes]
-            exp_score4 = base_score4[forced_snap_lanes]
+            if not bool(np.all(fb_term == 1)):
+                raise RuntimeError(
+                    f"STAGE 0 GATE FAILED: forced-first-action resume wave {w_idx} has "
+                    "unterminated lanes"
+                )
+
+            # Strict 100% fail-closed matched-cohort gate (B-forced vs B-ref).
             fb_eq = (
                 (fb_term == 1)
-                & np.all(fb_rank4 == exp_rank4, axis=1)
-                & np.all(fb_score4 == exp_score4, axis=1)
+                & (bref_term == 1)
+                & np.all(fb_rank4 == bref_rank4, axis=1)
+                & np.all(fb_score4 == bref_score4, axis=1)
             )
             n_fb_eq = int(np.sum(fb_eq))
             total_forced_checked += n_f
             total_forced_exact += n_fb_eq
-            if n_fb_eq != n_f:
+            if (
+                n_fb_eq != n_f
+                or not np.array_equal(fb_rank4, bref_rank4)
+                or not np.array_equal(fb_score4, bref_score4)
+            ):
                 bad_f = np.flatnonzero(~fb_eq)[:8].tolist()
                 raise RuntimeError(
-                    f"STAGE 0 GATE FAILED: force_first_actions resume mismatch on wave {w_idx}: "
-                    f"{n_fb_eq}/{n_f} exact (bad local lanes={bad_f})"
+                    f"STAGE 0 GATE FAILED: matched-cohort force_first_actions resume "
+                    f"mismatch vs B-ref on wave {w_idx}: {n_fb_eq}/{n_f} exact "
+                    f"(bad local lanes={bad_f})"
+                )
+
+            # Cross-cohort compaction sanity guardrail (B-forced vs wave_n Baseline).
+            exp_rank4 = base_rank4[forced_snap_lanes]
+            exp_score4 = base_score4[forced_snap_lanes]
+            vs_base_eq = (
+                (fb_term == 1)
+                & np.all(fb_rank4 == exp_rank4, axis=1)
+                & np.all(fb_score4 == exp_score4, axis=1)
+            )
+            n_vs_base = int(np.sum(vs_base_eq))
+            total_forced_vs_base_exact += n_vs_base
+            total_forced_vs_base_total += n_f
+            min_vs_base = int(0.95 * n_f)
+            if n_vs_base < min_vs_base:
+                bad_base = np.flatnonzero(~vs_base_eq)[:8].tolist()
+                raise RuntimeError(
+                    f"STAGE 0 GATE FAILED: cross-cohort forced-vs-baseline compaction "
+                    f"sanity guardrail failed on wave {w_idx}: {n_vs_base}/{n_f} exact "
+                    f"(min required={min_vs_base}, bad local lanes={bad_base})"
                 )
 
         pool.clear_hanchan_snaps()
@@ -1220,6 +1333,8 @@ def run_stage0_identity_gate(
         "resume_exact_matches": total_exact_resume,
         "forced_first_action_checked": total_forced_checked,
         "forced_first_action_exact_matches": total_forced_exact,
+        "forced_vs_baseline_exact_matches": total_forced_vs_base_exact,
+        "forced_vs_baseline_total": total_forced_vs_base_total,
         "hero_decisions_checked": total_hero_decisions,
         "multihead_row0_disagreements": total_mh_disagreements,
         "snap_tick": int(snap_tick),
@@ -2034,12 +2149,206 @@ def run_self_test() -> int:
             assert len(sel_ld) == 1 and sel_ld[0][0] == "avoid4"
             np.testing.assert_array_equal(sel_ld[0][1], d_by_key[exp_key][1])
 
+    # 6. Stage 0 Resume B matched-cohort bit-identity & cross-cohort >=95% sanity unit tests
+    cpu_sharding = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+
+    class _MockStage0Pool:
+        def __init__(
+            self,
+            *,
+            cross_cohort_flips: int = 0,
+            corrupt_bref_tick0: bool = False,
+            corrupt_bforced_term: bool = False,
+        ) -> None:
+            self.cross_cohort_flips = int(cross_cohort_flips)
+            self.corrupt_bref_tick0 = bool(corrupt_bref_tick0)
+            self.corrupt_bforced_term = bool(corrupt_bforced_term)
+            self.disable_refill = False
+            self.snaps: dict[int, tuple[int, int]] = {}
+            self.active_lanes = np.empty((0,), dtype=np.int32)
+            self.step_idx = 0
+            self.mode = "baseline"
+            self.wave_n = 24
+            self.n_hero_sub = 20
+            self.h_lanes_snap = np.arange(4, 24, dtype=np.int32)
+            self.last_forced_raw: np.ndarray | None = None
+
+        def clear_hanchan_snaps(self) -> None:
+            self.snaps.clear()
+
+        def reset_ext_eval(self, **_kw: Any) -> None:
+            self.disable_refill = False
+            self.mode = "baseline"
+            self.step_idx = 0
+            self.active_lanes = np.arange(self.wave_n, dtype=np.int32)
+
+        def _make_prep(self, n_h: int, done: bool) -> dict[str, Any]:
+            if done:
+                return {"cohort_done": True, "n_hero": 0, "n_opp": 0}
+            lc_arr = np.full((n_h,), 4, dtype=np.int32)
+            tok = np.zeros((n_h, 39, 128), dtype=np.uint16)
+            for idx in range(n_h):
+                val = (idx + self.step_idx) % 4
+                if self.mode == "bref" and self.step_idx == 1 and self.corrupt_bref_tick0:
+                    val = (val + 1) % 4
+                tok[idx, 0, 0] = np.uint16(val)
+            return {
+                "cohort_done": False,
+                "n_hero": n_h,
+                "n_opp": 0,
+                "hero_tok_pad128_u16": tok,
+                "hero_events_u32": np.zeros((n_h, cfg.max_events), dtype=np.uint32),
+                "hero_event_lens": np.zeros((n_h,), dtype=np.int32),
+                "hero_desc_bk": np.zeros((n_h, 32, 16), dtype=np.int8),
+                "hero_legal_counts": lc_arr,
+            }
+
+        def prepare_cohort_initial(
+            self, _c: int, _bh: tuple[int, ...], _bo: tuple[int, ...]
+        ) -> dict[str, Any]:
+            self.step_idx = 0
+            return self._make_prep(self.wave_n, done=False)
+
+        def debug_cohort_summary(self, _c: int) -> dict[str, Any]:
+            if self.mode == "baseline" and self.step_idx == 1:
+                return {"hero_nn_lanes": self.h_lanes_snap}
+            return {"hero_nn_lanes": np.arange(int(self.active_lanes.size), dtype=np.int32)}
+
+        def save_hanchan_snaps(self, _c: int, lanes: np.ndarray, sids: np.ndarray) -> None:
+            for lane_i, sid_i in zip(lanes.tolist(), sids.tolist(), strict=True):
+                self.snaps[int(sid_i)] = (int(lane_i), int(self.step_idx))
+
+        def get_hero_state_bytes_and_actions(
+            self, _c: int, slots: np.ndarray
+        ) -> tuple[None, np.ndarray]:
+            n_s = int(slots.size)
+            acts = np.tile(np.arange(32, dtype=np.int32)[None, :], (n_s, 1))
+            acts += slots[:, None].astype(np.int32) * 100
+            return None, acts
+
+        def load_hanchan_snaps(
+            self,
+            _c: int,
+            sids: np.ndarray,
+            *,
+            force_first_actions: np.ndarray | None = None,
+            b_hero_bucket: tuple[int, ...],
+            b_opp_bucket: tuple[int, ...],
+        ) -> dict[str, Any]:
+            _ = (b_hero_bucket, b_opp_bucket)
+            self.disable_refill = True
+            self.active_lanes = np.array([self.snaps[int(s)][0] for s in sids], dtype=np.int32)
+            self.step_idx = int(self.snaps[int(sids[0])][1])
+            if int(sids.size) == self.wave_n:
+                self.mode = "resume_a"
+                return self._make_prep(self.wave_n, done=False)
+            if force_first_actions is None:
+                self.mode = "bref"
+                return self._make_prep(int(sids.size), done=False)
+            self.mode = "bforced"
+            self.last_forced_raw = np.asarray(force_first_actions, dtype=np.int32).copy()
+            self.step_idx += 1
+            return self._make_prep(int(sids.size), done=False)
+
+        def step_and_prepare_v72(
+            self,
+            _c: int,
+            _h: np.ndarray | None,
+            _o: np.ndarray | None,
+            _bh: tuple[int, ...],
+            _bo: tuple[int, ...],
+        ) -> dict[str, Any]:
+            self.step_idx += 1
+            if self.step_idx >= 3:
+                return self._make_prep(0, done=True)
+            if self.mode == "baseline" and self.step_idx == 1:
+                return self._make_prep(self.n_hero_sub, done=False)
+            return self._make_prep(int(self.active_lanes.size), done=False)
+
+        def get_cohort_terminal_results(self, _c: int) -> dict[str, Any]:
+            n_cur = int(self.active_lanes.size)
+            rank4 = np.tile(np.array([0, 1, 2, 3], dtype=np.uint8), (n_cur, 1))
+            score4 = np.zeros((n_cur, 4), dtype=np.int32)
+            for idx, lane_id in enumerate(self.active_lanes.tolist()):
+                score4[idx] = [30000 + lane_id * 100, 26000, 24000, 20000 - lane_id * 100]
+            if self.mode in ("bref", "bforced") and self.cross_cohort_flips > 0:
+                for idx in range(min(self.cross_cohort_flips, n_cur)):
+                    score4[idx, 0] += 100
+                    score4[idx, 3] -= 100
+            if self.mode == "bforced" and self.corrupt_bforced_term and n_cur > 0:
+                score4[0, 0] += 500
+            return {
+                "terminated": np.ones((n_cur,), dtype=np.uint8),
+                "rank4": rank4,
+                "score4": score4,
+            }
+
+    def _mock_hero_mh(_inf: Any, _wr: Any, _bo: Any, tok_flat: Any, *_rest: Any) -> Any:
+        n_b = int(tok_flat.size) // (39 * 128)
+        tok_3d = tok_flat.reshape((n_b, 39, 128))
+        act0 = tok_3d[:, 0, 0].astype(jnp.int32)
+        return jnp.repeat(act0[:, None], 17, axis=1)
+
+    def _mock_hero_sg(_inf: Any, tok_flat: Any, *_rest: Any) -> Any:
+        n_b = int(tok_flat.size) // (39 * 128)
+        return tok_flat.reshape((n_b, 39, 128))[:, 0, 0].astype(jnp.int32)
+
+    def _run_mock_stage0(**pool_kw: Any) -> dict[str, Any]:
+        return run_stage0_identity_gate(
+            pool=_MockStage0Pool(**pool_kw),
+            hero_cfg=cfg,
+            hero_inf=None,
+            hero_single_jit=_mock_hero_sg,
+            hero_mh_jit=_mock_hero_mh,
+            w_readouts_d=None,
+            b_out_d=None,
+            opp_adapter=None,
+            opp_type="v72",
+            eff_cand_wv=6,
+            eff_opp_wv=6,
+            buckets=(24,),
+            p2_buckets=(32,),
+            sharding=cpu_sharding,
+            is_cpu=True,
+            gate_games=24,
+            cohort_batch=24,
+            seed=81000,
+            bidirectional=False,
+            indep_dir_seeds=False,
+            snap_tick=1,
+            max_ticks=16,
+        )
+
+    st0_ok = _run_mock_stage0(cross_cohort_flips=1)
+    assert st0_ok["passed"] is True
+    assert st0_ok["gate_games_checked"] == 24
+    assert st0_ok["resume_exact_matches"] == 24
+    assert st0_ok["forced_first_action_checked"] == 20
+    assert st0_ok["forced_first_action_exact_matches"] == 20
+    assert st0_ok["forced_vs_baseline_exact_matches"] == 19
+    assert st0_ok["forced_vs_baseline_total"] == 20
+    assert st0_ok["multihead_row0_disagreements"] == 0
+
+    for bad_kw, exp_substr in (
+        ({"corrupt_bref_tick0": True}, "tick-0 hero action mismatch"),
+        ({"corrupt_bforced_term": True}, "matched-cohort force_first_actions"),
+        ({"cross_cohort_flips": 2}, "cross-cohort forced-vs-baseline"),
+    ):
+        failed_closed = False
+        try:
+            _run_mock_stage0(**bad_kw)
+        except RuntimeError as exc:
+            assert exp_substr in str(exc), f"unexpected error for {bad_kw}: {exc}"
+            failed_closed = True
+        assert failed_closed, f"Stage 0 gate failed to reject {bad_kw}"
+
     print(
         "[sweep-readout-17pt --self-test] ALL PASS: "
         f"enum_mean_err={max_enum_mean_err:.2e} enum_var_err={max_enum_var_err:.2e} "
         f"enum_R_err={max_enum_r_err:.2e} mc_max_z={max_mc_z:.2f} "
         f"mc_var_rel_err={max_var_rel_err:.4f} quad_se_ratio={se_clustered / se_naive_deal:.3f}x "
-        f"bf16_vmem_row0_disagree=0 ckpt_export_bit_exact=True"
+        f"bf16_vmem_row0_disagree=0 ckpt_export_bit_exact=True "
+        f"stage0_matched_cohort_gate=True"
     )
     return 0
 
@@ -2525,7 +2834,9 @@ def run_sweep_tpu(args: argparse.Namespace) -> dict[str, Any]:
         f"[stage0-identity-gate] PASS: "
         f"resume={stage0['resume_exact_matches']}/{stage0['gate_games_checked']} bit-exact | "
         f"forced_first_action={stage0['forced_first_action_exact_matches']}/"
-        f"{stage0['forced_first_action_checked']} bit-exact | "
+        f"{stage0['forced_first_action_checked']} bit-exact (matched-cohort) | "
+        f"forced_vs_baseline={stage0['forced_vs_baseline_exact_matches']}/"
+        f"{stage0['forced_vs_baseline_total']} | "
         f"mh_row0_disagree={stage0['multihead_row0_disagreements']}/"
         f"{stage0['hero_decisions_checked']} | wall={stage0['wall_s']:.2f}s"
     )

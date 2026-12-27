@@ -3306,6 +3306,7 @@ def _sample_worlds_semi_oracle_chunk(
     shortlist_tile_faces: np.ndarray | None = None,
     payoff: Sequence[float] | np.ndarray | None = None,
     residual_cv_ctx: dict[str, Any] | None = None,
+    b2d_c: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, float]]:
     """Sample proposal pool, score base log-weights, condition on truth mask, then resample."""
     k_w = int(cfg.k_worlds)
@@ -3466,6 +3467,19 @@ def _sample_worlds_semi_oracle_chunk(
     if len(dep_g) == 6 and any(x != 0.0 for x in dep_g):
         base_lw = rt.apply_dep_phys_residual_np(
             base_lw, wv_raw, phys_raw, tok_c, dep_g, cand_tile_mask=ctm
+        )
+    bep_tau = float(getattr(cfg, "bernoulli_ep_tau", 0.0))
+    if bep_tau > 0.0:
+        sl_faces_bep = rt._resolve_shortlist_faces_np(len(sb_c), shortlist_tile_faces, ctm)
+        base_lw = rt.apply_bernoulli_ep_np(
+            base_lw,
+            wv_raw,
+            phys_raw,
+            b2d_c,
+            sl_faces_bep,
+            tau=bep_tau,
+            eta_ess=float(getattr(cfg, "bernoulli_ep_eta", 0.70)),
+            temp=1.0,
         )
 
     w_cond, wv_cond, lw_cond, c_stats = _condition_worlds_on_truth_mask(
@@ -3666,6 +3680,7 @@ def _eval_config_on_bank(
                 so_kw: dict[str, Any] = {
                     "shortlist_tile_faces": sl_faces,
                     "payoff": u4,
+                    "b2d_c": b2d_c,
                 }
                 if want_cv:
                     so_kw["residual_cv_ctx"] = cv_ctx
@@ -3693,7 +3708,7 @@ def _eval_config_on_bank(
                 )
                 so_stats_l.append(c_st)
             else:
-                shw_kw: dict[str, Any] = {"shortlist_tile_faces": sl_faces}
+                shw_kw: dict[str, Any] = {"shortlist_tile_faces": sl_faces, "b2_danger_h": b2d_c}
                 if want_s2_ctx:
                     shw_kw["rank_cube_stage2_ctx"] = s2_ctx
                 if want_cv:
@@ -4126,6 +4141,8 @@ def run_compare(args: argparse.Namespace) -> dict[str, Any]:
         resampler=str(getattr(args, "resampler", "")),
         lpl_calib_json=str(getattr(args, "lpl_calib_json", "")),
         joint_dfa_mode=str(getattr(args, "joint_dfa_mode", "scarcity_imh")),
+        bernoulli_ep_tau=float(getattr(args, "bernoulli_ep_tau", 0.0)),
+        bernoulli_ep_eta=float(getattr(args, "bernoulli_ep_eta", 0.70)),
         num_threads=int(args.num_threads),
     )
 
@@ -5266,6 +5283,7 @@ def _sample_diagnose_bank_chunk(
     phys_true_c: np.ndarray,
     wtv_c: np.ndarray,
     u4: np.ndarray,
+    b2d_c: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Generate `K_prop` bank `B`, score `B` & `X*` symmetrically, and produce Stage-0 post worlds."""
     g_cnt, k_w = len(sb_c), int(cfg.k_worlds)
@@ -5603,6 +5621,21 @@ def _sample_diagnose_bank_chunk(
         c_star = _recover_dep_phys_scale_np(lw_before_dep, lw_bank, wv_raw, d_bank)
         lw_true = lw_true + c_star * d_true
 
+    bep_tau = float(getattr(cfg, "bernoulli_ep_tau", 0.0))
+    if bep_tau > 0.0:
+        lw_bank, true_tilt = rt.apply_bernoulli_ep_np(
+            lw_bank,
+            wv_raw,
+            phys_raw,
+            b2d_c,
+            sl_faces,
+            tau=bep_tau,
+            eta_ess=float(getattr(cfg, "bernoulli_ep_eta", 0.70)),
+            temp=1.0,
+            phys_true_u32=phys_true_c,
+        )
+        lw_true = lw_true + true_tilt
+
     # Derive Stage-0 post-resample/compressed worlds from the exact same K_prop bank B.
     if use_cube:
         w_post, wv_post, wt_post, _ = rt.cube_compress_two_stage_packed_np(
@@ -5686,6 +5719,8 @@ def run_diagnose_gap(args: argparse.Namespace) -> dict[str, Any]:
         resampler=str(getattr(args, "resampler", "")),
         lpl_calib_json=str(getattr(args, "lpl_calib_json", "")),
         joint_dfa_mode=str(getattr(args, "joint_dfa_mode", "scarcity_imh")),
+        bernoulli_ep_tau=float(getattr(args, "bernoulli_ep_tau", 0.0)),
+        bernoulli_ep_eta=float(getattr(args, "bernoulli_ep_eta", 0.70)),
         num_threads=int(args.num_threads),
     )
     cfg = replace(
@@ -5871,6 +5906,7 @@ def run_diagnose_gap(args: argparse.Namespace) -> dict[str, Any]:
             phys_true_c=bank["phys_true"][sl],
             wtv_c=wtv_all[sl],
             u4=u4,
+            b2d_c=b2d_c,
         )
         worlds = ch_res["worlds_post"]
         wv = ch_res["wv_post"]
@@ -6237,6 +6273,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         p.add_argument("--resampler", default="", choices=VALID_RESAMPLERS)
         p.add_argument("--lpl-calib-json", default="")
         p.add_argument("--joint-dfa-mode", default="scarcity_imh", choices=VALID_JOINT_DFA_MODES)
+
+    for p in (p_cmp, p_gap):
+        p.add_argument("--bernoulli-ep-tau", type=float, default=0.0)
+        p.add_argument("--bernoulli-ep-eta", type=float, default=0.70)
 
     p_cal.add_argument("--bank", required=True)
     p_cal.add_argument("--infonce-ckpt", required=True)

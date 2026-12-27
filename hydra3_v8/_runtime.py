@@ -15,7 +15,7 @@ from concurrent.futures import wait as cf_wait
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, NamedTuple, overload
 
 import numpy as np
 
@@ -1379,6 +1379,161 @@ def apply_dep_phys_residual_np(
             c_star = lo
         out[g, vi] = b_v + c_star * d_v
     return out
+
+
+@overload
+def apply_bernoulli_ep_np(
+    lw_in: np.ndarray,
+    wv: np.ndarray,
+    phys_u32: np.ndarray | None,
+    b2_danger_h: np.ndarray | None,
+    shortlist_tile_faces: np.ndarray | None,
+    *,
+    tau: float,
+    eta_ess: float = 0.70,
+    temp: float = 1.0,
+    telemetry: Any | None = None,
+    phys_true_u32: None = None,
+) -> np.ndarray: ...
+
+
+@overload
+def apply_bernoulli_ep_np(
+    lw_in: np.ndarray,
+    wv: np.ndarray,
+    phys_u32: np.ndarray | None,
+    b2_danger_h: np.ndarray | None,
+    shortlist_tile_faces: np.ndarray | None,
+    *,
+    tau: float,
+    eta_ess: float = 0.70,
+    temp: float = 1.0,
+    telemetry: Any | None = None,
+    phys_true_u32: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]: ...
+
+
+def apply_bernoulli_ep_np(
+    lw_in: np.ndarray,
+    wv: np.ndarray,
+    phys_u32: np.ndarray | None,
+    b2_danger_h: np.ndarray | None,
+    shortlist_tile_faces: np.ndarray | None,
+    *,
+    tau: float,
+    eta_ess: float = 0.70,
+    temp: float = 1.0,
+    telemetry: Any | None = None,
+    phys_true_u32: np.ndarray | None = None,
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
+    """Apply opt-in per-root 4-D Bernoulli-Deviance Trust-Region EP log-weight tilting.
+
+    Returns `lw_in` unmodified (zero-copy no-op) whenever `tau <= 0.0` (or
+    `(lw_in, zeros(G))` when `phys_true_u32` is provided).
+    """
+    tau_f = float(tau)
+    if (not math.isfinite(tau_f)) or tau_f < 0.0:
+        raise ValueError(f"bernoulli_ep_tau must be finite and >= 0.0, got {tau!r}")
+    if tau_f <= 0.0:
+        if phys_true_u32 is not None:
+            return lw_in, np.zeros((int(lw_in.shape[0]),), dtype=np.float64)
+        return lw_in
+    eta_f = float(eta_ess)
+    if math.isnan(eta_f) or eta_f < 0.0:
+        raise ValueError(f"bernoulli_ep_eta must be >= 0.0 or +inf, got {eta_ess!r}")
+    if b2_danger_h is None:
+        raise ValueError(
+            "bernoulli_ep_tau > 0.0 requires calibrated b2_danger_probs; "
+            "refusing to substitute b2_wait_probs."
+        )
+    if phys_u32 is None:
+        raise ValueError("phys_u32 is required when bernoulli_ep_tau > 0.0")
+
+    lw_f64 = np.asarray(lw_in, dtype=np.float64)
+    wv_u8 = np.asarray(wv, dtype=np.uint8)
+    if lw_f64.ndim != 2 or wv_u8.shape != lw_f64.shape:
+        raise ValueError(f"Shape mismatch: lw_in={lw_f64.shape}, wv={wv_u8.shape}")
+    g_sz, k_sz = int(lw_f64.shape[0]), int(lw_f64.shape[1])
+
+    phys_arr = np.asarray(phys_u32, dtype=np.uint32)
+    if phys_arr.shape != (g_sz, k_sz, 3, 4):
+        raise ValueError(f"Expected phys_u32 shape {(g_sz, k_sz, 3, 4)}, got {phys_arr.shape}")
+
+    b2_arr = np.asarray(b2_danger_h, dtype=np.float64)
+    if b2_arr.ndim == 3:
+        if b2_arr.shape != (g_sz, 3, 34):
+            raise ValueError(f"Expected b2_danger_h shape {(g_sz, 3, 34)}, got {b2_arr.shape}")
+        b2_any = 1.0 - np.prod(1.0 - np.clip(b2_arr, 0.0, 1.0), axis=1)
+    elif b2_arr.ndim == 2:
+        if b2_arr.shape != (g_sz, 34):
+            raise ValueError(f"Expected b2_danger_h shape {(g_sz, 34)}, got {b2_arr.shape}")
+        b2_any = np.clip(b2_arr, 0.0, 1.0)
+    else:
+        raise ValueError(f"Expected b2_danger_h ndim 2 or 3, got shape={b2_arr.shape}")
+
+    lr_true_any: np.ndarray | None = None
+    if phys_true_u32 is not None:
+        pt_raw = np.asarray(phys_true_u32, dtype=np.uint32)
+        pt = pt_raw[:, 0] if (pt_raw.ndim == 4 and pt_raw.shape[1] == 1) else pt_raw
+        if pt.shape != (g_sz, 3, 4):
+            raise ValueError(f"Expected phys_true_u32 shape {(g_sz, 3, 4)}, got {pt_raw.shape}")
+        pt_w1 = pt[..., 1].astype(np.uint64)
+        pt_hi = ((pt[..., 2] >> np.uint32(2)) & np.uint32(3)).astype(np.uint64)
+        pt_lr3 = pt_w1 | (pt_hi << np.uint64(32))
+        lr_true_any = pt_lr3[..., 0] | pt_lr3[..., 1] | pt_lr3[..., 2]
+
+    sl_faces = (
+        np.full((g_sz, 0), -1, dtype=np.int32)
+        if shortlist_tile_faces is None
+        else np.asarray(shortlist_tile_faces, dtype=np.int32)
+    )
+    if sl_faces.ndim != 2 or int(sl_faces.shape[0]) != g_sz:
+        raise ValueError(f"Expected shortlist_tile_faces shape ({g_sz}, M), got {sl_faces.shape}")
+
+    p_prior, has_mass, valid = _softmax_valid_p_norm_np(wv_u8, lw_f64, temp)
+    inv_temp = 1.0 / max(float(temp), 1.0e-6)
+    with np.errstate(invalid="ignore", over="ignore"):
+        lw_out = np.where(valid, lw_f64 * inv_temp, -np.inf)
+    true_tilt = np.zeros((g_sz,), dtype=np.float64)
+
+    if g_sz == 0 or k_sz == 0 or int(sl_faces.shape[1]) == 0:
+        return (lw_out, true_tilt) if phys_true_u32 is not None else lw_out
+
+    from hydra3_v8.diag_s7_replica_and_dr import bernoulli_deviance_trust_region_ep
+
+    w1 = phys_arr[..., 1].astype(np.uint64)
+    lr_hi = ((phys_arr[..., 2] >> np.uint32(2)) & np.uint32(3)).astype(np.uint64)
+    lr_3 = w1 | (lr_hi << np.uint64(32))
+    lr_any_u64 = lr_3[..., 0] | lr_3[..., 1] | lr_3[..., 2]
+
+    has_tel = telemetry is not None and hasattr(telemetry, "bernoulli_ep_roots")
+    for g in range(g_sz):
+        if not bool(has_mass[g]):
+            continue
+        uniq_faces = list(dict.fromkeys(int(x) for x in sl_faces[g].tolist() if 0 <= int(x) < 34))
+        if not uniq_faces:
+            continue
+        bits_u = np.left_shift(np.uint64(1), np.asarray(uniq_faces, dtype=np.uint64))
+        phi_g = ((lr_any_u64[g, :, None] & bits_u[None, :]) != np.uint64(0)).astype(np.float64)
+        m_dir_g = b2_any[g, uniq_faces]
+        ep = bernoulli_deviance_trust_region_ep(
+            p_prior[g], phi_g, m_dir_g, tau=tau_f, eta_ess=eta_f
+        )
+        vg = valid[g]
+        lw_out[g, vg] = lw_out[g, vg] + (phi_g[vg] @ ep.lam_eff)
+        if lr_true_any is not None:
+            true_tilt[g] = float(
+                ((lr_true_any[g] & bits_u) != np.uint64(0)).astype(np.float64) @ ep.lam_eff
+            )
+        if has_tel:
+            assert telemetry is not None
+            telemetry.bernoulli_ep_roots += 1
+            telemetry.bernoulli_ep_kl_sum += float(ep.kl_div)
+            if ep.trust_region_active:
+                telemetry.bernoulli_ep_tr_hits += 1
+            telemetry.bernoulli_ep_ess_ratio_sum += float(ep.ess_ratio)
+
+    return (lw_out, true_tilt) if phys_true_u32 is not None else lw_out
 
 
 def plan_adaptive_k_stages(k_min: int, k_max: int) -> tuple[tuple[int, int], ...]:
@@ -3097,6 +3252,12 @@ def validate_v8_config(
         raise ValueError(
             f"--dep-gamma must have 0 or 6 finite floats, got len={len(dep_g)} ({dep_g!r})"
         )
+    bep_tau = float(getattr(cfg, "bernoulli_ep_tau", 0.0))
+    if (not math.isfinite(bep_tau)) or bep_tau < 0.0:
+        raise ValueError(f"--bernoulli-ep-tau must be finite and >= 0.0, got {bep_tau}")
+    bep_eta = float(getattr(cfg, "bernoulli_ep_eta", 0.70))
+    if math.isnan(bep_eta) or bep_eta < 0.0:
+        raise ValueError(f"--bernoulli-ep-eta must be >= 0.0 or +inf, got {bep_eta}")
     cfg.portfolio_paths()
 
 
@@ -3576,6 +3737,7 @@ def sample_hard_worlds(
     | None = None,
     precomputed_phys: np.ndarray | None = None,
     precomputed_sc_ic: np.ndarray | None = None,
+    b2_danger_h: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Sample `[G, K, 4, 37]` opponent worlds via oracle, SWAR b1+b2, SQMC, Cube, SafeBayes, or InfoNCE."""
     g_cnt, k_w = len(sb_list), int(cfg.k_worlds)
@@ -3642,11 +3804,20 @@ def sample_hard_worlds(
     sb_eta = float(getattr(cfg, "safebayes_eta", 0.0))
     dep_gamma = parse_dep_phys_gamma(getattr(cfg, "dep_phys_gamma", ()))
     has_dep_gamma = len(dep_gamma) == 6 and any(x != 0.0 for x in dep_gamma)
+    bep_tau = float(getattr(cfg, "bernoulli_ep_tau", 0.0))
+    bep_eta = float(getattr(cfg, "bernoulli_ep_eta", 0.70))
+    use_bep = bep_tau > 0.0
     eff_sb_actor = root_actor_fn if sb_actor_fn is None else sb_actor_fn
     sb_res: tuple[np.ndarray, np.ndarray, np.ndarray, int] | None = None
     want_overlap_phys = bool(
         precomputed_phys is None
-        and ((use_ic and infonce_use_physics) or has_dep_gamma or use_cube or want_residual_cv)
+        and (
+            (use_ic and infonce_use_physics)
+            or has_dep_gamma
+            or use_bep
+            or use_cube
+            or want_residual_cv
+        )
     )
     phys_fut: Future[Any] | None = None
     local_phys_exec: ThreadPoolExecutor | None = None
@@ -3684,6 +3855,19 @@ def sample_hard_worlds(
             ex = local_phys_exec
         phys_fut = ex.submit(mext.compute_world_physics_batch, sp, sb_list, w_raw, wv_raw, True)
 
+    def _apply_bep(lw_arr: np.ndarray, t_val: float = 1.0) -> np.ndarray:
+        return apply_bernoulli_ep_np(
+            lw_arr,
+            wv_raw,
+            phys,
+            b2_danger_h,
+            _resolve_shortlist_faces_np(g_cnt, shortlist_tile_faces, cand_tile_mask),
+            tau=bep_tau,
+            eta_ess=bep_eta,
+            temp=t_val,
+            telemetry=telemetry,
+        )
+
     phys: np.ndarray | None = precomputed_phys
     try:
         if (
@@ -3718,7 +3902,9 @@ def sample_hard_worlds(
             local_phys_exec.shutdown(wait=True)
 
     if use_ic:
-        if (infonce_use_physics or has_dep_gamma or use_cube or want_residual_cv) and phys is None:
+        if (
+            infonce_use_physics or has_dep_gamma or use_bep or use_cube or want_residual_cv
+        ) and phys is None:
             raw_p = mext.compute_world_physics_batch(sp, sb_list, w_raw, wv_raw, True)
             phys = np.ascontiguousarray(raw_p, dtype=np.uint32)
         assert (infonce_score_fn is not None or infonce_indexed_fn is not None) and (
@@ -3776,6 +3962,9 @@ def sample_hard_worlds(
         else:
             lw_final = sc_ic
             resamp_temp = float(cfg.infonce_temp)
+        if use_bep:
+            lw_final = _apply_bep(lw_final, resamp_temp)
+            resamp_temp = 1.0
 
         if use_cube:
             assert phys is not None
@@ -3826,7 +4015,7 @@ def sample_hard_worlds(
         telemetry.infonce_roots += g_cnt
         return w_o, wv_o, wv_o.astype(np.float64)
 
-    if (has_dep_gamma or use_cube or want_residual_cv) and phys is None:
+    if (has_dep_gamma or use_bep or use_cube or want_residual_cv) and phys is None:
         raw_p = mext.compute_world_physics_batch(sp, sb_list, w_raw, wv_raw, True)
         phys = np.ascontiguousarray(raw_p, dtype=np.uint32)
 
@@ -3862,6 +4051,9 @@ def sample_hard_worlds(
                 log_w_out = apply_dep_phys_residual_np(
                     log_w_out, wv_raw, phys, tok_h, dep_gamma, cand_tile_mask=cand_tile_mask
                 )
+            if use_bep:
+                log_w_out = _apply_bep(log_w_out)
+            if has_dep_gamma or use_bep:
                 vb = (wv_raw > 0) & np.isfinite(log_w_out)
                 mx = np.max(np.where(vb, log_w_out, -1.0e30), axis=-1, keepdims=True)
                 ex = np.where(vb, np.exp(np.maximum(log_w_out - mx, -700.0)), 0.0)
@@ -3879,6 +4071,8 @@ def sample_hard_worlds(
             scores_s0 = apply_dep_phys_residual_np(
                 scores_s0, wv_raw, phys, tok_h, dep_gamma, cand_tile_mask=cand_tile_mask
             )
+        if use_bep:
+            scores_s0 = _apply_bep(scores_s0)
         w_o, wv_o, wt_o, ess = cube_compress_two_stage_packed_np(
             w_raw,
             wv_raw,
@@ -3907,6 +4101,8 @@ def sample_hard_worlds(
             scores_s0 = apply_dep_phys_residual_np(
                 scores_s0, wv_raw, phys, tok_h, dep_gamma, cand_tile_mask=cand_tile_mask
             )
+        if use_bep:
+            scores_s0 = _apply_bep(scores_s0)
         threat_keys = compute_world_threat_keys_np(
             w_raw, tok_h, phys=None, cand_tile_mask=cand_tile_mask
         )
@@ -3935,6 +4131,8 @@ def sample_hard_worlds(
         ll = apply_dep_phys_residual_np(
             ll, wv_raw, phys, tok_h, dep_gamma, cand_tile_mask=cand_tile_mask
         )
+    if use_bep:
+        ll = _apply_bep(ll)
     vb = (wv_raw > 0) & np.isfinite(ll)
     mx = np.max(np.where(vb, ll, -1.0e30), axis=-1, keepdims=True)
     wt_plain = np.where(vb, np.exp(np.clip(np.where(vb, ll - mx, -700.0), -700.0, 0.0)), 0.0)
@@ -3990,12 +4188,14 @@ def build_v8_summary_dict(
     has_jdfa = int(tel.get("joint_dfa_roots", 0)) > 0
     has_mis = int(tel.get("mis_roots", 0)) > 0
     has_cess = int(tel.get("cube_ess_roots", 0)) > 0
+    has_bep = int(tel.get("bernoulli_ep_roots", 0)) > 0
     tel_eff = {
         k: v
         for k, v in tel.items()
         if (has_jdfa or not k.startswith("joint_dfa_"))
         and (has_mis or not k.startswith("mis_"))
         and (has_cess or not k.startswith("cube_ess_"))
+        and (has_bep or not k.startswith("bernoulli_ep_"))
     }
     return {
         **raw_eval,
@@ -4015,6 +4215,8 @@ def build_v8_summary_dict(
         "search_infonce_use_physics": bool(infonce_use_physics),
         "search_b2_logit_bias": float(b2_bias),
         "search_dep_phys_gamma": list(parse_dep_phys_gamma(getattr(cfg, "dep_phys_gamma", ()))),
+        "search_bernoulli_ep_tau": float(getattr(cfg, "bernoulli_ep_tau", 0.0)),
+        "search_bernoulli_ep_eta": float(getattr(cfg, "bernoulli_ep_eta", 0.70)),
         "search_telemetry": tel_eff,
     }
 

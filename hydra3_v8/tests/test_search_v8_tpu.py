@@ -251,9 +251,11 @@ def test_cli_cleanliness_zero_legacy_flags_and_portfolio_crn_invariance() -> Non
     non_help_actions = [a for a in parser._actions if a.dest != "help"]
     all_opt_strings = {opt for a in non_help_actions for opt in a.option_strings}
 
-    # Strict zero-bloat CLI: only the 47 explicit Hydra v8 flags, zero legacy bloat flags.
-    assert len(non_help_actions) == 47
+    # Strict zero-bloat CLI: only the 49 explicit Hydra v8 flags, zero legacy bloat flags.
+    assert len(non_help_actions) == 49
     assert "--use-residual-cv" in all_opt_strings
+    assert "--bernoulli-ep-tau" in all_opt_strings
+    assert "--bernoulli-ep-eta" in all_opt_strings
     legacy_forbidden = (
         "--privq-ckpt",
         "--vpub-ckpt",

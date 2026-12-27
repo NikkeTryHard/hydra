@@ -164,6 +164,8 @@ class V8SearchConfig:
     k_prop: int = 192
     infonce_temp: float = 1.0
     dep_phys_gamma: tuple[float, ...] = ()
+    bernoulli_ep_tau: float = 0.0
+    bernoulli_ep_eta: float = 0.70
     oracle_belief: bool = False
     num_threads: int = 18
     json_out: str = ""
@@ -236,6 +238,10 @@ class V8SearchTelemetry:
     cube_ess_slot_sum: float = 0.0
     cube_ess_hidden_sum: float = 0.0
     cube_ess_roots: int = 0
+    bernoulli_ep_roots: int = 0
+    bernoulli_ep_kl_sum: float = 0.0
+    bernoulli_ep_tr_hits: int = 0
+    bernoulli_ep_ess_ratio_sum: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         dec, hard = max(self.decision_turns, 1), max(self.hard_turns, 1)
@@ -246,6 +252,7 @@ class V8SearchTelemetry:
         jdfa_r = self.joint_dfa_roots
         mis_r = self.mis_roots
         cess_r = self.cube_ess_roots
+        bep_r = self.bernoulli_ep_roots
         out = {
             k: v
             for k, v in asdict(self).items()
@@ -253,6 +260,7 @@ class V8SearchTelemetry:
             and (jdfa_r > 0 or not k.startswith("joint_dfa_"))
             and (mis_r > 0 or not k.startswith("mis_"))
             and (cess_r > 0 or not k.startswith("cube_ess_"))
+            and (bep_r > 0 or not k.startswith("bernoulli_ep_"))
         }
         out.update(
             hard_turn_rate=self.hard_turns / float(dec),
@@ -281,6 +289,12 @@ class V8SearchTelemetry:
             out.update(
                 cube_ess_slot=self.cube_ess_slot_sum / float(cess_r),
                 cube_ess_hidden=self.cube_ess_hidden_sum / float(cess_r),
+            )
+        if bep_r > 0:
+            out.update(
+                bernoulli_ep_kl_mean=self.bernoulli_ep_kl_sum / float(bep_r),
+                bernoulli_ep_tr_hit_rate=self.bernoulli_ep_tr_hits / float(bep_r),
+                bernoulli_ep_ess_ratio_mean=self.bernoulli_ep_ess_ratio_sum / float(bep_r),
             )
         return out
 
@@ -514,7 +528,8 @@ class V8SearchEngine:
         ) in ("box_split_cube", "rank_cube")
         use_cv = bool(getattr(self.cfg, "use_residual_cv", False))
         has_dep_g = bool(self.cfg.dep_phys_gamma) and any(x != 0.0 for x in self.cfg.dep_phys_gamma)
-        if (self.infonce_use_physics or has_dep_g or use_cube or use_cv) and float(
+        use_bep = float(getattr(self.cfg, "bernoulli_ep_tau", 0.0)) > 0.0
+        if (self.infonce_use_physics or has_dep_g or use_bep or use_cube or use_cv) and float(
             self.cfg.safebayes_eta
         ) > 0.0:
             self._phys_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v8-phys")
@@ -557,6 +572,7 @@ class V8SearchEngine:
         | None = None,
         precomputed_phys: np.ndarray | None = None,
         precomputed_sc_ic: np.ndarray | None = None,
+        b2_danger_h: np.ndarray | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         return sample_hard_worlds(
             cfg=self.cfg,
@@ -592,6 +608,7 @@ class V8SearchEngine:
             precomputed_proposal=precomputed_proposal,
             precomputed_phys=precomputed_phys,
             precomputed_sc_ic=precomputed_sc_ic,
+            b2_danger_h=b2_danger_h,
         )
 
     def _submit_flat(self, flat_np: np.ndarray, bucket: int, m_idx: int) -> Any:
@@ -954,6 +971,7 @@ class V8SearchEngine:
         sb_list, aids = [bytes(b) for b in sb_raw], np.asarray(aids_32, dtype=np.int32)
         b1_h = b1_all[h_slots] if b1_all is not None else None
         b2_h = b2_wait_all[h_slots] if b2_wait_all is not None else None
+        b2_danger_h = b2_danger_all[h_slots] if b2_danger_all is not None else None
         enc_idx = (
             (h_slots + np.int32(enc_row_offset))
             if (enc_all is not None and int(enc_row_offset) != 0)
@@ -982,6 +1000,7 @@ class V8SearchEngine:
             "desc_hard": desc_hard,
             "b1_h": b1_h,
             "b2_h": b2_h,
+            "b2_danger_h": b2_danger_h,
             "enc_all": enc_all,
             "enc_idx": enc_idx,
             "seq_c": seq_c,
@@ -1021,6 +1040,7 @@ class V8SearchEngine:
             "snap_mask": gated["snap_mask"],
             "shortlist_tile_faces": gated["sl_faces"],
             "enc_indices": gated["enc_idx"],
+            "b2_danger_h": gated.get("b2_danger_h"),
         }
         if want_s2_ctx:
             shw_kw["rank_cube_stage2_ctx"] = s2_ctx
@@ -1475,9 +1495,12 @@ class V8SearchEngine:
             t_ext,
             c_feat,
         )
+        want_b2d = bool(self.cfg.inject_safe_shortlist) or (
+            float(getattr(self.cfg, "bernoulli_ep_tau", 0.0)) > 0.0
+        )
         fetch_keys = (
             ("action_logits", "b1_probs", "b2_wait_probs", "b2_danger_probs")
-            if self.cfg.inject_safe_shortlist
+            if want_b2d
             else ("action_logits", "b1_probs", "b2_wait_probs")
         )
         fetch = {k: fwd[k] for k in fetch_keys if k in fwd}
@@ -1613,9 +1636,12 @@ class V8SearchEngine:
         )
 
         fwd = self.root_actor_fn(tok_m, ev_m, el_m, db_m, lc_m, t_ext_m, c_feat_m)
+        want_b2d = bool(self.cfg.inject_safe_shortlist) or (
+            float(getattr(self.cfg, "bernoulli_ep_tau", 0.0)) > 0.0
+        )
         fetch_keys = (
             ("action_logits", "b1_probs", "b2_wait_probs", "b2_danger_probs")
-            if self.cfg.inject_safe_shortlist
+            if want_b2d
             else ("action_logits", "b1_probs", "b2_wait_probs")
         )
         fetch = {k: fwd[k] for k in fetch_keys if k in fwd}
@@ -1710,9 +1736,10 @@ class V8SearchEngine:
             )
             dep_g = parse_dep_phys_gamma(getattr(self.cfg, "dep_phys_gamma", ()))
             has_dep_g = len(dep_g) == 6 and any(x != 0.0 for x in dep_g)
+            use_bep = float(getattr(self.cfg, "bernoulli_ep_tau", 0.0)) > 0.0
             want_cv = bool(getattr(self.cfg, "use_residual_cv", False))
             need_phys = bool(
-                (use_ic and self.infonce_use_physics) or has_dep_g or use_cube or want_cv
+                (use_ic and self.infonce_use_physics) or has_dep_g or use_bep or use_cube or want_cv
             )
 
             proposals = [
@@ -2081,6 +2108,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--k-prop", type=int, default=192)
     ap.add_argument("--infonce-temp", type=float, default=1.0)
     ap.add_argument("--dep-gamma", dest="dep_phys_gamma", default="")
+    ap.add_argument("--bernoulli-ep-tau", type=float, default=0.0)
+    ap.add_argument("--bernoulli-ep-eta", type=float, default=0.70)
     ap.add_argument("--oracle-belief", action="store_true")
     ap.add_argument("--num-threads", type=int, default=18)
     ap.add_argument("--json-out", default="")
