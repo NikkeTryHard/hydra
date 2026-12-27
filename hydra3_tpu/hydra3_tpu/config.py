@@ -1209,6 +1209,8 @@ class V72RlConfig:
     eval_ema_beta: float = 0.0  # >0.0 (e.g. 0.996) => decoupled slow eval/checkpoint EMA
     privq_ema_beta: float = 0.95
     ref_reset_every: int = 0
+    ref_reset_early_every: int = 0
+    ref_reset_early_until_gen: int = 0
     enable_edm2_ema: bool = False  # EDM2 dual power-function EMA profiles (arXiv:2312.02696)
     edm2_sigmas: tuple[float, ...] = (0.05, 0.10)
     edm2_snap_every: int = 0  # MRG-0: >0 => persist step-tagged EDM2 snapshots for post-hoc synth
@@ -1426,16 +1428,27 @@ class V72RlConfig:
                 raise ValueError(
                     f"{_fname} must be finite and >= 0.0, got {getattr(self, _fname)!r}"
                 )
+        if int(self.ref_reset_every) < 0:
+            raise ValueError(f"ref_reset_every must be >= 0, got {self.ref_reset_every!r}")
+        if int(self.ref_reset_early_every) < 0:
+            raise ValueError(
+                f"ref_reset_early_every must be >= 0, got {self.ref_reset_early_every!r}"
+            )
+        if int(self.ref_reset_early_until_gen) < 0:
+            raise ValueError(
+                f"ref_reset_early_until_gen must be >= 0, got {self.ref_reset_early_until_gen!r}"
+            )
         if self.kl_ref_frozen_bc:
             if self.kl_ema_forward:
                 raise ValueError(
                     "kl_ref_frozen_bc=True requires kl_ema_forward=False (Reverse-KL only; "
                     "Forward-KL to BC was empirically falsified at -9.67 PL120 in F5)"
                 )
-            if int(self.ref_reset_every) > 0:
+            if int(self.ref_reset_every) > 0 or int(self.ref_reset_early_every) > 0:
                 raise ValueError(
                     "kl_ref_frozen_bc=True is mutually exclusive with ref_reset_every > 0 "
-                    f"(got ref_reset_every={self.ref_reset_every})"
+                    f"(got ref_reset_every={self.ref_reset_every}, "
+                    f"ref_reset_early_every={self.ref_reset_early_every})"
                 )
         ks_temp = float(self.kickstart_temp)
         if (not math.isfinite(ks_temp)) or ks_temp <= 0.0:

@@ -2137,6 +2137,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="NashPG periodic hard KL-reference snapshot cadence in gens (0 => track actor_ema)",
     )
     p.add_argument(
+        "--ref-reset-early-every",
+        type=int,
+        default=0,
+        help=(
+            "Optional shorter early NashPG KL-reference reset cadence in gens while "
+            "gen <= --ref-reset-early-until-gen (0 => disabled, always use --ref-reset-every)"
+        ),
+    )
+    p.add_argument(
+        "--ref-reset-early-until-gen",
+        type=int,
+        default=0,
+        help=(
+            "Inclusive generation threshold through which --ref-reset-early-every overrides "
+            "--ref-reset-every (0 => disabled)"
+        ),
+    )
+    p.add_argument(
         "--enable-edm2-ema",
         action=argparse.BooleanOptionalAction,
         default=False,
@@ -2957,6 +2975,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args.cautious_wd = bool(args.cautious_wd) if args.cautious_wd is not None else False
     if int(args.ref_reset_every) < 0:
         raise ValueError(f"--ref-reset-every must be >= 0, got {args.ref_reset_every}")
+    if int(args.ref_reset_early_every) < 0:
+        raise ValueError(f"--ref-reset-early-every must be >= 0, got {args.ref_reset_early_every}")
+    if int(args.ref_reset_early_until_gen) < 0:
+        raise ValueError(
+            f"--ref-reset-early-until-gen must be >= 0, got {args.ref_reset_early_until_gen}"
+        )
     if int(args.soup_save_every) < 0:
         raise ValueError(f"--soup-save-every must be >= 0, got {args.soup_save_every}")
     if not (0.0 <= float(args.soup_start_frac) <= 1.0):
@@ -3143,10 +3167,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                 "--kl-ref-frozen-bc requires --no-kl-ema-forward (Reverse-KL only; "
                 "Forward-KL to BC was empirically falsified at -9.67 PL120 in F5)."
             )
-        if int(args.ref_reset_every) > 0:
+        if int(args.ref_reset_every) > 0 or int(args.ref_reset_early_every) > 0:
             raise ValueError(
                 "--kl-ref-frozen-bc is mutually exclusive with --ref-reset-every > 0 "
-                f"(got --ref-reset-every={args.ref_reset_every})."
+                f"(got --ref-reset-every={args.ref_reset_every}, "
+                f"--ref-reset-early-every={args.ref_reset_early_every})."
             )
         kl_ref_explicit = str(args.kl_ref_ckpt).strip()
         init_actor_arg = str(args.init_actor).strip()
@@ -3254,6 +3279,7 @@ def _check_alerts(
     hist: list[dict[str, float]] | None = None,
     *,
     kl_ref_frozen_bc: bool = False,
+    ref_reset_every: int = 0,
 ) -> list[dict[str, Any]]:
     """Calibrated inline TPU alerts aligned 1:1 with `clearml_v72_tailer.py:AlertState`."""
     alerts: list[dict[str, Any]] = []
@@ -3317,8 +3343,15 @@ def _check_alerts(
         kle_vals = [float(x["kl_ema"]) for x in stepped_recent[-5:] if "kl_ema" in x]
         if len(kle_vals) >= 5:
             mean_kle = sum(kle_vals) / len(kle_vals)
-            kl_ema_red = 1.50 if kl_ref_frozen_bc else 0.35
-            kl_ema_yel = 0.75 if kl_ref_frozen_bc else 0.15
+            if kl_ref_frozen_bc:
+                kl_ema_red = 1.50
+                kl_ema_yel = 0.75
+            elif from_scratch and (g < 384) and (int(ref_reset_every) > 0):
+                kl_ema_red = 0.80
+                kl_ema_yel = 0.40
+            else:
+                kl_ema_red = 0.35
+                kl_ema_yel = 0.15
             if mean_kle > kl_ema_red:
                 alerts.append(
                     {"level": "RED", "rule": "kl_ema_divergence", "gen": g, "val": mean_kle}
@@ -4322,6 +4355,8 @@ def main() -> None:
         ema_beta=args.ema_beta,
         eval_ema_beta=args.eval_ema_beta,
         ref_reset_every=int(args.ref_reset_every),
+        ref_reset_early_every=int(args.ref_reset_early_every),
+        ref_reset_early_until_gen=int(args.ref_reset_early_until_gen),
         enable_edm2_ema=bool(args.enable_edm2_ema),
         edm2_sigmas=edm2_sigmas,
         edm2_snap_every=int(args.edm2_snap_every),
@@ -4543,6 +4578,10 @@ def main() -> None:
             extra_flags.append(f"kl_ema_pow={rl_cfg.kl_ema_power:g}")
     if rl_cfg.kl_ref_frozen_bc:
         extra_flags.append("kl_ref_frozen_bc=1")
+    if rl_cfg.ref_reset_early_every > 0 and rl_cfg.ref_reset_early_until_gen > 0:
+        extra_flags.append(
+            f"ref_reset_early={rl_cfg.ref_reset_early_every}@{rl_cfg.ref_reset_early_until_gen}"
+        )
     if float(args.core_muon_lr_mult) > 0.0:
         extra_flags.append(f"core_muon_lr_mult={float(args.core_muon_lr_mult):g}")
     if float(args.loop_kd_weight) > 0.0:
@@ -5838,7 +5877,12 @@ def main() -> None:
                     m["league_pool_size"] = float(len(league_pool))
                     m["league_purged_slots"] = float(n_purged)
 
-            alerts = _check_alerts(m, alert_hist, kl_ref_frozen_bc=bool(rl_cfg.kl_ref_frozen_bc))
+            alerts = _check_alerts(
+                m,
+                alert_hist,
+                kl_ref_frozen_bc=bool(rl_cfg.kl_ref_frozen_bc),
+                ref_reset_every=int(rl_cfg.ref_reset_every),
+            )
             alert_hist.append(m)
             if len(alert_hist) > 20:
                 alert_hist.pop(0)

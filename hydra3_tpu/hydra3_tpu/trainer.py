@@ -5540,13 +5540,14 @@ class Hydra3TpuTrainer:
     def _should_sync_kl_ref(self, *, actor_stepped: bool, gen: int) -> bool:
         """Return True iff the KL reference weights & packed caches should refresh after `gen`."""
         rl_cfg = self.rl_cfg
+        reset_every = int(rl_cfg.ref_reset_every)
+        early_ev = int(getattr(rl_cfg, "ref_reset_early_every", 0))
+        early_until = int(getattr(rl_cfg, "ref_reset_early_until_gen", 0))
+        eff_reset_every = early_ev if (early_ev > 0 and gen <= early_until) else reset_every
         return bool(
             actor_stepped
             and (not rl_cfg.kl_ref_frozen_bc)
-            and (
-                rl_cfg.ref_reset_every <= 0
-                or (gen - self._last_kl_ref_gen) >= rl_cfg.ref_reset_every
-            )
+            and (reset_every <= 0 or (gen - self._last_kl_ref_gen) >= eff_reset_every)
         )
 
     @staticmethod
