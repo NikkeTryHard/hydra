@@ -5176,7 +5176,7 @@ public:
                 act_cnt.fetch_add(loc, std::memory_order_relaxed);
             }
         };
-        if (n_work <= 1) {
+        if (n_work <= kStepSerialMaxWork) {
             run_range(0, n_work);
         } else {
             const int step_chunk = compute_step_chunk(n_work);
@@ -5577,7 +5577,7 @@ public:
                     act_cnt.fetch_add(loc, std::memory_order_relaxed);
                 }
             };
-            if (n_work <= 1) {
+            if (n_work <= kStepSerialMaxWork) {
                 run_step(0, n_work);
             } else {
                 const int step_chunk = compute_step_chunk(n_work);
@@ -6013,7 +6013,16 @@ public:
     }
 
 private:
+    // Serial fast-path threshold for rollout wave stepping: avoids waking 18-32 WorkPool
+    // threads (spin/futex/barrier overhead) on tiny S4W tail plies (n_work = 2..24).
+    // Safe and 100% bit-exact because each lane/pub_slot writes disjoint state with zero
+    // thread-index dependence and only accumulates an exact integer active count.
+    static constexpr int kStepSerialMaxWork = 24;
+
     [[nodiscard]] int compute_step_chunk(int n_work) const noexcept {
+        if (n_work <= kStepSerialMaxWork) {
+            return std::max(1, n_work);
+        }
         if (n_work <= 128) {
             return 1;
         }

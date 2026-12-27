@@ -6285,9 +6285,9 @@ def test_wave31a_merged_cohort_search_bit_exact_parity() -> None:
                 max_t = 5 if cohort == 0 else 4
                 if t >= max_t:
                     return {"cohort_done": True, "n_hero": 0, "n_opp": 0, "n_alive": 0}
-                # Tick 0: high n_alive (20 per cohort -> 40 > 32 cap);
-                # Ticks 1..max_t-1: n_alive drops to 6 per cohort (12 <= 32 -> enters tail merge!).
-                n_alive = 20 if (t == 0 or not enable_merge) else 6
+                # Tick 0: high n_alive (33 per cohort -> 66 > 2*32=64 search cap);
+                # Ticks 1..max_t-1: n_alive drops to 6 per cohort (12 <= 64 -> enters tail merge!).
+                n_alive = 33 if (t == 0 or not enable_merge) else 6
                 n_h = 3 if t < 3 else (2 if cohort == 0 else 1)
                 n_o = 3 if (cohort == 0 or t != 2) else 0
                 b_s = 32
@@ -9746,6 +9746,25 @@ def test_wave120a_win1a_s4w_no_split_and_no_e1_s4w_merge() -> None:
             merge_s4w_within_wave_cap=True,
         )
         eng.select_cohort_actions(0, prep)
+        assert (
+            V8SearchEngine(
+                cfg=cfg,
+                mext=_Mext(),
+                eval_pool=_ExtPool(),
+                sp=pool,
+                root_actor_fn=lambda *_a: {"action_logits": lg},
+                portfolio_infer_params=("p0",),
+                portfolio_rollout_jits=({},),
+                pub_splits=pub_splits,
+                rollout_buckets=buckets,
+                wave_cap=1024,
+                u4_payoff=np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32),
+                sharding=None,
+                b2_logit_bias=0.0,
+                is_cpu=False,
+            ).merge_s4w_within_wave_cap
+            is False
+        )
         if seq_h:
             e1_s1 = [
                 i
@@ -11326,11 +11345,13 @@ def test_wave136d_3v1_anti_gridlock_mp_pikl_margin_gate_ggse() -> None:
             all_challengers_leaky: bool = False,
             equal_tie: bool = False,
             emit_root_seat: bool = False,
+            pad_u4_rows: int = 0,
         ) -> None:
             self.expose_u4 = expose_u4
             self.all_challengers_leaky = all_challengers_leaky
             self.equal_tie = equal_tie
             self.emit_root_seat = emit_root_seat
+            self.pad_u4_rows = int(pad_u4_rows)
             base0: dict[str, Any] = {}
             if eager_slot0:
                 base0 = {"leaf_util": np.zeros((16,), dtype=np.float32)}
@@ -11377,7 +11398,12 @@ def test_wave136d_3v1_anti_gridlock_mp_pikl_margin_gate_ggse() -> None:
                 )
                 slot_d["root_seat"] = np.repeat(r_seats, k_st)
             if self.expose_u4:
-                slot_d["leaf_util4"] = u4
+                if self.pad_u4_rows > n_lanes:
+                    u4_buf = np.full((self.pad_u4_rows, 4), np.nan, dtype=np.float32)
+                    u4_buf[:n_lanes, 1:4] = u4[:, 1:4]
+                    slot_d["leaf_util4"] = u4_buf
+                else:
+                    slot_d["leaf_util4"] = u4
             self.slots[sid] = slot_d
             return 0  # Immediately latched -> exercises _finish directly.
 
@@ -11473,7 +11499,7 @@ def test_wave136d_3v1_anti_gridlock_mp_pikl_margin_gate_ggse() -> None:
     # 5d) Defect #3 regression (MAJOR): seq_halving Stage-1 pruning uses q_opps_acc so clean
     #     winner `2` (+1.8, leak 0.0) survives ahead of leaky `1` (+2.0, leak 3.0) & `3` (+1.9,
     #     leak 2.0) under BOTH mp_pikl_leak_weight=0.25 AND margin_gate_tau_m=0.10!
-    sp_sh_mp = _MockPool4(expose_u4=True, eager_slot0=True)
+    sp_sh_mp = _MockPool4(expose_u4=True, eager_slot0=True, pad_u4_rows=6144)
     cfg_sh_mp = V8SearchConfig(
         cand_ckpt="a.st",
         opp_ckpt="b.st",

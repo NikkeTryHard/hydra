@@ -2482,11 +2482,17 @@ def _resolve_tail_merge_alive_cap(
 
     0-ply evaluation (and selectors without `select_merged_cohort_actions`) keeps the
     conservative `256` cap so 0-ply ping-pong overlap stays untouched. Search mode with
-    a merged dual-cohort selector merges up to `buckets[-1]` (e.g. `1024`), cutting
-    tail search ticks in half with zero new XLA compiles.
+    a merged dual-cohort selector merges up to `min(2 * buckets[-1], 2 * cfg_cohort_batch,
+    2 * cohort_b)` (e.g. `2048` when `cohort_b=1024, buckets[-1]=1024`), because in
+    bidirectional `1v3`/`3v1` evaluation `n_hero ~= 0.5 * n_alive` and
+    `n_opp ~= 0.5 * n_alive`; `_can_merge_hero_counts(..., max_bucket)` and
+    `_can_merge_opp_preps(..., max_bucket)` strictly enforce `<= max_bucket` on both
+    neural batches so zero new XLA compiles can ever be triggered.
     """
-    base_cap = int(buckets[-1]) if has_merged_hero_selector else 256
-    return min(base_cap, int(cfg_cohort_batch), int(cohort_b))
+    if not has_merged_hero_selector:
+        return min(256, int(cfg_cohort_batch), int(cohort_b))
+    max_bucket = int(buckets[-1])
+    return min(2 * max_bucket, 2 * int(cfg_cohort_batch), 2 * int(cohort_b))
 
 
 def _can_merge_hero_counts(

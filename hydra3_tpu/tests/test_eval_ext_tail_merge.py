@@ -2,7 +2,10 @@
 
 Covers:
 1. `merge_alive_cap` resolution: 256 in 0-ply (and non-merged selectors) vs
-   `min(buckets[-1], cohort_batch, cohort_b)` in search mode with `select_merged_cohort_actions`.
+   `min(2 * buckets[-1], 2 * cohort_batch, 2 * cohort_b)` in search mode with
+   `select_merged_cohort_actions` (e.g. `2048` at `cohort_b=1024, max_bucket=1024`),
+   while `_can_merge_hero_counts` and `_can_merge_opp_preps` strictly enforce
+   `<= max_bucket` so zero new XLA bucket traces can ever be triggered.
 2. Non-sticky fallback on transient `n_opp0 + n_opp1 > buckets[-1]` spikes vs permanent
    disable on structural opponent key incompatibility.
 3. Safe `n_hero0 + n_hero1 <= buckets[-1]` guard on both lockstep entry and continuation
@@ -359,12 +362,12 @@ def _run_mock_eval(
 
 
 def test_resolve_tail_merge_alive_cap_modes() -> None:
-    """0-ply stays capped at 256; merged search selector scales up to buckets[-1]."""
+    """0-ply stays capped at 256; merged search selector scales up to 2 * min(max_b, cfg, pool)."""
     buckets_1024 = (32, 64, 128, 256, 512, 1024)
     buckets_512 = (32, 64, 128, 256, 512)
     buckets_128 = (32, 64, 128)
 
-    # 0-ply (or selector without select_merged_cohort_actions) keeps 256 cap.
+    # 0-ply (or selector without select_merged_cohort_actions) keeps 256 cap unchanged.
     assert (
         ext_mod._resolve_tail_merge_alive_cap(
             buckets_1024, 1024, 1024, has_merged_hero_selector=False
@@ -380,35 +383,35 @@ def test_resolve_tail_merge_alive_cap_modes() -> None:
         == 192
     )
 
-    # Search mode with merged dual-cohort selector raises cap to min(buckets[-1], cfg, pool).
+    # Search mode with merged dual-cohort selector raises cap to 2 * min(buckets[-1], cfg, pool).
     assert (
         ext_mod._resolve_tail_merge_alive_cap(
             buckets_1024, 1024, 1024, has_merged_hero_selector=True
         )
-        == 1024
+        == 2048
     )
     assert (
         ext_mod._resolve_tail_merge_alive_cap(
             buckets_1024, 768, 1024, has_merged_hero_selector=True
         )
-        == 768
+        == 1536
     )
     assert (
         ext_mod._resolve_tail_merge_alive_cap(
             buckets_512, 1024, 1024, has_merged_hero_selector=True
         )
-        == 512
+        == 1024
     )
     assert (
         ext_mod._resolve_tail_merge_alive_cap(
             buckets_1024, 1024, 512, has_merged_hero_selector=True
         )
-        == 512
+        == 1024
     )
 
 
 def test_early_tail_merge_1024_search_vs_256_zero_ply() -> None:
-    """At n_alive_0 + n_alive_1 == 800 (in (256, 1024]), search merges while 0-ply does not."""
+    """At n_alive_0 + n_alive_1 == 800 (in (256, 2048]), search merges while 0-ply does not."""
     buckets = (32, 64, 128, 256, 512, 1024)
 
     # Use small b_s=8 arrays while reporting realistic n_alive=400 per cohort (sum=800).
@@ -427,12 +430,12 @@ def test_early_tail_merge_1024_search_vs_256_zero_ply() -> None:
             cohort,
             tick,
             b_s=8,
-            n_alive=600,
+            n_alive=1025,
             n_hero=3,
             n_opp=4,
         )
 
-    # 1) Search mode with merged selector: 400 + 400 = 800 <= 1024 -> merges immediately!
+    # 1) Search mode with merged selector: 400 + 400 = 800 <= 2048 -> merges immediately!
     res_search = _run_mock_eval(
         opp_type="mortal0308",
         cohort_batch=1024,
@@ -480,6 +483,80 @@ def test_early_tail_merge_1024_search_vs_256_zero_ply() -> None:
     assert len(res_single_sel["single_hero_calls"]) == 9
 
 
+def test_early_tail_merge_2048_search_enforces_max_bucket_guards() -> None:
+    """Search merges at n_alive_0 + n_alive_1 == 2048 while rejecting >1024 hero or opp ticks."""
+    buckets = (32, 64, 128, 256, 512, 1024)
+
+    # Direct guard checks at max_bucket=1024 (bidirectional 1v3/3v1 split around 512/512).
+    assert ext_mod._can_merge_hero_counts({"n_hero": 512}, {"n_hero": 512}, 1024)
+    assert not ext_mod._can_merge_hero_counts({"n_hero": 513}, {"n_hero": 512}, 1024)
+    p_opp_ok0 = _make_mortal_prep(0, 0, b_s=513, n_alive=1024, n_hero=512, n_opp=512)
+    p_opp_ok1 = _make_mortal_prep(1, 0, b_s=513, n_alive=1024, n_hero=512, n_opp=512)
+    p_opp_hi1 = _make_mortal_prep(1, 0, b_s=513, n_alive=1024, n_hero=511, n_opp=513)
+    assert ext_mod._can_merge_opp_preps(p_opp_ok0, p_opp_ok1, "mortal0308", 1024)
+    assert not ext_mod._can_merge_opp_preps(p_opp_ok0, p_opp_hi1, "mortal0308", 1024)
+
+    # End-to-end at cohort_batch=1024, n_alive=1024+1024=2048:
+    # - tick 0: n_hero=500+500=1000 <= 1024, n_opp=500+500=1000 <= 1024 -> merges!
+    # - tick 1: n_hero=520+520=1040 > 1024 -> _can_merge_hero_counts rejects cleanly!
+    # - tick 2: n_opp=520+520=1040 > 1024 -> _can_merge_opp_preps rejects cleanly!
+    # - ticks 3..5: n_hero=480+480=960 <= 1024, n_opp=480+480=960 <= 1024 -> resumes merge!
+    def _prep_2048(cohort: int, tick: int) -> dict[str, Any]:
+        if tick == 0:
+            nh, no = 500, 500
+        elif tick == 1:
+            nh, no = 520, 480
+        elif tick == 2:
+            nh, no = 480, 520
+        else:
+            nh, no = 480, 480
+        return _make_mortal_prep(
+            cohort,
+            tick,
+            b_s=520,
+            n_alive=1024,
+            n_hero=nh,
+            n_opp=no,
+        )
+
+    res_merged = _run_mock_eval(
+        opp_type="mortal0308",
+        cohort_batch=1024,
+        nn_buckets=buckets,
+        prep_fn=_prep_2048,
+        selector_mode="merged",
+        max_ticks_by_cohort=(6, 5),
+    )
+    res_ref = _run_mock_eval(
+        opp_type="mortal0308",
+        cohort_batch=1024,
+        nn_buckets=buckets,
+        prep_fn=_prep_2048,
+        selector_mode="single_only",
+        max_ticks_by_cohort=(6, 5),
+    )
+    assert res_merged["per_cohort"] == res_ref["per_cohort"]
+    assert len(res_merged["merged_hero_calls"]) >= 3
+    assert all(h0 + h1 <= 1024 for h0, h1 in res_merged["merged_hero_calls"])
+    assert all(sz <= 1024 for sz in res_merged["opp_launch_sizes"])
+    assert len(res_merged["opp_launch_sizes"]) < len(res_ref["opp_launch_sizes"])
+    assert len(res_merged["single_hero_calls"]) >= 2
+
+    # 0-ply remains strictly unmerged at n_alive=1024+1024=2048 (cap stays 256).
+    res_0ply = _run_mock_eval(
+        opp_type="mortal0308",
+        cohort_batch=1024,
+        nn_buckets=buckets,
+        prep_fn=_prep_2048,
+        selector_mode="none",
+        max_ticks_by_cohort=(6, 5),
+    )
+    assert res_0ply["per_cohort"] == res_ref["per_cohort"]
+    assert len(res_0ply["opp_launch_sizes"]) == 11
+    assert len(res_0ply["zero_ply_hero_batches"]) == 11
+    assert all(bsz <= 1024 for bsz in res_0ply["zero_ply_hero_batches"])
+
+
 def test_transient_n_opp_spike_falls_back_once_and_resumes() -> None:
     """Transient n_opp0 + n_opp1 > buckets[-1] never latches tail_merge_disabled permanently."""
     # Unit checks distinguishing structural compatibility from transient bucket capacity.
@@ -506,7 +583,7 @@ def test_transient_n_opp_spike_falls_back_once_and_resumes() -> None:
         ) -> Callable[[int, int], dict[str, Any]]:
             def _fn(cohort: int, tick: int) -> dict[str, Any]:
                 n_o = sn if tick == st else 4
-                n_al = 24 if high_alive else 10
+                n_al = 36 if high_alive else 10
                 if ot == "mortal0308":
                     return _make_mortal_prep(
                         cohort, tick, b_s=32, n_alive=n_al, n_hero=4, n_opp=n_o
@@ -597,7 +674,7 @@ def test_structural_incompatibility_permanently_disables_tail_merge() -> None:
             cohort,
             tick,
             b_s=16,
-            n_alive=12,
+            n_alive=20,
             n_hero=3,
             n_opp=4,
             drop_opp_mask=(tick == 0),
@@ -641,7 +718,7 @@ def test_n_hero_sum_guards_lockstep_entry_and_continuation() -> None:
         ) -> Callable[[int, int], dict[str, Any]]:
             def _fn(cohort: int, tick: int) -> dict[str, Any]:
                 n_h = sn if tick == st else 4
-                n_al = 24 if high_alive else 10
+                n_al = 36 if high_alive else 10
                 return _make_mortal_prep(cohort, tick, b_s=32, n_alive=n_al, n_hero=n_h, n_opp=4)
 
             return _fn
@@ -686,11 +763,11 @@ def test_pingpong_drain_into_transient_spike_resumes_lockstep() -> None:
 
     def _make_fn(*, high_alive_always: bool) -> Callable[[int, int], dict[str, Any]]:
         def _fn(cohort: int, tick: int) -> dict[str, Any]:
-            # Ticks 0..1: above merge_alive_cap (24 + 24 = 48 > 32) so ping-pong runs with
+            # Ticks 0..1: above merge_alive_cap (36 + 36 = 72 > 64) so ping-pong runs with
             # host_future / staged_handle / tpu_pending in flight.
             # Tick 2: n_alive drops <= 32 right on a transient n_opp spike (20 + 20 = 40 > 32).
             # Ticks 3..6: normal tail counts -> must enter merged lockstep cleanly.
-            n_al = 24 if (high_alive_always or tick <= 1) else 10
+            n_al = 36 if (high_alive_always or tick <= 1) else 10
             n_o = 20 if tick == 2 else 4
             return _make_mortal_prep(cohort, tick, b_s=32, n_alive=n_al, n_hero=4, n_opp=n_o)
 
@@ -1097,6 +1174,7 @@ if __name__ == "__main__":
     for _fn in (
         test_resolve_tail_merge_alive_cap_modes,
         test_early_tail_merge_1024_search_vs_256_zero_ply,
+        test_early_tail_merge_2048_search_enforces_max_bucket_guards,
         test_transient_n_opp_spike_falls_back_once_and_resumes,
         test_structural_incompatibility_permanently_disables_tail_merge,
         test_n_hero_sum_guards_lockstep_entry_and_continuation,

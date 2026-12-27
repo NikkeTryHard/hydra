@@ -937,7 +937,7 @@ class V8SearchEngine:
     def __post_init__(self) -> None:
         self.u4_payoff = np.asarray(self.u4_payoff, dtype=np.float32)
         if self.merge_s4w_within_wave_cap is None:
-            self.merge_s4w_within_wave_cap = not bool(self.is_cpu)
+            self.merge_s4w_within_wave_cap = False
         if self.batch_merged_cohort_prep is None:
             self.batch_merged_cohort_prep = not bool(self.is_cpu)
         self.num_slots = detect_pool_num_slots(self.sp, self.num_slots)
@@ -1152,12 +1152,12 @@ class V8SearchEngine:
                         "SearchPool slot view is missing 'leaf_util4', which is required when "
                         "--mp-pikl-leak-weight > 0 or --margin-gate-tau-m >= 0."
                     )
-                lu4_arr = np.asarray(lu4_raw, dtype=np.float64)
-                if lu4_arr.ndim != 2 or lu4_arr.shape[0] < n_l or lu4_arr.shape[1] != 4:
+                lu4_view = np.asarray(lu4_raw)
+                if lu4_view.ndim != 2 or lu4_view.shape[0] < n_l or lu4_view.shape[1] != 4:
                     raise RuntimeError(
-                        f"SearchPool 'leaf_util4' must have shape [>={n_l}, 4], got {lu4_arr.shape}"
+                        f"SearchPool 'leaf_util4' must have shape [>={n_l}, 4], got {lu4_view.shape}"
                     )
-                lu4 = lu4_arr[:n_l, 1:4].reshape(-1, k_w, 3)
+                lu4 = lu4_view[:n_l, 1:4].astype(np.float64, copy=False).reshape(-1, k_w, 3)
             rs_arr: np.ndarray | None = None
             if root_seats_out is not None and "root_seat" in sv:
                 rs_arr = np.asarray(sv["root_seat"][:n_l], dtype=np.int32)
@@ -1494,9 +1494,8 @@ class V8SearchEngine:
         q_opps_acc: list[np.ndarray] | None = None,
         root_seats_out: np.ndarray | None = None,
     ) -> None:
-        has_mixed_s4w = (
-            is_s4w_hard is not None and bool(np.any(~is_s4w_hard)) and bool(np.any(is_s4w_hard))
-        )
+        # Win #1a: always keep E1 and S4W segregated (merge_within_wave_cap=False) so
+        # 256-ply S4W stragglers never delay E1 stage completion/pruning or clear is_s4w=True.
         waves = plan_model_grouped_crn_waves(
             root_cpos,
             root_cact,
@@ -1506,7 +1505,7 @@ class V8SearchEngine:
             self.wave_cap,
             self.rollout_buckets,
             is_s4w_hard=is_s4w_hard,
-            merge_within_wave_cap=bool(self.merge_s4w_within_wave_cap) and (not has_mixed_s4w),
+            merge_within_wave_cap=False,
         )
         self._run_wave_scheduler(
             sb_list,
