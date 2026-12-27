@@ -2433,6 +2433,7 @@ def _sample_worlds_semi_oracle_chunk(
     mode: str,
     shortlist_tile_faces: np.ndarray | None = None,
     payoff: Sequence[float] | np.ndarray | None = None,
+    residual_cv_ctx: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, float]]:
     """Sample proposal pool, score base log-weights, condition on truth mask, then resample."""
     k_w = int(cfg.k_worlds)
@@ -2621,6 +2622,7 @@ def _sample_worlds_semi_oracle_chunk(
             rank_cap_mode=use_rank_cube,
             use_action_diff_features=use_rank_cube,
             payoff=payoff,
+            residual_cv_ctx_out=residual_cv_ctx,
         )
         return w_o, wv_o, wt_o, c_stats
     threat_keys = rt.compute_world_threat_keys_np(
@@ -2630,9 +2632,30 @@ def _sample_worlds_semi_oracle_chunk(
         cand_tile_mask=ctm,
     )
     r_seed = seed_c ^ 0xA0761D6478BD642F
+    rmeta_so: dict[str, np.ndarray] | None = {} if residual_cv_ctx is not None else None
     w_o, wv_o, _ = rt.infonce_systematic_resample_np(
-        w_cond, wv_cond, lw_cond, k_w, 1.0, r_seed, sort_keys=threat_keys
+        w_cond,
+        wv_cond,
+        lw_cond,
+        k_w,
+        1.0,
+        r_seed,
+        sort_keys=threat_keys,
+        resample_meta_out=rmeta_so,
     )
+    if residual_cv_ctx is not None and rmeta_so is not None:
+        from hydra3_v8.balanced_compress import compute_per_action_settlement_control_np
+
+        sl_f = rt._resolve_shortlist_faces_np(len(sb_c), shortlist_tile_faces, ctm)
+        ctrl_a = compute_per_action_settlement_control_np(phys_raw, tok_c, sl_f, payoff=payoff)
+        rt._populate_residual_cv_ctx_np(
+            residual_cv_ctx,
+            rmeta_so["p_norm"],
+            rmeta_so["has_valid"],
+            ctrl_a,
+            rmeta_so["chosen_idx"],
+            sl_f,
+        )
     return w_o, wv_o, wv_o.astype(np.float64), c_stats
 
 
@@ -2685,6 +2708,7 @@ def _eval_config_on_bank(
             "k_worlds": 0,
             "effective_k_worlds": 0,
             "effective_tau": None,
+            "use_residual_cv": bool(cfg.use_residual_cv),
             "n_hard": 0,
             "hard_roots": 0,
             "coverage": {},
@@ -2762,9 +2786,17 @@ def _eval_config_on_bank(
                 and semi_oracle_mode is None
                 and (not cfg.oracle_belief)
             )
+            want_cv = bool(cfg.use_residual_cv) and (not cfg.oracle_belief)
             s2_ctx: dict[str, Any] | None = {} if want_s2_ctx else None
+            cv_ctx: dict[str, Any] | None = {} if want_cv else None
             if semi_oracle_mode is not None and not cfg.oracle_belief:
                 sl_mask = _extract_shortlist_tile_mask_np(db[sl], cands_c)
+                so_kw: dict[str, Any] = {
+                    "shortlist_tile_faces": sl_faces,
+                    "payoff": u4,
+                }
+                if want_cv:
+                    so_kw["residual_cv_ctx"] = cv_ctx
                 worlds, wv, weights, c_st = _sample_worlds_semi_oracle_chunk(
                     cfg=cfg,
                     mext=mext,
@@ -2785,14 +2817,15 @@ def _eval_config_on_bank(
                     phys_true_c=bank["phys_true"][sl],
                     wtv_c=bank["w_true_valid"][sl] if "w_true_valid" in bank else None,
                     mode=semi_oracle_mode,
-                    shortlist_tile_faces=sl_faces,
-                    payoff=u4,
+                    **so_kw,
                 )
                 so_stats_l.append(c_st)
             else:
                 shw_kw: dict[str, Any] = {"shortlist_tile_faces": sl_faces}
                 if want_s2_ctx:
                     shw_kw["rank_cube_stage2_ctx"] = s2_ctx
+                if want_cv:
+                    shw_kw["residual_cv_ctx"] = cv_ctx
                 worlds, wv, weights = engine._sample_hard_worlds(
                     sb_c,
                     tok[sl],
@@ -2805,6 +2838,11 @@ def _eval_config_on_bank(
                     sb_mk,
                     **shw_kw,
                 )
+            cv_aligned = (
+                rt.align_residual_cv_to_candidates_np(cv_ctx, db[sl], cands_c) if want_cv else None
+            )
+            cv_mean_c = None if cv_aligned is None else cv_aligned[0]
+            cv_sel_c = None if cv_aligned is None else cv_aligned[1]
             if seb_lam > 0.0:
                 phys_p = np.asarray(
                     mext.compute_world_physics_batch(sp, sb_c, worlds, wv, True), np.uint32
@@ -2859,23 +2897,45 @@ def _eval_config_on_bank(
                 for g in act_g if cfg.adaptive_k else range(g_n):
                     wc = weights[g, :we]
                     if cfg.adaptive_k and float(np.sum(wc)) > 0.0:
-                        kl = rt.asympcs_prune_survivors(
-                            lps_c[g][surv[g]],
-                            q_acc[g][surv[g], :we],
-                            wc,
-                            cfg.tau,
-                            cfg.adaptive_alpha,
-                            m_init=int(cands_c[g].size),
-                        )
+                        if cv_mean_c is not None and cv_sel_c is not None:
+                            kl = rt.asympcs_prune_survivors(
+                                lps_c[g][surv[g]],
+                                q_acc[g][surv[g], :we],
+                                wc,
+                                cfg.tau,
+                                cfg.adaptive_alpha,
+                                m_init=int(cands_c[g].size),
+                                ctrl_bank_mean=cv_mean_c[g][surv[g]],
+                                ctrl_worlds=cv_sel_c[g][surv[g], :we],
+                            )
+                        else:
+                            kl = rt.asympcs_prune_survivors(
+                                lps_c[g][surv[g]],
+                                q_acc[g][surv[g], :we],
+                                wc,
+                                cfg.tau,
+                                cfg.adaptive_alpha,
+                                m_init=int(cands_c[g].size),
+                            )
                         surv[g] = surv[g][kl]
                     elif not cfg.adaptive_k:
                         r0_3, m0 = (len(stages) == 3 and r_i == 0), int(cands_c[g].size)
                         keep = math.ceil(m0 / 2) if r0_3 else 2
                         if ((r0_3 and m0 >= 5) or ((not r0_3) and m0 >= 4)) and surv[g].size > keep:
                             wc_u = wc if float(np.sum(wc)) > 0.0 else np.ones(we, np.float64)
-                            ds = sv8.select_v8_search_action(
-                                lps_c[g][surv[g]], q_acc[g][surv[g], :we], wc_u, cfg.tau
-                            )
+                            if cv_mean_c is not None and cv_sel_c is not None:
+                                ds = sv8.select_v8_search_action(
+                                    lps_c[g][surv[g]],
+                                    q_acc[g][surv[g], :we],
+                                    wc_u,
+                                    cfg.tau,
+                                    ctrl_bank_mean=cv_mean_c[g][surv[g]],
+                                    ctrl_worlds=cv_sel_c[g][surv[g], :we],
+                                )
+                            else:
+                                ds = sv8.select_v8_search_action(
+                                    lps_c[g][surv[g]], q_acc[g][surv[g], :we], wc_u, cfg.tau
+                                )
                             surv[g] = np.sort(surv[g][np.argsort(-ds.scores, kind="stable")[:keep]])
                 if (
                     s2_ctx
@@ -2887,16 +2947,17 @@ def _eval_config_on_bank(
                 ):
                     g_pair = [g for g in range(g_n) if int(surv[g].size) == 2]
                     if g_pair:
+                        rc_kw: dict[str, Any] = {
+                            "global_roots": g_pair,
+                            "local_roots": g_pair,
+                            "surv": surv,
+                            "h_cands": cands_c,
+                            "desc_hard": db[sl],
+                        }
+                        if cv_sel_c is not None:
+                            rc_kw["cv_sel_list"] = cv_sel_c
                         rt.recompress_rank_cube_stage2_survivors_np(
-                            s2_ctx,
-                            worlds,
-                            wv,
-                            weights,
-                            global_roots=g_pair,
-                            local_roots=g_pair,
-                            surv=surv,
-                            h_cands=cands_c,
-                            desc_hard=db[sl],
+                            s2_ctx, worlds, wv, weights, **rc_kw
                         )
             if seb_lam <= 0.0:
                 phys_p = np.asarray(
@@ -2908,7 +2969,19 @@ def _eval_config_on_bank(
                 ku, wg = k_used[g], weights[g, : k_used[g]]
                 if ku > 0 and float(np.sum(wg)) > 0.0:
                     sf = eval_s[g] if cfg.adaptive_k else surv[g]
-                    dec = sv8.select_v8_search_action(lps_c[g][sf], q_acc[g][sf, :ku], wg, cfg.tau)
+                    if cv_mean_c is not None and cv_sel_c is not None:
+                        dec = sv8.select_v8_search_action(
+                            lps_c[g][sf],
+                            q_acc[g][sf, :ku],
+                            wg,
+                            cfg.tau,
+                            ctrl_bank_mean=cv_mean_c[g][sf],
+                            ctrl_worlds=cv_sel_c[g][sf, :ku],
+                        )
+                    else:
+                        dec = sv8.select_v8_search_action(
+                            lps_c[g][sf], q_acc[g][sf, :ku], wg, cfg.tau
+                        )
                     chosen[int(sl[g])] = int(cands_c[g][int(sf[dec.best_m])])
     finally:
         engine.close()
@@ -2961,6 +3034,7 @@ def _eval_config_on_bank(
         "k_worlds": int(cfg.k_worlds),
         "effective_k_worlds": int(cfg.k_worlds),
         "effective_tau": float(cfg.tau),
+        "use_residual_cv": bool(cfg.use_residual_cv),
         "n_hard": len(h_sl),
         "hard_roots": len(h_sl),
         "coverage": cov,

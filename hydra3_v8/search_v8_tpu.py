@@ -30,6 +30,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from hydra3_v8._runtime import (
     PlannedWave,
+    align_residual_cv_to_candidates_np,
     apply_prior_kl_floor_np,
     apply_root_agari_and_twin_gate_np,
     asympcs_prune_survivors,
@@ -147,6 +148,7 @@ class V8SearchConfig:
     constructive_tenpai: bool = False
     proposal_mode: str = ""
     resampler: str = ""
+    use_residual_cv: bool = False
     lpl_calib_json: str = ""
     joint_dfa_mode: str = "scarcity_imh"
     adaptive_k: bool = False
@@ -319,11 +321,16 @@ def select_v8_search_action(
     tau: float,
     *,
     prior_kl_floor: float = 0.0,
+    ctrl_bank_mean: np.ndarray | None = None,
+    ctrl_worlds: np.ndarray | None = None,
 ) -> V8SearchDecision:
     """Hydra v8 God Equation: `argmax_m [ E_w[Q(m, w)] + tau * log pi_0(m) ]`.
 
     Computes exact normalized CRN weighted returns plus `crn_se` of `Q[best_m] - Q[0]`,
     `jensen_gap = E_w[max_m Q_w] - max_m E_w[Q_w] >= 0`, and Kish `ess_ratio`.
+    When `ctrl_bank_mean` (`[M]`) and `ctrl_worlds` (`[M, K]`) are supplied, evaluates
+    Lean Theorem #115's exact finite-bank paired settlement residual estimator:
+    `Q_hat(m) = ctrl_bank_mean[m] + sum_k p_w[k] * (Q(m, k) - ctrl_worlds[m, k])`.
     """
     lp = np.asarray(log_pi_cands, dtype=np.float64)
     qw = np.asarray(q_worlds, dtype=np.float64)
@@ -337,14 +344,33 @@ def select_v8_search_action(
         raise ValueError(f"tau must be finite and >= 0.0, got {tau!r}")
     if (not bool(np.all(np.isfinite(ww)))) or bool(np.any(ww < 0.0)) or float(np.sum(ww)) <= 0.0:
         raise ValueError("w_worlds must be finite, non-negative, and sum to > 0")
+    if (ctrl_bank_mean is None) != (ctrl_worlds is None):
+        raise ValueError("ctrl_bank_mean and ctrl_worlds must both be provided or both be None")
 
     lp_eff = apply_prior_kl_floor_np(lp, prior_kl_floor)
     p_w = ww / float(np.sum(ww))
+    n_eff = 1.0 / max(float(np.sum(p_w * p_w)), 1.0e-30)
+    if ctrl_bank_mean is not None and ctrl_worlds is not None:
+        c_bar = np.asarray(ctrl_bank_mean, dtype=np.float64)
+        cw = np.asarray(ctrl_worlds, dtype=np.float64)
+        if c_bar.shape != lp.shape or cw.shape != qw.shape:
+            raise ValueError(
+                f"Control variate shape mismatch: c_bar={c_bar.shape}, cw={cw.shape}, "
+                f"expected ({lp.shape}, {qw.shape})"
+            )
+        res_w = qw - cw
+        q_bar = c_bar + (res_w @ p_w)
+        scores = q_bar + tau_f * lp_eff
+        best_m = int(np.argmax(scores))
+        se = 0.0 if best_m == 0 else weighted_pair_se_np(res_w[best_m] - res_w[0], p_w, n_eff)
+        q_eff = c_bar[:, None] + res_w
+        jensen = max(0.0, float(np.dot(p_w, np.max(q_eff, axis=0))) - float(np.max(q_bar)))
+        return V8SearchDecision(best_m, q_bar, scores, se, jensen, min(1.0, n_eff / qw.shape[1]))
+
     q_bar = qw @ p_w
     scores = q_bar + tau_f * lp_eff
     best_m = int(np.argmax(scores))
 
-    n_eff = 1.0 / max(float(np.sum(p_w * p_w)), 1.0e-30)
     se = 0.0 if best_m == 0 else weighted_pair_se_np(qw[best_m] - qw[0], p_w, n_eff)
     jensen = max(0.0, float(np.dot(p_w, np.max(qw, axis=0))) - float(np.max(q_bar)))
     return V8SearchDecision(best_m, q_bar, scores, se, jensen, min(1.0, n_eff / qw.shape[1]))
@@ -381,11 +407,17 @@ def select_v8_seq_halving(
     *,
     seq_halving: bool = True,
     prior_kl_floor: float = 0.0,
+    ctrl_bank_mean: np.ndarray | None = None,
+    ctrl_worlds: np.ndarray | None = None,
 ) -> V8SearchDecision:
     """Run exact CRN Sequential Halving using lazy shared-world stage evaluations."""
     lp = apply_prior_kl_floor_np(np.asarray(log_pi_cands, dtype=np.float64), prior_kl_floor)
     ww = np.asarray(w_worlds, dtype=np.float64)
     m_tot, k_tot = int(lp.shape[0]), int(ww.shape[0])
+    if (ctrl_bank_mean is None) != (ctrl_worlds is None):
+        raise ValueError("ctrl_bank_mean and ctrl_worlds must both be provided or both be None")
+    c_bar = None if ctrl_bank_mean is None else np.asarray(ctrl_bank_mean, dtype=np.float64)
+    cw = None if ctrl_worlds is None else np.asarray(ctrl_worlds, dtype=np.float64)
     surv = np.arange(m_tot, dtype=np.int32)
     q_acc = np.full((m_tot, k_tot), np.nan, dtype=np.float64)
 
@@ -396,13 +428,27 @@ def select_v8_seq_halving(
             raise ValueError(f"eval_worlds_fn shape {q_sl.shape} != {exp_shape}")
         q_acc[surv, w_s:w_e] = q_sl
         w_c = ww[:w_e] if float(np.sum(ww[:w_e])) > 0.0 else np.ones(w_e, dtype=np.float64)
-        dec = select_v8_search_action(lp[surv], q_acc[surv, :w_e], w_c, tau)
+        if c_bar is not None and cw is not None:
+            dec = select_v8_search_action(
+                lp[surv],
+                q_acc[surv, :w_e],
+                w_c,
+                tau,
+                ctrl_bank_mean=c_bar[surv],
+                ctrl_worlds=cw[surv, :w_e],
+            )
+        else:
+            dec = select_v8_search_action(lp[surv], q_acc[surv, :w_e], w_c, tau)
         if w_e == k_tot:
             q_full = np.full((m_tot,), -np.inf, dtype=np.float64)
             s_full = np.full((m_tot,), -np.inf, dtype=np.float64)
             q_full[surv], s_full[surv] = dec.q_bar, dec.scores
             best_g = int(surv[dec.best_m])
-            se = paired_crn_se_vs_prior_np(q_acc, best_g, ww)
+            se = (
+                paired_crn_se_vs_prior_np(q_acc, best_g, ww, ctrl_worlds_g=cw)
+                if cw is not None
+                else paired_crn_se_vs_prior_np(q_acc, best_g, ww)
+            )
             return V8SearchDecision(best_g, q_full, s_full, se, dec.jensen_gap, dec.ess_ratio)
         k_keep = min(max(int(keep), 1), int(surv.size))
         order = np.argsort(-dec.scores, kind="stable")[:k_keep]
@@ -457,8 +503,9 @@ class V8SearchEngine:
         use_cube = resolve_resampler(
             getattr(self.cfg, "resampler", ""), bool(getattr(self.cfg, "cube_compress", False))
         ) in ("box_split_cube", "rank_cube")
+        use_cv = bool(getattr(self.cfg, "use_residual_cv", False))
         has_dep_g = bool(self.cfg.dep_phys_gamma) and any(x != 0.0 for x in self.cfg.dep_phys_gamma)
-        if (self.infonce_use_physics or has_dep_g or use_cube) and float(
+        if (self.infonce_use_physics or has_dep_g or use_cube or use_cv) and float(
             self.cfg.safebayes_eta
         ) > 0.0:
             self._phys_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v8-phys")
@@ -495,6 +542,7 @@ class V8SearchEngine:
         shortlist_tile_faces: np.ndarray | None = None,
         enc_indices: np.ndarray | None = None,
         rank_cube_stage2_ctx: dict[str, Any] | None = None,
+        residual_cv_ctx: dict[str, Any] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         return sample_hard_worlds(
             cfg=self.cfg,
@@ -525,6 +573,7 @@ class V8SearchEngine:
             rank_cube_stage2_ctx=rank_cube_stage2_ctx,
             payoff=self.u4_payoff,
             infonce_meta=self.infonce_meta,
+            residual_cv_ctx=residual_cv_ctx,
         )
 
     def _submit_flat(self, flat_np: np.ndarray, bucket: int, m_idx: int) -> Any:
@@ -904,7 +953,9 @@ class V8SearchEngine:
             getattr(self.cfg, "resampler", ""), bool(getattr(self.cfg, "cube_compress", False))
         )
         want_s2_ctx = (resamp_mode == "rank_cube") and (not self.cfg.oracle_belief)
+        want_cv = bool(getattr(self.cfg, "use_residual_cv", False)) and (not self.cfg.oracle_belief)
         s2_ctx: dict[str, Any] | None = {} if want_s2_ctx else None
+        cv_ctx: dict[str, Any] | None = {} if want_cv else None
         shw_kw: dict[str, Any] = {
             "cand_tile_mask": cand_mask,
             "snaps_bytes": snaps_bytes,
@@ -914,6 +965,8 @@ class V8SearchEngine:
         }
         if want_s2_ctx:
             shw_kw["rank_cube_stage2_ctx"] = s2_ctx
+        if want_cv:
+            shw_kw["residual_cv_ctx"] = cv_ctx
         worlds, wv, weights = self._sample_hard_worlds(
             sb_list,
             tok_h[h_slots],
@@ -922,6 +975,10 @@ class V8SearchEngine:
             enc_all,
             seed_c,
             **shw_kw,
+        )
+        desc_hard = desc_h[h_slots]
+        cv_aligned = (
+            align_residual_cv_to_candidates_np(cv_ctx, desc_hard, h_cands) if want_cv else None
         )
         copy_ids = np.asarray(
             [_make_root_copy_id(cohort_idx, int(si), seq_c) for si in h_slots_l], dtype=np.int32
@@ -938,8 +995,10 @@ class V8SearchEngine:
             "weights": weights,
             "copy_ids": copy_ids,
             "is_s4w_hard": is_s4w_hard,
-            "desc_hard": desc_h[h_slots],
+            "desc_hard": desc_hard,
             "rank_cube_stage2_ctx": s2_ctx if (s2_ctx is not None and len(s2_ctx) > 0) else None,
+            "cv_bank_mean": None if cv_aligned is None else cv_aligned[0],
+            "cv_sel": None if cv_aligned is None else cv_aligned[1],
         }
 
     def _run_hard_roots_rollouts_and_select(
@@ -956,6 +1015,8 @@ class V8SearchEngine:
         *,
         desc_hard: np.ndarray | None = None,
         rank_cube_stage2_slices: Sequence[tuple[int, int, dict[str, Any]]] | None = None,
+        cv_bank_mean: list[np.ndarray] | None = None,
+        cv_sel: list[np.ndarray] | None = None,
     ) -> list[int | None]:
         n_hard = len(h_cands)
         k_tot = int(self.cfg.k_worlds)
@@ -991,17 +1052,16 @@ class V8SearchEngine:
                 if not g_sel:
                     continue
                 l_sel = [g - s_off for g in g_sel]
-                recompress_rank_cube_stage2_survivors_np(
-                    s_ctx,
-                    worlds,
-                    wv,
-                    weights,
-                    global_roots=g_sel,
-                    local_roots=l_sel,
-                    surv=surv,
-                    h_cands=h_cands,
-                    desc_hard=desc_hard,
-                )
+                rc_kw: dict[str, Any] = {
+                    "global_roots": g_sel,
+                    "local_roots": l_sel,
+                    "surv": surv,
+                    "h_cands": h_cands,
+                    "desc_hard": desc_hard,
+                }
+                if cv_sel is not None:
+                    rc_kw["cv_sel_list"] = cv_sel
+                recompress_rank_cube_stage2_survivors_np(s_ctx, worlds, wv, weights, **rc_kw)
 
         empty_i32 = np.zeros((0,), dtype=np.int32)
         has_e1 = bool(np.any(~is_s4w_hard))
@@ -1068,7 +1128,19 @@ class V8SearchEngine:
                     s, wc = surv[g], weights[g, :w_e]
                     if float(np.sum(wc)) <= 0.0:
                         wc = np.ones(w_e, dtype=np.float64)
-                    ds = select_v8_search_action(h_lps[g][s], q_acc[g][s, :w_e], wc, self.cfg.tau)
+                    if cv_bank_mean is not None and cv_sel is not None:
+                        ds = select_v8_search_action(
+                            h_lps[g][s],
+                            q_acc[g][s, :w_e],
+                            wc,
+                            self.cfg.tau,
+                            ctrl_bank_mean=cv_bank_mean[g][s],
+                            ctrl_worlds=cv_sel[g][s, :w_e],
+                        )
+                    else:
+                        ds = select_v8_search_action(
+                            h_lps[g][s], q_acc[g][s, :w_e], wc, self.cfg.tau
+                        )
                     surv[g] = np.sort(s[np.argsort(-ds.scores, kind="stable")[:keep]]).astype(
                         np.int32
                     )
@@ -1151,14 +1223,26 @@ class V8SearchEngine:
                     for g in active_g:
                         wc = weights[g, :w_e]
                         if float(np.sum(wc)) > 0.0:
-                            kl = asympcs_prune_survivors(
-                                h_lps[g][surv[g]],
-                                q_acc[g][surv[g], :w_e],
-                                wc,
-                                self.cfg.tau,
-                                self.cfg.adaptive_alpha,
-                                m_init=int(h_cands[g].size),
-                            )
+                            if cv_bank_mean is not None and cv_sel is not None:
+                                kl = asympcs_prune_survivors(
+                                    h_lps[g][surv[g]],
+                                    q_acc[g][surv[g], :w_e],
+                                    wc,
+                                    self.cfg.tau,
+                                    self.cfg.adaptive_alpha,
+                                    m_init=int(h_cands[g].size),
+                                    ctrl_bank_mean=cv_bank_mean[g][surv[g]],
+                                    ctrl_worlds=cv_sel[g][surv[g], :w_e],
+                                )
+                            else:
+                                kl = asympcs_prune_survivors(
+                                    h_lps[g][surv[g]],
+                                    q_acc[g][surv[g], :w_e],
+                                    wc,
+                                    self.cfg.tau,
+                                    self.cfg.adaptive_alpha,
+                                    m_init=int(h_cands[g].size),
+                                )
                             surv[g] = surv[g][kl]
                 else:
                     r0_of_3 = len(stages) == 3 and r_i == 0
@@ -1174,9 +1258,19 @@ class V8SearchEngine:
                         s, wc = surv[g], weights[g, :w_e]
                         if float(np.sum(wc)) <= 0.0:
                             wc = np.ones(w_e, dtype=np.float64)
-                        ds = select_v8_search_action(
-                            h_lps[g][s], q_acc[g][s, :w_e], wc, self.cfg.tau
-                        )
+                        if cv_bank_mean is not None and cv_sel is not None:
+                            ds = select_v8_search_action(
+                                h_lps[g][s],
+                                q_acc[g][s, :w_e],
+                                wc,
+                                self.cfg.tau,
+                                ctrl_bank_mean=cv_bank_mean[g][s],
+                                ctrl_worlds=cv_sel[g][s, :w_e],
+                            )
+                        else:
+                            ds = select_v8_search_action(
+                                h_lps[g][s], q_acc[g][s, :w_e], wc, self.cfg.tau
+                            )
                         surv[g] = np.sort(s[np.argsort(-ds.scores, kind="stable")[:keep]]).astype(
                             np.int32
                         )
@@ -1190,12 +1284,31 @@ class V8SearchEngine:
                 self.telemetry.world_fallback_roots += 1
                 continue
             s_fin = eval_surv[g] if self.cfg.adaptive_k else surv[g]
-            dec = select_v8_search_action(h_lps[g][s_fin], q_acc[g][s_fin, :ku], wg, self.cfg.tau)
+            if cv_bank_mean is not None and cv_sel is not None:
+                dec = select_v8_search_action(
+                    h_lps[g][s_fin],
+                    q_acc[g][s_fin, :ku],
+                    wg,
+                    self.cfg.tau,
+                    ctrl_bank_mean=cv_bank_mean[g][s_fin],
+                    ctrl_worlds=cv_sel[g][s_fin, :ku],
+                )
+                se_g = paired_crn_se_vs_prior_np(
+                    q_acc[g][:, :ku],
+                    int(s_fin[dec.best_m]),
+                    wg,
+                    ctrl_worlds_g=cv_sel[g][:, :ku],
+                )
+            else:
+                dec = select_v8_search_action(
+                    h_lps[g][s_fin], q_acc[g][s_fin, :ku], wg, self.cfg.tau
+                )
+                se_g = paired_crn_se_vs_prior_np(q_acc[g][:, :ku], int(s_fin[dec.best_m]), wg)
             best_g = int(s_fin[dec.best_m])
             selected[g] = int(h_cands[g][best_g])
             self.telemetry.ess_ratio_sum += dec.ess_ratio
             self.telemetry.jensen_gap_sum += dec.jensen_gap
-            self.telemetry.crn_se_sum += paired_crn_se_vs_prior_np(q_acc[g][:, :ku], best_g, wg)
+            self.telemetry.crn_se_sum += se_g
             self.telemetry.adaptive_k_worlds_used_sum += ku
         return selected
 
@@ -1277,6 +1390,8 @@ class V8SearchEngine:
             bundle["copy_ids"],
             desc_hard=bundle["desc_hard"],
             rank_cube_stage2_slices=s2_slices,
+            cv_bank_mean=bundle.get("cv_bank_mean"),
+            cv_sel=bundle.get("cv_sel"),
         )
         h_slots = bundle["h_slots"]
         for g, best_slot in enumerate(selected):
@@ -1394,6 +1509,9 @@ class V8SearchEngine:
         copy_parts: list[np.ndarray] = []
         desc_parts: list[np.ndarray] = []
         s2_slices_m: list[tuple[int, int, dict[str, Any]]] = []
+        cv_mean_all: list[np.ndarray] = []
+        cv_sel_all: list[np.ndarray] = []
+        has_cv_all = False
         scatter_map: list[tuple[int, int]] = []
 
         off = 0
@@ -1428,12 +1546,34 @@ class V8SearchEngine:
                 s2_c = bundle.get("rank_cube_stage2_ctx")
                 if s2_c is not None:
                     s2_slices_m.append((s_off, len(sb_all), s2_c))
+                cvm_c = bundle.get("cv_bank_mean")
+                cvs_c = bundle.get("cv_sel")
+                if cvm_c is not None and cvs_c is not None:
+                    has_cv_all = True
+                    cv_mean_all.extend(cvm_c)
+                    cv_sel_all.extend(cvs_c)
+                elif has_cv_all:
+                    k_tot = int(self.cfg.k_worlds)
+                    for cs in bundle["h_cands"]:
+                        m_c = int(cs.size)
+                        cv_mean_all.append(np.zeros((m_c,), dtype=np.float64))
+                        cv_sel_all.append(np.zeros((m_c, k_tot), dtype=np.float64))
                 for si in bundle["h_slots"].tolist():
                     scatter_map.append((out_idx, int(si)))
             off = end
 
         if not sb_all:
             return results
+
+        if has_cv_all and len(cv_mean_all) < len(sb_all):
+            k_tot = int(self.cfg.k_worlds)
+            pad_n = len(sb_all) - len(cv_mean_all)
+            cv_mean_all = [
+                np.zeros((int(h_cands_all[i].size),), dtype=np.float64) for i in range(pad_n)
+            ] + cv_mean_all
+            cv_sel_all = [
+                np.zeros((int(h_cands_all[i].size), k_tot), dtype=np.float64) for i in range(pad_n)
+            ] + cv_sel_all
 
         selected = self._run_hard_roots_rollouts_and_select(
             sb_all,
@@ -1447,6 +1587,8 @@ class V8SearchEngine:
             np.concatenate(copy_parts, axis=0),
             desc_hard=np.concatenate(desc_parts, axis=0),
             rank_cube_stage2_slices=s2_slices_m or None,
+            cv_bank_mean=cv_mean_all if has_cv_all else None,
+            cv_sel=cv_sel_all if has_cv_all else None,
         )
         for g, best_slot in enumerate(selected):
             if best_slot is None:
@@ -1522,7 +1664,7 @@ def evaluate_search_v8_tpu(
         f"[search-v8] V_GRP={vgrp_path} portfolio={len(portfolio_paths)} k={cfg.k_worlds} "
         f"M={cfg.shortlist_m} tau={cfg.tau} sh={cfg.seq_halving} ak={cfg.adaptive_k} "
         f"cert={cfg.agari_certified} sqmc0={cfg.sqmc_stage0} prop={prop_mode} "
-        f"resamp={resamp_mode} jdfa={cfg.joint_dfa_mode} "
+        f"resamp={resamp_mode} res_cv={cfg.use_residual_cv} jdfa={cfg.joint_dfa_mode} "
         f"sb_eta={cfg.safebayes_eta} t_thr={cfg.threat_margin_thr} "
         f"safe_sl={cfg.inject_safe_shortlist} strat_def={cfg.stratify_defensive} "
         f"red5_dom={cfg.collapse_red5_dominated} kl_fl={cfg.prior_kl_floor} "
@@ -1666,6 +1808,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--constructive-tenpai", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--proposal-mode", default="", choices=VALID_PROPOSAL_MODES)
     ap.add_argument("--resampler", default="", choices=VALID_RESAMPLERS)
+    ap.add_argument("--use-residual-cv", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--lpl-calib-json", default="")
     ap.add_argument("--joint-dfa-mode", default="scarcity_imh", choices=VALID_JOINT_DFA_MODES)
     ap.add_argument("--adaptive-k", action=argparse.BooleanOptionalAction, default=False)

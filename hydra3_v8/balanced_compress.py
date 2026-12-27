@@ -3793,28 +3793,27 @@ def _soft_placement_utility_np(
     return payoff[0] * r0 + payoff[1] * r1 + payoff[2] * r2 + payoff[3] * r3
 
 
-def build_action_diff_compression_features_np(
+def compute_per_action_settlement_control_np(
     phys_u32: np.ndarray,
     tok_h: np.ndarray,
     shortlist_tile_faces: np.ndarray | Sequence[Sequence[int] | np.ndarray],
     *,
     payoff: Sequence[float] | np.ndarray | None = _DEFAULT_ARENA_PAYOFF,
     per_world_ron_du: np.ndarray | None = None,
-    incumbent_col: int = 0,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Build cheap settlement placement control differences `C_{ab}(H)` (Deep Report #6 §13 & §14.5).
+) -> np.ndarray:
+    """Compute cheap 1-step legal-Ron settlement control `C_a(H_j)` (`[G, K, M]` f64).
 
-    Defaults to Arena `(1.0, 0.6, 0.0, -1.2)` (exact affine equivalent of PL120
-    `(90, 50, -10, -130)`, matching `payoff_vector("arena")`, Lean Theorem #115).
+    Implements the finite-bank paired settlement control variate from Deep Report #6 §13.1
+    and Lean Theorem #115 (`finite_bank_paired_settlement_residual_unbiased`), returning
+    immediate 1-step placement utility deltas in the exact `u4_payoff` units of full-kyoku
+    rollout returns `Y_a(H_j)` (defaulting to Arena `(1.0, 0.6, 0.0, -1.2)`).
 
-    Returns `(phi_diff [G, K, max(M-1, 0)] f64, ctrl_all [G, K, M] f64)`:
-      - When `per_world_ron_du` (`[G, K, M]`) is provided, uses it directly as `ctrl_all`.
-      - Otherwise computes exact vectorized post-Ron 4-player score transfers (multi-ron with
-        turn-order atamahane for honba/kyotaku, dealer 6x vs non-dealer 4x ceil-100 payment)
-        from `phys_u32 [G, K, 3, 4]` and `tok_h [G, 39, 128]` and maps to smooth placement
-        utility delta `1_{any_ron(m)} * (U_soft(sc_post, round_prog) - U_soft(sc_root, round_prog))`.
-      - Forms paired control differences `phi_diff[..., j] = ctrl_all[..., c] - ctrl_all[..., inc]`
-        for every `c != incumbent_col` (`M=4 -> 3` cols, rank `<= 4`; `M=2 -> 1` col, rank `<= 2`).
+    - When `per_world_ron_du` (`[G, K, M]`) is provided, validates and returns it directly.
+    - Otherwise computes exact vectorized post-Ron 4-player score transfers (multi-ron with
+      turn-order atamahane for honba/kyotaku, dealer 6x vs non-dealer 4x ceil-100 payment)
+      from `phys_u32 [G, K, 3, 4]` and `tok_h [G, 39, 128]` and maps to smooth placement
+      utility delta `1_{any_ron(m)} * (U_soft(sc_post, round_prog) - U_soft(sc_root, round_prog))`.
+    - Invalid/padded tile faces (`< 0` or `>= 34`) map cleanly to `0.0`.
     """
     p_u = np.asarray(phys_u32, dtype=np.uint32)
     if p_u.ndim != 4 or p_u.shape[2:] != (3, 4):
@@ -3841,113 +3840,120 @@ def build_action_diff_compression_features_np(
             )
         if not bool(np.all(np.isfinite(ctrl_in))):
             raise ValueError("per_world_ron_du must contain only finite values")
-        ctrl_all = np.ascontiguousarray(ctrl_in, dtype=np.float64)
+        return np.ascontiguousarray(ctrl_in, dtype=np.float64)
+
+    if m_sz == 0 or g_sz == 0 or k_sz == 0:
+        return np.zeros((g_sz, k_sz, m_sz), dtype=np.float64)
+
+    tok_rows = int(tok.shape[1]) if tok.ndim == 3 else 0
+    tok_cols = int(tok.shape[2]) if tok.ndim == 3 else 0
+    if tok_rows >= 38 and tok_cols > _TOK_SEAT_COL_SCORE:
+        scores_4 = (
+            _bf16_u16_to_f32(tok[:, _TOK_ALL_SEAT_SLICE, _TOK_SEAT_COL_SCORE]).astype(np.float64)
+            * 100000.0
+        )
     else:
-        if m_sz == 0:
-            return (
-                np.zeros((g_sz, k_sz, 0), dtype=np.float64),
-                np.zeros((g_sz, k_sz, 0), dtype=np.float64),
-            )
-        inc = int(incumbent_col)
-        if not (0 <= inc < m_sz):
-            raise ValueError(f"incumbent_col {incumbent_col} out of range for M={m_sz}")
-        if g_sz == 0 or k_sz == 0:
-            return (
-                np.zeros((g_sz, k_sz, max(m_sz - 1, 0)), dtype=np.float64),
-                np.zeros((g_sz, k_sz, m_sz), dtype=np.float64),
-            )
-
-        tok_rows = int(tok.shape[1]) if tok.ndim == 3 else 0
-        tok_cols = int(tok.shape[2]) if tok.ndim == 3 else 0
-        if tok_rows >= 38 and tok_cols > _TOK_SEAT_COL_SCORE:
-            scores_4 = (
-                _bf16_u16_to_f32(tok[:, _TOK_ALL_SEAT_SLICE, _TOK_SEAT_COL_SCORE]).astype(
-                    np.float64
-                )
-                * 100000.0
-            )
-        else:
-            scores_4 = np.full((g_sz, 4), 25000.0, dtype=np.float64)
-        if tok_rows >= 38 and tok_cols > _TOK_SEAT_COL_IS_DEALER:
-            opp_is_dealer = (
-                _bf16_u16_to_f32(tok[:, _TOK_OPP_SEAT_SLICE, _TOK_SEAT_COL_IS_DEALER]) > 0.5
-            )
-        else:
-            opp_is_dealer = np.zeros((g_sz, 3), dtype=bool)
-        if tok_rows > _TOK_MATCH_ROW and tok_cols > _TOK_MATCH_COL_HONBA:
-            honba = np.rint(
-                np.maximum(
-                    _bf16_u16_to_f32(tok[:, _TOK_MATCH_ROW, _TOK_MATCH_COL_HONBA]).astype(
-                        np.float64
-                    )
-                    * 8.0,
-                    0.0,
-                )
-            )
-        else:
-            honba = np.zeros((g_sz,), dtype=np.float64)
-        if tok_rows > _TOK_MATCH_ROW and tok_cols > _TOK_MATCH_COL_KYOTAKU:
-            kyotaku = np.rint(
-                np.maximum(
-                    _bf16_u16_to_f32(tok[:, _TOK_MATCH_ROW, _TOK_MATCH_COL_KYOTAKU]).astype(
-                        np.float64
-                    )
-                    * 4.0,
-                    0.0,
-                )
-            )
-        else:
-            kyotaku = np.zeros((g_sz,), dtype=np.float64)
-        if tok_rows > _TOK_MATCH_ROW and tok_cols > _TOK_MATCH_COL_ROUND_PROG:
-            round_prog = np.clip(
-                _bf16_u16_to_f32(tok[:, _TOK_MATCH_ROW, _TOK_MATCH_COL_ROUND_PROG]).astype(
-                    np.float64
-                ),
+        scores_4 = np.full((g_sz, 4), 25000.0, dtype=np.float64)
+    if tok_rows >= 38 and tok_cols > _TOK_SEAT_COL_IS_DEALER:
+        opp_is_dealer = _bf16_u16_to_f32(tok[:, _TOK_OPP_SEAT_SLICE, _TOK_SEAT_COL_IS_DEALER]) > 0.5
+    else:
+        opp_is_dealer = np.zeros((g_sz, 3), dtype=bool)
+    if tok_rows > _TOK_MATCH_ROW and tok_cols > _TOK_MATCH_COL_HONBA:
+        honba = np.rint(
+            np.maximum(
+                _bf16_u16_to_f32(tok[:, _TOK_MATCH_ROW, _TOK_MATCH_COL_HONBA]).astype(np.float64)
+                * 8.0,
                 0.0,
-                1.0,
             )
-        else:
-            round_prog = np.full((g_sz,), 0.5, dtype=np.float64)
-
-        w1 = p_u[:, :, :, 1].astype(np.uint64)
-        w2 = p_u[:, :, :, 2]
-        w3 = p_u[:, :, :, 3]
-        lr_hi = ((w2 >> np.uint32(2)) & np.uint32(3)).astype(np.uint64)
-        legal_ron_64 = w1 | (lr_hi << np.uint64(32))
-        bp_i64 = ((w3 >> np.uint32(14)) & np.uint32(0x3FF)).astype(np.int64) * 10
-        mult_i64 = np.where(opp_is_dealer[:, None, :], 6, 4).astype(np.int64)
-        ron_pts = (((bp_i64 * mult_i64 + 99) // 100) * 100).astype(np.float64)
-
-        valid_f = (faces >= 0) & (faces < 34)
-        safe_f_u64 = np.where(valid_f, faces, 0).astype(np.uint64)
-        bit_m = np.where(valid_f, np.uint64(1) << safe_f_u64, np.uint64(0))
-        ron_hit = (legal_ron_64[:, :, :, None] & bit_m[:, None, None, :]) != 0
-        any_ron = np.any(ron_hit, axis=2)
-
-        # Turn-order atamahane (`o = 0, 1, 2` = shimocha, toimen, kamicha) for honba + kyotaku.
-        fr0 = ron_hit[:, :, 0, :]
-        fr1 = ron_hit[:, :, 1, :] & (~fr0)
-        fr2 = ron_hit[:, :, 2, :] & (~fr0) & (~ron_hit[:, :, 1, :])
-        first_ron = np.stack((fr0, fr1, fr2), axis=2)
-
-        honba_pts = (honba * 300.0)[:, None, None]
-        kyo_pts = (kyotaku * 1000.0)[:, None, None]
-        opp_base_gain = np.where(ron_hit, ron_pts[:, :, :, None], 0.0)
-        hero_pay = np.sum(opp_base_gain, axis=2) + np.where(any_ron, honba_pts, 0.0)
-        opp_gain = opp_base_gain + np.where(
-            first_ron, honba_pts[:, :, None, :] + kyo_pts[:, :, None, :], 0.0
         )
-
-        sc_post = np.empty((g_sz, k_sz, m_sz, 4), dtype=np.float64)
-        sc_post[:, :, :, 0] = scores_4[:, None, None, 0] - hero_pay
-        sc_post[:, :, :, 1:] = scores_4[:, None, None, 1:] + np.swapaxes(opp_gain, 2, 3)
-
-        u_root = _soft_placement_utility_np(scores_4, round_prog, pay)
-        u_post = _soft_placement_utility_np(sc_post, round_prog[:, None, None], pay)
-        ctrl_all = np.ascontiguousarray(
-            np.where(any_ron, u_post - u_root[:, None, None], 0.0), dtype=np.float64
+    else:
+        honba = np.zeros((g_sz,), dtype=np.float64)
+    if tok_rows > _TOK_MATCH_ROW and tok_cols > _TOK_MATCH_COL_KYOTAKU:
+        kyotaku = np.rint(
+            np.maximum(
+                _bf16_u16_to_f32(tok[:, _TOK_MATCH_ROW, _TOK_MATCH_COL_KYOTAKU]).astype(np.float64)
+                * 4.0,
+                0.0,
+            )
         )
+    else:
+        kyotaku = np.zeros((g_sz,), dtype=np.float64)
+    if tok_rows > _TOK_MATCH_ROW and tok_cols > _TOK_MATCH_COL_ROUND_PROG:
+        round_prog = np.clip(
+            _bf16_u16_to_f32(tok[:, _TOK_MATCH_ROW, _TOK_MATCH_COL_ROUND_PROG]).astype(np.float64),
+            0.0,
+            1.0,
+        )
+    else:
+        round_prog = np.full((g_sz,), 0.5, dtype=np.float64)
 
+    w1 = p_u[:, :, :, 1].astype(np.uint64)
+    w2 = p_u[:, :, :, 2]
+    w3 = p_u[:, :, :, 3]
+    lr_hi = ((w2 >> np.uint32(2)) & np.uint32(3)).astype(np.uint64)
+    legal_ron_64 = w1 | (lr_hi << np.uint64(32))
+    bp_i64 = ((w3 >> np.uint32(14)) & np.uint32(0x3FF)).astype(np.int64) * 10
+    mult_i64 = np.where(opp_is_dealer[:, None, :], 6, 4).astype(np.int64)
+    ron_pts = (((bp_i64 * mult_i64 + 99) // 100) * 100).astype(np.float64)
+
+    valid_f = (faces >= 0) & (faces < 34)
+    safe_f_u64 = np.where(valid_f, faces, 0).astype(np.uint64)
+    bit_m = np.where(valid_f, np.uint64(1) << safe_f_u64, np.uint64(0))
+    ron_hit = (legal_ron_64[:, :, :, None] & bit_m[:, None, None, :]) != 0
+    any_ron = np.any(ron_hit, axis=2)
+
+    # Turn-order atamahane (`o = 0, 1, 2` = shimocha, toimen, kamicha) for honba + kyotaku.
+    fr0 = ron_hit[:, :, 0, :]
+    fr1 = ron_hit[:, :, 1, :] & (~fr0)
+    fr2 = ron_hit[:, :, 2, :] & (~fr0) & (~ron_hit[:, :, 1, :])
+    first_ron = np.stack((fr0, fr1, fr2), axis=2)
+
+    honba_pts = (honba * 300.0)[:, None, None]
+    kyo_pts = (kyotaku * 1000.0)[:, None, None]
+    opp_base_gain = np.where(ron_hit, ron_pts[:, :, :, None], 0.0)
+    hero_pay = np.sum(opp_base_gain, axis=2) + np.where(any_ron, honba_pts, 0.0)
+    opp_gain = opp_base_gain + np.where(
+        first_ron, honba_pts[:, :, None, :] + kyo_pts[:, :, None, :], 0.0
+    )
+
+    sc_post = np.empty((g_sz, k_sz, m_sz, 4), dtype=np.float64)
+    sc_post[:, :, :, 0] = scores_4[:, None, None, 0] - hero_pay
+    sc_post[:, :, :, 1:] = scores_4[:, None, None, 1:] + np.swapaxes(opp_gain, 2, 3)
+
+    u_root = _soft_placement_utility_np(scores_4, round_prog, pay)
+    u_post = _soft_placement_utility_np(sc_post, round_prog[:, None, None], pay)
+    return np.ascontiguousarray(
+        np.where(any_ron, u_post - u_root[:, None, None], 0.0), dtype=np.float64
+    )
+
+
+def build_action_diff_compression_features_np(
+    phys_u32: np.ndarray,
+    tok_h: np.ndarray,
+    shortlist_tile_faces: np.ndarray | Sequence[Sequence[int] | np.ndarray],
+    *,
+    payoff: Sequence[float] | np.ndarray | None = _DEFAULT_ARENA_PAYOFF,
+    per_world_ron_du: np.ndarray | None = None,
+    incumbent_col: int = 0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build cheap settlement placement control differences `C_{ab}(H)` (Deep Report #6 §13 & §14.5).
+
+    Defaults to Arena `(1.0, 0.6, 0.0, -1.2)` (exact affine equivalent of PL120
+    `(90, 50, -10, -130)`, matching `payoff_vector("arena")`, Lean Theorem #115).
+
+    Returns `(phi_diff [G, K, max(M-1, 0)] f64, ctrl_all [G, K, M] f64)`:
+      - Delegates `ctrl_all` directly to `compute_per_action_settlement_control_np`.
+      - Forms paired control differences `phi_diff[..., j] = ctrl_all[..., c] - ctrl_all[..., inc]`
+        for every `c != incumbent_col` (`M=4 -> 3` cols, rank `<= 4`; `M=2 -> 1` col, rank `<= 2`).
+    """
+    ctrl_all = compute_per_action_settlement_control_np(
+        phys_u32,
+        tok_h,
+        shortlist_tile_faces,
+        payoff=payoff,
+        per_world_ron_du=per_world_ron_du,
+    )
+    g_sz, k_sz, m_sz = int(ctrl_all.shape[0]), int(ctrl_all.shape[1]), int(ctrl_all.shape[2])
     if m_sz == 0:
         return np.zeros((g_sz, k_sz, 0), dtype=np.float64), ctrl_all
     inc = int(incumbent_col)
