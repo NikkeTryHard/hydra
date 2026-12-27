@@ -2869,15 +2869,22 @@ def validate_v8_config(
         )
     if prop_mode in ("joint_dfa_lpl", "defensive_mis") and float(cfg.safebayes_eta) > 0.0:
         raise ValueError(f"{prop_mode} requires --safebayes-eta 0.0 (ADR-V8-KILL-SAFEBAYES)")
-    if (
-        resamp_mode in ("box_split_cube", "rank_cube")
-        and int(cfg.k_worlds) > 0
-        and (int(cfg.k_worlds) < 32 or (int(cfg.k_worlds) % 2) != 0)
-    ):
-        raise ValueError(
-            f"--cube-compress / --resampler {resamp_mode} requires even --k-worlds >= 32, "
-            f"got {cfg.k_worlds}"
-        )
+    if resamp_mode in ("box_split_cube", "rank_cube") and int(cfg.k_worlds) > 0:
+        if int(cfg.k_worlds) < 32 or (int(cfg.k_worlds) % 2) != 0:
+            raise ValueError(
+                f"--cube-compress / --resampler {resamp_mode} requires even --k-worlds >= 32, "
+                f"got {cfg.k_worlds}"
+            )
+        if bool(cfg.seq_halving) and int(cfg.shortlist_m) >= 5:
+            raise ValueError(
+                f"--resampler {resamp_mode} packs 2 independent K//2 stages and requires "
+                f"--shortlist-m <= 4 with --seq-halving (got {cfg.shortlist_m}; Thm #67)"
+            )
+        if bool(cfg.adaptive_k) and int(cfg.adaptive_k_min) < (int(cfg.k_worlds) // 2):
+            raise ValueError(
+                f"--resampler {resamp_mode} requires --adaptive-k-min >= k_worlds // 2 "
+                f"(got adaptive_k_min={cfg.adaptive_k_min}, k_worlds={cfg.k_worlds}; Thm #67)"
+            )
     if (
         int(cfg.k_worlds) > 0
         and (cfg.infonce_ckpt.strip() or cfg.sqmc_stage0)

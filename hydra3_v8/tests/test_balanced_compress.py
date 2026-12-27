@@ -3253,3 +3253,122 @@ def test_wave78a_theorem115_residual_cv_unbiased_and_variance_reduction() -> Non
     eng_s_on, eng_m_on = _run_eng_pair(True)
     assert np.array_equal(eng_s_off, eng_s_on)
     assert all(np.array_equal(a, b) for a, b in zip(eng_m_off, eng_m_on))
+
+
+def test_wave82c_theorem67_cube_stage_prefix_guards() -> None:
+    """Lean Theorem #67: fail fast when cube resamplers truncate a sorted K//2 stage prefix."""
+    from hydra3_v8 import _runtime as rt
+    from hydra3_v8 import search_v8_tpu as sv8
+
+    for mode in ("box_split_cube", "rank_cube"):
+        with pytest.raises(ValueError, match="Thm #67"):
+            sv8.V8SearchConfig(
+                cand_ckpt="a.st",
+                opp_ckpt="b.st",
+                resampler=mode,
+                k_worlds=64,
+                seq_halving=True,
+                shortlist_m=5,
+            ).validate()
+        with pytest.raises(ValueError, match="Thm #67"):
+            sv8.V8SearchConfig(
+                cand_ckpt="a.st",
+                opp_ckpt="b.st",
+                resampler=mode,
+                k_worlds=128,
+                adaptive_k=True,
+                adaptive_k_min=32,
+            ).validate()
+
+        sv8.V8SearchConfig(
+            cand_ckpt="a.st",
+            opp_ckpt="b.st",
+            resampler=mode,
+            k_worlds=64,
+            seq_halving=True,
+            shortlist_m=4,
+        ).validate()
+        sv8.V8SearchConfig(
+            cand_ckpt="a.st",
+            opp_ckpt="b.st",
+            resampler=mode,
+            k_worlds=64,
+            seq_halving=False,
+            shortlist_m=6,
+        ).validate()
+        sv8.V8SearchConfig(
+            cand_ckpt="a.st",
+            opp_ckpt="b.st",
+            resampler=mode,
+            k_worlds=64,
+            adaptive_k=True,
+            adaptive_k_min=32,
+        ).validate()
+
+    # Legacy cube_compress=True alias resolves to box_split_cube and enforces identical Thm #67 guards.
+    with pytest.raises(ValueError, match="Thm #67"):
+        sv8.V8SearchConfig(
+            cand_ckpt="a.st",
+            opp_ckpt="b.st",
+            cube_compress=True,
+            k_worlds=64,
+            seq_halving=True,
+            shortlist_m=5,
+        ).validate()
+    with pytest.raises(ValueError, match="Thm #67"):
+        sv8.V8SearchConfig(
+            cand_ckpt="a.st",
+            opp_ckpt="b.st",
+            cube_compress=True,
+            k_worlds=128,
+            adaptive_k=True,
+            adaptive_k_min=32,
+        ).validate()
+    sv8.V8SearchConfig(
+        cand_ckpt="a.st",
+        opp_ckpt="b.st",
+        cube_compress=True,
+        k_worlds=64,
+        seq_halving=True,
+        shortlist_m=4,
+    ).validate()
+    sv8.V8SearchConfig(
+        cand_ckpt="a.st",
+        opp_ckpt="b.st",
+        cube_compress=True,
+        k_worlds=64,
+        adaptive_k=True,
+        adaptive_k_min=32,
+    ).validate()
+
+    # Non-cube vdc resampler remains unrestricted under M>=5 seq_halving and small adaptive_k_min.
+    sv8.V8SearchConfig(
+        cand_ckpt="a.st",
+        opp_ckpt="b.st",
+        resampler="vdc",
+        k_worlds=64,
+        seq_halving=True,
+        shortlist_m=6,
+    ).validate()
+    sv8.V8SearchConfig(
+        cand_ckpt="a.st",
+        opp_ckpt="b.st",
+        resampler="vdc",
+        k_worlds=128,
+        adaptive_k=True,
+        adaptive_k_min=32,
+    ).validate()
+
+    # allow_zero_k=True (k_worlds=0) bypasses world-stage guards cleanly.
+    rt.validate_v8_config(
+        sv8.V8SearchConfig(
+            cand_ckpt="a.st",
+            opp_ckpt="b.st",
+            resampler="rank_cube",
+            k_worlds=0,
+            seq_halving=True,
+            shortlist_m=6,
+        ),
+        sv8._VALID_OPP_TYPES,
+        allow_zero_k=True,
+    )

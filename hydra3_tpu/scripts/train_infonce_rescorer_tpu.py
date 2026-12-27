@@ -336,7 +336,12 @@ def resolve_defensive_mis_counts(k_worlds: int) -> tuple[int, int, int]:
 
 
 def resolve_score_offset_mode(proposal_mode: str, joint_dfa_mode: str = "scarcity_imh") -> str:
-    """Resolve training `score_offset` mode stamped into InfoNCE checkpoint metadata."""
+    """Resolve training `score_offset` mode stamped into InfoNCE checkpoint metadata.
+
+    Returns `"none"` for `("joint_dfa_lpl", "besag_clifford_imh")` because reversible-path
+    Besag-Clifford IMH targets the unified A2 mixture directly with zero burn-in and zero
+    importance-weight score offset (Report #6 §9.3, Lean Theorems #107/#108).
+    """
     pm = str(proposal_mode or "").strip().lower()
     jm = str(joint_dfa_mode or "scarcity_imh").strip().lower()
     if pm == "defensive_mis":
@@ -1242,13 +1247,14 @@ def sample_worlds_batch_b1b2_with_info(
         )
     if pmode == "joint_dfa_lpl":
         jmode = str(joint_dfa_mode or "scarcity_imh").strip().lower()
-        if jmode not in ("scarcity_imh", "scarcity_seq"):
+        if jmode not in ("scarcity_imh", "scarcity_seq", "besag_clifford_imh"):
             raise ValueError(f"Unsupported joint_dfa_mode={jmode!r}")
         calib = _load_lpl_calib_json("") if lpl_calib is None else lpl_calib
         alpha_bag = float(calib.get("alpha_bag", _DEFAULT_LPL_ALPHA_BAG))
         alpha_tenpai = float(calib.get("alpha_tenpai", _DEFAULT_LPL_ALPHA_TENPAI))
         beta_bag_34 = _parse_optional_beta34(calib.get("beta_bag_34"), "beta_bag_34")
         beta_tenpai_34 = _parse_optional_beta34(calib.get("beta_tenpai_34"), "beta_tenpai_34")
+        needs_w_true = jmode in ("scarcity_seq", "besag_clifford_imh")
         sw = _call_with_optional_w_true_u8(
             mext.sample_joint_dfa_worlds_batch,
             (sp, state_bytes_list, b1_c, b2_c),
@@ -1268,12 +1274,12 @@ def sample_worlds_batch_b1b2_with_info(
                 "delta": 0.25,
                 "non_riichi_genbutsu": True,
             },
-            w_true_c if jmode == "scarcity_seq" else None,
+            w_true_c if needs_w_true else None,
         )
         return (
             np.ascontiguousarray(sw["worlds_4x37"], dtype=np.uint8),
             np.ascontiguousarray(sw["world_valid"], dtype=np.uint8),
-            sw if jmode == "scarcity_seq" else None,
+            sw if needs_w_true else None,
         )
     eff_constructive = bool(constructive_tenpai) or (pmode == "constructive")
     extra_kw: dict[str, Any] = {}
@@ -2578,6 +2584,10 @@ def _finalize_root_chunk(
         raise ValueError("Empty root chunk")
     pmode = str(proposal_mode or "").strip().lower()
     is_def_mis = pmode == "defensive_mis"
+    is_bc_imh = (
+        pmode == "joint_dfa_lpl"
+        and str(joint_dfa_mode or "").strip().lower() == "besag_clifford_imh"
+    )
     score_offset_mode = resolve_score_offset_mode(pmode, joint_dfa_mode)
     uses_score_offset = score_offset_mode != "none"
     tok_arr = np.stack(tok_list, axis=0)
@@ -2623,7 +2633,7 @@ def _finalize_root_chunk(
         lpl_calib=lpl_calib,
         joint_dfa_mode=joint_dfa_mode,
         shortlist_tile_faces=(sl_faces_arr if is_def_mis else None),
-        w_true_u8=(w_true[:, 0, :, :] if uses_score_offset else None),
+        w_true_u8=(w_true[:, 0, :, :] if (uses_score_offset or is_bc_imh) else None),
     )
 
     worlds_all = np.concatenate([w_true, w_neg], axis=1)  # [G, 1 + K_neg, 4, 37]
@@ -2633,6 +2643,10 @@ def _finalize_root_chunk(
     # never drop roots when proposed negatives match w_true).
     valid_neg = np.sum(wv_neg > 0, axis=-1)
     keep = (wv_true[:, 0] > 0) & (valid_neg >= 1)
+    if is_bc_imh and mis_info is not None:
+        wt_val_raw = _first_present_key(mis_info, ("w_true_valid_u8", "w_true_valid"))
+        if wt_val_raw is not None:
+            keep = keep & (np.asarray(wt_val_raw, dtype=np.uint8).reshape(g_n) > 0)
     if not bool(np.any(keep)):
         return (
             np.zeros((0, SEQ_LEN, 1), dtype=np.uint16),
@@ -3335,7 +3349,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "Proposal sampler mode (`''` falls back to 'constructive' when "
             "--constructive-tenpai is set else 'legacy'; 'joint_dfa_lpl' uses "
             "L_PL-calibrated Scarcity 3-Seat Joint DFA proposals (with exact symmetric "
-            "log_w_base offset under 'scarcity_seq'); 'defensive_mis' uses "
+            "log_w_base offset under 'scarcity_seq', or zero-burn-in reversible-path "
+            "Besag-Clifford IMH under 'besag_clifford_imh'); 'defensive_mis' uses "
             "Report #6 3-branch Defensive MIS proposals with exact symmetric "
             "log_w_mis score offset)."
         ),
@@ -3351,7 +3366,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--joint-dfa-mode",
-        choices=("scarcity_imh", "scarcity_seq"),
+        choices=("scarcity_imh", "scarcity_seq", "besag_clifford_imh"),
         default="scarcity_imh",
         help="Sampling mode for --proposal-mode=joint_dfa_lpl (default: scarcity_imh).",
     )
@@ -3550,14 +3565,16 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
     joint_dfa_mode = (
         str(getattr(args, "joint_dfa_mode", "scarcity_imh") or "scarcity_imh").strip().lower()
     )
-    if joint_dfa_mode not in ("scarcity_imh", "scarcity_seq"):
+    if joint_dfa_mode not in ("scarcity_imh", "scarcity_seq", "besag_clifford_imh"):
         raise ValueError(f"Unsupported joint_dfa_mode={joint_dfa_mode!r}")
+    is_bc_imh = proposal_mode == "joint_dfa_lpl" and joint_dfa_mode == "besag_clifford_imh"
     score_offset_mode = resolve_score_offset_mode(proposal_mode, joint_dfa_mode)
     uses_score_offset = score_offset_mode != "none"
-    if (uses_score_offset or use_telescoping) and float(args.label_smoothing) > 0.0:
+    if (uses_score_offset or use_telescoping or is_bc_imh) and float(args.label_smoothing) != 0.0:
         raise ValueError(
-            "score_offset (defensive_mis / scarcity_seq) and telescoping grouped NCE require "
-            f"--label-smoothing == 0.0, got {float(args.label_smoothing)!r}"
+            "score_offset (defensive_mis / scarcity_seq), besag_clifford_imh, and telescoping "
+            "grouped NCE require --label-smoothing == 0.0, "
+            f"got {float(args.label_smoothing)!r}"
         )
     uses_lpl = proposal_mode in ("joint_dfa_lpl", "defensive_mis")
     lpl_calib_json = str(getattr(args, "lpl_calib_json", "") or "").strip()

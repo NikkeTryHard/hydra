@@ -2655,6 +2655,333 @@ def test_wave74b_lean110_clamping_nan_safety_and_unconditional_metrics() -> None
     assert abs(float(l_c_t) - float(l_c_s)) < 1.0e-6
 
 
+def test_wave82b_lean107_108_besag_clifford_slot0_unbiasedness_and_wiring() -> None:
+    """Exact Theorem #107/#108/#109 proof on {A, B, C} + Besag-Clifford IMH trainer wiring."""
+    # 1. Exact analytical Theorem #107/#108/#109 proof on finite state space {A=0, B=1, C=2}:
+    #    deliberately slow-mixing reversible IMH kernel K (zero burn-in, alpha = 0.247 ~ 0.25)
+    #    targeting pi = (0.6, 0.3, 0.1) under true posterior p* = (0.2, 0.3, 0.5) with K_neg = 2.
+    pi = np.array([0.6, 0.3, 0.1], dtype=np.float64)
+    p_star = np.array([0.2, 0.3, 0.5], dtype=np.float64)
+    q_prop = np.array([0.03, 0.27, 0.70], dtype=np.float64)
+    k_mat = np.zeros((3, 3), dtype=np.float64)
+    acc_mat = np.ones((3, 3), dtype=np.float64)
+    for x in range(3):
+        off_sum = 0.0
+        for y in range(3):
+            if y == x:
+                continue
+            a_xy = min(1.0, (pi[y] * q_prop[x]) / (pi[x] * q_prop[y]))
+            acc_mat[x, y] = a_xy
+            k_mat[x, y] = q_prop[y] * a_xy
+            off_sum += k_mat[x, y]
+        k_mat[x, x] = 1.0 - off_sum
+
+    assert np.allclose(np.sum(k_mat, axis=1), 1.0, atol=1.0e-15)
+    # Exact detailed balance: pi(x) K(x, y) == pi(y) K(y, x).
+    flow = pi[:, None] * k_mat
+    assert float(np.max(np.abs(flow - flow.T))) < 1.0e-15
+    alpha_stat = float(np.sum(pi[:, None] * q_prop[None, :] * acc_mat))
+    assert 0.20 <= alpha_stat <= 0.30, f"Expected slow-mixing alpha ~ 0.25, got {alpha_stat:.4f}"
+    assert float(np.min(np.diag(k_mat))) >= 0.70
+
+    # Enumerate ALL 3 * 3^3 = 81 exact (J, X_0, X_1, X_2) reversible-path outcomes (H* = X_J).
+    ratios = p_star / pi
+    y_rows: list[tuple[int, int, int]] = []
+    path_probs_list: list[float] = []
+    joint_by_path = np.zeros((3, 3, 3, 3), dtype=np.float64)  # [x0, x1, x2, j]
+    for x0 in range(3):
+        for x1 in range(3):
+            for x2 in range(3):
+                path = (x0, x1, x2)
+                for j_pos in range(3):
+                    h_true = path[j_pos]
+                    prob = (1.0 / 3.0) * p_star[h_true]
+                    # Backward steps from j_pos down to 0 via time-reversed kernel K (= K).
+                    for t in range(j_pos - 1, -1, -1):
+                        prob *= k_mat[path[t + 1], path[t]]
+                    # Forward steps from j_pos up to 2 via K.
+                    for t in range(j_pos + 1, 3):
+                        prob *= k_mat[path[t - 1], path[t]]
+                    joint_by_path[x0, x1, x2, j_pos] = prob
+                    # Permute X_J = H* to slot 0 and remaining path states to slots 1..2.
+                    others = [path[m] for m in range(3) if m != j_pos]
+                    y_rows.append((h_true, others[0], others[1]))
+                    path_probs_list.append(prob)
+
+    path_probs_f64 = np.asarray(path_probs_list, dtype=np.float64)
+    assert abs(float(np.sum(path_probs_f64)) - 1.0) < 1.0e-12
+
+    # Direct Theorem #107 check: P(J = j | X = (x0, x1, x2)) == r(x_j) / sum_m r(x_m).
+    for x0 in range(3):
+        for x1 in range(3):
+            for x2 in range(3):
+                p_vec = joint_by_path[x0, x1, x2]
+                p_tot = float(np.sum(p_vec))
+                assert p_tot > 0.0
+                r_vec = np.array([ratios[x0], ratios[x1], ratios[x2]], dtype=np.float64)
+                assert np.allclose(p_vec / p_tot, r_vec / float(np.sum(r_vec)), atol=1.0e-13)
+
+    y_states_j = jnp.asarray(y_rows, dtype=jnp.int32)  # [81, 3]
+    path_probs_j = jnp.asarray(path_probs_f64, dtype=jnp.float32)  # [81]
+    worlds_np = np.zeros((81, 3, 4, 37), dtype=np.uint8)
+    worlds_np[:, :, 0, 0] = np.asarray(y_rows, dtype=np.uint8)
+    dup_j = detect_duplicate_negatives(jnp.asarray(worlds_np, dtype=jnp.uint8))  # [81, 2]
+    # Assign legal-Ron signature z(A)=1, z(B)=1, z(C)=0 so telescoping spans both event & within.
+    phys_np = np.zeros((81, 3, 3, 4), dtype=np.uint32)
+    phys_np[:, :, 0, 1] = (np.asarray(y_rows, dtype=np.int32) < 2).astype(np.uint32)
+    phys_j = jnp.asarray(phys_np, dtype=jnp.uint32)
+
+    g_star = jnp.asarray(np.log(ratios), dtype=jnp.float32)
+
+    def _slot0_expected_loss(
+        g_vec: jax.Array,
+        *,
+        use_telescoping: bool,
+        event_w: float = 1.0,
+        within_w: float = 1.0,
+        exclude_dup_neg: bool = False,
+    ) -> tuple[jax.Array, jax.Array]:
+        sc_all = g_vec[y_states_j]  # [81, 3]
+        if use_telescoping:
+
+            def _one_tele(
+                sc_r: jax.Array, ph_r: jax.Array, dup_r: jax.Array
+            ) -> tuple[jax.Array, jax.Array]:
+                l_i, m_i = infonce_cli.telescoping_grouped_infonce_loss_and_metrics(
+                    sc_r[None, :],
+                    ph_r[None, :, :, :],
+                    dup_neg_mask=dup_r[None, :],
+                    event_loss_weight=event_w,
+                    within_loss_weight=within_w,
+                    label_smoothing=0.0,
+                    exclude_dup_neg=exclude_dup_neg,
+                )
+                return l_i, m_i["active_rows"]
+
+            losses_81, act_81 = jax.vmap(_one_tele)(sc_all, phys_j, dup_j)
+        else:
+
+            def _one_std(sc_r: jax.Array, dup_r: jax.Array) -> tuple[jax.Array, jax.Array]:
+                l_i, m_i = infonce_loss_and_metrics(
+                    sc_r[None, :],
+                    dup_neg_mask=dup_r[None, :],
+                    label_smoothing=0.0,
+                    exclude_dup_neg=exclude_dup_neg,
+                )
+                return l_i, m_i["active_rows"]
+
+            losses_81, act_81 = jax.vmap(_one_std)(sc_all, dup_j)
+
+        active_mass = jnp.sum(path_probs_j * act_81)
+        cond_loss = jnp.sum(path_probs_j * losses_81) / jnp.maximum(
+            active_mass, jnp.float32(1.0e-30)
+        )
+        return cond_loss, active_mass
+
+    for label, use_tele, ev_w, wi_w in (
+        ("standard", False, 1.0, 1.0),
+        ("telescoping_1_1", True, 1.0, 1.0),
+        ("telescoping_2_0.5", True, 2.0, 0.5),
+    ):
+        (_, act_def), grad_def = jax.value_and_grad(
+            lambda g, ut=use_tele, ew=ev_w, ww=wi_w: _slot0_expected_loss(
+                g, use_telescoping=ut, event_w=ew, within_w=ww, exclude_dup_neg=False
+            ),
+            has_aux=True,
+        )(g_star)
+        max_g_def = float(jnp.max(jnp.abs(grad_def)))
+        assert abs(float(act_def) - 1.0) < 1.0e-6
+        assert max_g_def < 1.0e-6, (
+            f"{label}: Besag-Clifford slot-0 with exclude_dup_neg=False must be unbiased at g*, "
+            f"got max|grad|={max_g_def:.3e} ({np.asarray(grad_def).tolist()})"
+        )
+
+        (_, act_ex), grad_ex = jax.value_and_grad(
+            lambda g, ut=use_tele, ew=ev_w, ww=wi_w: _slot0_expected_loss(
+                g, use_telescoping=ut, event_w=ew, within_w=ww, exclude_dup_neg=True
+            ),
+            has_aux=True,
+        )(g_star)
+        max_g_ex = float(jnp.max(jnp.abs(grad_ex)))
+        assert float(act_ex) < 0.5, f"{label}: expected heavy dup drop under exclude_dup_neg=True"
+        assert max_g_ex > 1.0e-2, (
+            f"{label}: expected strong bias (> 1e-2) under exclude_dup_neg=True, "
+            f"got max|grad|={max_g_ex:.3e}"
+        )
+
+    # 2. Metadata & CLI parser wiring.
+    assert infonce_cli.resolve_score_offset_mode("joint_dfa_lpl", "besag_clifford_imh") == "none"
+    parsed_bc = infonce_cli.build_arg_parser().parse_args(
+        [
+            "--actor-ckpt",
+            "dummy_actor.safetensors",
+            "--out-ckpt",
+            "dummy_out.safetensors",
+            "--proposal-mode",
+            "joint_dfa_lpl",
+            "--joint-dfa-mode",
+            "besag_clifford_imh",
+        ]
+    )
+    assert parsed_bc.proposal_mode == "joint_dfa_lpl"
+    assert parsed_bc.joint_dfa_mode == "besag_clifford_imh"
+    assert float(parsed_bc.label_smoothing) == 0.0
+
+    # Nonzero label smoothing must be rejected under besag_clifford_imh.
+    with tempfile.TemporaryDirectory() as td:
+        ls_args = infonce_cli.build_arg_parser().parse_args(
+            [
+                "--actor-ckpt",
+                str(Path(td) / "actor.safetensors"),
+                "--out-ckpt",
+                str(Path(td) / "out.safetensors"),
+                "--proposal-mode",
+                "joint_dfa_lpl",
+                "--joint-dfa-mode",
+                "besag_clifford_imh",
+                "--label-smoothing",
+                "0.02",
+            ]
+        )
+        tiny_cfg_bc = V72ModelConfig(preset="tiny", width=64, depth=1, heads=1, ff_dim=128)
+        with (
+            mock.patch.object(infonce_cli, "load_safetensors_metadata", return_value={}),
+            mock.patch.object(infonce_cli, "_import_mahcu_tpu_ext", return_value=object()),
+            mock.patch.object(infonce_cli, "resolve_model_cfg_from_ckpt", return_value=tiny_cfg_bc),
+            mock.patch.object(infonce_cli, "load_safetensors_params", return_value={}),
+            mock.patch.object(infonce_cli, "_make_rollout_packer", return_value=lambda p: p),
+            mock.patch.object(infonce_cli, "_pack_model_for_rollout", return_value={}),
+        ):
+            _assert_raises(
+                ValueError,
+                "--label-smoothing == 0.0",
+                lambda: infonce_cli.run_infonce_training(ls_args),
+            )
+
+    # 3. `sample_worlds_batch_b1b2_with_info` forwards `w_true_u8` and returns `sw`.
+    seen_bc: list[tuple[str, tuple[int, ...] | None, bool]] = []
+
+    class _BcImhMock:
+        def __init__(self, wt_valid: np.ndarray) -> None:
+            self.wt_valid = wt_valid
+
+        def extract_true_worlds_batch(self, sb_list: list[bytes]) -> dict[str, np.ndarray]:
+            n = len(sb_list)
+            w = np.zeros((n, 1, 4, 37), dtype=np.uint8)
+            for i in range(n):
+                w[i, 0, 0, 0] = np.uint8(i + 1)
+            return {"worlds_4x37": w, "world_valid": np.ones((n, 1), dtype=np.uint8)}
+
+        def sample_joint_dfa_worlds_batch(
+            self, _sp: Any, sb: list[bytes], *_args: Any, **kw: Any
+        ) -> dict[str, Any]:
+            wt = kw.get("w_true_u8")
+            wt_shape = None if wt is None else tuple(int(d) for d in wt.shape)
+            wt_ok = wt is not None and np.asarray(wt).dtype == np.uint8
+            seen_bc.append((str(kw["mode"]), wt_shape, wt_ok))
+            g, k = len(sb), int(kw["K"])
+            w_neg = np.zeros((g, k, 4, 37), dtype=np.uint8)
+            w_neg[:, :, 0, 1] = 1
+            return {
+                "worlds_4x37": w_neg,
+                "world_valid": np.ones((g, k), dtype=np.uint8),
+                "log_weight_f64": np.zeros((g, k), dtype=np.float64),
+                "w_true_log_w_base_f64": np.zeros((g,), dtype=np.float64),
+                "w_true_valid_u8": self.wt_valid.astype(np.uint8, copy=True),
+            }
+
+    b1_bc = np.full((2, 4, 37), 0.25, dtype=np.float32)
+    b2_bc = np.full((2, 3, 34), 0.1, dtype=np.float32)
+    gb_bc = np.zeros((2, 3, 34), dtype=np.uint8)
+    wt_bc = np.zeros((2, 1, 4, 37), dtype=np.uint8)
+    wt_bc[0, 0, 0, 0] = 1
+    wt_bc[1, 0, 0, 0] = 2
+
+    w_out, wv_out, info_bc = infonce_cli.sample_worlds_batch_b1b2_with_info(
+        _BcImhMock(np.array([1, 0], dtype=np.uint8)),
+        None,
+        [b"s0", b"s1"],
+        b1_probs=b1_bc,
+        b2_wait_probs=b2_bc,
+        genbutsu_3x34=gb_bc,
+        k_worlds=4,
+        seed=8201,
+        defensive_temp=1.35,
+        defensive_count=0,
+        b2_logit_bias=0.0,
+        proposal_mode="joint_dfa_lpl",
+        joint_dfa_mode="besag_clifford_imh",
+        w_true_u8=wt_bc,
+    )
+    assert w_out.shape == (2, 4, 4, 37) and wv_out.shape == (2, 4)
+    assert info_bc is not None
+    assert np.array_equal(info_bc["w_true_valid_u8"], np.array([1, 0], dtype=np.uint8))
+    assert seen_bc == [("besag_clifford_imh", (2, 4, 37), True)]
+
+    # 4. `_finalize_root_chunk` drops roots with `w_true_valid_u8 == 0` and keeps `== 1`.
+    sharding = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+    seen_bc.clear()
+    enc_k, w_k, wv_k, tf_k, phys_k, off_k, sl_k = infonce_cli._finalize_root_chunk(
+        mext=_BcImhMock(np.array([1, 0, 1, 0], dtype=np.uint8)),
+        sp=None,
+        encode_chunk_jit=lambda _a, tok, _e, _l: jnp.broadcast_to(
+            tok[:, :, :1], (tok.shape[0], SEQ_LEN, 16)
+        ),
+        frozen_actor_dev={},
+        sharding=sharding,
+        encode_chunk_size=4,
+        tok_list=[np.full((SEQ_LEN, PUBLIC_WIRE_WIDTH), i + 1, dtype=np.uint16) for i in range(4)],
+        ev_list=[np.zeros((MAX_EVENTS_V72,), dtype=np.uint32) for _ in range(4)],
+        el_list=[1, 1, 1, 1],
+        sb_list=[b"r0", b"r1", b"r2", b"r3"],
+        b1_list=[np.full((4, 37), 0.25, dtype=np.float32) for _ in range(4)],
+        b2_list=[np.full((3, 34), 0.1, dtype=np.float32) for _ in range(4)],
+        tf_list=[10, 20, 30, 40],
+        k_neg=3,
+        defensive_temp=1.35,
+        defensive_frac=0.0,
+        b2_logit_bias=0.0,
+        seed=8202,
+        proposal_mode="joint_dfa_lpl",
+        joint_dfa_mode="besag_clifford_imh",
+    )
+    assert seen_bc == [("besag_clifford_imh", (4, 4, 37), True)]
+    assert enc_k.shape == (2, SEQ_LEN, 16)
+    assert w_k.shape == (2, 4, 4, 37) and wv_k.shape == (2, 4)
+    assert tf_k.tolist() == [10, 30]
+    assert w_k[:, 0, 0, 0].tolist() == [1, 3]
+    assert enc_k[:, 0, 0].tolist() == [1, 3]
+    assert phys_k is None and off_k is None and sl_k is None
+
+    # All-infeasible chunk (`w_true_valid_u8 == [0, 0]`) must return empty arrays cleanly.
+    enc_e, w_e, wv_e, tf_e, phys_e, off_e, sl_e = infonce_cli._finalize_root_chunk(
+        mext=_BcImhMock(np.array([0, 0], dtype=np.uint8)),
+        sp=None,
+        encode_chunk_jit=lambda _a, tok, _e, _l: jnp.zeros(
+            (tok.shape[0], SEQ_LEN, 16), dtype=jnp.uint16
+        ),
+        frozen_actor_dev={},
+        sharding=sharding,
+        encode_chunk_size=4,
+        tok_list=[np.zeros((SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16) for _ in range(2)],
+        ev_list=[np.zeros((MAX_EVENTS_V72,), dtype=np.uint32) for _ in range(2)],
+        el_list=[1, 1],
+        sb_list=[b"x0", b"x1"],
+        b1_list=[np.full((4, 37), 0.25, dtype=np.float32) for _ in range(2)],
+        b2_list=[np.full((3, 34), 0.1, dtype=np.float32) for _ in range(2)],
+        tf_list=[1, 2],
+        k_neg=3,
+        defensive_temp=1.35,
+        defensive_frac=0.0,
+        b2_logit_bias=0.0,
+        seed=8203,
+        proposal_mode="joint_dfa_lpl",
+        joint_dfa_mode="besag_clifford_imh",
+    )
+    assert enc_e.shape[0] == 0 and w_e.shape == (0, 4, 4, 37) and wv_e.shape == (0, 4)
+    assert tf_e.shape == (0,) and phys_e is None and off_e is None and sl_e is None
+
+
 def main() -> int:
     for fn in (
         test_infonce_param_count_shape_determinism_dropout_and_grads,
@@ -2670,6 +2997,7 @@ def main() -> int:
         test_wave74b_lean109_duplicate_multiplicity_unbiasedness,
         test_wave74b_lean111_defensive_mis_offset_and_k_ord_floor,
         test_wave74b_lean110_clamping_nan_safety_and_unconditional_metrics,
+        test_wave82b_lean107_108_besag_clifford_slot0_unbiasedness_and_wiring,
     ):
         fn()
         print(f"PASS: {fn.__name__}", flush=True)

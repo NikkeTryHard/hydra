@@ -2627,7 +2627,7 @@ inline std::uint64_t derive_joint_chain_seed(std::uint64_t root_seed, int chain_
 }
 
 inline int joint_seat_complexity_rank(const hydra3::v8_joint_dfa::SeatSpec& s) noexcept {
-    if (!s.tenpai_required) {
+    if (!s.tenpai_required && !s.use_tenpai_mixture) {
         return 0;
     }
     const bool needs_marked = (s.genbutsu_mask != 0ULL) ||
@@ -3606,6 +3606,12 @@ inline bool extract_w_true_34_and_red(
     return true;
 }
 
+enum class JointDfaBatchMode : std::uint8_t {
+    kImh,
+    kSeq,
+    kBesagCliffordImh,
+};
+
 struct JointDfaWorldsBatchWorker {
     const mahcu::State* roots = nullptr;
     const mahcu::RuleConfig* rules = nullptr;
@@ -3632,7 +3638,7 @@ struct JointDfaWorldsBatchWorker {
     double alpha_tenpai = 0.4271;
     std::array<double, kJointDfaFaces> beta_bag{};
     std::array<double, kJointDfaFaces> beta_tenpai{};
-    bool use_seq_mode = false;
+    JointDfaBatchMode batch_mode = JointDfaBatchMode::kImh;
     int burn_in = 8;
     int n_chains = 16;
     double delta = 0.25;
@@ -3648,6 +3654,96 @@ struct JointDfaWorldsBatchWorker {
             const auto fu = static_cast<std::size_t>(f);
             seat.theta[fu] = alpha * base_theta_s[f] + beta[fu];
         }
+    }
+
+    hydra3::v8_joint_dfa::JointTableSpec build_unified_a2_spec(
+        const std::array<std::uint8_t, kJointDfaFaces>& supply34,
+        const int (&rc_o)[kJointDfaOpps],
+        const bool (&is_rii)[kJointDfaOpps],
+        const double (&p_ten)[kJointDfaOpps],
+        const double (&base_theta)[kJointDfaOpps][kJointDfaFaces],
+        const hydra3::tpu_host::belief_detail::BeliefGameMeta& meta,
+        ThreadLocalJointDfaState& tls,
+        std::int64_t& loc_fallback
+    ) const {
+        hydra3::v8_joint_dfa::JointTableSpec spec{};
+        spec.supply = supply34;
+
+        std::array<double, kJointDfaFaces> theta_bag[kJointDfaOpps]{};
+        std::array<double, kJointDfaFaces> theta_ten[kJointDfaOpps]{};
+        for (int s = 0; s < kJointDfaOpps; ++s) {
+            for (int f = 0; f < kJointDfaFaces; ++f) {
+                const auto fu = static_cast<std::size_t>(f);
+                theta_bag[s][fu] = alpha_bag * base_theta[s][f] + beta_bag[fu];
+                theta_ten[s][fu] = alpha_tenpai * base_theta[s][f] + beta_tenpai[fu];
+            }
+        }
+
+        for (int s = 0; s < kJointDfaOpps; ++s) {
+            const auto su = static_cast<std::size_t>(s);
+            auto& seat = spec.seats[su];
+            seat.rc_o = rc_o[s];
+            seat.allow_chiitoi = (rc_o[s] == hydra3::v8_joint_dfa::kMaxConcealed);
+            seat.allow_kokushi = (rc_o[s] == hydra3::v8_joint_dfa::kMaxConcealed);
+            seat.mix_shared_theta = false;
+            seat.mix_b0 = 0.0;
+            seat.mix_b1 = 0.0;
+
+            if (is_rii[s]) {
+                seat.tenpai_required = true;
+                seat.use_tenpai_mixture = false;
+                seat.theta = theta_ten[s];
+                seat.genbutsu_mask = meta.genb[s] & kJointDfaMask34;
+            } else if (!(p_ten[s] > 1.0e-4)) {
+                seat.tenpai_required = false;
+                seat.use_tenpai_mixture = false;
+                seat.theta = theta_bag[s];
+                seat.genbutsu_mask = 0ULL;
+            } else {
+                // Clamp non-Riichi p_ten strictly below 1 so the A2 bag+tenpai mixture keeps full
+                // support over both bag and tenpai hands under one unified partition function.
+                const double p_eff = std::min(p_ten[s], 1.0 - 1.0e-4);
+                const std::uint64_t nr_gb =
+                    non_riichi_genbutsu ? (meta.genb[s] & kJointDfaMask34) : 0ULL;
+                seat.tenpai_required = false;
+                seat.use_tenpai_mixture = true;
+                seat.mix_shared_theta = false;
+                seat.theta = theta_bag[s];
+                seat.theta_tenpai = theta_ten[s];
+                seat.genbutsu_mask = nr_gb;
+
+                auto& calib_ws = tls.ws.seat(0);
+                bool calib_ok = calib_ws.prepare(seat, supply34.data(), true);
+                if ((!calib_ok || !calib_ws.mix_tenpai_valid()) && seat.genbutsu_mask != 0ULL) {
+                    seat.genbutsu_mask = 0ULL;
+                    ++loc_fallback;
+                    calib_ok = calib_ws.prepare(seat, supply34.data(), true);
+                }
+                if (calib_ok && calib_ws.mix_bag_valid() && calib_ws.mix_tenpai_valid()) {
+                    const double log_z_bag = calib_ws.mix_log_z_bag();
+                    const double log_z_ten = calib_ws.mix_log_z_tenpai();
+                    if (std::isfinite(log_z_bag) && std::isfinite(log_z_ten)) {
+                        seat.mix_b0 = 0.0;
+                        seat.mix_b1 = std::clamp(
+                            std::log(p_eff / (1.0 - p_eff)) + (log_z_bag - log_z_ten),
+                            -40.0,
+                            40.0
+                        );
+                    } else {
+                        seat.use_tenpai_mixture = false;
+                        seat.tenpai_required = false;
+                        seat.genbutsu_mask = 0ULL;
+                        ++loc_fallback;
+                    }
+                } else {
+                    seat.use_tenpai_mixture = false;
+                    seat.tenpai_required = false;
+                    seat.genbutsu_mask = 0ULL;
+                    ++loc_fallback;
+                }
+            }
+        }
+        return spec;
     }
 
     bool prepare_plan(
@@ -3690,6 +3786,7 @@ struct JointDfaWorldsBatchWorker {
                 const auto su = static_cast<std::size_t>(s);
                 if (spec.seats[su].tenpai_required && is_rii[s] == target_rii) {
                     spec.seats[su].tenpai_required = false;
+                    spec.seats[su].use_tenpai_mixture = false;
                     spec.seats[su].genbutsu_mask = 0ULL;
                     set_seat_theta(spec.seats[su], base_theta[s]);
                     ++loc_fallback;
@@ -3698,6 +3795,17 @@ struct JointDfaWorldsBatchWorker {
                     }
                     return true;
                 }
+            }
+        }
+        for (int s = 0; s < kJointDfaOpps; ++s) {
+            const auto su = static_cast<std::size_t>(s);
+            if (spec.seats[su].use_tenpai_mixture) {
+                spec.seats[su].use_tenpai_mixture = false;
+                spec.seats[su].tenpai_required = false;
+                spec.seats[su].genbutsu_mask = 0ULL;
+                set_seat_theta(spec.seats[su], base_theta[s]);
+                ++loc_fallback;
+                return true;
             }
         }
         return false;
@@ -3739,6 +3847,7 @@ struct JointDfaWorldsBatchWorker {
                 }
                 if (!tls.ws.seat(0).prepare(spec.seats[su], spec.supply.data(), true)) {
                     spec.seats[su].tenpai_required = false;
+                    spec.seats[su].use_tenpai_mixture = false;
                     spec.seats[su].genbutsu_mask = 0ULL;
                     set_seat_theta(spec.seats[su], base_theta[s]);
                     ++loc_fallback;
@@ -3847,8 +3956,9 @@ struct JointDfaWorldsBatchWorker {
         double& out_mode_acc
     ) const {
         using hydra3::v8_joint_dfa::JointWorldSample;
+        const bool is_seq = (batch_mode == JointDfaBatchMode::kSeq);
         const std::size_t gk0 = static_cast<std::size_t>(g) * static_cast<std::size_t>(K);
-        const double init_lw = use_seq_mode ? -std::numeric_limits<double>::infinity() : 0.0;
+        const double init_lw = is_seq ? -std::numeric_limits<double>::infinity() : 0.0;
         for (int j = 0; j < k_m; ++j) {
             const std::size_t gk = gk0 + static_cast<std::size_t>(slot_base + j);
             out_valid[gk] = 0U;
@@ -3856,7 +3966,7 @@ struct JointDfaWorldsBatchWorker {
         }
         out_mode_acc = 0.0;
 
-        if (use_seq_mode) {
+        if (is_seq) {
             std::uint64_t rng = mode_seed;
             int n_ok = 0;
             for (int j = 0; j < k_m; ++j) {
@@ -3957,6 +4067,82 @@ struct JointDfaWorldsBatchWorker {
         return n_valid;
     }
 
+    // Report #6 section 9.3 / Lean Theorems #107/#108: zero-burn-in Besag-Clifford reversible-path
+    // IMH anchored at the true unobserved world H*. Draws J uniformly in {0..K} via rejection,
+    // runs J reversible IMH steps backward and K-J steps forward from anchor with independent RNG
+    // streams, yielding exact conditional uniformity with zero burn-in and log_weight = 0.0.
+    void sample_besag_clifford_worlds(
+        int g,
+        std::uint64_t root_seed,
+        const hydra3::v8_joint_dfa::JointTableSpec& spec,
+        const hydra3::v8_joint_dfa::JointWorldSample& anchor,
+        const hydra3::tpu_host::belief_detail::BeliefGameMeta& meta,
+        const double (&red5_mult)[3][4],
+        ThreadLocalJointDfaState& tls,
+        double& out_acc_rate
+    ) const {
+        using hydra3::v8_joint_dfa::JointWorldSample;
+        const std::uint64_t bound = static_cast<std::uint64_t>(K) + 1ULL;
+        const std::uint64_t limit = std::numeric_limits<std::uint64_t>::max() -
+            (std::numeric_limits<std::uint64_t>::max() % bound);
+        std::uint64_t j_rng = derive_joint_chain_seed(root_seed, 2);
+        std::uint64_t r = hydra3::v8_dfa::detail::splitmix64_next(j_rng);
+        while (r >= limit) {
+            r = hydra3::v8_dfa::detail::splitmix64_next(j_rng);
+        }
+        const int j_split = static_cast<int>(r % bound);
+
+        std::uint64_t mh_accepted = 0ULL;
+
+        std::uint64_t rng_bwd = derive_joint_chain_seed(root_seed, 0);
+        JointWorldSample cur_bwd = anchor;
+        for (int s = 0; s < j_split; ++s) {
+            if (hydra3::v8_joint_dfa::indep_mh_3seat_scarcity_step(
+                    spec,
+                    tls.plan,
+                    tls.ws,
+                    rng_bwd,
+                    cur_bwd
+                )) {
+                ++mh_accepted;
+            }
+            write_lifted_world(
+                g,
+                s,
+                cur_bwd,
+                0.0,
+                meta,
+                red5_mult,
+                derive_joint_lift_seed(root_seed, s)
+            );
+        }
+
+        std::uint64_t rng_fwd = derive_joint_chain_seed(root_seed, 1);
+        JointWorldSample cur_fwd = anchor;
+        for (int s = j_split; s < K; ++s) {
+            if (hydra3::v8_joint_dfa::indep_mh_3seat_scarcity_step(
+                    spec,
+                    tls.plan,
+                    tls.ws,
+                    rng_fwd,
+                    cur_fwd
+                )) {
+                ++mh_accepted;
+            }
+            write_lifted_world(
+                g,
+                s,
+                cur_fwd,
+                0.0,
+                meta,
+                red5_mult,
+                derive_joint_lift_seed(root_seed, s)
+            );
+        }
+
+        out_acc_rate = (K > 0) ? (static_cast<double>(mh_accepted) / static_cast<double>(K)) : 0.0;
+    }
+
     void run_root(
         int g,
         ThreadLocalJointDfaState& tls,
@@ -4053,9 +4239,6 @@ struct JointDfaWorldsBatchWorker {
             }
         }
 
-        int k_mode[8] = {};
-        allocate_mode_counts(p_ten, meta.riichi_mask, K, k_mode);
-
         bool w_true_parse_ok = false;
         std::array<std::array<std::uint8_t, kJointDfaFaces>, kJointDfaOpps> h_true_hands{};
         if (w_true_ptr != nullptr) {
@@ -4069,6 +4252,166 @@ struct JointDfaWorldsBatchWorker {
                 nullptr
             );
         }
+
+        if (batch_mode == JointDfaBatchMode::kBesagCliffordImh) {
+            ++loc_active_modes;
+            JointTableSpec spec = build_unified_a2_spec(
+                supply34,
+                rc_o,
+                is_rii,
+                p_ten,
+                base_theta,
+                meta,
+                tls,
+                loc_fallback
+            );
+            const std::uint64_t root_seed = derive_joint_root_seed(seed, g);
+            bool riichi_dropped = false;
+            const bool ok = prepare_with_relaxation(
+                spec,
+                is_rii,
+                base_theta,
+                tls,
+                loc_fallback,
+                riichi_dropped
+            );
+            if (riichi_dropped) {
+                loc_raw_riichi_invalid += static_cast<std::int64_t>(K);
+            }
+            if (!ok) {
+                const std::size_t gk0 = gu * static_cast<std::size_t>(K);
+                for (int k = 0; k < K; ++k) {
+                    const std::size_t gk = gk0 + static_cast<std::size_t>(k);
+                    out_valid[gk] = 0U;
+                    out_log_weight[gk] = 0.0;
+                }
+                if (out_w_true_valid != nullptr && out_w_true_log_w_base != nullptr) {
+                    out_w_true_valid[gu] = 0U;
+                    out_w_true_log_w_base[gu] = 0.0;
+                }
+                out_accept_rate[gu] = 0.0;
+                ++loc_fallback;
+                return;
+            }
+
+            // Evaluate H* on the strictly public spec & plan; NEVER relax spec conditionally on H*.
+            hydra3::v8_joint_dfa::JointWorldSample anchor{};
+            bool eval_ok = false;
+            if (w_true_parse_ok) {
+                eval_ok = hydra3::v8_joint_dfa::eval_3seat_scarcity_stats(
+                    spec,
+                    tls.plan,
+                    h_true_hands,
+                    tls.ws,
+                    anchor
+                );
+            }
+            if (eval_ok && anchor.valid && std::isfinite(anchor.log_R) &&
+                std::isfinite(anchor.log_weight)) {
+                if (out_w_true_valid != nullptr && out_w_true_log_w_base != nullptr) {
+                    out_w_true_valid[gu] = 1U;
+                    out_w_true_log_w_base[gu] = anchor.log_weight;
+                }
+                double bc_acc = 0.0;
+                sample_besag_clifford_worlds(
+                    g,
+                    root_seed,
+                    spec,
+                    anchor,
+                    meta,
+                    red5_mult,
+                    tls,
+                    bc_acc
+                );
+                out_accept_rate[gu] = bc_acc;
+            } else {
+                if (out_w_true_valid != nullptr && out_w_true_log_w_base != nullptr) {
+                    out_w_true_valid[gu] = 0U;
+                    out_w_true_log_w_base[gu] = 0.0;
+                }
+                ++loc_fallback;
+                double fb_acc = 0.0;
+                (void)sample_mode_worlds(g, 0, K, root_seed, spec, meta, red5_mult, tls, fb_acc);
+                out_accept_rate[gu] = fb_acc;
+            }
+            return;
+        }
+
+        if (batch_mode == JointDfaBatchMode::kSeq) {
+            ++loc_active_modes;
+            JointTableSpec spec = build_unified_a2_spec(
+                supply34,
+                rc_o,
+                is_rii,
+                p_ten,
+                base_theta,
+                meta,
+                tls,
+                loc_fallback
+            );
+            const std::uint64_t mode_seed = derive_joint_mode_seed(seed, g, 0);
+            bool riichi_dropped = false;
+            bool ok = prepare_with_relaxation(
+                spec,
+                is_rii,
+                base_theta,
+                tls,
+                loc_fallback,
+                riichi_dropped
+            );
+            if (!ok) {
+                const std::size_t gk0 = gu * static_cast<std::size_t>(K);
+                const double kNegInf = -std::numeric_limits<double>::infinity();
+                for (int k = 0; k < K; ++k) {
+                    const std::size_t gk = gk0 + static_cast<std::size_t>(k);
+                    out_valid[gk] = 0U;
+                    out_log_weight[gk] = kNegInf;
+                }
+            }
+            double mode_acc = 0.0;
+            int n_valid_mode = 0;
+            while (ok) {
+                n_valid_mode =
+                    sample_mode_worlds(g, 0, K, mode_seed, spec, meta, red5_mult, tls, mode_acc);
+                if (n_valid_mode > 0) {
+                    break;
+                }
+                if (!relax_one_step_joint(spec, is_rii, base_theta, loc_fallback, riichi_dropped)) {
+                    break;
+                }
+                ok = prepare_with_relaxation(
+                    spec,
+                    is_rii,
+                    base_theta,
+                    tls,
+                    loc_fallback,
+                    riichi_dropped
+                );
+            }
+            if (w_true_ptr != nullptr && w_true_parse_ok && ok && n_valid_mode > 0) {
+                hydra3::v8_joint_dfa::JointWorldSample w_true_st{};
+                if (hydra3::v8_joint_dfa::eval_3seat_scarcity_stats(
+                        spec,
+                        tls.plan,
+                        h_true_hands,
+                        tls.ws,
+                        w_true_st
+                    ) &&
+                    w_true_st.valid && std::isfinite(w_true_st.log_weight)) {
+                    out_w_true_log_w_base[gu] = w_true_st.log_weight;
+                    out_w_true_valid[gu] = 1U;
+                }
+            }
+            if (riichi_dropped) {
+                loc_raw_riichi_invalid += static_cast<std::int64_t>(K);
+            }
+            out_accept_rate[gu] = mode_acc;
+            return;
+        }
+
+        int k_mode[8] = {};
+        allocate_mode_counts(p_ten, meta.riichi_mask, K, k_mode);
+
         bool best_w_true_valid = false;
         int best_w_true_tenpai_pop = -1;
         int best_w_true_k_m = -1;
@@ -4246,15 +4589,17 @@ nb::dict sample_joint_dfa_worlds_batch_py(
             "finite"
         );
     }
-    bool use_seq_mode = false;
+    JointDfaBatchMode batch_mode = JointDfaBatchMode::kImh;
     if (mode == "scarcity_imh") {
-        use_seq_mode = false;
+        batch_mode = JointDfaBatchMode::kImh;
     } else if (mode == "scarcity_seq") {
-        use_seq_mode = true;
+        batch_mode = JointDfaBatchMode::kSeq;
+    } else if (mode == "besag_clifford_imh") {
+        batch_mode = JointDfaBatchMode::kBesagCliffordImh;
     } else {
         throw std::invalid_argument(
             "sample_joint_dfa_worlds_batch: unsupported mode '" + mode +
-            "' (expected 'scarcity_imh' or 'scarcity_seq')"
+            "' (expected 'scarcity_imh', 'scarcity_seq', or 'besag_clifford_imh')"
         );
     }
 
@@ -4264,6 +4609,9 @@ nb::dict sample_joint_dfa_worlds_batch_py(
     const std::uint8_t* p_gb = parse_opt_u8_flat(genbutsu_3x34, gu * 102U, "genbutsu_3x34", h_gb);
     const ParsedWTrueU8 parsed_w_true =
         parse_opt_w_true_u8(w_true_u8, G, "sample_joint_dfa_worlds_batch", h_w_true);
+    if (batch_mode == JointDfaBatchMode::kBesagCliffordImh && !parsed_w_true.present) {
+        throw std::invalid_argument("mode='besag_clifford_imh' requires w_true_u8.");
+    }
 
     std::array<double, kJointDfaFaces> beta_bag{};
     std::array<double, kJointDfaFaces> beta_tenpai{};
@@ -4316,7 +4664,7 @@ nb::dict sample_joint_dfa_worlds_batch_py(
         worker.alpha_tenpai = alpha_tenpai;
         worker.beta_bag = beta_bag;
         worker.beta_tenpai = beta_tenpai;
-        worker.use_seq_mode = use_seq_mode;
+        worker.batch_mode = batch_mode;
         worker.burn_in = burn_in;
         worker.n_chains = n_chains;
         worker.delta = delta;
@@ -4325,6 +4673,7 @@ nb::dict sample_joint_dfa_worlds_batch_py(
         nb::gil_scoped_release release;
         (void)hydra3::v8_dfa::UnifiedTenpaiAutomaton::global();
         (void)hydra3::v8_joint_dfa::MarkedGenbutsuAutomaton::global();
+        (void)hydra3::v8_joint_dfa::HalfSuitGenbutsuWitness::global();
         if (sp.num_threads() <= 1 || G <= 1) {
             worker(0, G);
         } else {
@@ -9078,8 +9427,10 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("non_riichi_genbutsu") = true,
         nb::arg("w_true_u8") = nb::none(),
         "Sample Stage-7 L_PL-calibrated Scarcity 3-Seat Joint DFA worlds [G, K, 4, 37] with "
-        "stratified <=8-mode P(tenpai) mixtures, automatic empty-support furiten relaxation, "
-        "and B1-weighted red-five 34->37 physical lifting."
+        "stratified <=8-mode P(tenpai) mixtures ('scarcity_imh'), unified Primitive-A2 "
+        "bag+tenpai mixtures ('scarcity_seq'), or zero-burn-in Besag-Clifford reversible-path "
+        "IMH anchored at w_true_u8 ('besag_clifford_imh'), automatic empty-support furiten "
+        "relaxation, and B1-weighted red-five 34->37 physical lifting."
     );
 
     m.def(
