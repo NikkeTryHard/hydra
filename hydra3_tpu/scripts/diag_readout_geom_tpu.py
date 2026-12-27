@@ -877,6 +877,8 @@ def save_directions_npz(
     if b_out_f32.size == 0:
         b_out_f32 = np.zeros((1,), dtype=np.float32)
     full: dict[str, np.ndarray] = dict(npz_payload)
+    if "directions" not in full and "directions_perp_matched" in full:
+        full["directions"] = np.asarray(full["directions_perp_matched"], dtype=np.float32)
     full["w0"] = w0_f32
     full["w0_bf16_f32"] = _round_to_bf16_f32(w0_f32)
     full["w0_bf16_u16"] = _f32_to_bf16_u16(w0_f32)
@@ -2549,9 +2551,10 @@ def run_self_test(
     json_str = json.dumps(report, indent=2, allow_nan=False)
 
     def _verify_npz(p_npz: Path) -> None:
-        with np.load(p_npz) as zf:
+        with np.load(p_npz, allow_pickle=False) as zf:
             for req_k in (
                 "direction_names",
+                "directions",
                 "directions_raw",
                 "directions_perp",
                 "directions_perp_matched",
@@ -2564,6 +2567,8 @@ def run_self_test(
                 "logit_softcap",
             ):
                 assert req_k in zf, f"Missing key {req_k} in {p_npz}"
+            assert zf["directions"].shape == (4, d)
+            np.testing.assert_array_equal(zf["directions"], zf["directions_perp_matched"])
             assert zf["directions_raw"].shape == (4, d)
             assert zf["directions_perp"].shape == (4, d)
             assert zf["w0"].shape == (d,)

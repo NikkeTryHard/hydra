@@ -4954,6 +4954,8 @@ struct DefensiveMisWorldsBatchWorker {
     double* out_w_true_log_w_base = nullptr;
     double* out_w_true_log_w_mis = nullptr;
     std::uint8_t* out_w_true_valid = nullptr;
+    std::uint8_t* out_w_true_in_e = nullptr;
+    std::uint8_t* out_w_true_in_v = nullptr;
     std::atomic<std::int64_t>* dead_end_total = nullptr;
     std::atomic<std::int64_t>* fallback_total = nullptr;
     std::atomic<std::int64_t>* raw_riichi_invalid_total = nullptr;
@@ -5056,6 +5058,8 @@ struct DefensiveMisWorldsBatchWorker {
             out_w_true_log_w_base[gu] = 0.0;
             out_w_true_log_w_mis[gu] = 0.0;
             out_w_true_valid[gu] = 0U;
+            out_w_true_in_e[gu] = 0U;
+            out_w_true_in_v[gu] = 0U;
         }
         for (int k = 0; k < K; ++k) {
             const std::size_t gk = gk0 + static_cast<std::size_t>(k);
@@ -5456,6 +5460,8 @@ struct DefensiveMisWorldsBatchWorker {
                     out_w_true_log_w_base[gu] = eval_res.log_w_base;
                     out_w_true_log_w_mis[gu] = eval_res.log_w_mis;
                     out_w_true_valid[gu] = 1U;
+                    out_w_true_in_e[gu] = eval_res.in_e ? 1U : 0U;
+                    out_w_true_in_v[gu] = eval_res.in_v ? 1U : 0U;
                 }
             }
         }
@@ -5574,10 +5580,14 @@ nb::dict sample_defensive_mis_worlds_batch_py(
     std::unique_ptr<double[]> w_true_log_w_base_buf;
     std::unique_ptr<double[]> w_true_log_w_mis_buf;
     std::unique_ptr<std::uint8_t[]> w_true_valid_buf;
+    std::unique_ptr<std::uint8_t[]> w_true_in_e_buf;
+    std::unique_ptr<std::uint8_t[]> w_true_in_v_buf;
     if (parsed_w_true.present) {
         w_true_log_w_base_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu));
         w_true_log_w_mis_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu));
         w_true_valid_buf = std::make_unique<std::uint8_t[]>(std::max<std::size_t>(1U, gu));
+        w_true_in_e_buf = std::make_unique<std::uint8_t[]>(std::max<std::size_t>(1U, gu));
+        w_true_in_v_buf = std::make_unique<std::uint8_t[]>(std::max<std::size_t>(1U, gu));
     }
 
     std::atomic<std::int64_t> dead_end_total{0};
@@ -5599,6 +5609,8 @@ nb::dict sample_defensive_mis_worlds_batch_py(
             worker.out_w_true_log_w_base = w_true_log_w_base_buf.get();
             worker.out_w_true_log_w_mis = w_true_log_w_mis_buf.get();
             worker.out_w_true_valid = w_true_valid_buf.get();
+            worker.out_w_true_in_e = w_true_in_e_buf.get();
+            worker.out_w_true_in_v = w_true_in_v_buf.get();
         }
         worker.out_worlds = worlds_buf.get();
         worker.out_valid = valid_buf.get();
@@ -5658,6 +5670,8 @@ nb::dict sample_defensive_mis_worlds_batch_py(
         out["w_true_log_w_base_f64"] = wrap_owned_nd(w_true_log_w_base_buf, {gu});
         out["w_true_log_w_mis_f64"] = wrap_owned_nd(w_true_log_w_mis_buf, {gu});
         out["w_true_valid_u8"] = wrap_owned_nd(w_true_valid_buf, {gu});
+        out["w_true_in_e_u8"] = wrap_owned_nd(w_true_in_e_buf, {gu});
+        out["w_true_in_v_u8"] = wrap_owned_nd(w_true_in_v_buf, {gu});
     }
     out["dead_end_count"] = nb::int_(dead_end_total.load(std::memory_order_relaxed));
     out["fallback_count"] = nb::int_(fallback_total.load(std::memory_order_relaxed));
@@ -8071,6 +8085,11 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             "epsilon_2d_pack",
             &ExtEvalPool::epsilon_2d_pack,
             &ExtEvalPool::set_epsilon_2d_pack
+        )
+        .def_prop_rw(
+            "epsilon_force_max_bucket",
+            &ExtEvalPool::epsilon_force_max_bucket,
+            &ExtEvalPool::set_epsilon_force_max_bucket
         );
 
     nb::class_<ExtParityHelper>(m, "ExtParityHelper")

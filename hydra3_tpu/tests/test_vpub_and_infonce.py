@@ -3644,6 +3644,449 @@ def test_wave84a_neal_truth_slot_conditional_ensemble_and_warning_fix() -> None:
     assert int(np.sum(diag_c["branch_replace_counts"])) == g_cpp
 
 
+def test_wave89a_filter_w_true_invalid_before_truth_slot_and_offsets() -> None:
+    """Verify Wave-88C P1-1 fix: `w_true_valid_u8 == 0` filtered before Neal & offsets."""
+    sharding = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+
+    def _encode_id_jit(_actor: Any, tok: jax.Array, _ev: jax.Array, _el: jax.Array) -> jax.Array:
+        return jnp.broadcast_to(tok[:, :, :1], (tok.shape[0], SEQ_LEN, 16))
+
+    class _DefMisFilterMock:
+        def __init__(
+            self,
+            wt_valid: np.ndarray,
+            *,
+            wt_lwm: np.ndarray | None = None,
+            emit_cpp_events: bool = False,
+            wt_in_e: np.ndarray | None = None,
+            wt_in_v: np.ndarray | None = None,
+        ) -> None:
+            self.wt_valid = np.asarray(wt_valid, dtype=np.uint8)
+            self.wt_lwm = (
+                np.asarray(wt_lwm, dtype=np.float64)
+                if wt_lwm is not None
+                else np.where(self.wt_valid > 0, 14.5 + np.arange(self.wt_valid.size), 0.0)
+            )
+            self.emit_cpp_events = bool(emit_cpp_events)
+            self.wt_in_e = wt_in_e
+            self.wt_in_v = wt_in_v
+            self.phys_seen_sb: list[list[bytes]] = []
+            self.last_neg_lwm: np.ndarray | None = None
+
+        def extract_true_worlds_batch(self, sb_list: list[bytes]) -> dict[str, np.ndarray]:
+            n = len(sb_list)
+            w = np.zeros((n, 1, 4, 37), dtype=np.uint8)
+            for i, sb in enumerate(sb_list):
+                w[i, 0, 0, 0] = np.uint8(int(sb.decode("ascii")[1:]) + 1)
+            return {"worlds_4x37": w, "world_valid": np.ones((n, 1), dtype=np.uint8)}
+
+        def compute_world_physics_batch(
+            self,
+            _sp: Any,
+            sb_list: list[bytes],
+            worlds_4x37: np.ndarray,
+            _world_valid: np.ndarray,
+            _flag: bool,
+        ) -> np.ndarray:
+            self.phys_seen_sb.append(list(sb_list))
+            g = len(sb_list)
+            k = int(worlds_4x37.shape[1])
+            phys = np.zeros((g, k, 3, 4), dtype=np.uint32)
+            for i, sb in enumerate(sb_list):
+                # Root r3 has H* in V (wait on tile 5, dora=4); other roots outside E.
+                if sb == b"r3":
+                    phys[i, 0, 0, 0] = np.uint32(1 << 5)
+                    phys[i, 0, 0, 2] = np.uint32(4 << 24)
+            return phys
+
+        def sample_defensive_mis_worlds_batch(
+            self, _sp: Any, sb_list: list[bytes], *_args: Any, **kw: Any
+        ) -> dict[str, Any]:
+            k0, k1, k2 = int(kw["k_ordinary"]), int(kw["k_marked_ron"]), int(kw["k_marked_hv"])
+            g, n_tot = len(sb_list), k0 + k1 + k2
+            bid = np.broadcast_to(
+                np.array([0] * k0 + [1] * k1 + [2] * k2, dtype=np.uint8)[None, :], (g, n_tot)
+            ).copy()
+            lam = np.broadcast_to(
+                np.array([k0 / n_tot, k1 / n_tot, k2 / n_tot], dtype=np.float64)[None, :], (g, 3)
+            ).copy()
+            w = np.zeros((g, n_tot, 4, 37), dtype=np.uint8)
+            for r in range(g):
+                for j in range(n_tot):
+                    w[r, j, 0, 1] = np.uint8(j + 1)
+            wv = np.ones((g, n_tot), dtype=np.uint8)
+            # Distinct per-slot log_w_mis values so exact vs Path-1 ratio_only is unmistakable.
+            slot_offsets = np.linspace(-3.0, 4.5, n_tot, dtype=np.float64)
+            lwm = self.wt_lwm[:g, None] + slot_offsets[None, :]
+            lwb = lwm + 1.1
+            self.last_neg_lwm = lwm.copy()
+            # Put degenerate p_e=0, p_v=0 on invalid rows to catch any leak into Neal/Path-1.
+            p_e = np.where(self.wt_valid[:g] > 0, 0.20, 0.0).astype(np.float64)
+            p_v = np.where(self.wt_valid[:g] > 0, 0.05, 0.0).astype(np.float64)
+            out: dict[str, Any] = {
+                "worlds_4x37": w,
+                "world_valid": wv,
+                "branch_id_u8": bid,
+                "lam_f64": lam,
+                "p_e_f64": p_e,
+                "p_v_f64": p_v,
+                "target_seat_i32": np.zeros((g,), dtype=np.int32),
+                "eff_g_mask_u64": np.zeros((g,), dtype=np.uint64),
+                "log_w_base_f64": lwb,
+                "log_w_mis_f64": lwm,
+                "w_true_log_w_mis_f64": self.wt_lwm[:g].copy(),
+                "w_true_valid_u8": self.wt_valid[:g].copy(),
+            }
+            if self.emit_cpp_events:
+                assert self.wt_in_e is not None and self.wt_in_v is not None
+                out["w_true_in_e_u8"] = np.asarray(self.wt_in_e[:g], dtype=np.uint8).copy()
+                out["w_true_in_v_u8"] = np.asarray(self.wt_in_v[:g], dtype=np.uint8).copy()
+            return out
+
+    def _chunk_inputs(n_roots: int) -> dict[str, Any]:
+        return {
+            "tok_list": [
+                np.full((SEQ_LEN, PUBLIC_WIRE_WIDTH), i + 1, dtype=np.uint16)
+                for i in range(n_roots)
+            ],
+            "ev_list": [np.zeros((MAX_EVENTS_V72,), dtype=np.uint32) for _ in range(n_roots)],
+            "el_list": [1] * n_roots,
+            "sb_list": [f"r{i}".encode("ascii") for i in range(n_roots)],
+            "b1_list": [np.full((4, 37), 0.25, dtype=np.float32) for _ in range(n_roots)],
+            "b2_list": [np.full((3, 34), 0.1, dtype=np.float32) for _ in range(n_roots)],
+            "tf_list": [10 * (i + 1) for i in range(n_roots)],
+            "shortlist_faces_list": [
+                np.array([5, -1, -1, -1], dtype=np.int32) for _ in range(n_roots)
+            ],
+        }
+
+    # 1. `defensive_mis`, `truth_slot_ensemble=False`: drops w_true_valid_u8 == 0 roots
+    #    (both C++ 0.0 sentinel and -inf) while valid roots keep exact `log_w_mis_exact` offsets.
+    k_neg = 15
+    mock_no_ts = _DefMisFilterMock(
+        np.array([1, 0, 1, 0], dtype=np.uint8),
+        wt_lwm=np.array([71.5, 0.0, 63.25, -np.inf], dtype=np.float64),
+    )
+    diag_no_ts: dict[str, Any] = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        enc_0, w_0, wv_0, tf_0, phys_0, off_0, _ = infonce_cli._finalize_root_chunk(
+            mext=mock_no_ts,
+            sp=None,
+            encode_chunk_jit=_encode_id_jit,
+            frozen_actor_dev={},
+            sharding=sharding,
+            encode_chunk_size=4,
+            **_chunk_inputs(4),
+            k_neg=k_neg,
+            defensive_temp=1.35,
+            defensive_frac=0.0,
+            b2_logit_bias=0.0,
+            seed=8901,
+            use_physics_feats=False,
+            proposal_mode="defensive_mis",
+            truth_slot_ensemble=False,
+            out_diag=diag_no_ts,
+        )
+    assert enc_0.shape == (2, SEQ_LEN, 16)
+    assert w_0.shape == (2, 1 + k_neg, 4, 37) and wv_0.shape == (2, 1 + k_neg)
+    assert tf_0.tolist() == [10, 30]
+    assert w_0[:, 0, 0, 0].tolist() == [1, 3]
+    assert enc_0[:, 0, 0].tolist() == [1, 3]
+    assert phys_0 is None
+    assert diag_no_ts["n_true_invalid_dropped"] == 2
+    assert mock_no_ts.phys_seen_sb == []
+    assert off_0 is not None and off_0.shape == (2, 1 + k_neg) and bool(np.all(np.isfinite(off_0)))
+    assert mock_no_ts.last_neg_lwm is not None
+    for out_i, orig_i in ((0, 0), (1, 2)):
+        got_diffs = off_0[out_i, 1:] - off_0[out_i, 0]
+        exp_diffs = mock_no_ts.last_neg_lwm[orig_i] - mock_no_ts.wt_lwm[orig_i]
+        assert np.allclose(got_diffs, exp_diffs, atol=1.0e-5)
+
+    # 2a. `defensive_mis`, `truth_slot_ensemble=True` (fallback physics path):
+    #     invalid rows [r0, r2] are dropped BEFORE physics & Neal truth-slot replacement,
+    #     excluded from `truth_slot_branch_counts`, and valid rows keep exact `log_w_mis_exact`.
+    mock_ts_phys = _DefMisFilterMock(
+        np.array([0, 1, 0, 1], dtype=np.uint8),
+        wt_lwm=np.array([0.0, 52.0, -np.inf, 67.75], dtype=np.float64),
+        emit_cpp_events=False,
+    )
+    diag_ts_phys: dict[str, Any] = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        enc_1, w_1, wv_1, tf_1, phys_1, off_1, _ = infonce_cli._finalize_root_chunk(
+            mext=mock_ts_phys,
+            sp=None,
+            encode_chunk_jit=_encode_id_jit,
+            frozen_actor_dev={},
+            sharding=sharding,
+            encode_chunk_size=4,
+            **_chunk_inputs(4),
+            k_neg=k_neg,
+            defensive_temp=1.35,
+            defensive_frac=0.0,
+            b2_logit_bias=0.0,
+            seed=8902,
+            use_physics_feats=False,
+            proposal_mode="defensive_mis",
+            truth_slot_ensemble=True,
+            out_diag=diag_ts_phys,
+        )
+    assert enc_1.shape == (2, SEQ_LEN, 16)
+    assert w_1.shape == (2, 1 + k_neg, 4, 37) and wv_1.shape == (2, 1 + k_neg)
+    assert tf_1.tolist() == [20, 40]
+    assert w_1[:, 0, 0, 0].tolist() == [2, 4]
+    assert enc_1[:, 0, 0].tolist() == [2, 4]
+    assert phys_1 is None
+    assert mock_ts_phys.phys_seen_sb == [[b"r1", b"r3"]], (
+        f"Invalid roots must never enter compute_world_physics_batch, got {mock_ts_phys.phys_seen_sb}"
+    )
+    assert diag_ts_phys["n_true_invalid_dropped"] == 2
+    assert diag_ts_phys["truth_slot_b_star"].shape == (2,)
+    assert int(diag_ts_phys["truth_slot_b_star"][0]) == 0  # r1 H* outside E
+    assert int(np.sum(diag_ts_phys["truth_slot_branch_counts"])) == 2
+    assert off_1 is not None and off_1.shape == (2, 1 + k_neg) and bool(np.all(np.isfinite(off_1)))
+    assert mock_ts_phys.last_neg_lwm is not None
+    for out_i, orig_i in ((0, 1), (1, 3)):
+        kept_slots = w_1[out_i, 1:, 0, 1].astype(np.int64) - 1
+        got_diffs = off_1[out_i, 1:] - off_1[out_i, 0]
+        exp_diffs = mock_ts_phys.last_neg_lwm[orig_i, kept_slots] - mock_ts_phys.wt_lwm[orig_i]
+        assert np.allclose(got_diffs, exp_diffs, atol=1.0e-5)
+
+    # 2b. `defensive_mis`, `truth_slot_ensemble=True` with Wave-89B C++ `w_true_in_e_u8`/`w_true_in_v_u8`:
+    #     consumes C++ event flags directly (zero `compute_world_physics_batch` calls when
+    #     `use_physics_feats=False`), excludes invalid rows from `truth_slot_branch_counts`.
+    mock_ts_cpp = _DefMisFilterMock(
+        np.array([0, 1, 0, 1], dtype=np.uint8),
+        wt_lwm=np.array([0.0, 41.0, 0.0, 49.5], dtype=np.float64),
+        emit_cpp_events=True,
+        wt_in_e=np.array([1, 1, 1, 0], dtype=np.uint8),
+        wt_in_v=np.array([1, 1, 0, 0], dtype=np.uint8),
+    )
+    diag_ts_cpp: dict[str, Any] = {}
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        enc_2, w_2, _, tf_2, _, off_2, _ = infonce_cli._finalize_root_chunk(
+            mext=mock_ts_cpp,
+            sp=None,
+            encode_chunk_jit=_encode_id_jit,
+            frozen_actor_dev={},
+            sharding=sharding,
+            encode_chunk_size=4,
+            **_chunk_inputs(4),
+            k_neg=k_neg,
+            defensive_temp=1.35,
+            defensive_frac=0.0,
+            b2_logit_bias=0.0,
+            seed=8903,
+            use_physics_feats=False,
+            proposal_mode="defensive_mis",
+            truth_slot_ensemble=True,
+            out_diag=diag_ts_cpp,
+        )
+    assert enc_2.shape == (2, SEQ_LEN, 16) and tf_2.tolist() == [20, 40]
+    assert mock_ts_cpp.phys_seen_sb == [], (
+        "C++ w_true_in_e_u8/w_true_in_v_u8 must bypass compute_world_physics_batch when phys=False"
+    )
+    assert diag_ts_cpp["n_true_invalid_dropped"] == 2
+    assert diag_ts_cpp["truth_slot_b_star"].shape == (2,)
+    assert int(diag_ts_cpp["truth_slot_b_star"][1]) == 0  # r3 has w_true_in_e_u8 == 0
+    assert int(np.sum(diag_ts_cpp["truth_slot_branch_counts"])) == 2
+    assert off_2 is not None and mock_ts_cpp.last_neg_lwm is not None
+    for out_i, orig_i in ((0, 1), (1, 3)):
+        kept_slots = w_2[out_i, 1:, 0, 1].astype(np.int64) - 1
+        got_diffs = off_2[out_i, 1:] - off_2[out_i, 0]
+        exp_diffs = mock_ts_cpp.last_neg_lwm[orig_i, kept_slots] - mock_ts_cpp.wt_lwm[orig_i]
+        assert np.allclose(got_diffs, exp_diffs, atol=1.0e-5)
+
+    # 2c. All-invalid chunk (`w_true_valid_u8 == [0, 0]`) under `truth_slot_ensemble=True`:
+    #     returns empty arrays, skips physics, and keeps `truth_slot_branch_counts == [0, 0, 0]`.
+    mock_all_bad = _DefMisFilterMock(
+        np.array([0, 0], dtype=np.uint8),
+        wt_lwm=np.array([0.0, -np.inf], dtype=np.float64),
+    )
+    diag_bad: dict[str, Any] = {}
+    enc_b, w_b, wv_b, tf_b, phys_b, off_b, _ = infonce_cli._finalize_root_chunk(
+        mext=mock_all_bad,
+        sp=None,
+        encode_chunk_jit=_encode_id_jit,
+        frozen_actor_dev={},
+        sharding=sharding,
+        encode_chunk_size=4,
+        **_chunk_inputs(2),
+        k_neg=k_neg,
+        defensive_temp=1.35,
+        defensive_frac=0.0,
+        b2_logit_bias=0.0,
+        seed=8904,
+        use_physics_feats=True,
+        proposal_mode="defensive_mis",
+        truth_slot_ensemble=True,
+        out_diag=diag_bad,
+    )
+    assert enc_b.shape[0] == 0 and w_b.shape == (0, 1 + k_neg, 4, 37)
+    assert wv_b.shape == (0, 1 + k_neg) and tf_b.shape == (0,)
+    assert phys_b is not None and phys_b.shape == (0, 1 + k_neg, 3, 4)
+    assert off_b is not None and off_b.shape == (0, 1 + k_neg)
+    assert mock_all_bad.phys_seen_sb == []
+    assert diag_bad["n_true_invalid_dropped"] == 2
+    assert diag_bad["truth_slot_b_star"].shape == (0,)
+    assert diag_bad["truth_slot_branch_counts"].tolist() == [0, 0, 0]
+
+    # 3. `joint_dfa_lpl` + `scarcity_seq`: drops `w_true_valid_u8 == 0` roots before offset calc.
+    class _SeqDfaFilterMock:
+        def extract_true_worlds_batch(self, sb_list: list[bytes]) -> dict[str, np.ndarray]:
+            n = len(sb_list)
+            w = np.zeros((n, 1, 4, 37), dtype=np.uint8)
+            for i in range(n):
+                w[i, 0, 0, 0] = np.uint8(i + 1)
+            return {"worlds_4x37": w, "world_valid": np.ones((n, 1), dtype=np.uint8)}
+
+        def sample_joint_dfa_worlds_batch(
+            self, _sp: Any, sb_list: list[bytes], *_args: Any, **kw: Any
+        ) -> dict[str, Any]:
+            assert str(kw["mode"]) == "scarcity_seq"
+            g, k = len(sb_list), int(kw["K"])
+            assert g == 3 and k == 2
+            return {
+                "worlds_4x37": np.zeros((g, k, 4, 37), dtype=np.uint8),
+                "world_valid": np.ones((g, k), dtype=np.uint8),
+                "log_weight_f64": np.array(
+                    [[52.0, 56.0], [50.0, 51.0], [49.0, 53.5]], dtype=np.float64
+                ),
+                "w_true_log_w_base_f64": np.array([54.0, 0.0, 51.0], dtype=np.float64),
+                "w_true_valid_u8": np.array([1, 0, 1], dtype=np.uint8),
+            }
+
+    diag_seq: dict[str, Any] = {}
+    enc_s, w_s, _, tf_s, _, off_s, _ = infonce_cli._finalize_root_chunk(
+        mext=_SeqDfaFilterMock(),
+        sp=None,
+        encode_chunk_jit=_encode_id_jit,
+        frozen_actor_dev={},
+        sharding=sharding,
+        encode_chunk_size=4,
+        **_chunk_inputs(3),
+        k_neg=2,
+        defensive_temp=1.35,
+        defensive_frac=0.0,
+        b2_logit_bias=0.0,
+        seed=8905,
+        proposal_mode="joint_dfa_lpl",
+        joint_dfa_mode="scarcity_seq",
+        out_diag=diag_seq,
+    )
+    assert enc_s.shape == (2, SEQ_LEN, 16) and tf_s.tolist() == [10, 30]
+    assert w_s[:, 0, 0, 0].tolist() == [1, 3]
+    assert diag_seq["n_true_invalid_dropped"] == 1
+    assert off_s is not None and off_s.shape == (2, 3)
+    assert np.allclose(off_s[0, 1:] - off_s[0, 0], np.array([-2.0, 2.0]), atol=1.0e-5)
+    assert np.allclose(off_s[1, 1:] - off_s[1, 0], np.array([-2.0, 2.5]), atol=1.0e-5)
+
+    # 4. Direct `apply_truth_slot_conditional_ensemble` with `valid_true_mask` + C++ event keys.
+    w_d = np.zeros((4, 8, 4, 37), dtype=np.uint8)
+    wv_d = np.ones((4, 8), dtype=np.uint8)
+    sw_d = {
+        "branch_id_u8": np.broadcast_to(
+            np.array([0, 0, 0, 0, 1, 1, 2, 2], dtype=np.uint8)[None, :], (4, 8)
+        ).copy(),
+        "p_e_f64": np.array([0.0, 0.25, 0.0, 0.25], dtype=np.float64),
+        "p_v_f64": np.array([0.0, 0.10, 0.0, 0.10], dtype=np.float64),
+        "w_true_in_e_u8": np.array([1, 1, 1, 0], dtype=np.uint8),
+        "w_true_in_v_u8": np.array([1, 1, 1, 0], dtype=np.uint8),
+    }
+    _, _, _, diag_vm = infonce_cli.apply_truth_slot_conditional_ensemble(
+        w_d,
+        wv_d,
+        sw_d,
+        valid_true_mask=np.array([False, True, False, True], dtype=np.bool_),
+        rng=8906,
+    )
+    assert np.array_equal(diag_vm["resp_probs"][[0, 2]], np.zeros((2, 3), dtype=np.float64))
+    assert diag_vm["b_star"][[0, 2]].tolist() == [255, 255]
+    assert int(diag_vm["b_star"][3]) == 0
+    assert int(np.sum(diag_vm["truth_slot_branch_counts"])) == 2
+    assert np.array_equal(diag_vm["branch_replace_counts"], diag_vm["truth_slot_branch_counts"])
+    assert abs(float(np.sum(diag_vm["branch_replace_fracs"])) - 1.0) < 1.0e-12
+
+    # 5. End-to-end `collect_infonce_roots` records `n_true_invalid_dropped` & clean
+    #    `truth_slot_branch_counts` in `out_aux`.
+    class _MiniPool:
+        def __init__(self) -> None:
+            self.tick = 0
+            tok = np.zeros((2, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16)
+            tok[:, infonce_cli._TOK_MATCH_ROW, infonce_cli._TOK_MATCH_COL_OPP_RIICHI_ANY] = (
+                np.uint16(0x3F80)
+            )
+            self._view = {
+                "tok_pub_pad128_u16": tok,
+                "events_u32": np.zeros((2, MAX_EVENTS_V72), dtype=np.uint32),
+                "event_lens": np.ones((2,), dtype=np.int32),
+                "legal_counts": np.full((2,), 3, dtype=np.int32),
+                "cand_action_id_bk": np.zeros((2, 4), dtype=np.int32),
+                "desc_bk": np.zeros((2, 4, 8), dtype=np.int8),
+            }
+
+        def views(self, _c: int) -> dict[str, np.ndarray]:
+            return self._view
+
+        def get_state_bytes(self, _c: int, g: int) -> bytes:
+            return f"r{g}".encode("ascii")
+
+        def step_and_encode(self, *_args: Any, **_kwargs: Any) -> None:
+            self.tick += 1
+
+    class _MiniRunner:
+        def step_actions(
+            self, _pool: Any, _c: int, _view: Any, rng_key: jax.Array, **_kw: Any
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, jax.Array]:
+            return (
+                np.zeros((2,), dtype=np.int32),
+                np.array([0, 1], dtype=np.int32),
+                np.full((2, 4, 37), 0.25, dtype=np.float32),
+                np.full((2, 3, 34), 0.1, dtype=np.float32),
+                rng_key,
+            )
+
+    aux_collect: dict[str, Any] = {}
+    mock_collect = _DefMisFilterMock(
+        np.array([1, 0], dtype=np.uint8),
+        wt_lwm=np.array([55.0, 0.0], dtype=np.float64),
+        emit_cpp_events=True,
+        wt_in_e=np.array([0, 1], dtype=np.uint8),
+        wt_in_v=np.array([0, 1], dtype=np.uint8),
+    )
+    enc_c, w_c, wv_c, _, _, _, _ = infonce_cli.collect_infonce_roots(
+        mext=mock_collect,
+        pool=_MiniPool(),
+        sp=None,
+        runner=_MiniRunner(),  # type: ignore[arg-type]
+        encode_chunk_jit=_encode_id_jit,
+        frozen_actor_dev={},
+        sharding=sharding,
+        encode_chunk_size=2,
+        target_roots=2,
+        k_neg=k_neg,
+        defensive_temp=1.35,
+        defensive_frac=0.0,
+        b2_logit_bias=0.0,
+        np_rng=np.random.default_rng(8907),
+        rng_key=jax.random.PRNGKey(8907),
+        explore=False,
+        num_cohorts=1,
+        batch_per_cohort=2,
+        seed_salt=8907,
+        proposal_mode="defensive_mis",
+        truth_slot_ensemble=True,
+        out_aux=aux_collect,
+    )
+    assert enc_c.shape[0] == 2 and w_c.shape == (2, 1 + k_neg, 4, 37)
+    assert wv_c.shape == (2, 1 + k_neg)
+    assert aux_collect["n_true_invalid_dropped"] == 1
+    assert aux_collect["truth_slot_branch_counts"].tolist() == [2, 0, 0]
+    assert aux_collect["score_offset_f32"].shape == (2, 1 + k_neg)
+
+
 def main() -> int:
     for fn in (
         test_infonce_param_count_shape_determinism_dropout_and_grads,
@@ -3661,6 +4104,7 @@ def main() -> int:
         test_wave74b_lean110_clamping_nan_safety_and_unconditional_metrics,
         test_wave82b_lean107_108_besag_clifford_slot0_unbiasedness_and_wiring,
         test_wave84a_neal_truth_slot_conditional_ensemble_and_warning_fix,
+        test_wave89a_filter_w_true_invalid_before_truth_slot_and_offsets,
     ):
         fn()
         print(f"PASS: {fn.__name__}", flush=True)

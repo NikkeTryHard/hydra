@@ -1408,6 +1408,8 @@ def run_attrib_chron_1b_tpu(args: argparse.Namespace) -> dict[str, Any]:
         pool.epsilon_rel_attr = True
     if opp_type == "epsilon760" and hasattr(pool, "epsilon_2d_pack"):
         pool.epsilon_2d_pack = bool(opp_adapter.use_pallas)
+    if opp_type == "epsilon760" and hasattr(pool, "epsilon_force_max_bucket"):
+        pool.epsilon_force_max_bucket = True
 
     # Warmup all static Hero + Opponent buckets once before Pass 0 / Identity Gate.
     if not is_cpu:
@@ -1449,9 +1451,19 @@ def run_attrib_chron_1b_tpu(args: argparse.Namespace) -> dict[str, Any]:
         pack_2d: Callable[[dict[str, Any]], dict[str, Any]] | None = None
         if use_2d:
             pack_2d = importlib.import_module("hydra3_tpu.ext.epsilon_vmem").pack_eps_dict_to_2d
-        eps_b = tuple(sorted(set(buckets) | ({64} if (buckets and max(buckets) >= 128) else set())))
+        force_max_b = bool(getattr(pool, "epsilon_force_max_bucket", False))
+        eps_b = (
+            tuple(sorted(set(buckets)))
+            if force_max_b
+            else tuple(
+                sorted(set(buckets) | ({64} if (buckets and max(buckets) >= 128) else set()))
+            )
+        )
+        eps_shapes = (
+            ((112, 96, 48),) if force_max_b else ((32, 48, 48), (64, 64, 48), (112, 96, 48))
+        )
         for bi in eps_b:
-            for ev_m, tr_m, act_m in ((32, 48, 48), (64, 64, 48), (112, 96, 48)):
+            for ev_m, tr_m, act_m in eps_shapes:
                 wb: dict[str, Any] = {}
                 for k, v in sample_ob.items():
                     if not isinstance(v, np.ndarray):

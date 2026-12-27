@@ -962,7 +962,8 @@ public:
         const BagRootDpCache& cache
     ) noexcept {
         if (!cache.valid || avail34 == nullptr || cache.rc_o != rc_o ||
-            cache.include_copy_mult != include_copy_multiplicity) {
+            cache.include_copy_mult != include_copy_multiplicity ||
+            std::memcmp(theta.data(), cache.theta, sizeof(double) * kTileFaces) != 0) {
             return prepare(rc_o, avail34, theta, include_copy_multiplicity);
         }
         prepared_ = false;
@@ -2499,6 +2500,7 @@ struct MarkedRootDpCache {
     double log_scale = 0.0;
     double min_lb = detail::kPosInf;
     bool group_uses_fast[4] = {};
+    std::array<double, kTileFaces> theta{};
     u8 root_avail[kTileFaces] = {};
     u8 root_orig_cap[kTileFaces] = {};
     u8 root_eff_cap[kTileFaces] = {};
@@ -2563,6 +2565,7 @@ public:
         if (!detail::is_valid_theta_array(theta)) {
             return false;
         }
+        theta_ = theta;
         rc_o_ = rc_o;
         allow_chii_ = (rc_o == 13) && allow_chiitoi;
         allow_koku_ = (rc_o == 13) && allow_kokushi;
@@ -2675,6 +2678,7 @@ public:
         for (int g = 0; g < 4; ++g) {
             cache.group_uses_fast[g] = group_uses_fast_[g];
         }
+        cache.theta = theta_;
         std::memcpy(cache.root_avail, avail_clamped_, sizeof(cache.root_avail));
         std::memcpy(cache.root_orig_cap, orig_cap_, sizeof(cache.root_orig_cap));
         std::memcpy(cache.root_eff_cap, eff_cap_, sizeof(cache.root_eff_cap));
@@ -2711,7 +2715,8 @@ public:
     ) {
         if (!cache.valid || avail34 == nullptr || cache.rc_o != rc_o ||
             cache.genbutsu_mask != genbutsu_mask ||
-            cache.include_copy_mult != include_copy_multiplicity) {
+            cache.include_copy_mult != include_copy_multiplicity ||
+            std::memcmp(theta.data(), cache.theta.data(), sizeof(double) * kTileFaces) != 0) {
             return prepare(
                 dfa,
                 rc_o,
@@ -2762,6 +2767,7 @@ public:
         dfa_ = nullptr;
         fast_dfa_ = &fast_dfa;
         root_cache_ = &cache;
+        theta_ = theta;
         prepared_ = false;
         used_tropical_ = false;
         rc_o_ = rc_o;
@@ -3239,6 +3245,7 @@ private:
     u8 avail_clamped_[kTileFaces] = {};
     u8 orig_cap_[kTileFaces] = {};
     u8 eff_cap_[kTileFaces] = {};
+    std::array<double, kTileFaces> theta_{};
     double exact_lbh_[kTileFaces] = {};
     double bh_pow_[kTileFaces][5] = {};
     double b_pow_[kTileFaces][5] = {};
@@ -4505,6 +4512,16 @@ struct SeatRootDpCache {
     bool has_bag = false;
     bool has_tenpai = false;
     bool tenpai_provably_empty = false;
+    int mode = 0;
+    int rc_o = 0;
+    u64 genbutsu_mask = 0ULL;
+    bool allow_chiitoi = true;
+    bool allow_kokushi = true;
+    bool mix_shared_theta = true;
+    bool include_copy_mult = true;
+    double mix_b1 = 0.0;
+    std::array<double, kTileFaces> theta{};
+    std::array<double, kTileFaces> theta_tenpai{};
     u8 root_avail[kTileFaces] = {};
     BagRootDpCache bag{};
     MarkedRootDpCache tenpai{};
@@ -4546,9 +4563,23 @@ public:
         cache.tenpai_provably_empty = false;
         cache.bag.valid = false;
         cache.tenpai.valid = false;
-        if (mode_ == kModeNone || root_avail34 == nullptr) {
+        const bool mode_matches_spec = spec.use_tenpai_mixture
+            ? (mode_ == kModeMixture)
+            : (!spec.tenpai_required ? (mode_ == kModeBag)
+                                     : (mode_ == kModeFastTenpai || mode_ == kModeMarkedTenpai));
+        if (mode_ == kModeNone || !mode_matches_spec || root_avail34 == nullptr) {
             return;
         }
+        cache.mode = mode_;
+        cache.rc_o = spec.rc_o;
+        cache.genbutsu_mask = spec.genbutsu_mask;
+        cache.allow_chiitoi = spec.allow_chiitoi;
+        cache.allow_kokushi = spec.allow_kokushi;
+        cache.mix_shared_theta = spec.mix_shared_theta;
+        cache.include_copy_mult = include_copy_multiplicity;
+        cache.mix_b1 = spec.mix_b1;
+        cache.theta = spec.theta;
+        cache.theta_tenpai = spec.theta_tenpai;
         for (int t = 0; t < kTileFaces; ++t) {
             cache.root_avail[t] = (root_avail34[t] > 4U) ? 4U : root_avail34[t];
         }
@@ -4610,7 +4641,9 @@ public:
                         cache.has_tenpai = cache.tenpai.valid;
                     }
                 }
-            } else if (hydra3::v8_dfa::detail::is_valid_rc_o(spec.rc_o)) {
+            } else if (
+                std::isfinite(spec.mix_b1) && hydra3::v8_dfa::detail::is_valid_rc_o(spec.rc_o)
+            ) {
                 const std::array<double, kTileFaces>& theta_t =
                     spec.mix_shared_theta ? spec.theta : spec.theta_tenpai;
                 bool theta_reasonable = true;
@@ -4637,7 +4670,7 @@ public:
         bool include_copy_multiplicity,
         const SeatRootDpCache& cache
     ) {
-        if (!cache.valid || avail34 == nullptr) {
+        if (!matches_root_cache(spec, include_copy_multiplicity, cache) || avail34 == nullptr) {
             return prepare_with_automata(
                 fast_dfa,
                 marked_aut,
@@ -5041,6 +5074,33 @@ private:
         return true;
     }
 
+    static bool matches_root_cache(
+        const SeatSpec& spec,
+        bool include_copy_multiplicity,
+        const SeatRootDpCache& cache
+    ) noexcept {
+        if (!cache.valid || cache.rc_o != spec.rc_o || cache.genbutsu_mask != spec.genbutsu_mask ||
+            cache.allow_chiitoi != spec.allow_chiitoi ||
+            cache.allow_kokushi != spec.allow_kokushi ||
+            cache.include_copy_mult != include_copy_multiplicity ||
+            std::memcmp(&spec.mix_b1, &cache.mix_b1, sizeof(double)) != 0 ||
+            std::memcmp(spec.theta.data(), cache.theta.data(), sizeof(double) * kTileFaces) != 0 ||
+            std::memcmp(
+                spec.theta_tenpai.data(),
+                cache.theta_tenpai.data(),
+                sizeof(double) * kTileFaces
+            ) != 0) {
+            return false;
+        }
+        if (spec.use_tenpai_mixture) {
+            return cache.mode == kModeMixture && cache.mix_shared_theta == spec.mix_shared_theta;
+        }
+        if (!spec.tenpai_required) {
+            return cache.mode == kModeBag;
+        }
+        return (cache.mode == kModeFastTenpai) || (cache.mode == kModeMarkedTenpai);
+    }
+
     bool prepare_mixture_with_root_cache(
         const UnifiedTenpaiDfa& fast_dfa,
         const MarkedGenbutsuAutomaton& marked_aut,
@@ -5049,6 +5109,15 @@ private:
         bool include_copy_multiplicity,
         const SeatRootDpCache& cache
     ) {
+        if (!matches_root_cache(spec, include_copy_multiplicity, cache) || avail34 == nullptr) {
+            return prepare_with_automata(
+                fast_dfa,
+                marked_aut,
+                spec,
+                avail34,
+                include_copy_multiplicity
+            );
+        }
         if (spec.rc_o < 0 || spec.rc_o > kMaxConcealed || !detail::is_valid_bias(spec.mix_b1)) {
             return false;
         }

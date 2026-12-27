@@ -726,10 +726,26 @@ bool test_ext_eval_hanchan_snap_exact_resume(const std::string& tables_dir) {
         "load_hanchan_snaps after clear_hanchan_snaps"
     );
 
+    // Verify `epsilon_force_max_bucket` forces early-kyoku low-event Epsilon-760 cohorts
+    // (c0 > 0, c1 == 0, c2 == 0) onto Bucket 2 with zero straggler split.
+    const bool eps_fmb_default = pool.epsilon_force_max_bucket();
+    pool.reset_ext_eval(77777ULL, kB, true, true, false, "epsilon760", -1, 1);
+    pool.prepare_cohort_initial(0, buckets, buckets);
+    const int eps_n_opp_dyn = pool.cohort(0).n_opp;
+    const int eps_b_dyn = pool.cohort(0).eps_active_bucket;
+    pool.set_epsilon_force_max_bucket(true);
+    pool.reset_ext_eval(77777ULL, kB, true, true, false, "epsilon760", -1, 1);
+    pool.prepare_cohort_initial(0, buckets, buckets);
+    const ExtCohort& eps_coh = pool.cohort(0);
+    const bool eps_fmb_ok = !eps_fmb_default && pool.epsilon_force_max_bucket() &&
+        eps_n_opp_dyn > 0 && eps_b_dyn == 0 && eps_coh.n_opp > 0 &&
+        eps_coh.eps_active_bucket == 2 && eps_coh.n_opp_strag == 0 &&
+        eps_coh.eps_strag_bucket == -1 && eps_coh.n_opp_main == eps_coh.n_opp;
+
     std::printf(
         "[TEST 39] ExtEvalPool hanchan_snap_exact_resume OK: "
         "exact_resume=%d/8 exact_forced=%d/8 partial4=%d/4 tail_mm=%d meta_mm=%d "
-        "ticks=(base=%d,resA=%d,resB=%d)\n",
+        "ticks=(base=%d,resA=%d,resB=%d) eps_fmb=(dyn=%d,forced=%d,n_opp=%d,strag=%d,sb=%d)\n",
         exact_a,
         exact_b,
         exact_c,
@@ -737,10 +753,15 @@ bool test_ext_eval_hanchan_snap_exact_resume(const std::string& tables_dir) {
         meta_mm,
         base_ticks,
         res_a_ticks,
-        res_b_ticks
+        res_b_ticks,
+        eps_b_dyn,
+        eps_coh.eps_active_bucket,
+        eps_coh.n_opp,
+        eps_coh.n_opp_strag,
+        eps_coh.eps_strag_bucket
     );
     if (exact_a != kB || exact_b != kB || exact_c != 4 || tail_mm != 0 || meta_mm != 0 ||
-        pool.hanchan_snap_count() != 0 || !clear_throws) {
+        pool.hanchan_snap_count() != 0 || !clear_throws || !eps_fmb_ok) {
         std::fprintf(stderr, "FAIL[TEST 39]: hanchan_snap_exact_resume check failed!\n");
         return false;
     }

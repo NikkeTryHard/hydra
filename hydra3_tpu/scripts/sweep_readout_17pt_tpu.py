@@ -155,6 +155,14 @@ def build_bf16_readout_grid(
     return w_grid, meta
 
 
+_DIRECTION_ARRAY_KEYS: tuple[str, ...] = (
+    "directions",
+    "directions_perp_matched",
+    "directions_perp",
+    "directions_raw",
+)
+
+
 def load_directions_npz(
     npz_path: str | Path,
     direction_name: str,
@@ -168,11 +176,13 @@ def load_directions_npz(
 
     with np.load(str(p), allow_pickle=False) as data:
         keys = set(data.files)
-        if "directions" not in keys or "direction_names" not in keys:
+        dir_key = next((k for k in _DIRECTION_ARRAY_KEYS if k in keys), None)
+        if dir_key is None or "direction_names" not in keys:
             raise KeyError(
-                f"{p} must contain 'directions' and 'direction_names', got keys={sorted(keys)}"
+                f"{p} must contain 'direction_names' and one of {list(_DIRECTION_ARRAY_KEYS)}, "
+                f"got keys={sorted(keys)}"
             )
-        dirs_arr = np.asarray(data["directions"], dtype=np.float32)
+        dirs_arr = np.asarray(data[dir_key], dtype=np.float32)
         names_raw = np.asarray(data["direction_names"]).reshape(-1)
         w0_arr = np.asarray(data["w0"], dtype=np.float32).reshape(-1) if "w0" in keys else None
         b_out_arr = (
@@ -2004,6 +2014,26 @@ def run_self_test() -> int:
         assert np.array_equal(reloaded_w.view(np.uint32), w_grid_f32[12].view(np.uint32))
         assert int(export_info["n_tensors_verified_bit_identical"]) == len(params) - 1
 
+        # Verify load_directions_npz primary key & fallback chain priority.
+        dir_names_mock = np.asarray(["overall", "avoid4"])
+        d_by_key = {
+            k: np.full((2, 256), float(idx + 1), dtype=np.float32)
+            for idx, k in enumerate(_DIRECTION_ARRAY_KEYS)
+        }
+        for drop_n, exp_key in enumerate(_DIRECTION_ARRAY_KEYS):
+            fb_p = Path(td) / f"dirs_fb_{drop_n}.npz"
+            payload = {
+                "direction_names": dir_names_mock,
+                "w0": w0_mock,
+                "b_out": np.asarray(params["scorer.b_out"], dtype=np.float32),
+                **{k: d_by_key[k] for k in _DIRECTION_ARRAY_KEYS[drop_n:]},
+            }
+            np.savez(fb_p, **payload)
+            w0_ld, b_ld, sel_ld = load_directions_npz(fb_p, "avoid4", expected_width=256)
+            assert w0_ld is not None and b_ld is not None
+            assert len(sel_ld) == 1 and sel_ld[0][0] == "avoid4"
+            np.testing.assert_array_equal(sel_ld[0][1], d_by_key[exp_key][1])
+
     print(
         "[sweep-readout-17pt --self-test] ALL PASS: "
         f"enum_mean_err={max_enum_mean_err:.2e} enum_var_err={max_enum_var_err:.2e} "
@@ -2430,6 +2460,8 @@ def run_sweep_tpu(args: argparse.Namespace) -> dict[str, Any]:
         pool.epsilon_rel_attr = True
     if opp_type == "epsilon760" and hasattr(pool, "epsilon_2d_pack"):
         pool.epsilon_2d_pack = bool(opp_adapter.use_pallas)
+    if opp_type == "epsilon760" and hasattr(pool, "epsilon_force_max_bucket"):
+        pool.epsilon_force_max_bucket = True
 
     buckets = (
         tmp_cfg.resolve_buckets(cohort_batch)

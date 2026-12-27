@@ -487,6 +487,8 @@ struct DoraScalarForwardExport {
     const TargetPairDag* external_dags = nullptr;
     int n_target = 0;
     bool nontarget_uses_fast[4] = {};
+    std::array<u8, kTileFaces> avail_clamped{};
+    std::array<double, kTileFaces> theta{};
     const u8* eff_cap = nullptr;
     const double (*w0)[5] = nullptr;
     const double (*w1)[5] = nullptr;
@@ -1281,6 +1283,7 @@ public:
         gp_mask_ = genbutsu_mask_ | req_eff_mask_;
         fast_dfa_ = &fast_dfa;
         forced_prepared_ = true;
+        prepared_for_mis_ = true;
 
         if (req_eff_mask_ == 0ULL) {
             has_forced_ = false;
@@ -1309,12 +1312,21 @@ public:
         }
         if (usable_tiles < rc_o_ || !std::isfinite(max_lb)) {
             forced_prepared_ = false;
+            prepared_for_mis_ = false;
             return false;
         }
 
-        const bool dags_match = shared_dags.valid && shared_dags.rc_o == rc_o_ &&
+        bool dags_match = shared_dags.valid && shared_dags.rc_o == rc_o_ &&
             shared_dags.genbutsu_mask == genbutsu_mask_ &&
             shared_dags.req_eff_mask == req_eff_mask_;
+        if (dags_match) {
+            for (int t = 0; t < kTileFaces; ++t) {
+                if (avail_clamped_[t] > shared_dags.avail_clamped[static_cast<std::size_t>(t)]) {
+                    dags_match = false;
+                    break;
+                }
+            }
+        }
         if (dags_match) {
             external_dags_ = shared_dags.dags.data();
             n_target_ = shared_dags.n_target;
@@ -1360,9 +1372,11 @@ public:
         const bool can_reuse_dora = (dora_export != nullptr) && dora_export->valid &&
             dora_export->rc_o == rc_o_ && dora_export->include_copy_mult == include_copy_mult_ &&
             dora_export->genbutsu_mask == genbutsu_mask_ &&
-            dora_export->req_eff_mask == req_eff_mask_ &&
+            dora_export->req_eff_mask == req_eff_mask_ && external_dags_ != nullptr &&
             dora_export->external_dags == external_dags_ && dora_export->n_target == n_target_ &&
-            dora_export->log_scale_base == log_scale_base_;
+            dora_export->log_scale_base == log_scale_base_ &&
+            std::memcmp(dora_export->avail_clamped.data(), avail_clamped_, kTileFaces) == 0 &&
+            std::memcmp(dora_export->theta.data(), theta.data(), sizeof(double) * kTileFaces) == 0;
 
         if (can_reuse_dora) {
             for (int t = 0; t < kTileFaces; ++t) {
@@ -1549,6 +1563,7 @@ public:
         req_eff_mask_ = req_eff;
         gp_mask_ = genbutsu_mask_ | req_eff;
         forced_prepared_ = true;
+        prepared_for_mis_ = false;
 
         if (req_eff == 0ULL) {
             has_forced_ = false;
@@ -2090,13 +2105,16 @@ public:
         const MarkedGenbutsuAutomaton& aut,
         double out_grad_log_pf[kTileFaces]
     ) const noexcept {
-        if (!forced_prepared_ || !has_forced_ || out_grad_log_pf == nullptr) {
+        if (!forced_prepared_ || !has_forced_ || prepared_for_mis_ || !base_prepared_ ||
+            out_grad_log_pf == nullptr) {
             return false;
         }
         double e_base[kTileFaces] = {};
         double e_forced[kTileFaces] = {};
         compute_base_marginals(aut, e_base);
-        compute_forced_marginals(aut, e_forced);
+        if (!compute_forced_marginals(aut, e_forced)) {
+            return false;
+        }
         for (int f = 0; f < kTileFaces; ++f) {
             out_grad_log_pf[f] = e_forced[f] - e_base[f];
         }
@@ -2106,6 +2124,7 @@ public:
 private:
     bool base_prepared_ = false;
     bool forced_prepared_ = false;
+    bool prepared_for_mis_ = false;
     bool has_forced_ = false;
     bool forced_rescaled_ = false;
     int rc_o_ = 0;
@@ -2202,6 +2221,7 @@ private:
     void reset_state() noexcept {
         base_prepared_ = false;
         forced_prepared_ = false;
+        prepared_for_mis_ = false;
         has_forced_ = false;
         forced_rescaled_ = false;
         rc_o_ = 0;
@@ -3700,10 +3720,13 @@ private:
         }
     }
 
-    void compute_forced_marginals(
+    bool compute_forced_marginals(
         const MarkedGenbutsuAutomaton& aut,
         double out_e_cnt[kTileFaces]
     ) const noexcept {
+        if (prepared_for_mis_ || !forced_prepared_ || !has_forced_ || out_e_cnt == nullptr) {
+            return false;
+        }
         const double inv_zf = 1.0 / z_forced_hat_;
         if (z_sc_forced_hat_ > 0.0) {
             double f_grp[5][detail_v8_mwd::kNumAggFlip][kMaxConcealed + 1] = {};
@@ -3889,6 +3912,7 @@ private:
         if (allow_koku_ && z_koku_forced_hat_ > 0.0) {
             detail_v8_mwd::accumulate_kokushi_marginals(koku_w_forced_, inv_zf, out_e_cnt);
         }
+        return true;
     }
 };
 
@@ -3934,6 +3958,7 @@ public:
         d_init_ = (static_cast<int>(d_meld) >= 3) ? 3 : static_cast<int>(d_meld);
         delta_red_ = delta_red;
         fast_dfa_ = &fast_dfa;
+        theta_ = theta;
         std::memcpy(dora_mult34_, dora_mult34, kTileFaces);
 
         double max_lb = detail_v8_mwd::kNegInf;
@@ -3974,9 +3999,17 @@ public:
             return true;
         }
 
-        const bool dags_match = shared_dags.valid && shared_dags.rc_o == rc_o_ &&
+        bool dags_match = shared_dags.valid && shared_dags.rc_o == rc_o_ &&
             shared_dags.genbutsu_mask == genbutsu_mask_ &&
             shared_dags.req_eff_mask == req_eff_mask_;
+        if (dags_match) {
+            for (int t = 0; t < kTileFaces; ++t) {
+                if (avail_clamped_[t] > shared_dags.avail_clamped[static_cast<std::size_t>(t)]) {
+                    dags_match = false;
+                    break;
+                }
+            }
+        }
         if (dags_match) {
             external_dags_ = shared_dags.dags.data();
             n_target_ = shared_dags.n_target;
@@ -4092,7 +4125,7 @@ public:
     detail_v8_mwd::DoraScalarForwardExport export_scalar_forward() const noexcept {
         detail_v8_mwd::DoraScalarForwardExport out{};
         if (!prepared_ || !weights_ok_base_ || forced_rescaled_ || delta_red_ != 0.0 ||
-            req_eff_mask_ == 0ULL) {
+            req_eff_mask_ == 0ULL || external_dags_ == nullptr) {
             return out;
         }
         out.valid = true;
@@ -4106,6 +4139,8 @@ public:
         for (int g = 0; g < 4; ++g) {
             out.nontarget_uses_fast[g] = nontarget_uses_fast_[static_cast<std::size_t>(g)];
         }
+        std::memcpy(out.avail_clamped.data(), avail_clamped_, kTileFaces);
+        out.theta = theta_;
         out.eff_cap = eff_cap_;
         out.w0 = w0_;
         out.w1 = w1_;
@@ -4159,6 +4194,7 @@ public:
         d_init_ = (static_cast<int>(d_meld) >= 3) ? 3 : static_cast<int>(d_meld);
         delta_red_ = delta_red;
         fast_dfa_ = &UnifiedTenpaiDfa::global();
+        theta_ = theta;
         std::memcpy(dora_mult34_, dora_mult34, kTileFaces);
 
         double max_lb = detail_v8_mwd::kNegInf;
@@ -4825,6 +4861,7 @@ private:
     u8 orig_cap_[kTileFaces] = {};
     u8 eff_cap_[kTileFaces] = {};
     u8 dora_mult34_[kTileFaces] = {};
+    std::array<double, kTileFaces> theta_{};
     double lb_[kTileFaces] = {};
     double w0_[kTileFaces][5] = {};
     double w1_[kTileFaces][5] = {};
@@ -4914,6 +4951,7 @@ private:
         external_dags_ = nullptr;
         nontarget_uses_fast_.fill(false);
         weights_ok_base_ = false;
+        theta_.fill(0.0);
     }
 
     DoraVec* nontarget_f_dora_ptr(int g) noexcept {

@@ -2932,6 +2932,14 @@ public:
         epsilon_2d_pack_.store(enabled, std::memory_order_release);
     }
 
+    [[nodiscard]] bool epsilon_force_max_bucket() const noexcept {
+        return epsilon_force_max_bucket_.load(std::memory_order_acquire);
+    }
+
+    void set_epsilon_force_max_bucket(bool v) noexcept {
+        epsilon_force_max_bucket_.store(v, std::memory_order_release);
+    }
+
     [[nodiscard]] const ExtCohort& cohort(int c) const {
         check_cohort(c);
         return cohorts_[static_cast<std::size_t>(c)];
@@ -5453,53 +5461,59 @@ private:
             );
             ensure_eps_scratch_locked();
 
-            // `eps_lane_ev_est_[g]` was computed in parallel during lane classification above.
+            const bool force_max_b = epsilon_force_max_bucket_.load(std::memory_order_acquire);
             int c0 = 0;
             int c1 = 0;
             int c2 = 0;
-            for (int i = 0; i < n_opp_raw; ++i) {
-                const int g = coh.opp_active_lanes[static_cast<std::size_t>(i)];
-                const int upper = static_cast<int>(eps_lane_ev_est_[static_cast<std::size_t>(g)]);
-                if (upper <= kEpsEvBuckets[0]) {
-                    ++c0;
-                } else if (upper <= kEpsEvBuckets[1]) {
-                    ++c1;
-                } else {
-                    ++c2;
-                }
-            }
-
-            const int single_b_id = (c2 > 0) ? 2 : ((c1 > 0) ? 1 : 0);
-            int main_b_id = single_b_id;
+            int main_b_id = 2;
             int split_ev_thr = -1;
-            if (use_rel_attr) {
-                constexpr double kW[3] = {1.0, 1.55, 2.65};
-                constexpr double kLaunchOvh = 32.0;
-                double best_cost =
-                    static_cast<double>(ext_pool_detail::select_bucket(n_opp_raw, b_opp_buckets)) *
-                    kW[single_b_id];
-                if (c0 > 0 && (c1 + c2) > 0) {
-                    const int sb = (c2 > 0) ? 2 : 1;
-                    const double cost0 =
-                        static_cast<double>(ext_pool_detail::select_bucket(c0, b_opp_buckets)) *
-                            kW[0] +
-                        static_cast<double>(select_strag_bucket(c1 + c2)) * kW[sb] + kLaunchOvh;
-                    if (cost0 < best_cost) {
-                        best_cost = cost0;
-                        main_b_id = 0;
-                        split_ev_thr = kEpsEvBuckets[0];
+            if (!force_max_b) {
+                // `eps_lane_ev_est_[g]` was computed in parallel during lane classification above.
+                for (int i = 0; i < n_opp_raw; ++i) {
+                    const int g = coh.opp_active_lanes[static_cast<std::size_t>(i)];
+                    const int upper =
+                        static_cast<int>(eps_lane_ev_est_[static_cast<std::size_t>(g)]);
+                    if (upper <= kEpsEvBuckets[0]) {
+                        ++c0;
+                    } else if (upper <= kEpsEvBuckets[1]) {
+                        ++c1;
+                    } else {
+                        ++c2;
                     }
                 }
-                if ((c0 + c1) > 0 && c2 > 0) {
-                    const double cost1 =
-                        static_cast<double>(
-                            ext_pool_detail::select_bucket(c0 + c1, b_opp_buckets)
-                        ) * kW[1] +
-                        static_cast<double>(select_strag_bucket(c2)) * kW[2] + kLaunchOvh;
-                    if (cost1 < best_cost) {
-                        best_cost = cost1;
-                        main_b_id = 1;
-                        split_ev_thr = kEpsEvBuckets[1];
+
+                const int single_b_id = (c2 > 0) ? 2 : ((c1 > 0) ? 1 : 0);
+                main_b_id = single_b_id;
+                if (use_rel_attr) {
+                    constexpr double kW[3] = {1.0, 1.55, 2.65};
+                    constexpr double kLaunchOvh = 32.0;
+                    double best_cost = static_cast<double>(
+                                           ext_pool_detail::select_bucket(n_opp_raw, b_opp_buckets)
+                                       ) *
+                        kW[single_b_id];
+                    if (c0 > 0 && (c1 + c2) > 0) {
+                        const int sb = (c2 > 0) ? 2 : 1;
+                        const double cost0 =
+                            static_cast<double>(ext_pool_detail::select_bucket(c0, b_opp_buckets)) *
+                                kW[0] +
+                            static_cast<double>(select_strag_bucket(c1 + c2)) * kW[sb] + kLaunchOvh;
+                        if (cost0 < best_cost) {
+                            best_cost = cost0;
+                            main_b_id = 0;
+                            split_ev_thr = kEpsEvBuckets[0];
+                        }
+                    }
+                    if ((c0 + c1) > 0 && c2 > 0) {
+                        const double cost1 =
+                            static_cast<double>(
+                                ext_pool_detail::select_bucket(c0 + c1, b_opp_buckets)
+                            ) * kW[1] +
+                            static_cast<double>(select_strag_bucket(c2)) * kW[2] + kLaunchOvh;
+                        if (cost1 < best_cost) {
+                            best_cost = cost1;
+                            main_b_id = 1;
+                            split_ev_thr = kEpsEvBuckets[1];
+                        }
                     }
                 }
             }
@@ -6021,6 +6035,7 @@ private:
     std::atomic<bool> packed_mortal_{false};
     std::atomic<bool> epsilon_rel_attr_{false};
     std::atomic<bool> epsilon_2d_pack_{true};
+    std::atomic<bool> epsilon_force_max_bucket_{false};
 
     bool mixed_mode_ = false;
     bool force_swap_seed_ = false;
