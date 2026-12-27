@@ -131,6 +131,7 @@ namespace detail {
 
 inline constexpr double kNegInf = -std::numeric_limits<double>::infinity();
 inline constexpr double kPosInf = std::numeric_limits<double>::infinity();
+inline constexpr double kSharedNegZeroNonTenpaiTol = -1.0e-12;
 
 inline constexpr double kLogFact[5] = {
     0.0,
@@ -234,7 +235,7 @@ inline bool theta_span_exceeds_odds_range(
     if (!std::isfinite(max_th)) {
         return false;
     }
-    return !((max_th - min_th) <= 1200.0);
+    return !((max_th - min_th) <= 600.0);
 }
 
 inline bool shift_theta_to_odds(
@@ -3875,7 +3876,7 @@ private:
                 );
             } else {
                 const double diff = mix_log_z_tenpai_ - mix_log_z_bag_;
-                if (diff >= 0.0) {
+                if (diff >= detail::kSharedNegZeroNonTenpaiTol) {
                     mix_log_z_total_ = std::isfinite(spec.mix_b1)
                         ? (mix_log_z_tenpai_ + spec.mix_b1)
                         : detail::kNegInf;
@@ -3971,10 +3972,10 @@ private:
                                    : bag_ws_.sample(rng, out_h34, nullptr);
             }
         } else {
-            if (!mix_tenpai_valid_ ||
-                (mix_spec_.rc_o == 1 && mix_spec_.genbutsu_mask == 0ULL &&
-                 std::isfinite(mix_spec_.mix_b1))) {
+            if (!mix_tenpai_valid_) {
                 ok = bag_ws_.sample(rng, out_h34, nullptr);
+            } else if ((mix_log_z_tenpai_ - mix_log_z_bag_) >= detail::kSharedNegZeroNonTenpaiTol) {
+                ok = sample_tenpai_sub(rng, out_h34);
             } else {
                 const double keep_prob =
                     std::isfinite(mix_spec_.mix_b1) ? std::exp(mix_spec_.mix_b1) : 0.0;
@@ -4049,7 +4050,7 @@ private:
             }
             return true;
         }
-        if (mix_log_z_tenpai_ >= mix_log_z_bag_) {
+        if ((mix_log_z_tenpai_ - mix_log_z_bag_) >= detail::kSharedNegZeroNonTenpaiTol) {
             for (int f = 0; f < kTileFaces; ++f) {
                 out_e_cnt[f] = e_t[f];
             }
@@ -4183,11 +4184,17 @@ inline bool eval_seat_mixture_pl_grad(
         );
         double p_t = 0.0;
         if (ws.mix_tenpai_valid() && std::isfinite(seat.mix_b1)) {
-            p_t = std::exp((seat.mix_b1 + ws.mix_log_z_tenpai()) - ws.log_z_total());
-            if (p_t < 0.0) {
-                p_t = 0.0;
-            } else if (p_t > 1.0) {
+            if (seat.mix_b1 < 0.0 && ws.mix_bag_valid() &&
+                (ws.mix_log_z_tenpai() - ws.mix_log_z_bag()) >=
+                    detail::kSharedNegZeroNonTenpaiTol) {
                 p_t = 1.0;
+            } else {
+                p_t = std::exp((seat.mix_b1 + ws.mix_log_z_tenpai()) - ws.log_z_total());
+                if (p_t < 0.0) {
+                    p_t = 0.0;
+                } else if (p_t > 1.0) {
+                    p_t = 1.0;
+                }
             }
         }
         double e_mix[kTileFaces] = {};

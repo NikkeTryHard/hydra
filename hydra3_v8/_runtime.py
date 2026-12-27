@@ -282,6 +282,15 @@ def resolve_b2_danger_logit_bias(
     return resolve_b2_logit_bias(hero_meta=hero_meta, infonce_meta=infonce_meta)
 
 
+def resolve_infonce_score_offset_mode(
+    infonce_meta: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve normalized InfoNCE training `score_offset_mode` metadata (Lean Theorem #111)."""
+    if not infonce_meta:
+        return ""
+    return str(infonce_meta.get("score_offset_mode", "")).strip().lower()
+
+
 def weighted_pair_se_np(diff: np.ndarray, p_w: np.ndarray, n_eff: float) -> float:
     """Weighted Kish-ESS paired standard error of `E_w[diff]`."""
     if n_eff <= 1.0 + 1.0e-9:
@@ -607,6 +616,7 @@ def cube_compress_two_stage_packed_np(
     cand_tile_mask: np.ndarray | None = None,
     rank_cap_mode: bool = False,
     use_action_diff_features: bool = False,
+    payoff: Sequence[float] | np.ndarray | None = None,
     telemetry: Any = None,
     stage2_ctx_out: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -633,6 +643,7 @@ def cube_compress_two_stage_packed_np(
             phys_u32,
             tok_h,
             sl_faces,
+            payoff=payoff,
         )
     else:
         phi = build_mahjong_compression_features_np(
@@ -3040,6 +3051,8 @@ def sample_hard_worlds(
     enc_indices: np.ndarray | None = None,
     infonce_indexed_fn: Callable[..., Any] | None = None,
     rank_cube_stage2_ctx: dict[str, Any] | None = None,
+    payoff: Sequence[float] | np.ndarray | None = None,
+    infonce_meta: Mapping[str, str] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Sample `[G, K, 4, 37]` opponent worlds via oracle, SWAR b1+b2, SQMC, Cube, SafeBayes, or InfoNCE."""
     g_cnt, k_w = len(sb_list), int(cfg.k_worlds)
@@ -3082,6 +3095,7 @@ def sample_hard_worlds(
     eff_b2_is_nwm = (
         bool(getattr(root_actor_fn, "b2_is_nwm", False)) if b2_is_nwm is None else bool(b2_is_nwm)
     )
+    ic_offset_mode = resolve_infonce_score_offset_mode(infonce_meta) if use_ic else ""
     seq_lw: np.ndarray | None = None
     if prop_mode == "defensive_mis":
         lpl = load_lpl_calibration_cached(str(getattr(cfg, "lpl_calib_json", "") or ""))
@@ -3112,7 +3126,15 @@ def sample_hard_worlds(
             telemetry.mis_dead_ends += int(sw["dead_end_count"])
             telemetry.mis_in_e_count += int(np.sum(wv_mis & (sw["in_e_u8"] > 0)))
             telemetry.mis_in_v_count += int(np.sum(wv_mis & (sw["in_v_u8"] > 0)))
-        seq_lw = np.asarray(sw["log_w_mis_f64"], dtype=np.float64)
+        lw_mis = np.asarray(sw["log_w_mis_f64"], dtype=np.float64)
+        if use_ic and ic_offset_mode == "ratio_only":
+            # Lean Theorem #111 legacy guard: `ratio_only` checkpoints absorbed `log_w_base`
+            # into `sc_ic`, so subtract `log_w_base_f64` to avoid double-counting.
+            lw_base = np.asarray(sw["log_w_base_f64"], dtype=np.float64)
+            with np.errstate(invalid="ignore"):
+                seq_lw = np.where(sw["world_valid"] > 0, lw_mis - lw_base, 0.0)
+        else:
+            seq_lw = lw_mis
     elif prop_mode == "joint_dfa_lpl":
         jdfa_mode = str(getattr(cfg, "joint_dfa_mode", "scarcity_imh")).strip().lower()
         lpl = load_lpl_calibration_cached(str(getattr(cfg, "lpl_calib_json", "") or ""))
@@ -3136,7 +3158,7 @@ def sample_hard_worlds(
             telemetry.joint_dfa_accept_rate_sum += float(np.sum(sw["accept_rate_f64"]))
             telemetry.joint_dfa_fallbacks += int(sw["fallback_count"])
             telemetry.joint_dfa_active_modes_total += int(sw["active_modes_total"])
-        if jdfa_mode == "scarcity_seq":
+        if jdfa_mode == "scarcity_seq" and not (use_ic and ic_offset_mode == "ratio_only"):
             seq_lw = np.asarray(sw["log_weight_f64"], dtype=np.float64)
     else:
         sw_kw: dict[str, Any] = {
@@ -3280,6 +3302,7 @@ def sample_hard_worlds(
                 cand_tile_mask=cand_tile_mask,
                 rank_cap_mode=use_rank_cube,
                 use_action_diff_features=use_rank_cube,
+                payoff=payoff,
                 telemetry=telemetry,
                 stage2_ctx_out=rank_cube_stage2_ctx if use_rank_cube else None,
             )
@@ -3361,6 +3384,7 @@ def sample_hard_worlds(
             cand_tile_mask=cand_tile_mask,
             rank_cap_mode=use_rank_cube,
             use_action_diff_features=use_rank_cube,
+            payoff=payoff,
             telemetry=telemetry,
             stage2_ctx_out=rank_cube_stage2_ctx if use_rank_cube else None,
         )

@@ -2039,6 +2039,7 @@ def _make_engine(
         hero_buckets=_HERO_BUCKETS,
         telemetry=sv8.V8SearchTelemetry(),
         sb_actor_fn=rt.make_sb_actor_wrapper(mod),
+        infonce_meta=getattr(mod, "infonce_meta", None),
     )
 
 
@@ -2431,6 +2432,7 @@ def _sample_worlds_semi_oracle_chunk(
     wtv_c: np.ndarray | None,
     mode: str,
     shortlist_tile_faces: np.ndarray | None = None,
+    payoff: Sequence[float] | np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, float]]:
     """Sample proposal pool, score base log-weights, condition on truth mask, then resample."""
     k_w = int(cfg.k_worlds)
@@ -2450,6 +2452,9 @@ def _sample_worlds_semi_oracle_chunk(
     eff_b2_nwm = rt.is_nwm_b2_meta(mod.hero_meta)
     b1_in = None if b1_c is None else np.ascontiguousarray(b1_c, dtype=np.float32)
     b2_in = None if b2_c is None else np.ascontiguousarray(b2_c, dtype=np.float32)
+    ic_offset_mode = (
+        rt.resolve_infonce_score_offset_mode(getattr(mod, "infonce_meta", None)) if use_ic else ""
+    )
     seq_lw: np.ndarray | None = None
     if prop_mode == "defensive_mis":
         sl_for_mis = shortlist_tile_faces
@@ -2472,7 +2477,15 @@ def _sample_worlds_semi_oracle_chunk(
             scarcity_delta=0.25,
             non_riichi_genbutsu=True,
         )
-        seq_lw = np.asarray(sw["log_w_mis_f64"], dtype=np.float64)
+        lw_mis = np.asarray(sw["log_w_mis_f64"], dtype=np.float64)
+        if use_ic and ic_offset_mode == "ratio_only":
+            # Lean Theorem #111 legacy guard: subtract `log_w_base_f64` so `ratio_only`
+            # checkpoints cannot double-count `log_w_base`.
+            lw_base = np.asarray(sw["log_w_base_f64"], dtype=np.float64)
+            with np.errstate(invalid="ignore"):
+                seq_lw = np.where(sw["world_valid"] > 0, lw_mis - lw_base, 0.0)
+        else:
+            seq_lw = lw_mis
     elif prop_mode == "joint_dfa_lpl":
         jdfa_mode = str(cfg.joint_dfa_mode).strip().lower()
         sw = sample_joint_dfa_lpl_worlds(
@@ -2489,7 +2502,7 @@ def _sample_worlds_semi_oracle_chunk(
             lpl=load_lpl_calibration_cached(cfg.lpl_calib_json),
             mode=jdfa_mode,
         )
-        if jdfa_mode == "scarcity_seq":
+        if jdfa_mode == "scarcity_seq" and not (use_ic and ic_offset_mode == "ratio_only"):
             seq_lw = np.asarray(sw["log_weight_f64"], dtype=np.float64)
     else:
         sw_kw: dict[str, Any] = {
@@ -2607,6 +2620,7 @@ def _sample_worlds_semi_oracle_chunk(
             cand_tile_mask=ctm,
             rank_cap_mode=use_rank_cube,
             use_action_diff_features=use_rank_cube,
+            payoff=payoff,
         )
         return w_o, wv_o, wt_o, c_stats
     threat_keys = rt.compute_world_threat_keys_np(
@@ -2772,6 +2786,7 @@ def _eval_config_on_bank(
                     wtv_c=bank["w_true_valid"][sl] if "w_true_valid" in bank else None,
                     mode=semi_oracle_mode,
                     shortlist_tile_faces=sl_faces,
+                    payoff=u4,
                 )
                 so_stats_l.append(c_st)
             else:
@@ -3223,7 +3238,8 @@ def run_compare(args: argparse.Namespace) -> dict[str, Any]:
         num_slots=6,
     )
     sp.load_vgrp(str(vgrp_path))
-    u4 = np.asarray(payoff_vector("arena"), dtype=np.float32)
+    u_mode_cmp: Any = getattr(base_cfg, "utility_mode", "arena") or "arena"
+    u4 = np.asarray(payoff_vector(u_mode_cmp), dtype=np.float32)
 
     same_hero = Path(key_a[0]).resolve() == Path(key_b[0]).resolve()
     same_b2_d_bias = same_hero and (
@@ -3838,7 +3854,8 @@ def run_diagnose_gap(args: argparse.Namespace) -> dict[str, Any]:
         num_slots=6 if run_tele else 1,
     )
     sp.load_vgrp(str(vgrp_path))
-    u4 = np.asarray(payoff_vector("arena"), dtype=np.float32)
+    u_mode_diag: Any = getattr(cfg, "utility_mode", "arena") or "arena"
+    u4 = np.asarray(payoff_vector(u_mode_diag), dtype=np.float32)
 
     actor_out = _run_root_actor_batched(
         mod, bank, None, want_encoded=(mod.infonce_jit is not None), want_b2_danger=True

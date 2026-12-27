@@ -17,7 +17,7 @@ import os
 import sys
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as cf_wait
 from dataclasses import asdict, dataclass, field
@@ -436,6 +436,7 @@ class V8SearchEngine:
     telemetry: V8SearchTelemetry = field(default_factory=V8SearchTelemetry)
     sb_actor_fn: Callable[..., dict[str, Any]] | None = None
     infonce_indexed_fn: Callable[..., Any] | None = None
+    infonce_meta: Mapping[str, str] | None = None
     _cohort_call_seq: dict[int, int] = field(default_factory=dict)
     _bf16_dtype: np.dtype[Any] | None = None
     _h2d_exec: ThreadPoolExecutor | None = field(default=None, init=False)
@@ -522,6 +523,8 @@ class V8SearchEngine:
             enc_indices=enc_indices,
             infonce_indexed_fn=self.infonce_indexed_fn,
             rank_cube_stage2_ctx=rank_cube_stage2_ctx,
+            payoff=self.u4_payoff,
+            infonce_meta=self.infonce_meta,
         )
 
     def _submit_flat(self, flat_np: np.ndarray, bucket: int, m_idx: int) -> Any:
@@ -1534,6 +1537,7 @@ def evaluate_search_v8_tpu(
     )
     warmup_loaded_tpu_models(models, ext_cfg, cfg)
 
+    u_mode: Any = getattr(cfg, "utility_mode", "arena") or "arena"
     engine = V8SearchEngine(
         cfg=cfg,
         mext=mext,
@@ -1545,7 +1549,7 @@ def evaluate_search_v8_tpu(
         pub_splits=models.pub_splits,
         rollout_buckets=models.rollout_buckets,
         wave_cap=models.wave_cap,
-        u4_payoff=np.asarray(payoff_vector("arena"), dtype=np.float32),
+        u4_payoff=np.asarray(payoff_vector(u_mode), dtype=np.float32),
         sharding=models.sharding,
         b2_logit_bias=b2_bias,
         infonce_score_fn=models.infonce_jit,
@@ -1555,6 +1559,7 @@ def evaluate_search_v8_tpu(
         hero_buckets=ext_cfg.resolve_buckets(cfg.cohort_batch),
         sb_actor_fn=make_sb_actor_wrapper(models),
         infonce_indexed_fn=models.infonce_indexed_jit,
+        infonce_meta=models.infonce_meta,
     )
 
     xprof_dir = cfg.profile_xprof_dir.strip()

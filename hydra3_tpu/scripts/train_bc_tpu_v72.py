@@ -100,7 +100,12 @@ from hydra3_tpu.model import (
     forward_model,
 )
 from hydra3_tpu.optim import OptState, init_opt_state, optimizer_step
-from hydra3_tpu.rl_loss import critic_perm24_ce_loss, hlgauss_target_probs, unpack_b2_bits
+from hydra3_tpu.rl_loss import (
+    critic_assign4x4_ce_loss,
+    critic_perm24_ce_loss,
+    hlgauss_target_probs,
+    unpack_b2_bits,
+)
 from hydra3_tpu.s3_symmetry import project_s3_equiv_params
 from hydra3_tpu.safetensors_io import (
     compute_canary_logit_hash,
@@ -128,6 +133,8 @@ class BcTrainConfig:
     wire_version: int = WIRE_VERSION_V72
     max_events: int = MAX_EVENTS_V72
     privq_factorization_a: bool = True
+    retro_event_residual: bool = False
+    critic_assign4x4: bool = False
 
     batch_size: int = 2048
     grad_accum: int = 4
@@ -435,9 +442,13 @@ def build_model_configs(
     readout_mode: str | None = None,
     readout_tile_slots: int | None = None,
     retro_event_pool: bool = False,
+    retro_event_residual: bool = False,
     critic_perm24: bool = False,
+    critic_assign4x4: bool = False,
 ) -> tuple[V72ModelConfig, V72ModelConfig]:
     """Construct aligned Actor and PrivQCritic `V72ModelConfig`s for Human BC."""
+    if bool(critic_perm24) and bool(critic_assign4x4):
+        raise ValueError("--critic-perm24 and --critic-assign4x4 are mutually exclusive.")
     actor_base = V72ModelConfig.from_preset(
         preset,
         is_priv_qcritic=False,
@@ -448,6 +459,7 @@ def build_model_configs(
         readout_mode=readout_mode,
         readout_tile_slots=readout_tile_slots,
         retro_event_pool=bool(retro_event_pool),
+        retro_event_residual=bool(retro_event_residual),
     )
     eff_cand_direct = bool(
         actor_base.enable_cand_direct
@@ -469,7 +481,9 @@ def build_model_configs(
         directed_graph_bias=actor_cfg.directed_graph_bias,
         enable_cand_direct=False,
         critic_perm24=bool(critic_perm24),
+        critic_assign4x4=bool(critic_assign4x4),
         retro_event_pool=bool(actor_cfg.retro_event_pool),
+        retro_event_residual=bool(actor_cfg.retro_event_residual),
     )
     return actor_cfg, privq_cfg
 
@@ -555,8 +569,12 @@ def build_bc_ckpt_metadata(
         meta["readout_tile_slots"] = str(int(cfg.readout_tile_slots))
     if cfg.is_priv_qcritic and cfg.critic_perm24:
         meta["critic_perm24"] = "1"
+    if cfg.uses_critic_assign4x4:
+        meta["critic_assign4x4"] = "true"
     if cfg.retro_event_pool:
         meta["retro_event_pool"] = "true"
+    if cfg.retro_event_residual:
+        meta["retro_event_residual"] = "true"
     if (not cfg.is_priv_qcritic) and has_cand_target:
         meta["enable_cand_target"] = "true"
     if canary_hash:
@@ -1161,6 +1179,14 @@ def privq_bc_microbatch_loss(
             l_v_ce_micro = critic_perm24_ce_loss(
                 out.rank4_logits,
                 out.perm24_logits,
+                rk4_tgt_masked,
+            )
+            sum_w_v_ce = l_v_ce_micro * sum_w_v_seat
+            l_v_ce = sum_w_v_ce * inv_v_w
+        elif privq_cfg.uses_critic_assign4x4 and (out.assign4x4_logits is not None):
+            rk4_tgt_masked = jnp.where(v_valid[..., None], rk4_oh, jnp.float32(0.0))
+            l_v_ce_micro = critic_assign4x4_ce_loss(
+                out.assign4x4_logits,
                 rk4_tgt_masked,
             )
             sum_w_v_ce = l_v_ce_micro * sum_w_v_seat
@@ -2038,10 +2064,28 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Replace PrivQ ValueHead rank4 [16, W] with standalone 24-perm Birkhoff head [24, W].",
     )
     p.add_argument(
+        "--critic-assign4x4",
+        action="store_true",
+        default=False,
+        help=(
+            "Use 4x4 assignment-family permanent PrivQ ValueHead over critic.{w,b}_rank4 "
+            "(Lean 4 Thm 90)."
+        ),
+    )
+    p.add_argument(
         "--retro-event-pool",
         action="store_true",
         default=False,
         help="Enable Breakthrough #4 Retrospective Event Pooling on Event-GRU tile tokens 0..33.",
+    )
+    p.add_argument(
+        "--retro-event-residual",
+        action="store_true",
+        default=False,
+        help=(
+            "Enable residual retro_alpha + right-censoring w_censor Event-GRU pooling "
+            "(Report #5 §7.1-7.2)."
+        ),
     )
     p.add_argument(
         "--readout-mode",
@@ -2165,6 +2209,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--synthetic-bench", action="store_true")
     args = p.parse_args(argv)
+    if bool(args.critic_perm24) and bool(args.critic_assign4x4):
+        raise ValueError("--critic-perm24 and --critic-assign4x4 are mutually exclusive.")
     if (
         float(args.cand_target_weight) > 0.0
         and str(args.readout_mode).strip().lower() == READOUT_MODE_PER_TILE
@@ -2203,6 +2249,7 @@ def init_bc_train_state(
             actor_cfg,
             seed=int(seed),
             include_cand_target_head=want_ct,
+            zero_init_v73=False,
         )
     if actor_cfg.enable_s3_equiv:
         ap = project_s3_equiv_params(ap)
@@ -2225,7 +2272,7 @@ def init_bc_train_state(
         elif init_actor_path and init_privq_from_actor_flag:
             qp = init_privq_from_actor(ap, privq_cfg, actor_cfg=actor_cfg, seed=int(seed) + 1)
         else:
-            qp = init_model_params(privq_cfg, seed=int(seed) + 1)
+            qp = init_model_params(privq_cfg, seed=int(seed) + 1, zero_init_v73=False)
         if privq_cfg.enable_s3_equiv:
             qp = project_s3_equiv_params(qp)
         qp = jax.device_put(qp, device)
@@ -2262,7 +2309,7 @@ def init_bc_privq_state(
     elif actor_params is not None and init_privq_from_actor_flag:
         qp = init_privq_from_actor(actor_params, privq_cfg, actor_cfg=actor_cfg, seed=int(seed) + 1)
     else:
-        qp = init_model_params(privq_cfg, seed=int(seed) + 1)
+        qp = init_model_params(privq_cfg, seed=int(seed) + 1, zero_init_v73=False)
     if privq_cfg.enable_s3_equiv:
         qp = project_s3_equiv_params(qp)
     qp = jax.device_put(qp, device)
@@ -2479,7 +2526,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             readout_mode=args.readout_mode,
             readout_tile_slots=int(args.readout_tile_slots),
             retro_event_pool=bool(args.retro_event_pool),
+            retro_event_residual=bool(args.retro_event_residual),
             critic_perm24=bool(args.critic_perm24),
+            critic_assign4x4=bool(args.critic_assign4x4),
         )
         if actor_cfg.uses_per_tile_readout and float(args.cand_target_weight) > 0.0:
             raise ValueError(
@@ -2494,6 +2543,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             wire_version=actor_cfg.wire_version,
             max_events=eff_max_events,
             privq_factorization_a=bool(args.privq_factorization_a),
+            retro_event_residual=bool(actor_cfg.retro_event_residual),
+            critic_assign4x4=bool(privq_cfg.critic_assign4x4),
             batch_size=int(args.batch_size),
             grad_accum=int(args.grad_accum),
             opt_mode=str(args.opt_mode),
@@ -2667,6 +2718,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"s3={int(actor_cfg.enable_s3_equiv)} dgb={int(actor_cfg.directed_graph_bias)} "
             f"cd={int(actor_cfg.enable_cand_direct)} "
             f"retro={int(actor_cfg.retro_event_pool)} "
+            f"retro_res={int(actor_cfg.retro_event_residual)} "
+            f"assign4x4={int(privq_cfg.uses_critic_assign4x4)} "
             f"readout={actor_cfg.readout_mode}({actor_cfg.readout_tile_slots}) "
             f"aug={int(args.augment_mode)} fact_a={int(bc_cfg.privq_factorization_a)} "
             f"workers={eff_rust_workers}+{eff_encode_workers} "

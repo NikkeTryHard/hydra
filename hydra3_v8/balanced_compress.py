@@ -46,6 +46,7 @@ _PIVOT_REL_TOL: float = 1.0e-4
 _TABLEAU_MAX_BOUND: float = 1.0e5
 _SUM_DRIFT_TOL: float = 1.0e-6
 _ZERO_SNAP_EPS: float = 1.0e-15
+_DEFAULT_ARENA_PAYOFF: tuple[float, float, float, float] = (1.0, 0.6, 0.0, -1.2)
 
 
 def compute_compression_ess_stats(
@@ -202,6 +203,8 @@ def _build_tableau_1d(
     M_src: np.ndarray,
     act_loc: np.ndarray,
     tol: float,
+    *,
+    force_qr: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, int]:
     """Build basis ordering `ord_loc` and Fortran-order tableau `T = M_B^{-1} M_N`."""
     Ma = M_src[:, act_loc]
@@ -212,7 +215,7 @@ def _build_tableau_1d(
         # Pure mass-sum constraint: row 0 is all ones, so T is identically all ones.
         return act_loc.copy(), np.ones((1, max(0, m - 1)), dtype=np.float64, order="F"), 1
 
-    if m > r_max:
+    if (not force_qr) and m > r_max:
         try:
             T_try = np.linalg.solve(Ma[:, :r_max], Ma[:, r_max:])
             if (
@@ -683,6 +686,9 @@ def _box_flight_tableau_window_1d(
     cap_ones: int,
     rng: np.random.Generator,
     tol: float,
+    *,
+    force_qr: bool = False,
+    refactor_mult: int = 1,
 ) -> tuple[list[int], np.ndarray]:
     """Run exact `[0, 1]` box-constrained Tillé Cube steps on one tableau window.
 
@@ -694,7 +700,7 @@ def _box_flight_tableau_window_1d(
     if int(win_loc.size) == 0 or cap_ones <= 0:
         return ones_loc, win_loc
 
-    ord_loc, T, r = _build_tableau_1d(M_sub, win_loc, tol)
+    ord_loc, T, r = _build_tableau_1d(M_sub, win_loc, tol, force_qr=force_qr)
     n_nb = int(ord_loc.size) - r
     if r == 0 or n_nb <= 0:
         return ones_loc, ord_loc
@@ -710,7 +716,7 @@ def _box_flight_tableau_window_1d(
     col_buf = np.empty(r, dtype=np.float64)
     row_buf = np.empty(max(1, n_nb), dtype=np.float64)
     growth = 1.0
-    max_refactors = max(16, 2 * int(win_loc.size))
+    max_refactors = max(16, 2 * int(win_loc.size)) * max(1, int(refactor_mult))
     n_refactors = 0
 
     def _refactor_window() -> None:
@@ -746,9 +752,12 @@ def _box_flight_tableau_window_1d(
             u_B = np.empty(0, dtype=np.float64)
             u_N = np.empty(0, dtype=np.float64)
             return
-        dist_f = np.minimum(u_work[f_rem], 1.0 - u_work[f_rem])
-        f_rem = f_rem[np.argsort(-dist_f)]
-        ord_loc, T, r = _build_tableau_1d(M_sub, f_rem, tol)
+        if force_qr:
+            f_rem = f_rem[::-1]
+        else:
+            dist_f = np.minimum(u_work[f_rem], 1.0 - u_work[f_rem])
+            f_rem = f_rem[np.argsort(-dist_f)]
+        ord_loc, T, r = _build_tableau_1d(M_sub, f_rem, tol, force_qr=force_qr)
         n_nb = int(ord_loc.size) - r
         u_B = u_work[ord_loc[:r]].copy()
         u_N = u_work[ord_loc[r:]].copy() if n_nb > 0 else np.empty(0, dtype=np.float64)
@@ -934,10 +943,13 @@ def _box_flight_tableau_window_1d(
                     else:
                         growth = max(1.0, cur_max)
 
-            if need_ref and n_refactors < max_refactors:
-                _refactor_window()
-                step_since_check = 0
-                continue
+            if need_ref:
+                if n_refactors < max_refactors:
+                    _refactor_window()
+                    step_since_check = 0
+                    continue
+                if abs_piv < 1.0e-8 * scale_ref or growth > 1.0e8:
+                    break
 
             inv_p = 1.0 / piv_val
             rv = row_buf[:n_nb]
@@ -962,6 +974,10 @@ def _box_flight_1d(
     cap_ones: int,
     rng: np.random.Generator,
     tol: float,
+    *,
+    force_qr: bool = False,
+    permute_cols: bool = False,
+    refactor_mult: int = 1,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Chunked, largest-`u`-first `[0, 1]` Tillé Cube flight phase for 1D distributions.
 
@@ -996,15 +1012,32 @@ def _box_flight_1d(
     if int(act.size) <= r_eff or len(ones_glob) >= cap_ones:
         return np.asarray(ones_glob, dtype=np.intp), idx_in[act], u_work[act]
 
-    # Seed the basis with `r_eff` interior elements closest to 0.5, and process remaining
-    # items largest-`u` first in L1-friendly chunks of size `max(24, 2 * r_eff)`.
-    dist = np.minimum(u_work[act], 1.0 - u_work[act])
-    b_ord = np.argsort(-dist)
-    cur_B_loc = act[b_ord[:r_eff]]
-    rest = act[b_ord[r_eff:]]
-    rest = rest[np.argsort(-u_work[rest])]
-
     M_sub = M_act[:, idx_in]
+    if force_qr or permute_cols:
+        # Hardened retry path: seed basis with fresh column-pivoted QR and decorrelate column order.
+        _, R_q, piv_q = sp_qr(M_sub[:, act], mode="economic", pivoting=True, check_finite=False)
+        diag_q = np.abs(np.diag(R_q))
+        if diag_q.size == 0 or float(diag_q[0]) <= tol:
+            return np.asarray(ones_glob, dtype=np.intp), idx_in[act], u_work[act]
+        r_q = int(np.sum(diag_q > max(tol, 1.0e-12 * float(diag_q[0]))))
+        cur_B_loc = act[piv_q[:r_q]]
+        rest = act[piv_q[r_q:]]
+        if permute_cols and int(rest.size) > 1:
+            n_r = int(rest.size)
+            stride = max(1, (n_r * 5) // 8)
+            while stride > 1 and math.gcd(stride, n_r) != 1:
+                stride -= 1
+            perm = (np.arange(n_r, dtype=np.intp) * stride + (n_r // 2)) % n_r
+            rest = rest[perm]
+    else:
+        # Seed the basis with `r_eff` interior elements closest to 0.5, and process remaining
+        # items largest-`u` first in L1-friendly chunks of size `max(24, 2 * r_eff)`.
+        dist = np.minimum(u_work[act], 1.0 - u_work[act])
+        b_ord = np.argsort(-dist)
+        cur_B_loc = act[b_ord[:r_eff]]
+        rest = act[b_ord[r_eff:]]
+        rest = rest[np.argsort(-u_work[rest])]
+
     chunk_sz = max(24, 2 * r_eff)
     cursor = 0
     while cursor < int(rest.size) and len(ones_glob) < cap_ones:
@@ -1014,7 +1047,14 @@ def _box_flight_1d(
         cursor = c_end
         win = np.concatenate([cur_B_loc, chunk])
         o_loc, surv = _box_flight_tableau_window_1d(
-            M_sub, win, u_work, cap_ones - len(ones_glob), rng, tol
+            M_sub,
+            win,
+            u_work,
+            cap_ones - len(ones_glob),
+            rng,
+            tol,
+            force_qr=force_qr,
+            refactor_mult=refactor_mult,
         )
         if o_loc:
             ones_glob.extend(idx_in[np.asarray(o_loc, dtype=np.intp)].tolist())
@@ -1033,6 +1073,53 @@ def _box_flight_1d(
         )
     nz = rem_u > _ZERO_SNAP_EPS
     return np.asarray(ones_glob, dtype=np.intp), idx_in[rem_all[nz]], rem_u[nz]
+
+
+def _retry_rank_cap_flight_1d(
+    M_act: np.ndarray,
+    ones_idx: np.ndarray,
+    f_idx: np.ndarray,
+    f_u: np.ndarray,
+    k_scale: int,
+    k_tgt: int,
+    rng: np.random.Generator,
+    tol: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+    """Single hardened `[0, 1]` flight retry on early `max_refactors` exit (Lean Theorem #113).
+
+    Continues strictly from the exact current martingale state `(ones_idx, f_idx, f_u)` with
+    a fresh column-pivoted QR basis, deterministic column permutation, and doubled
+    `max_refactors` budget so martingale unbiasedness `E[p_tilde] == p` stays exact while
+    preserving the sharp `<= 1 / (k_tgt - r_eff + 1)` cap on ill-conditioned moment banks.
+    """
+    n_ones = int(ones_idx.size)
+    if n_ones >= k_scale or int(f_idx.size) == 0:
+        return ones_idx, f_idx, f_u, True
+    ones_2, f_idx_2, f_u_2 = _box_flight_1d(
+        M_act,
+        f_idx,
+        f_u,
+        k_scale - n_ones,
+        rng,
+        tol,
+        force_qr=True,
+        permute_cols=True,
+        refactor_mult=2,
+    )
+    if int(ones_2.size) > 0:
+        ones_new = np.concatenate([ones_idx, ones_2]) if n_ones > 0 else ones_2
+    else:
+        ones_new = ones_idx
+    n_ones_new = int(ones_new.size)
+    n_f_new = int(f_idx_2.size)
+    f_sum_new = float(np.sum(f_u_2)) if n_f_new > 0 else 0.0
+    resolved = (
+        (n_ones_new >= k_scale)
+        or (n_f_new == 0)
+        or (f_sum_new <= _ZERO_SNAP_EPS)
+        or ((n_ones_new + n_f_new) <= k_tgt)
+    )
+    return ones_new, f_idx_2, f_u_2, resolved
 
 
 def _compress_box_split_1d(
@@ -1120,8 +1207,27 @@ def _compress_box_split_1d(
         )
         return out_idx, out_w
 
+    if rank_cap_mode and n_ones < k_scale and n_f > 0 and (n_ones + n_f) > k_tgt:
+        ones_idx, f_idx, f_u, resolved = _retry_rank_cap_flight_1d(
+            M_act, ones_idx, f_idx, f_u, k_scale, k_tgt, rng, tol
+        )
+        n_ones = int(ones_idx.size)
+        n_f = int(f_idx.size)
+        if resolved:
+            if n_ones >= k_scale:
+                return ones_idx[:k_scale], np.full(k_scale, inv_k, dtype=np.float64)
+            if n_f == 0 or float(np.sum(f_u)) <= _ZERO_SNAP_EPS:
+                return ones_idx, np.full(n_ones, inv_k, dtype=np.float64)
+            out_idx = np.concatenate([ones_idx, f_idx]) if n_ones > 0 else f_idx
+            out_w = (
+                np.concatenate([np.full(n_ones, inv_k, dtype=np.float64), f_u * inv_k])
+                if n_ones > 0
+                else f_u * inv_k
+            )
+            return out_idx, out_w
+
     # Step 3: compress remaining fractional mass into exact `k_left >= r_eff` core slots
-    # (defensive fallback only in `rank_cap_mode` if `max_refactors` exited early).
+    # (defensive fallback only in `rank_cap_mode` if both flight passes exited early).
     k_left = max(r_eff, k_tgt - n_ones)
     f_sum = float(np.sum(f_u))
     if f_sum <= _ZERO_SNAP_EPS:
@@ -2579,6 +2685,60 @@ def _compress_batch_box_split_same_r(
     if int(s3_roots_all.size) == 0:
         return out_idx, out_w, ok_all
 
+    if rank_cap_mode:
+        # Lean Theorem #113 hardening: retry once with fresh pivoted QR, deterministic column
+        # permutation, and doubled `max_refactors` before unbounded simplex-cone fallback.
+        still_s3: list[int] = []
+        for b in s3_roots_all.tolist():
+            nc = int(ones_cnt[b])
+            nz = np.flatnonzero(rem_u[b] > _ZERO_SNAP_EPS)
+            M_loc = np.ascontiguousarray(M_b[b].T)
+            ones_new, ridx, ru, resolved = _retry_rank_cap_flight_1d(
+                M_loc,
+                ones_total[b, :nc].astype(np.intp, copy=False),
+                nz,
+                rem_u[b, nz],
+                k_scale,
+                k_tgt,
+                rng,
+                tol,
+            )
+            if resolved:
+                n_on = int(ones_new.size)
+                if n_on >= k_scale:
+                    s_idx = ones_new[:k_scale].astype(np.int32)
+                    s_w = np.full(k_scale, inv_k, dtype=np.float64)
+                elif int(ridx.size) == 0 or float(np.sum(ru)) <= _ZERO_SNAP_EPS:
+                    s_idx = ones_new.astype(np.int32)
+                    s_w = np.full(n_on, inv_k, dtype=np.float64)
+                else:
+                    s_idx = (
+                        np.concatenate([ones_new.astype(np.int32), ridx.astype(np.int32)])
+                        if n_on > 0
+                        else ridx.astype(np.int32)
+                    )
+                    s_w = (
+                        np.concatenate([np.full(n_on, inv_k, dtype=np.float64), ru * inv_k])
+                        if n_on > 0
+                        else ru * inv_k
+                    )
+                oi, ow = _pad_and_sort_output(s_idx, s_w, k_in, k_tgt)
+                assert int(oi.size) <= k_tgt
+                out_idx[b] = oi
+                out_w[b] = ow
+                ok_all[b] = True
+            else:
+                n_on = min(int(ones_new.size), k_tgt)
+                ones_total[b, :n_on] = ones_new[:n_on].astype(np.int32)
+                ones_cnt[b] = n_on
+                rem_u[b] = 0.0
+                if int(ridx.size) > 0:
+                    rem_u[b, ridx] = ru
+                still_s3.append(b)
+        s3_roots_all = np.asarray(still_s3, dtype=np.intp)
+        if int(s3_roots_all.size) == 0:
+            return out_idx, out_w, ok_all
+
     assert bool(np.all(ones_cnt[s3_roots_all] <= cap_s3))
     short_cap = ones_cnt[s3_roots_all] < cap_s3
     for b in s3_roots_all[short_cap].tolist():
@@ -2870,6 +3030,61 @@ def _compress_batch_box_split_hetero_band(
     s3_roots_all = s3_cand[~direct_done]
     if int(s3_roots_all.size) == 0:
         return out_idx, out_w, ok_all
+
+    if rank_cap_mode:
+        # Lean Theorem #113 hardening: retry once with fresh pivoted QR, deterministic column
+        # permutation, and doubled `max_refactors` before unbounded simplex-cone fallback.
+        still_s3: list[int] = []
+        for b in s3_roots_all.tolist():
+            nc = int(ones_cnt[b])
+            ks_b = int(k_scale_vec[b])
+            inv_k_b = float(inv_k_vec[b])
+            nz = np.flatnonzero(rem_u[b] > _ZERO_SNAP_EPS)
+            ones_new, ridx, ru, resolved = _retry_rank_cap_flight_1d(
+                M_list[b],
+                ones_total[b, :nc].astype(np.intp, copy=False),
+                nz,
+                rem_u[b, nz],
+                ks_b,
+                k_tgt,
+                rng,
+                tol,
+            )
+            if resolved:
+                n_on = int(ones_new.size)
+                if n_on >= ks_b:
+                    s_idx = ones_new[:ks_b].astype(np.int32)
+                    s_w = np.full(ks_b, inv_k_b, dtype=np.float64)
+                elif int(ridx.size) == 0 or float(np.sum(ru)) <= _ZERO_SNAP_EPS:
+                    s_idx = ones_new.astype(np.int32)
+                    s_w = np.full(n_on, inv_k_b, dtype=np.float64)
+                else:
+                    s_idx = (
+                        np.concatenate([ones_new.astype(np.int32), ridx.astype(np.int32)])
+                        if n_on > 0
+                        else ridx.astype(np.int32)
+                    )
+                    s_w = (
+                        np.concatenate([np.full(n_on, inv_k_b, dtype=np.float64), ru * inv_k_b])
+                        if n_on > 0
+                        else ru * inv_k_b
+                    )
+                oi, ow = _pad_and_sort_output(s_idx, s_w, k_in, k_tgt)
+                assert int(oi.size) <= k_tgt
+                out_idx[b] = oi
+                out_w[b] = ow
+                ok_all[b] = True
+            else:
+                n_on = min(int(ones_new.size), k_tgt)
+                ones_total[b, :n_on] = ones_new[:n_on].astype(np.int32)
+                ones_cnt[b] = n_on
+                rem_u[b] = 0.0
+                if int(ridx.size) > 0:
+                    rem_u[b, ridx] = ru
+                still_s3.append(b)
+        s3_roots_all = np.asarray(still_s3, dtype=np.intp)
+        if int(s3_roots_all.size) == 0:
+            return out_idx, out_w, ok_all
 
     assert bool(np.all(ones_cnt[s3_roots_all] <= cap_s3_vec[s3_roots_all]))
     short_cap = ones_cnt[s3_roots_all] < cap_s3_vec[s3_roots_all]
@@ -3583,11 +3798,14 @@ def build_action_diff_compression_features_np(
     tok_h: np.ndarray,
     shortlist_tile_faces: np.ndarray | Sequence[Sequence[int] | np.ndarray],
     *,
-    payoff: tuple[float, float, float, float] = (90.0, 45.0, 0.0, -135.0),
+    payoff: Sequence[float] | np.ndarray | None = _DEFAULT_ARENA_PAYOFF,
     per_world_ron_du: np.ndarray | None = None,
     incumbent_col: int = 0,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Build cheap settlement placement control differences `C_{ab}(H)` (Deep Report #6 §13 & §14.5).
+
+    Defaults to Arena `(1.0, 0.6, 0.0, -1.2)` (exact affine equivalent of PL120
+    `(90, 50, -10, -130)`, matching `payoff_vector("arena")`, Lean Theorem #115).
 
     Returns `(phi_diff [G, K, max(M-1, 0)] f64, ctrl_all [G, K, M] f64)`:
       - When `per_world_ron_du` (`[G, K, M]`) is provided, uses it directly as `ctrl_all`.
@@ -3607,7 +3825,8 @@ def build_action_diff_compression_features_np(
     if tok.ndim >= 1 and int(tok.shape[0]) != g_sz:
         raise ValueError(f"tok_h leading dim {tok.shape[0]} != G={g_sz}")
 
-    pay = np.asarray(payoff, dtype=np.float64)
+    pay_src = _DEFAULT_ARENA_PAYOFF if payoff is None else payoff
+    pay = np.asarray(pay_src, dtype=np.float64)
     if pay.shape != (4,) or not bool(np.all(np.isfinite(pay))):
         raise ValueError(f"payoff must be 4 finite floats, got {payoff}")
 

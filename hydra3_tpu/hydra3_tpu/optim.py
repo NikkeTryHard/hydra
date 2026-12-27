@@ -23,12 +23,13 @@ from .config import (
     V72RlConfig,
 )
 from .s3_symmetry import project_s3_equiv_grads, project_s3_equiv_params
-from .safetensors_io import V73_WIRE_KEYS, ParamsDict, muon_slice_map
+from .safetensors_io import RETRO_RESIDUAL_KEYS, V73_WIRE_KEYS, ParamsDict, muon_slice_map
 
 _V73_REGION_B_KEYS: tuple[str, ...] = (
     "stem.w_ext",
     "scorer.chi_geom_emb",
     "scorer.w_cand_feat",
+    *RETRO_RESIDUAL_KEYS,
 )
 
 
@@ -1032,7 +1033,12 @@ def optimizer_step(
     eff_v73_mult: float | jax.Array
     if v73_new_layer_lr_mult is not None:
         eff_v73_mult = v73_new_layer_lr_mult
-    elif cfg.wire_version >= WIRE_VERSION_V73 or any(k in params for k in V73_WIRE_KEYS):
+    elif (
+        cfg.wire_version >= WIRE_VERSION_V73
+        or bool(getattr(cfg, "retro_event_residual", False))
+        or any(k in params for k in V73_WIRE_KEYS)
+        or any(k in params for k in RETRO_RESIDUAL_KEYS)
+    ):
         eff_v73_mult = v73_new_layer_lr_mult_for_gen(eff_gen, rl_cfg)
     else:
         eff_v73_mult = 1.0

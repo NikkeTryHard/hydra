@@ -582,13 +582,18 @@ def detect_duplicate_negatives(worlds_all: jax.Array) -> jax.Array:
 def infonce_loss_and_metrics(
     scores: jax.Array,  # [G, 1 + K_neg] f32 (index 0 = w_true)
     *,
-    score_offset: jax.Array | None = None,  # [G, 1 + K_neg] f32 (e.g. eta * log_L_riichi)
+    score_offset: jax.Array | None = None,  # [G, 1 + K_neg] f32 (e.g. log_w_mis / log_w_base)
     world_valid: jax.Array | None = None,  # [G, 1 + K_neg] bool/u8
     dup_neg_mask: jax.Array | None = None,  # [G, K_neg] bool (True => duplicate of w_true)
     label_smoothing: float = 0.02,
     center_residual: bool = False,
+    exclude_dup_neg: bool = False,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
-    """Masked InfoNCE cross-entropy (`target=0`) with duplicate-negative exclusion & ranking stats.
+    """Masked InfoNCE cross-entropy (`target=0`) with duplicate multiplicity preservation & stats.
+
+    Default `exclude_dup_neg=False` preserves exact duplicate-of-positive multiplicity in the
+    denominator (Report #6 §9.5, Lean Theorem #109) while still reporting `dup_neg_frac`
+    telemetry; pass `exclude_dup_neg=True` only for legacy duplicate-exclusion ablations.
 
     When `score_offset` is provided, optimizes `s_total = stop_gradient(score_offset) + scores`
     so residual scoring trains with zero gradient flowing through the external offset. Requires
@@ -619,12 +624,10 @@ def infonce_loss_and_metrics(
     else:
         valid_cand = world_valid.astype(jnp.bool_)
 
-    dup_b: jax.Array | None
-    if dup_neg_mask is not None:
-        dup_b = dup_neg_mask.astype(jnp.bool_)
+    dup_b: jax.Array | None = dup_neg_mask.astype(jnp.bool_) if dup_neg_mask is not None else None
+    if dup_b is not None and bool(exclude_dup_neg):
         neg_ok = valid_cand[:, 1:] & (~dup_b)
     else:
-        dup_b = None
         neg_ok = valid_cand[:, 1:]
 
     true_ok = valid_cand[:, 0]
@@ -639,15 +642,19 @@ def infonce_loss_and_metrics(
     else:
         dup_frac = jnp.float32(0.0)
     cand_ok = jnp.concatenate([jnp.ones((G, 1), dtype=jnp.bool_), neg_ok], axis=1)
+    cand_eff = cand_ok & row_active[:, None]
+    neg_eff = neg_ok & row_active[:, None]
     n_cand_f = jnp.maximum(jnp.sum(cand_ok.astype(jnp.float32), axis=-1, keepdims=True), 1.0)
 
     if center_residual:
         r_mean = (
-            jnp.sum(jnp.where(cand_ok, sc_res, jnp.float32(0.0)), axis=-1, keepdims=True) / n_cand_f
+            jnp.sum(jnp.where(cand_eff, sc_res, jnp.float32(0.0)), axis=-1, keepdims=True)
+            / n_cand_f
         )
-        sc_res = jnp.where(cand_ok, sc_res - r_mean, jnp.float32(0.0))
+        sc_res = jnp.where(cand_eff, sc_res - r_mean, jnp.float32(0.0))
 
-    sc = sc_res + off if off is not None else sc_res
+    sc_raw = sc_res + off if off is not None else sc_res
+    sc = jnp.where(cand_eff, sc_raw, jnp.float32(0.0))
 
     masked_sc = jnp.where(cand_ok, sc, jnp.float32(-1.0e30))
     mx = jnp.max(masked_sc, axis=-1, keepdims=True)
@@ -665,31 +672,40 @@ def infonce_loss_and_metrics(
         jnp.float32(0.0),
     )
     row_loss = -jnp.sum(tgt * log_p, axis=-1)  # [G]
-    loss = jnp.sum(row_loss * row_f) / n_act
+    loss = jnp.sum(jnp.where(row_active, row_loss, jnp.float32(0.0))) / n_act
 
-    # Exact 1-indexed rank of w_true among valid non-duplicate candidates (ties broken conservatively)
+    # Exact 1-indexed rank of w_true among active candidates (ties broken conservatively)
     sc_true = sc[:, 0:1]
     n_ge = jnp.sum((neg_ok & (sc[:, 1:] >= sc_true)).astype(jnp.int32), axis=-1)
     true_rank = jnp.float32(1.0) + n_ge.astype(jnp.float32)
-    top1 = jnp.sum((true_rank <= jnp.float32(1.0)).astype(jnp.float32) * row_f) / n_act
-    top5 = jnp.sum((true_rank <= jnp.float32(5.0)).astype(jnp.float32) * row_f) / n_act
-    top16 = jnp.sum((true_rank <= jnp.float32(16.0)).astype(jnp.float32) * row_f) / n_act
-    mean_rank = jnp.sum(true_rank * row_f) / n_act
+    top1 = (
+        jnp.sum(jnp.where(row_active, (true_rank <= jnp.float32(1.0)).astype(jnp.float32), 0.0))
+        / n_act
+    )
+    top5 = (
+        jnp.sum(jnp.where(row_active, (true_rank <= jnp.float32(5.0)).astype(jnp.float32), 0.0))
+        / n_act
+    )
+    top16 = (
+        jnp.sum(jnp.where(row_active, (true_rank <= jnp.float32(16.0)).astype(jnp.float32), 0.0))
+        / n_act
+    )
+    mean_rank = jnp.sum(jnp.where(row_active, true_rank, jnp.float32(0.0))) / n_act
 
     # Kish ESS / N_valid over the softmax posterior across valid candidates
     ess = jnp.float32(1.0) / jnp.maximum(jnp.sum(probs * probs, axis=-1), jnp.float32(1.0e-30))
     ess_frac_row = ess / n_cand_f[:, 0]
-    ess_frac = jnp.sum(ess_frac_row * row_f) / n_act
+    ess_frac = jnp.sum(jnp.where(row_active, ess_frac_row, jnp.float32(0.0))) / n_act
 
-    sc_neg_mean = jnp.sum(jnp.where(neg_ok, sc[:, 1:], jnp.float32(0.0))) / jnp.maximum(
-        jnp.sum(neg_ok.astype(jnp.float32)), jnp.float32(1.0)
+    sc_neg_mean = jnp.sum(jnp.where(neg_eff, sc[:, 1:], jnp.float32(0.0))) / jnp.maximum(
+        jnp.sum(neg_eff.astype(jnp.float32)), jnp.float32(1.0)
     )
-    sc_true_mean = jnp.sum(sc[:, 0] * row_f) / n_act
-    sc_mean_all = jnp.sum(jnp.where(cand_ok, sc, jnp.float32(0.0))) / jnp.maximum(
-        jnp.sum(cand_ok.astype(jnp.float32)), jnp.float32(1.0)
+    sc_true_mean = jnp.sum(jnp.where(row_active, sc[:, 0], jnp.float32(0.0))) / n_act
+    sc_mean_all = jnp.sum(jnp.where(cand_eff, sc, jnp.float32(0.0))) / jnp.maximum(
+        jnp.sum(cand_eff.astype(jnp.float32)), jnp.float32(1.0)
     )
-    sc_var = jnp.sum(jnp.where(cand_ok, (sc - sc_mean_all) ** 2, jnp.float32(0.0))) / jnp.maximum(
-        jnp.sum(cand_ok.astype(jnp.float32)), jnp.float32(1.0)
+    sc_var = jnp.sum(jnp.where(cand_eff, (sc - sc_mean_all) ** 2, jnp.float32(0.0))) / jnp.maximum(
+        jnp.sum(cand_eff.astype(jnp.float32)), jnp.float32(1.0)
     )
 
     metrics = {
@@ -742,13 +758,14 @@ def infonce_train_step(
     dropout_rate: float | None = None,
     label_smoothing: float = 0.02,
     center_residual: bool = False,
+    exclude_dup_neg: bool = False,
     wd: float = 0.01,
     max_grad_norm: float = 1.0,
     beta1: float = 0.9,
     beta2: float = 0.95,
     eps: float = 1.0e-8,
 ) -> tuple[ParamsDict, InfoNCEOptState, dict[str, jax.Array]]:
-    """Run one masked InfoNCE AdamW step with duplicate-negative masking and NaN-safe skip."""
+    """Run one masked InfoNCE AdamW step with duplicate multiplicity preservation & NaN skip."""
     dr = float(cfg.dropout if dropout_rate is None else dropout_rate)
     dup_neg = detect_duplicate_negatives(worlds_all)
 
@@ -769,6 +786,7 @@ def infonce_train_step(
             dup_neg_mask=dup_neg,
             label_smoothing=label_smoothing,
             center_residual=center_residual,
+            exclude_dup_neg=exclude_dup_neg,
         )
 
     (_, metrics), grads = jax.value_and_grad(_loss_fn, has_aux=True)(params)
@@ -841,6 +859,8 @@ def save_infonce_rescorer(
     *,
     constructive_tenpai: bool | None = None,
     safebayes_residual_eta: float | None = None,
+    exclude_dup_neg: bool | None = None,
+    score_offset_mode: str | None = None,
 ) -> None:
     """Atomically write FP32 InfoNCE rescorer safetensors with full config metadata."""
     specs = expected_infonce_rescorer_specs(cfg)
@@ -870,6 +890,23 @@ def save_infonce_rescorer(
             else False
         )
     )
+    ex_dup_bool = (
+        bool(exclude_dup_neg)
+        if exclude_dup_neg is not None
+        else (
+            _parse_bool_meta(meta_in["exclude_dup_neg"]) if "exclude_dup_neg" in meta_in else False
+        )
+    )
+    som_val = (
+        str(score_offset_mode).strip()
+        if score_offset_mode is not None
+        else str(meta_in.get("score_offset_mode", "none")).strip()
+    ) or "none"
+    if som_val not in ("none", "log_w_mis_exact", "log_w_base_exact"):
+        raise ValueError(
+            f"Unsupported score_offset_mode={som_val!r} on InfoNCE rescorer save "
+            "(expected 'none', 'log_w_mis_exact', or 'log_w_base_exact')"
+        )
     eta_val = (
         float(safebayes_residual_eta)
         if safebayes_residual_eta is not None
@@ -900,6 +937,8 @@ def save_infonce_rescorer(
         "rms_eps": f"{float(cfg.rms_eps):.12g}",
         "use_physics_feats": "1" if cfg.use_physics_feats else "0",
         "constructive_tenpai": "true" if ct_bool else "false",
+        "exclude_dup_neg": "true" if ex_dup_bool else "false",
+        "score_offset_mode": som_val,
         "safebayes_residual_eta": str(eta_val),
         "param_count": str(count_params(np_dict)),
         "git_sha": get_git_sha(),
@@ -908,6 +947,8 @@ def save_infonce_rescorer(
         full_meta.update({str(k): str(v) for k, v in meta.items()})
     full_meta["use_physics_feats"] = "1" if cfg.use_physics_feats else "0"
     full_meta["constructive_tenpai"] = "true" if ct_bool else "false"
+    full_meta["exclude_dup_neg"] = "true" if ex_dup_bool else "false"
+    full_meta["score_offset_mode"] = som_val
     full_meta["safebayes_residual_eta"] = str(eta_val)
     full_meta["wire_version"] = str(wv)
     full_meta["max_events"] = str(default_max_events_for_wire(wv))

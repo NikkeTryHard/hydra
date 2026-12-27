@@ -1905,3 +1905,744 @@ def test_report6_action_diff_features_scoring_avoid4_and_rank_cap_e2e() -> None:
         assert abs(diff1_comp - diff1_exact) < 1.0e-11
         assert float(np.max(res_e2e.w_stage1[g])) <= 1.0 / 31.0 + 1.0e-12
         assert float(res_e2e.ess_slot_stage1[g]) >= 31.0 - 1.0e-9
+
+
+def test_wave74c_theorem115_arena_payoff_default_and_threading() -> None:
+    """Lean Theorem #115: Arena (1.0, 0.6, 0.0, -1.2) default & explicit payoff=u4 threading."""
+    import inspect
+    from types import SimpleNamespace
+
+    from hydra3_v8 import _runtime as rt
+    from hydra3_v8 import blind_fork_eval as bfe
+    from hydra3_v8 import search_v8_tpu as sv8
+
+    sig = inspect.signature(build_action_diff_compression_features_np)
+    assert sig.parameters["payoff"].default == (1.0, 0.6, 0.0, -1.2)
+
+    rng = np.random.default_rng(7401)
+    g_sz, k_prop = 3, 192
+    phys = np.zeros((g_sz, k_prop, 3, 4), dtype=np.uint32)
+    tok = np.zeros((g_sz, 39, 128), dtype=np.float32)
+    sl = np.array([[4, 10, 22, 33], [1, 7, 15, 29], [2, 8, 19, 31]], dtype=np.int32)
+    for g in range(g_sz):
+        # Asymmetric scores so Arena (40:60:120) vs Tenhou (45:45:135) produce distinct ratios.
+        tok[g, 34:38, 12] = np.array([29500.0, 32000.0, 22500.0, 16000.0], dtype=np.float32) / 1e5
+        tok[g, 35 + (g % 3), 4] = 1.0
+        tok[g, 38, 7] = 0.65
+        for o in range(3):
+            for k in np.flatnonzero(rng.random(k_prop) < 0.22).tolist():
+                f_pick = int(sl[g, int(rng.integers(0, 4))])
+                if f_pick < 32:
+                    phys[g, k, o, 1] |= np.uint32(1 << f_pick)
+                else:
+                    phys[g, k, o, 2] |= np.uint32(1 << (2 + (f_pick - 32)))
+                phys[g, k, o, 3] = _pack_w3_mean_bp(int(rng.choice([240, 480, 960, 2000])))
+
+    phi_def, ctrl_def = build_action_diff_compression_features_np(phys, tok, sl)
+    phi_arena, ctrl_arena = build_action_diff_compression_features_np(
+        phys, tok, sl, payoff=(1.0, 0.6, 0.0, -1.2)
+    )
+    phi_pl120, ctrl_pl120 = build_action_diff_compression_features_np(
+        phys, tok, sl, payoff=(90.0, 50.0, -10.0, -130.0)
+    )
+    _, ctrl_tenhou = build_action_diff_compression_features_np(
+        phys, tok, sl, payoff=(90.0, 45.0, 0.0, -135.0)
+    )
+    assert np.array_equal(phi_def, phi_arena)
+    assert np.array_equal(ctrl_def, ctrl_arena)
+    # PL120 = 100 * Arena - 10 => exact affine scaling factor 100.0 on settlement deltas.
+    assert np.allclose(ctrl_pl120, 100.0 * ctrl_def, rtol=1.0e-12, atol=1.0e-12)
+    assert np.allclose(phi_pl120, 100.0 * phi_def, rtol=1.0e-12, atol=1.0e-12)
+    # Tenhou has 1:1:3 spacing vs Arena 2:3:6 spacing, so not collinear even up to scalar rescaling.
+    nz_t = np.abs(ctrl_def) > 1.0e-4
+    ratios = ctrl_tenhou[nz_t] / ctrl_def[nz_t]
+    assert float(np.ptp(ratios)) > 1.0
+
+    # Custom payoff propagation through cube_compress_two_stage_packed_np & V8SearchEngine.
+    custom_u4 = np.array([1.35, 0.35, -0.35, -1.35], dtype=np.float32)
+    _, ctrl_custom = build_action_diff_compression_features_np(phys, tok, sl, payoff=custom_u4)
+    assert not np.allclose(ctrl_custom, ctrl_def)
+
+    worlds = np.zeros((g_sz, k_prop, 4, 37), dtype=np.uint8)
+    for k in range(k_prop):
+        worlds[:, k, 0, 0] = k
+    wv = np.ones((g_sz, k_prop), dtype=np.uint8)
+    lw = rng.standard_normal((g_sz, k_prop)) * 1.8
+
+    s2_ctx: dict[str, object] = {}
+    w_o, _, wt_o, _ = rt.cube_compress_two_stage_packed_np(
+        worlds,
+        wv,
+        lw,
+        phys,
+        tok,
+        64,
+        7402,
+        shortlist_tile_faces=sl,
+        rank_cap_mode=True,
+        use_action_diff_features=True,
+        payoff=custom_u4,
+        stage2_ctx_out=s2_ctx,
+    )
+    assert np.allclose(np.asarray(s2_ctx["ctrl_all"]), ctrl_custom, atol=1.0e-12)
+    for g in range(g_sz):
+        lw_g = lw[g] - float(np.max(lw[g]))
+        p_g = np.exp(np.maximum(lw_g, -700.0))
+        p_g /= float(np.sum(p_g))
+        idx_s0 = w_o[g, :32, 0, 0].astype(np.intp)
+        w_s0 = 2.0 * wt_o[g, :32]
+        for c in (1, 2, 3):
+            ex_d = float(p_g @ (ctrl_custom[g, :, c] - ctrl_custom[g, :, 0]))
+            cp_d = float(w_s0 @ (ctrl_custom[g, idx_s0, c] - ctrl_custom[g, idx_s0, 0]))
+            assert abs(cp_d - ex_d) < 1.0e-11
+
+    class _MockMext:
+        def sample_conserved_worlds_b1_b2_batch(
+            self, _sp: object, sb_list: list[bytes], *_a: object, **kw: object
+        ) -> dict[str, object]:
+            gn = len(sb_list)
+            kk = int(kw["K"])  # type: ignore[arg-type]
+            return {
+                "worlds_4x37": worlds[:gn, :kk].copy(),
+                "world_valid": wv[:gn, :kk].copy(),
+                "log_lik_delta": lw[:gn, :kk].copy(),
+            }
+
+        def compute_world_physics_batch(
+            self, _sp: object, sb_list: list[bytes], w_in: np.ndarray, *_a: object
+        ) -> np.ndarray:
+            return phys[: len(sb_list), : int(w_in.shape[1])].copy()
+
+    cfg = sv8.V8SearchConfig(
+        cand_ckpt="a.st", opp_ckpt="b.st", k_worlds=64, k_prop=k_prop, resampler="rank_cube"
+    )
+    eng = sv8.V8SearchEngine(
+        cfg=cfg,
+        mext=_MockMext(),
+        eval_pool=None,
+        sp=SimpleNamespace(num_slots=2),
+        root_actor_fn=lambda *_a: {},
+        portfolio_infer_params=(),
+        portfolio_rollout_jits=(),
+        pub_splits={},
+        rollout_buckets=(),
+        wave_cap=64,
+        u4_payoff=custom_u4,
+        sharding=None,
+        b2_logit_bias=0.0,
+    )
+    s2_eng: dict[str, object] = {}
+    eng._sample_hard_worlds(
+        [f"R{i}".encode() for i in range(g_sz)],
+        tok,
+        None,
+        None,
+        None,
+        7403,
+        shortlist_tile_faces=sl,
+        rank_cube_stage2_ctx=s2_eng,
+    )
+    assert np.allclose(np.asarray(s2_eng["ctrl_all"]), ctrl_custom, atol=1.0e-12)
+
+    # Also verify blind_fork_eval._sample_worlds_semi_oracle_chunk threads payoff -> cube_compress.
+    seen_payoffs: list[object] = []
+    orig_cc = rt.cube_compress_two_stage_packed_np
+
+    def _spy_cc(
+        *args: object, **kwargs: object
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        seen_payoffs.append(kwargs.get("payoff"))
+        return orig_cc(*args, **kwargs)  # type: ignore[arg-type]
+
+    rt.cube_compress_two_stage_packed_np = _spy_cc  # type: ignore[assignment]
+    try:
+        bfe._sample_worlds_semi_oracle_chunk(
+            cfg=cfg,
+            mext=_MockMext(),
+            sp=SimpleNamespace(num_slots=2),
+            mod=SimpleNamespace(
+                hero_meta={},
+                infonce_meta=None,
+                infonce_jit=None,
+                infonce_params=None,
+                infonce_use_physics=False,
+                sharding=None,
+            ),
+            b2_bias=0.0,
+            sb_c=[f"R{i}".encode() for i in range(g_sz)],
+            tok_c=tok,
+            b1_c=None,
+            b2_c=None,
+            enc_c=None,
+            seed_c=7404,
+            ctm=np.zeros((g_sz, 34), dtype=np.uint8),
+            sl_mask=np.zeros((g_sz, 34), dtype=np.uint8),
+            sb_sn=None,
+            sb_mk=None,
+            w_true_c=worlds[:, 0].copy(),
+            phys_true_c=phys[:, 0].copy(),
+            wtv_c=np.ones((g_sz,), dtype=np.uint8),
+            mode="tenpai_non_rii",
+            shortlist_tile_faces=sl,
+            payoff=custom_u4,
+        )
+    finally:
+        rt.cube_compress_two_stage_packed_np = orig_cc  # type: ignore[assignment]
+    assert len(seen_payoffs) == 1
+    assert np.allclose(np.asarray(seen_payoffs[0], dtype=np.float32), custom_u4)
+
+
+def test_wave74c_theorem111_score_offset_mode_deployment_guard() -> None:
+    """Lean Theorem #111: legacy `ratio_only` subtracts `log_w_base`; exact/default keeps full."""
+    from types import SimpleNamespace
+
+    from hydra3_v8 import _runtime as rt
+    from hydra3_v8 import blind_fork_eval as bfe
+    from hydra3_v8 import search_v8_tpu as sv8
+
+    assert rt.resolve_infonce_score_offset_mode(None) == ""
+    assert rt.resolve_infonce_score_offset_mode({}) == ""
+    assert (
+        rt.resolve_infonce_score_offset_mode({"score_offset_mode": "  RATIO_ONLY "}) == "ratio_only"
+    )
+    assert (
+        rt.resolve_infonce_score_offset_mode({"score_offset_mode": "log_w_mis_exact"})
+        == "log_w_mis_exact"
+    )
+    assert (
+        rt.resolve_infonce_score_offset_mode({"score_offset_mode": "log_w_base_exact"})
+        == "log_w_base_exact"
+    )
+
+    rng = np.random.default_rng(7411)
+    g_sz, k_prop = 2, 192
+    worlds = np.zeros((g_sz, k_prop, 4, 37), dtype=np.uint8)
+    for k in range(k_prop):
+        worlds[:, k, 0, 0] = k
+    wv = np.ones((g_sz, k_prop), dtype=np.uint8)
+    wv[0, -2:] = 0  # dead-end worlds to guard against (-inf) - (-inf) NaN
+    lw_base = rng.standard_normal((g_sz, k_prop)) * 0.9
+    lw_ratio = rng.standard_normal((g_sz, k_prop)) * 0.5
+    lw_mis = lw_base + lw_ratio
+    lw_base[0, -2:] = -np.inf
+    lw_mis[0, -2:] = -np.inf
+    ic_sc = rng.standard_normal((g_sz, k_prop)).astype(np.float32) * 0.7
+    phys = np.zeros((g_sz, k_prop, 3, 4), dtype=np.uint32)
+    tok = np.zeros((g_sz, 39, 128), dtype=np.float32)
+    sl = np.array([[4, 10, 22, 33], [1, 7, 15, 29]], dtype=np.int32)
+    b1 = np.full((g_sz, 4, 37), 0.25, dtype=np.float32)
+    b2 = np.full((g_sz, 3, 34), 0.1, dtype=np.float32)
+    sb_list = [b"M0", b"M1"]
+
+    class _FakeMisSeqMext:
+        def sample_defensive_mis_worlds_batch(
+            self, _sp: object, sb_in: list[bytes], *_a: object, **kw: object
+        ) -> dict[str, object]:
+            gn = len(sb_in)
+            kk = int(kw["k_ordinary"]) + int(kw["k_marked_ron"]) + int(kw["k_marked_hv"])  # type: ignore[arg-type]
+            return {
+                "worlds_4x37": worlds[:gn, :kk].copy(),
+                "world_valid": wv[:gn, :kk].copy(),
+                "log_w_mis_f64": lw_mis[:gn, :kk].copy(),
+                "log_w_base_f64": lw_base[:gn, :kk].copy(),
+                "branch_id_u8": np.zeros((gn, kk), dtype=np.uint8),
+                "in_e_u8": np.zeros((gn, kk), dtype=np.uint8),
+                "in_v_u8": np.zeros((gn, kk), dtype=np.uint8),
+                "p_e_f64": np.full((gn,), 0.1, dtype=np.float64),
+                "p_v_f64": np.full((gn,), 0.05, dtype=np.float64),
+                "target_seat_i32": np.zeros((gn,), dtype=np.int32),
+                "dead_end_count": 2,
+                "fallback_count": 0,
+                "raw_riichi_invalid": 0,
+            }
+
+        def sample_joint_dfa_worlds_batch(
+            self, _sp: object, sb_in: list[bytes], *_a: object, **kw: object
+        ) -> dict[str, object]:
+            gn = len(sb_in)
+            kk = int(kw["K"])  # type: ignore[arg-type]
+            return {
+                "worlds_4x37": worlds[:gn, :kk].copy(),
+                "world_valid": wv[:gn, :kk].copy(),
+                "log_weight_f64": lw_base[:gn, :kk].copy(),
+                "accept_rate_f64": np.ones((gn,), dtype=np.float64),
+                "fallback_count": 0,
+                "active_modes_total": 0,
+                "raw_riichi_invalid": 0,
+            }
+
+        def compute_world_physics_batch(
+            self, _sp: object, sb_in: list[bytes], w_in: np.ndarray, *_a: object
+        ) -> np.ndarray:
+            return phys[: len(sb_in), : int(w_in.shape[1])].copy()
+
+    def _ic_fn(_p: object, _e: object, w_pad: np.ndarray, *_r: object) -> np.ndarray:
+        out = np.zeros((int(w_pad.shape[0]), k_prop), dtype=np.float32)
+        out[:g_sz] = ic_sc
+        return out
+
+    temp = 1.25
+    exp_full_mis = np.where(wv > 0, ic_sc.astype(np.float64) / temp + lw_mis, -np.inf)
+    exp_ratio_only_mis = np.where(wv > 0, ic_sc.astype(np.float64) / temp + lw_ratio, -np.inf)
+    exp_full_seq = np.where(wv > 0, ic_sc.astype(np.float64) / temp + lw_base, -np.inf)
+    exp_ratio_only_seq = np.where(wv > 0, ic_sc.astype(np.float64) / temp, -np.inf)
+
+    def _softmax_expected(lw_mat: np.ndarray) -> np.ndarray:
+        p, _, _ = rt._softmax_valid_p_norm_np(wv, lw_mat, 1.0)
+        return p
+
+    # Capture exact lw_final via stage2_ctx_out["p_norm"] under rank_cube!
+    for meta, exp_lw in (
+        ({"score_offset_mode": "ratio_only"}, exp_ratio_only_mis),
+        ({"score_offset_mode": "log_w_mis_exact"}, exp_full_mis),
+        ({}, exp_full_mis),
+        (None, exp_full_mis),
+    ):
+        s2_c: dict[str, object] = {}
+        cfg_mis = sv8.V8SearchConfig(
+            cand_ckpt="a.st",
+            opp_ckpt="b.st",
+            k_worlds=64,
+            k_prop=k_prop,
+            infonce_ckpt="ic.st",
+            infonce_temp=temp,
+            proposal_mode="defensive_mis",
+            resampler="rank_cube",
+        )
+        rt.sample_hard_worlds(
+            cfg=cfg_mis,
+            mext=_FakeMisSeqMext(),
+            sp="SP",
+            telemetry=sv8.V8SearchTelemetry(),
+            b2_logit_bias=0.0,
+            infonce_score_fn=_ic_fn,
+            infonce_params="P",
+            infonce_use_physics=False,
+            sharding=None,
+            sb_list=sb_list,
+            tok_h=tok,
+            b1_h=b1,
+            b2_h=b2,
+            enc_h=np.zeros((g_sz, 39, 8), dtype=np.float32),
+            seed_u64=7412,
+            shortlist_tile_faces=sl,
+            rank_cube_stage2_ctx=s2_c,
+            infonce_meta=meta,
+        )
+        p_got = np.asarray(s2_c["p_norm"], dtype=np.float64)
+        assert bool(np.all(np.isfinite(p_got)))
+        assert np.allclose(p_got, _softmax_expected(exp_lw), atol=1.0e-12)
+
+    # use_ic=False ignores ratio_only and keeps full lw_mis!
+    s2_noic: dict[str, object] = {}
+    rt.sample_hard_worlds(
+        cfg=sv8.V8SearchConfig(
+            cand_ckpt="a.st",
+            opp_ckpt="b.st",
+            k_worlds=64,
+            k_prop=k_prop,
+            proposal_mode="defensive_mis",
+            resampler="rank_cube",
+        ),
+        mext=_FakeMisSeqMext(),
+        sp="SP",
+        telemetry=sv8.V8SearchTelemetry(),
+        b2_logit_bias=0.0,
+        infonce_score_fn=None,
+        infonce_params=None,
+        infonce_use_physics=False,
+        sharding=None,
+        sb_list=sb_list,
+        tok_h=tok,
+        b1_h=b1,
+        b2_h=b2,
+        enc_h=None,
+        seed_u64=7413,
+        shortlist_tile_faces=sl,
+        rank_cube_stage2_ctx=s2_noic,
+        infonce_meta={"score_offset_mode": "ratio_only"},
+    )
+    assert np.allclose(
+        np.asarray(s2_noic["p_norm"], dtype=np.float64),
+        _softmax_expected(np.where(wv > 0, lw_mis, -np.inf)),
+        atol=1.0e-12,
+    )
+
+    # scarcity_seq: log_w_base_exact & default keep log_weight_f64; ratio_only avoids double-count.
+    for meta, exp_lw in (
+        ({"score_offset_mode": "log_w_base_exact"}, exp_full_seq),
+        (None, exp_full_seq),
+        ({"score_offset_mode": "ratio_only"}, exp_ratio_only_seq),
+    ):
+        s2_sq: dict[str, object] = {}
+        cfg_sq = sv8.V8SearchConfig(
+            cand_ckpt="a.st",
+            opp_ckpt="b.st",
+            k_worlds=64,
+            k_prop=k_prop,
+            infonce_ckpt="ic.st",
+            infonce_temp=temp,
+            proposal_mode="joint_dfa_lpl",
+            joint_dfa_mode="scarcity_seq",
+            resampler="rank_cube",
+        )
+        rt.sample_hard_worlds(
+            cfg=cfg_sq,
+            mext=_FakeMisSeqMext(),
+            sp="SP",
+            telemetry=sv8.V8SearchTelemetry(),
+            b2_logit_bias=0.0,
+            infonce_score_fn=_ic_fn,
+            infonce_params="P",
+            infonce_use_physics=False,
+            sharding=None,
+            sb_list=sb_list,
+            tok_h=tok,
+            b1_h=b1,
+            b2_h=b2,
+            enc_h=np.zeros((g_sz, 39, 8), dtype=np.float32),
+            seed_u64=7414,
+            shortlist_tile_faces=sl,
+            rank_cube_stage2_ctx=s2_sq,
+            infonce_meta=meta,
+        )
+        assert np.allclose(
+            np.asarray(s2_sq["p_norm"], dtype=np.float64), _softmax_expected(exp_lw), atol=1.0e-12
+        )
+
+    # blind_fork_eval._sample_worlds_semi_oracle_chunk matches the exact same ratio_only guard!
+    seen_lw_bfe: list[np.ndarray] = []
+    orig_cc = rt.cube_compress_two_stage_packed_np
+
+    def _spy_cc_lw(
+        w_r: np.ndarray, wv_r: np.ndarray, lw_f: np.ndarray, *a: object, **kw: object
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        seen_lw_bfe.append(np.asarray(lw_f, dtype=np.float64).copy())
+        return orig_cc(w_r, wv_r, lw_f, *a, **kw)  # type: ignore[arg-type]
+
+    rt.cube_compress_two_stage_packed_np = _spy_cc_lw  # type: ignore[assignment]
+    try:
+        for meta, exp_lw in (
+            ({"score_offset_mode": "ratio_only"}, exp_ratio_only_mis),
+            ({"score_offset_mode": "log_w_mis_exact"}, exp_full_mis),
+        ):
+            seen_lw_bfe.clear()
+            bfe._sample_worlds_semi_oracle_chunk(
+                cfg=sv8.V8SearchConfig(
+                    cand_ckpt="a.st",
+                    opp_ckpt="b.st",
+                    k_worlds=64,
+                    k_prop=k_prop,
+                    infonce_ckpt="ic.st",
+                    infonce_temp=temp,
+                    proposal_mode="defensive_mis",
+                    resampler="rank_cube",
+                ),
+                mext=_FakeMisSeqMext(),
+                sp="SP",
+                mod=SimpleNamespace(
+                    hero_meta={},
+                    infonce_meta=meta,
+                    infonce_jit=_ic_fn,
+                    infonce_params="P",
+                    infonce_use_physics=False,
+                    sharding=None,
+                ),
+                b2_bias=0.0,
+                sb_c=sb_list,
+                tok_c=tok,
+                b1_c=b1,
+                b2_c=b2,
+                enc_c=np.zeros((g_sz, 39, 8), dtype=np.float32),
+                seed_c=7415,
+                ctm=np.zeros((g_sz, 34), dtype=np.uint8),
+                sl_mask=np.zeros((g_sz, 34), dtype=np.uint8),
+                sb_sn=None,
+                sb_mk=None,
+                w_true_c=worlds[:, 0].copy(),
+                phys_true_c=phys[:, 0].copy(),
+                wtv_c=np.ones((g_sz,), dtype=np.uint8),
+                mode="tenpai_non_rii",
+                shortlist_tile_faces=sl,
+            )
+            assert len(seen_lw_bfe) == 1
+            assert np.allclose(
+                _softmax_expected(seen_lw_bfe[0]), _softmax_expected(exp_lw), atol=1.0e-12
+            )
+    finally:
+        rt.cube_compress_two_stage_packed_np = orig_cc  # type: ignore[assignment]
+
+
+def test_wave74c_theorem113_rank_cap_retry_hardening_ill_conditioned() -> None:
+    """Lean Theorem #113: rank_cap_mode retry preserves <= 1/(k-r+1) cap & exact unbiasedness."""
+    import hydra3_v8.balanced_compress as bc
+
+    rng = np.random.default_rng(7421)
+    k_in, k_tgt = 192, 32
+
+    # Part 1: Ill-conditioned & nearly-collinear moment banks across 1D, same-rank, & hetero batch.
+    for eps_cond in (1.0e-5, 1.0e-7, 1.0e-9):
+        base_col = rng.standard_normal(k_in)
+        phi_ill = np.column_stack(
+            [
+                base_col,
+                base_col + eps_cond * rng.standard_normal(k_in),
+                0.5 * base_col - 0.3 * (base_col**2) + eps_cond * rng.standard_normal(k_in),
+            ]
+        )
+        p_ill = _skewed_infonce_p_with_heavy_world(rng, k_in=k_in, p0=0.42, target_ess=7.0)
+        idx_1d, w_1d = randomized_moment_compress_1d(p_ill, phi_ill, k_tgt, rng, rank_cap_mode=True)
+        # Compute exact numerical rank matching the compressor's normalized row space.
+        phi_n = bc._normalize_features_1d(phi_ill)
+        M_chk = np.vstack([np.ones((1, k_in), dtype=np.float64), phi_n.T])
+        r_true = int(bc._extract_independent_rows(M_chk, 1.0e-12).shape[0])
+        k0_exp = k_tgt - r_true + 1
+        _assert_compression_invariants(p_ill, phi_ill, idx_1d, w_1d, k_tgt, tol_moment=1.0e-10)
+        assert float(np.max(w_1d)) <= 1.0 / float(k0_exp) + 1.0e-12
+        es_1d, _ = compute_compression_ess_stats(idx_1d, w_1d)
+        assert float(es_1d) >= float(k0_exp) - 1.0e-9
+
+    # Batched ill-conditioned bank (same-rank d_eff=7 > 6 AND hetero-rank d_eff=5).
+    g_ill = 12
+    p_b_ill = np.stack(
+        [
+            _skewed_infonce_p_with_heavy_world(rng, k_in=k_in, p0=0.38, target_ess=6.5)
+            for _ in range(g_ill)
+        ],
+        axis=0,
+    )
+    phi_b_ill = np.empty((g_ill, k_in, 7), dtype=np.float64)
+    for g in range(g_ill):
+        c0 = rng.standard_normal(k_in)
+        c1 = rng.standard_normal(k_in)
+        c2 = rng.standard_normal(k_in)
+        phi_b_ill[g, :, 0] = c0
+        phi_b_ill[g, :, 1] = c0 + 1.0e-7 * rng.standard_normal(k_in)
+        phi_b_ill[g, :, 2] = c1
+        phi_b_ill[g, :, 3] = c1 - 1.0e-7 * rng.standard_normal(k_in)
+        phi_b_ill[g, :, 4] = c2
+        phi_b_ill[g, :, 5] = 0.5 * c0 + 0.5 * c2 + 1.0e-6 * rng.standard_normal(k_in)
+        phi_b_ill[g, :, 6] = rng.standard_normal(k_in)
+    idx_bi, w_bi = randomized_moment_compress_batch(
+        p_b_ill, phi_b_ill, k_tgt, seed=7422, rank_cap_mode=True
+    )
+    es_bi, _ = compute_compression_ess_stats(idx_bi, w_bi)
+    for g in range(g_ill):
+        _assert_compression_invariants(
+            p_b_ill[g], phi_b_ill[g], idx_bi[g], w_bi[g], k_tgt, tol_moment=1.0e-10
+        )
+        assert float(np.max(w_bi[g])) <= 1.0 / float(k_tgt - 8 + 1) + 1.0e-12
+        assert float(es_bi[g]) >= float(k_tgt - 8 + 1) - 1.0e-9
+
+    # Part 2: Forced early-exit verification across ALL 3 paths (1D, same_r batch, hetero batch).
+    orig_bf1d = bc._box_flight_1d
+    retry_calls: list[dict[str, object]] = []
+
+    # 2a) _compress_box_split_1d: simulate attempt 1 exiting early on max_refactors with n_ones+n_f > k_tgt.
+    call_cnt = {"n": 0}
+
+    def _early_then_real_bf1d(
+        M_act: np.ndarray,
+        idx_in: np.ndarray,
+        u_in: np.ndarray,
+        cap_ones: int,
+        rng_in: np.random.Generator,
+        tol: float,
+        *,
+        force_qr: bool = False,
+        permute_cols: bool = False,
+        refactor_mult: int = 1,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        call_cnt["n"] += 1
+        if call_cnt["n"] == 1:
+            # Simulate early max_refactors exit after locking 0 slots (exact martingale state).
+            return np.empty(0, dtype=np.intp), idx_in.copy(), u_in.copy()
+        retry_calls.append(
+            {
+                "force_qr": force_qr,
+                "permute_cols": permute_cols,
+                "refactor_mult": refactor_mult,
+            }
+        )
+        return orig_bf1d(
+            M_act,
+            idx_in,
+            u_in,
+            cap_ones,
+            rng_in,
+            tol,
+            force_qr=force_qr,
+            permute_cols=permute_cols,
+            refactor_mult=refactor_mult,
+        )
+
+    p_f = _skewed_infonce_p_with_heavy_world(rng, k_in=k_in, p0=0.35, target_ess=8.0)
+    phi_f = rng.standard_normal((k_in, 3))
+    bc._box_flight_1d = _early_then_real_bf1d  # type: ignore[assignment]
+    try:
+        idx_r1, w_r1 = randomized_moment_compress_1d(p_f, phi_f, k_tgt, rng, rank_cap_mode=True)
+    finally:
+        bc._box_flight_1d = orig_bf1d  # type: ignore[assignment]
+    assert len(retry_calls) == 1
+    assert retry_calls[0] == {"force_qr": True, "permute_cols": True, "refactor_mult": 2}
+    _assert_compression_invariants(p_f, phi_f, idx_r1, w_r1, k_tgt, tol_moment=1.0e-11)
+    assert float(np.max(w_r1)) <= 1.0 / 29.0 + 1.0e-12
+    assert float(compute_compression_ess_stats(idx_r1, w_r1)[0]) >= 29.0 - 1.0e-9
+
+    # 2b) _compress_batch_box_split_same_r and _compress_batch_box_split_hetero_band:
+    # simulate _batch_box_flight_np exiting early with n_ones + n_f > k_tgt!
+    orig_bbf = bc._batch_box_flight_np
+    retry_calls.clear()
+
+    def _recording_bf1d(
+        M_act: np.ndarray,
+        idx_in: np.ndarray,
+        u_in: np.ndarray,
+        cap_ones: int,
+        rng_in: np.random.Generator,
+        tol: float,
+        *,
+        force_qr: bool = False,
+        permute_cols: bool = False,
+        refactor_mult: int = 1,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        retry_calls.append(
+            {
+                "force_qr": force_qr,
+                "permute_cols": permute_cols,
+                "refactor_mult": refactor_mult,
+            }
+        )
+        return orig_bf1d(
+            M_act,
+            idx_in,
+            u_in,
+            cap_ones,
+            rng_in,
+            tol,
+            force_qr=force_qr,
+            permute_cols=permute_cols,
+            refactor_mult=refactor_mult,
+        )
+
+    def _early_bbf(
+        M_b: np.ndarray,
+        u_b: np.ndarray,
+        cap_ones: np.ndarray,
+        _rng_in: np.random.Generator,
+        _tol: float,
+        *,
+        r_per_root: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        del r_per_root
+        b_sz = int(M_b.shape[0])
+        max_cap = max(1, int(np.max(cap_ones))) if b_sz > 0 else 1
+        return (
+            np.full((b_sz, max_cap), -1, dtype=np.intp),
+            np.zeros(b_sz, dtype=np.intp),
+            u_b.copy(),
+            np.ones(b_sz, dtype=bool),
+        )
+
+    b_sz = 6
+    P_sr = np.stack([_sharp_weights(rng, k_in, scale=2.0) for _ in range(b_sz)], axis=0)
+    M_sr = np.empty((b_sz, k_in, 4), dtype=np.float64)
+    M_sr[:, :, 0] = 1.0
+    M_sr[:, :, 1:] = rng.standard_normal((b_sz, k_in, 3))
+    M_het = [
+        np.vstack([np.ones((1, k_in)), rng.standard_normal((1 + (b % 3), k_in))])
+        for b in range(b_sz)
+    ]
+
+    bc._batch_box_flight_np = _early_bbf  # type: ignore[assignment]
+    bc._box_flight_1d = _recording_bf1d  # type: ignore[assignment]
+    try:
+        idx_sr, w_sr, ok_sr = _compress_batch_box_split_same_r(
+            P_sr, M_sr, k_tgt, rng, 1.0e-12, rank_cap_mode=True
+        )
+        assert bool(np.all(ok_sr))
+        assert len(retry_calls) == b_sz
+        assert all(
+            c == {"force_qr": True, "permute_cols": True, "refactor_mult": 2} for c in retry_calls
+        )
+        for b in range(b_sz):
+            _assert_compression_invariants(
+                P_sr[b], M_sr[b, :, 1:], idx_sr[b], w_sr[b], k_tgt, tol_moment=1.0e-11
+            )
+            assert float(np.max(w_sr[b])) <= 1.0 / 29.0 + 1.0e-12
+            assert float(compute_compression_ess_stats(idx_sr[b], w_sr[b])[0]) >= 29.0 - 1.0e-9
+
+        retry_calls.clear()
+        idx_ht, w_ht, ok_ht = _compress_batch_box_split_hetero_band(
+            P_sr, M_het, k_tgt, rng, 1.0e-12, rank_cap_mode=True
+        )
+        assert bool(np.all(ok_ht))
+        assert len(retry_calls) == b_sz
+        assert all(
+            c == {"force_qr": True, "permute_cols": True, "refactor_mult": 2} for c in retry_calls
+        )
+        for b in range(b_sz):
+            rb = int(M_het[b].shape[0])
+            k0_b = k_tgt - rb + 1
+            _assert_compression_invariants(
+                P_sr[b], M_het[b][1:].T, idx_ht[b], w_ht[b], k_tgt, tol_moment=1.0e-11
+            )
+            assert float(np.max(w_ht[b])) <= 1.0 / float(k0_b) + 1.0e-12
+            assert float(compute_compression_ess_stats(idx_ht[b], w_ht[b])[0]) >= float(k0_b) - 1e-9
+    finally:
+        bc._batch_box_flight_np = orig_bbf  # type: ignore[assignment]
+        bc._box_flight_1d = orig_bf1d  # type: ignore[assignment]
+
+    # Part 3: Unbiasedness across 1,000 forced mid-flight early-exit retries (zero selection bias).
+    n_mc = 1000
+    k_mc = 48
+    p_mc = np.full(k_mc, (1.0 - 0.35) / float(k_mc - 1), dtype=np.float64)
+    p_mc[0] = 0.35
+    phi_mc = rng.standard_normal((k_mc, 3))
+    M_mc = np.vstack([np.ones((1, k_mc)), bc._normalize_features_1d(phi_mc).T])
+    acc = np.zeros(k_mc, dtype=np.float64)
+    sq = np.zeros(k_mc, dtype=np.float64)
+
+    def _partial_then_retry_bf1d(
+        M_act: np.ndarray,
+        idx_in: np.ndarray,
+        u_in: np.ndarray,
+        cap_ones: int,
+        rng_in: np.random.Generator,
+        tol: float,
+        *,
+        force_qr: bool = False,
+        permute_cols: bool = False,
+        refactor_mult: int = 1,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if not force_qr:
+            # Lock at most 3 ones on attempt 1 so attempt 2 MUST continue from live martingale state!
+            return orig_bf1d(M_act, idx_in, u_in, min(3, cap_ones), rng_in, tol)
+        return orig_bf1d(
+            M_act,
+            idx_in,
+            u_in,
+            cap_ones,
+            rng_in,
+            tol,
+            force_qr=force_qr,
+            permute_cols=permute_cols,
+            refactor_mult=refactor_mult,
+        )
+
+    bc._box_flight_1d = _partial_then_retry_bf1d  # type: ignore[assignment]
+    try:
+        ar_mc = np.arange(k_mc, dtype=np.intp)
+        for _ in range(n_mc):
+            si, sw = bc._compress_box_split_1d(
+                M_mc, ar_mc, p_mc, k_tgt, rng, 1.0e-12, rank_cap_mode=True
+            )
+            assert float(np.max(sw)) <= 1.0 / 29.0 + 1.0e-12
+            p_t = np.bincount(si, weights=sw, minlength=k_mc)
+            acc += p_t
+            sq += p_t * p_t
+    finally:
+        bc._box_flight_1d = orig_bf1d  # type: ignore[assignment]
+    pm = acc / n_mc
+    pse = np.sqrt(np.maximum(sq / n_mc - pm * pm, 0.0) / n_mc)
+    assert bool(np.all(np.abs(pm - p_mc) < 3.5 * pse + 1.0e-13))

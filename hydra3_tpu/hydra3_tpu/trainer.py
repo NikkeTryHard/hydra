@@ -4127,7 +4127,7 @@ class Hydra3TpuTrainer:
         self._has_cand_feat: bool = bool(actor_cfg.has_cand_feat)
         self._is_v73: bool = bool(actor_cfg.is_v73_wire)
         self._use_v73_lr_mult: bool = bool(
-            self._has_tok_ext
+            (self._has_tok_ext or bool(getattr(actor_cfg, "retro_event_residual", False)))
             and abs(float(getattr(rl_cfg, "v73_new_layer_lr_mult", 1.0)) - 1.0) > 1e-7
         )
         if rl_cfg.adv_spread_filter_q > 0.0:

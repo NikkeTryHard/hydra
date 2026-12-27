@@ -7,9 +7,11 @@ dropout=0.2)` over real mid-kyoku roots (oversampling opp Riichi, 1+ opp melds, 
 - Proposes `K_neg` (default `63`) conserved valid negatives via
   `sample_conserved_worlds_b1_b2_batch` (`b2_logit_bias = -ln(b2_pos_weight)`,
   `enable_non_riichi_shanten_match=True`, yaku-valid SWAR refiner).
-- Masks any negative identical to `w_true` from the InfoNCE denominator and minimizes
-  label-smoothed (`0.02`) InfoNCE cross-entropy (`target=0`, `dropout=0.2`, AdamW
-  `lr=3e-4`, `wd=0.01`, cosine LR).
+- Preserves exact duplicate-of-positive multiplicity in the InfoNCE denominator
+  (`exclude_dup_neg=False`, Report #6 §9.5 / Lean Theorem #109) and minimizes InfoNCE
+  cross-entropy (`target=0`, `dropout=0.2`, AdamW `lr=3e-4`, `wd=0.01`, cosine LR) with
+  exact symmetric importance-weight offsets for `defensive_mis` (`log_w_mis_exact`) and
+  `scarcity_seq` (`log_w_base_exact`, Lean Theorem #111).
 - Evaluates held-out `val_nce_loss`, `val_top1`, `val_top5`, `val_top16`,
   `val_mean_true_rank`, and `val_ess_frac` at `K_prop=192`, logs to ClearML
   (`--clearml-log`), and saves via `save_infonce_rescorer(--out-ckpt)`.
@@ -115,8 +117,9 @@ _KIND_DISCARD: int = 1
 _KIND_TSUMOGIRI: int = 2
 _KIND_RIICHI_DISCARD: int = 3
 _SHORTLIST_MAX_M: int = 4
-_DEFENSIVE_MIS_OFFSET_CLIP: float = 20.0
+_DEFENSIVE_MIS_OFFSET_CLIP: float = 60.0
 _DEFENSIVE_MIS_FALLBACK_WARNED: bool = False
+_SEQ_DFA_FALLBACK_WARNED: bool = False
 
 
 def _tok_to_f32_np(tok: np.ndarray) -> np.ndarray:
@@ -317,15 +320,30 @@ def _load_lpl_calib_json(path: str) -> dict[str, Any]:
 
 
 def resolve_defensive_mis_counts(k_worlds: int) -> tuple[int, int, int]:
-    """Split proposal budget `K` into `(k_ordinary, k_marked_ron, k_marked_hv)` (Report #6 §11.1)."""
+    """Split proposal budget `K` into `(k_ordinary, k_marked_ron, k_marked_hv)` (Report #6 §11.1).
+
+    Uses `ceil(2*K/3) = (2*K + 2) // 3` (matching `joint_dfa_proposal.split_defensive_mis_budget`)
+    so `K / k_ordinary <= 3/2` holds for all `K >= 1` (Lean Theorem #111 P1-C).
+    """
     k_w = int(k_worlds)
     if k_w <= 0:
         return (0, 0, 0)
-    k_ord = max(1, (2 * k_w) // 3)
+    k_ord = max(1, (2 * k_w + 2) // 3)
     k_rem = k_w - k_ord
     k_ron = k_rem // 2
     k_hv = k_rem - k_ron
     return (k_ord, k_ron, k_hv)
+
+
+def resolve_score_offset_mode(proposal_mode: str, joint_dfa_mode: str = "scarcity_imh") -> str:
+    """Resolve training `score_offset` mode stamped into InfoNCE checkpoint metadata."""
+    pm = str(proposal_mode or "").strip().lower()
+    jm = str(joint_dfa_mode or "scarcity_imh").strip().lower()
+    if pm == "defensive_mis":
+        return "log_w_mis_exact"
+    if pm == "joint_dfa_lpl" and jm == "scarcity_seq":
+        return "log_w_base_exact"
+    return "none"
 
 
 def extract_hero_shortlist_faces_one_np(
@@ -460,8 +478,15 @@ def _eval_defensive_mis_events_from_phys(
     genbutsu_3x34: np.ndarray,
     shortlist_tile_faces_i32: np.ndarray | None,
     target_seat: np.ndarray,
+    *,
+    eff_g_mask_u64: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Evaluate exact `(in_e, in_v)` booleans (`[G, K]`) matching `v8_defensive_mis_sampler.hpp`."""
+    """Evaluate exact `(in_e, in_v)` booleans (`[G, K]`) matching `v8_defensive_mis_sampler.hpp`.
+
+    When `eff_g_mask_u64` (`uint64[G]`) from `sample_defensive_mis_worlds_batch` is supplied,
+    uses the sampler's exact post-relaxation effective target-seat genbutsu mask so Python
+    fallback evaluations match C++ with zero `g_mask` asymmetry (Lean Theorem #111 P0-B).
+    """
     phys = np.asarray(phys_u32, dtype=np.uint32)
     g_n = int(phys.shape[0])
     if g_n == 0 or int(phys.shape[1]) == 0:
@@ -470,10 +495,13 @@ def _eval_defensive_mis_events_from_phys(
     t_seat = np.clip(np.asarray(target_seat, dtype=np.int32).reshape(g_n), 0, 2)
     rows = np.arange(g_n, dtype=np.int32)
     req_mask = shortlist_faces_to_req_mask_u64(shortlist_tile_faces_i32, g_n)
-    gb_s = np.asarray(genbutsu_3x34, dtype=np.uint8)[rows, t_seat]
-    shifts34 = np.arange(34, dtype=np.uint64)
-    g_mask = np.sum((gb_s > 0).astype(np.uint64) << shifts34[None, :], axis=-1)
     mask34 = np.uint64((1 << 34) - 1)
+    if eff_g_mask_u64 is not None:
+        g_mask = np.asarray(eff_g_mask_u64, dtype=np.uint64).reshape(g_n) & mask34
+    else:
+        gb_s = np.asarray(genbutsu_3x34, dtype=np.uint8)[rows, t_seat]
+        shifts34 = np.arange(34, dtype=np.uint64)
+        g_mask = np.sum((gb_s > 0).astype(np.uint64) << shifts34[None, :], axis=-1) & mask34
     req_eff = (req_mask & mask34) & ((~g_mask) & mask34)
 
     p_s = phys[rows, :, t_seat, :]
@@ -505,11 +533,19 @@ def compute_defensive_mis_symmetric_log_offset(
     tok_pub_128: np.ndarray | None = None,
     clip_abs: float = _DEFENSIVE_MIS_OFFSET_CLIP,
 ) -> np.ndarray:
-    """Compute exact symmetric `-log(r_mix(H) / r_0(H))` offset `[G, 1 + K_neg]` f32 (Report #6 §9.2).
+    """Compute exact symmetric `log_w_mis(H) = log(gamma(H) / r_mix(H))` offset `[G, 1 + K_neg]` f32.
 
-    Evaluates `ratio = lam_0 + lam_1 * 1_E / p_E + lam_2 * 1_V / p_V` identically on BOTH the true
-    world `k = 0` (`H*`) and every negative `k = 1..K_neg` (`H_k`) so InfoNCE targets `log(p*/r_0)`
-    with zero positive/negative asymmetry. Invalid candidates receive `0.0` (masked by `world_valid`).
+    Primary path (Lean Theorem #111 P0-A + P0-B): uses C++-evaluated `w_true_log_w_mis_f64` on
+    `k = 0` (`H*`) and `log_w_mis_f64` on `k = 1..K_neg` (`H_k`), per-root median-centered in
+    float64 before casting to float32 (preserving exact softmax shift-invariance without clipping
+    arbitrary `log_Z` partition constants). InfoNCE logits `g(H) + log(gamma(H)/r_mix(H))` then
+    have Bayes optimum `g*(H) = log(p*(H) / P_gamma(H)) + c`, so adding `log_w_mis(H)` at
+    deployment targets exact `p*(H)` with zero `log_w_base` double-counting and zero `g_mask`
+    asymmetry.
+
+    Fallback path (roots where `w_true_valid_u8 == 0` or legacy mocks without `w_true_log_w_mis`):
+    evaluates symmetric `-log(r_mix(H) / r_0(H))` using `eff_g_mask_u64` and `lam_f64`, or emits
+    symmetric `0.0` so positive and negative offsets never mix incompatible bases.
     """
     global _DEFENSIVE_MIS_FALLBACK_WARNED
     valid_true = np.asarray(wv_true, dtype=np.uint8).reshape(-1) > 0
@@ -517,7 +553,45 @@ def compute_defensive_mis_symmetric_log_offset(
     g_n = int(valid_true.shape[0])
     k_neg = int(valid_neg.shape[1]) if valid_neg.ndim == 2 else 0
     offsets = np.zeros((g_n, 1 + k_neg), dtype=np.float32)
-    if g_n == 0 or k_neg == 0 or phys_true_u32 is None:
+    if g_n == 0 or k_neg == 0 or not sw:
+        return offsets
+
+    c_lim = float(clip_abs)
+    log_w_mis_raw = _first_present_key(sw, ("log_w_mis_f64", "log_w_mis"))
+    wt_lwm_raw = _first_present_key(sw, ("w_true_log_w_mis_f64", "w_true_log_w_mis"))
+    wt_valid_raw = _first_present_key(sw, ("w_true_valid_u8", "w_true_valid"))
+
+    handled = np.zeros((g_n,), dtype=np.bool_)
+
+    # Path 0 (exact C++ Wave-74A): symmetric log_w_mis on both H* and H_k (zero double-counting).
+    if wt_lwm_raw is not None and log_w_mis_raw is not None:
+        wt_lwm = np.asarray(wt_lwm_raw, dtype=np.float64).reshape(g_n)
+        wt_val = (
+            (np.asarray(wt_valid_raw, dtype=np.uint8).reshape(g_n) > 0)
+            if wt_valid_raw is not None
+            else np.isfinite(wt_lwm)
+        )
+        neg_lwm = np.asarray(log_w_mis_raw, dtype=np.float64).reshape(g_n, k_neg)
+        neg_fin0 = valid_neg & np.isfinite(neg_lwm)
+        exact_row = valid_true & wt_val & np.isfinite(wt_lwm)
+        for g in range(g_n):
+            if not exact_row[g]:
+                continue
+            vals = (
+                np.concatenate(([wt_lwm[g]], neg_lwm[g, neg_fin0[g]]))
+                if bool(np.any(neg_fin0[g]))
+                else np.array([wt_lwm[g]], dtype=np.float64)
+            )
+            anchor = float(np.median(vals))
+            offsets[g, 0] = np.float32(np.clip(wt_lwm[g] - anchor, -c_lim, c_lim))
+            safe_row = np.where(neg_fin0[g], neg_lwm[g] - anchor, 0.0)
+            offsets[g, 1:] = np.where(neg_fin0[g], np.clip(safe_row, -c_lim, c_lim), 0.0).astype(
+                np.float32
+            )
+            handled[g] = True
+
+    rem_mask = (~handled) & valid_true
+    if (not bool(np.any(rem_mask))) or phys_true_u32 is None:
         return offsets
 
     lam_raw = _first_present_key(sw, ("lam_f64", "lam"))
@@ -542,11 +616,11 @@ def compute_defensive_mis_symmetric_log_offset(
     p_e_raw = _first_present_key(sw, ("p_e_f64", "p_e"))
     p_v_raw = _first_present_key(sw, ("p_v_f64", "p_v"))
     t_seat_raw = _first_present_key(sw, ("target_seat_i32", "target_seat"))
+    eff_g_mask_raw = _first_present_key(sw, ("eff_g_mask_u64", "eff_g_mask"))
     ratio_neg_raw = _first_present_key(
         sw, ("ratio_rmix_over_r0_f64", "ratio_f64", "ratio_rmix_over_r0")
     )
     log_w_base_raw = _first_present_key(sw, ("log_w_base_f64", "log_w_base"))
-    log_w_mis_raw = _first_present_key(sw, ("log_w_mis_f64", "log_w_mis"))
     in_e_neg_raw = _first_present_key(sw, ("in_e", "in_e_u8"))
     in_v_neg_raw = _first_present_key(sw, ("in_v", "in_v_u8"))
 
@@ -556,9 +630,18 @@ def compute_defensive_mis_symmetric_log_offset(
         target_seat = _select_public_target_seat_np(
             g_n, b2_wait_probs=b2_wait_probs, tok_pub_128=tok_pub_128
         )
+    eff_g_mask = (
+        np.asarray(eff_g_mask_raw, dtype=np.uint64).reshape(g_n)
+        if eff_g_mask_raw is not None
+        else None
+    )
 
     in_e_0_arr, in_v_0_arr = _eval_defensive_mis_events_from_phys(
-        phys_true_u32, genbutsu_3x34, shortlist_tile_faces_i32, target_seat
+        phys_true_u32,
+        genbutsu_3x34,
+        shortlist_tile_faces_i32,
+        target_seat,
+        eff_g_mask_u64=eff_g_mask,
     )
     in_e_0 = in_e_0_arr[:, 0]
     in_v_0 = in_v_0_arr[:, 0]
@@ -575,9 +658,7 @@ def compute_defensive_mis_symmetric_log_offset(
         ok_d = valid_neg & np.isfinite(diff)
         log_ratio_neg = np.where(ok_d, diff, np.nan)
 
-    c_lim = float(clip_abs)
-
-    # Path 1: exact analytical symmetric -log(ratio) from (lam, p_e, p_v).
+    # Path 1 (fallback): analytical symmetric -log(ratio) from (lam, p_e, p_v, eff_g_mask).
     if lam_raw is not None and p_e_raw is not None and p_v_raw is not None:
         lam = np.asarray(lam_raw, dtype=np.float64).reshape(g_n, 3)
         p_e = np.asarray(p_e_raw, dtype=np.float64).reshape(g_n)
@@ -589,7 +670,7 @@ def compute_defensive_mis_symmetric_log_offset(
             + np.where(in_e_0 & (lam1 > 0.0) & (p_e > 0.0), lam1 / np.maximum(p_e, 1.0e-300), 0.0)
             + np.where(in_v_0 & (lam2 > 0.0) & (p_v > 0.0), lam2 / np.maximum(p_v, 1.0e-300), 0.0)
         )
-        ok_0 = valid_true & np.isfinite(ratio_0) & (ratio_0 > 0.0)
+        ok_0 = rem_mask & np.isfinite(ratio_0) & (ratio_0 > 0.0)
         log_ratio_0 = np.where(ok_0, np.log(np.maximum(ratio_0, 1.0e-300)), 0.0)
 
         if log_ratio_neg is None:
@@ -598,7 +679,11 @@ def compute_defensive_mis_symmetric_log_offset(
                 in_v_neg = np.asarray(in_v_neg_raw).reshape(g_n, k_neg) > 0
             elif phys_neg_u32 is not None:
                 in_e_neg, in_v_neg = _eval_defensive_mis_events_from_phys(
-                    phys_neg_u32, genbutsu_3x34, shortlist_tile_faces_i32, target_seat
+                    phys_neg_u32,
+                    genbutsu_3x34,
+                    shortlist_tile_faces_i32,
+                    target_seat,
+                    eff_g_mask_u64=eff_g_mask,
                 )
             else:
                 return offsets
@@ -620,20 +705,28 @@ def compute_defensive_mis_symmetric_log_offset(
 
         neg_fin = valid_neg & np.isfinite(log_ratio_neg)
         safe_neg = np.where(neg_fin, log_ratio_neg, 0.0)
-        offsets[:, 0] = np.where(ok_0, np.clip(-log_ratio_0, -c_lim, c_lim), 0.0).astype(np.float32)
+        offsets[:, 0] = np.where(
+            ok_0, np.clip(-log_ratio_0, -c_lim, c_lim).astype(np.float32), offsets[:, 0]
+        )
         offsets[:, 1:] = np.where(
-            ok_0[:, None] & neg_fin, np.clip(-safe_neg, -c_lim, c_lim), 0.0
-        ).astype(np.float32)
+            ok_0[:, None] & neg_fin,
+            np.clip(-safe_neg, -c_lim, c_lim).astype(np.float32),
+            offsets[:, 1:],
+        )
         return offsets
 
-    # Path 2: recover exact piecewise-constant 3-class ratio on (~E, E\V, V) from valid negatives.
+    # Path 2 (fallback): recover piecewise-constant 3-class ratio on (~E, E\V, V) from negatives.
     if log_ratio_neg is not None:
         if in_e_neg_raw is not None and in_v_neg_raw is not None:
             in_e_neg = np.asarray(in_e_neg_raw).reshape(g_n, k_neg) > 0
             in_v_neg = np.asarray(in_v_neg_raw).reshape(g_n, k_neg) > 0
         elif phys_neg_u32 is not None:
             in_e_neg, in_v_neg = _eval_defensive_mis_events_from_phys(
-                phys_neg_u32, genbutsu_3x34, shortlist_tile_faces_i32, target_seat
+                phys_neg_u32,
+                genbutsu_3x34,
+                shortlist_tile_faces_i32,
+                target_seat,
+                eff_g_mask_u64=eff_g_mask,
             )
         else:
             in_e_neg = None
@@ -644,7 +737,7 @@ def compute_defensive_mis_symmetric_log_offset(
             cls_0 = np.where(in_v_0, 2, np.where(in_e_0, 1, 0))
             neg_fin = valid_neg & np.isfinite(log_ratio_neg)
             for g in range(g_n):
-                if not valid_true[g]:
+                if not rem_mask[g]:
                     continue
                 same_cls = neg_fin[g] & (cls_neg[g] == cls_0[g])
                 if not bool(np.any(same_cls)):
@@ -664,9 +757,75 @@ def compute_defensive_mis_symmetric_log_offset(
         _DEFENSIVE_MIS_FALLBACK_WARNED = True
         print(
             "[train_infonce] WARN: sample_defensive_mis_worlds_batch did not return "
-            "(lam, p_e, p_v) or ratio_rmix_over_r0/log_w_base; emitting symmetric 0.0 "
-            "score_offset to avoid positive/negative asymmetry.",
+            "w_true_log_w_mis_f64 or (lam, p_e, p_v)/ratio; emitting symmetric 0.0 "
+            "score_offset on fallback roots to avoid positive/negative asymmetry.",
             file=sys.stderr,
+        )
+    return offsets
+
+
+def compute_joint_dfa_seq_symmetric_log_offset(
+    sw: dict[str, Any] | None,
+    *,
+    wv_true: np.ndarray,
+    wv_neg: np.ndarray,
+    clip_abs: float = _DEFENSIVE_MIS_OFFSET_CLIP,
+) -> np.ndarray:
+    """Compute exact symmetric per-root centered `log_w_base` offset `[G, 1 + K_neg]` f32.
+
+    For `joint_dfa_lpl` (`scarcity_seq`), sets `offset[:, 0] = w_true_log_w_base_f64 - anchor`
+    and `offset[:, 1:] = log_weight_f64 - anchor` whenever `w_true_valid_u8 == 1` and finite,
+    so InfoNCE targets `g*(H) = log(p*(H) / P_gamma(H)) + c` with zero `log_w_base`
+    double-counting at deployment (Lean Theorem #111 P0-A). Emits symmetric `0.0` on any root
+    lacking a valid `w_true_log_w_base_f64` to avoid positive/negative asymmetry.
+    """
+    global _SEQ_DFA_FALLBACK_WARNED
+    valid_true = np.asarray(wv_true, dtype=np.uint8).reshape(-1) > 0
+    valid_neg = np.asarray(wv_neg, dtype=np.uint8) > 0
+    g_n = int(valid_true.shape[0])
+    k_neg = int(valid_neg.shape[1]) if valid_neg.ndim == 2 else 0
+    offsets = np.zeros((g_n, 1 + k_neg), dtype=np.float32)
+    if g_n == 0 or k_neg == 0 or not sw:
+        return offsets
+
+    wt_lwb_raw = _first_present_key(sw, ("w_true_log_w_base_f64", "w_true_log_w_base"))
+    wt_valid_raw = _first_present_key(sw, ("w_true_valid_u8", "w_true_valid"))
+    neg_lw_raw = _first_present_key(sw, ("log_weight_f64", "log_w_base_f64", "log_weight"))
+    if wt_lwb_raw is None or neg_lw_raw is None:
+        if not _SEQ_DFA_FALLBACK_WARNED:
+            _SEQ_DFA_FALLBACK_WARNED = True
+            print(
+                "[train_infonce] WARN: sample_joint_dfa_worlds_batch (scarcity_seq) did not "
+                "return w_true_log_w_base_f64/log_weight_f64; emitting symmetric 0.0 "
+                "score_offset to avoid positive/negative asymmetry.",
+                file=sys.stderr,
+            )
+        return offsets
+
+    wt_lwb = np.asarray(wt_lwb_raw, dtype=np.float64).reshape(g_n)
+    wt_val = (
+        (np.asarray(wt_valid_raw, dtype=np.uint8).reshape(g_n) > 0)
+        if wt_valid_raw is not None
+        else np.isfinite(wt_lwb)
+    )
+    neg_lw = np.asarray(neg_lw_raw, dtype=np.float64).reshape(g_n, k_neg)
+    neg_fin = valid_neg & np.isfinite(neg_lw)
+    exact_row = valid_true & wt_val & np.isfinite(wt_lwb)
+    c_lim = float(clip_abs)
+
+    for g in range(g_n):
+        if not exact_row[g]:
+            continue
+        vals = (
+            np.concatenate(([wt_lwb[g]], neg_lw[g, neg_fin[g]]))
+            if bool(np.any(neg_fin[g]))
+            else np.array([wt_lwb[g]], dtype=np.float64)
+        )
+        anchor = float(np.median(vals))
+        offsets[g, 0] = np.float32(np.clip(wt_lwb[g] - anchor, -c_lim, c_lim))
+        safe_row = np.where(neg_fin[g], neg_lw[g] - anchor, 0.0)
+        offsets[g, 1:] = np.where(neg_fin[g], np.clip(safe_row, -c_lim, c_lim), 0.0).astype(
+            np.float32
         )
     return offsets
 
@@ -715,15 +874,18 @@ def telescoping_grouped_infonce_loss_and_metrics(
     dup_neg_mask: jax.Array | None = None,
     event_loss_weight: float = 1.0,
     within_loss_weight: float = 1.0,
+    label_smoothing: float = 0.0,
     center_residual: bool = False,
+    exclude_dup_neg: bool = False,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
-    """Telescoping Legal-Ron / Within-Class NCE (Report #6 §10.1-§10.2, Lean Theorem #110).
+    """Telescoping Legal-Ron / Within-Class NCE (Report #6 §10.1-§10.2, Lean Theorems #109/#110).
 
     Decomposes exact masked NCE into:
       `-log pi_0 = (-log P_{z_0}) + (-log(pi_0 / P_{z_0})) = loss_event + loss_within`
     where `z_j in {0..7}` is the 3-bit opponent legal-Ron identity signature and `P_{z_0}` is the
     total softmax probability assigned to candidates sharing the true world's signature.
-    Optimizes `event_loss_weight * loss_event + within_loss_weight * loss_within`.
+    Optimizes `event_loss_weight * loss_event + within_loss_weight * loss_within`, preserving
+    duplicate-of-positive multiplicity by default (`exclude_dup_neg=False`).
     """
     w_ev = float(event_loss_weight)
     w_wi = float(within_loss_weight)
@@ -734,6 +896,12 @@ def telescoping_grouped_infonce_loss_and_metrics(
         )
     if (w_ev + w_wi) <= 0.0:
         raise ValueError("event_loss_weight + within_loss_weight must be strictly positive")
+    ls_f = float(label_smoothing)
+    if ls_f > 0.0 and ((w_ev != 1.0) or (w_wi != 1.0) or (score_offset is not None)):
+        raise ValueError(
+            "Non-unit telescoping weights or score_offset require label_smoothing == 0.0 "
+            f"(got {ls_f!r})"
+        )
 
     sc_res = scores.astype(jnp.float32)
     off: jax.Array | None = None
@@ -753,11 +921,10 @@ def telescoping_grouped_infonce_loss_and_metrics(
         if world_valid is None
         else world_valid.astype(jnp.bool_)
     )
-    if dup_neg_mask is not None:
-        dup_b: jax.Array | None = dup_neg_mask.astype(jnp.bool_)
+    dup_b: jax.Array | None = dup_neg_mask.astype(jnp.bool_) if dup_neg_mask is not None else None
+    if dup_b is not None and bool(exclude_dup_neg):
         neg_ok = valid_cand[:, 1:] & (~dup_b)
     else:
-        dup_b = None
         neg_ok = valid_cand[:, 1:]
 
     true_ok = valid_cand[:, 0]
@@ -773,15 +940,19 @@ def telescoping_grouped_infonce_loss_and_metrics(
         dup_frac = jnp.float32(0.0)
 
     cand_ok = jnp.concatenate([jnp.ones((g_n, 1), dtype=jnp.bool_), neg_ok], axis=1)
+    cand_eff = cand_ok & row_active[:, None]
+    neg_eff = neg_ok & row_active[:, None]
     n_cand_f = jnp.maximum(jnp.sum(cand_ok.astype(jnp.float32), axis=-1, keepdims=True), 1.0)
 
     if center_residual:
         r_mean = (
-            jnp.sum(jnp.where(cand_ok, sc_res, jnp.float32(0.0)), axis=-1, keepdims=True) / n_cand_f
+            jnp.sum(jnp.where(cand_eff, sc_res, jnp.float32(0.0)), axis=-1, keepdims=True)
+            / n_cand_f
         )
-        sc_res = jnp.where(cand_ok, sc_res - r_mean, jnp.float32(0.0))
+        sc_res = jnp.where(cand_eff, sc_res - r_mean, jnp.float32(0.0))
 
-    sc = sc_res + off if off is not None else sc_res
+    sc_raw = sc_res + off if off is not None else sc_res
+    sc = jnp.where(cand_eff, sc_raw, jnp.float32(0.0))
 
     sig_id = jax.lax.stop_gradient(extract_legal_ron_sig_id(world_phys_u32, shortlist_mask_u32))
     same_sig = (sig_id == sig_id[:, 0:1]) & cand_ok  # always True at j=0
@@ -789,16 +960,26 @@ def telescoping_grouped_infonce_loss_and_metrics(
     log_z_all = _masked_logsumexp(sc, cand_ok)
     log_z_same = _masked_logsumexp(sc, same_sig)
     log_pi = jnp.where(cand_ok, sc - log_z_all[:, None], jnp.float32(0.0))
-    log_p_z = log_z_same - log_z_all
-    row_loss_event = -log_p_z
-    row_loss_within = log_z_same - sc[:, 0]
-    row_nce = -log_pi[:, 0]
-    row_grouped = jnp.float32(w_ev) * row_loss_event + jnp.float32(w_wi) * row_loss_within
+    row_loss_event = jnp.maximum(log_z_all - log_z_same, jnp.float32(0.0))
+    row_loss_within = jnp.maximum(log_z_same - sc[:, 0], jnp.float32(0.0))
+    if ls_f > 0.0:
+        eps_ls = jnp.float32(max(0.0, min(0.5, ls_f)))
+        is_pos = jax.nn.one_hot(jnp.zeros((g_n,), dtype=jnp.int32), k_all, dtype=jnp.float32)
+        tgt = jnp.where(
+            cand_ok,
+            (jnp.float32(1.0) - eps_ls) * is_pos + eps_ls / n_cand_f,
+            jnp.float32(0.0),
+        )
+        row_nce = -jnp.sum(tgt * log_pi, axis=-1)
+        row_grouped = row_nce
+    else:
+        row_nce = -log_pi[:, 0]
+        row_grouped = jnp.float32(w_ev) * row_loss_event + jnp.float32(w_wi) * row_loss_within
 
-    loss_event = jnp.sum(row_loss_event * row_f) / n_act
-    loss_within = jnp.sum(row_loss_within * row_f) / n_act
-    nce_loss = jnp.sum(row_nce * row_f) / n_act
-    total_loss = jnp.sum(row_grouped * row_f) / n_act
+    loss_event = jnp.sum(jnp.where(row_active, row_loss_event, jnp.float32(0.0))) / n_act
+    loss_within = jnp.sum(jnp.where(row_active, row_loss_within, jnp.float32(0.0))) / n_act
+    nce_loss = jnp.sum(jnp.where(row_active, row_nce, jnp.float32(0.0))) / n_act
+    total_loss = jnp.sum(jnp.where(row_active, row_grouped, jnp.float32(0.0))) / n_act
 
     probs = jnp.where(
         cand_ok,
@@ -809,23 +990,32 @@ def telescoping_grouped_infonce_loss_and_metrics(
     sc_true = sc[:, 0:1]
     n_ge = jnp.sum((neg_ok & (sc[:, 1:] >= sc_true)).astype(jnp.int32), axis=-1)
     true_rank = jnp.float32(1.0) + n_ge.astype(jnp.float32)
-    top1 = jnp.sum((true_rank <= jnp.float32(1.0)).astype(jnp.float32) * row_f) / n_act
-    top5 = jnp.sum((true_rank <= jnp.float32(5.0)).astype(jnp.float32) * row_f) / n_act
-    top16 = jnp.sum((true_rank <= jnp.float32(16.0)).astype(jnp.float32) * row_f) / n_act
-    mean_rank = jnp.sum(true_rank * row_f) / n_act
+    top1 = (
+        jnp.sum(jnp.where(row_active, (true_rank <= jnp.float32(1.0)).astype(jnp.float32), 0.0))
+        / n_act
+    )
+    top5 = (
+        jnp.sum(jnp.where(row_active, (true_rank <= jnp.float32(5.0)).astype(jnp.float32), 0.0))
+        / n_act
+    )
+    top16 = (
+        jnp.sum(jnp.where(row_active, (true_rank <= jnp.float32(16.0)).astype(jnp.float32), 0.0))
+        / n_act
+    )
+    mean_rank = jnp.sum(jnp.where(row_active, true_rank, jnp.float32(0.0))) / n_act
 
     ess = jnp.float32(1.0) / jnp.maximum(jnp.sum(probs * probs, axis=-1), jnp.float32(1.0e-30))
-    ess_frac = jnp.sum((ess / n_cand_f[:, 0]) * row_f) / n_act
+    ess_frac = jnp.sum(jnp.where(row_active, ess / n_cand_f[:, 0], jnp.float32(0.0))) / n_act
 
-    sc_neg_mean = jnp.sum(jnp.where(neg_ok, sc[:, 1:], jnp.float32(0.0))) / jnp.maximum(
-        jnp.sum(neg_ok.astype(jnp.float32)), jnp.float32(1.0)
+    sc_neg_mean = jnp.sum(jnp.where(neg_eff, sc[:, 1:], jnp.float32(0.0))) / jnp.maximum(
+        jnp.sum(neg_eff.astype(jnp.float32)), jnp.float32(1.0)
     )
-    sc_true_mean = jnp.sum(sc[:, 0] * row_f) / n_act
-    sc_mean_all = jnp.sum(jnp.where(cand_ok, sc, jnp.float32(0.0))) / jnp.maximum(
-        jnp.sum(cand_ok.astype(jnp.float32)), jnp.float32(1.0)
+    sc_true_mean = jnp.sum(jnp.where(row_active, sc[:, 0], jnp.float32(0.0))) / n_act
+    sc_mean_all = jnp.sum(jnp.where(cand_eff, sc, jnp.float32(0.0))) / jnp.maximum(
+        jnp.sum(cand_eff.astype(jnp.float32)), jnp.float32(1.0)
     )
-    sc_var = jnp.sum(jnp.where(cand_ok, (sc - sc_mean_all) ** 2, jnp.float32(0.0))) / jnp.maximum(
-        jnp.sum(cand_ok.astype(jnp.float32)), jnp.float32(1.0)
+    sc_var = jnp.sum(jnp.where(cand_eff, (sc - sc_mean_all) ** 2, jnp.float32(0.0))) / jnp.maximum(
+        jnp.sum(cand_eff.astype(jnp.float32)), jnp.float32(1.0)
     )
 
     metrics = {
@@ -865,7 +1055,9 @@ def telescoping_infonce_train_step(
     dropout_rate: float | None = None,
     event_loss_weight: float = 1.0,
     within_loss_weight: float = 1.0,
+    label_smoothing: float = 0.0,
     center_residual: bool = False,
+    exclude_dup_neg: bool = False,
     wd: float = 0.01,
     max_grad_norm: float = 1.0,
     beta1: float = 0.9,
@@ -896,7 +1088,9 @@ def telescoping_infonce_train_step(
             dup_neg_mask=dup_neg,
             event_loss_weight=event_loss_weight,
             within_loss_weight=within_loss_weight,
+            label_smoothing=label_smoothing,
             center_residual=center_residual,
+            exclude_dup_neg=exclude_dup_neg,
         )
 
     (_, metrics), grads = jax.value_and_grad(_loss_fn, has_aux=True)(params)
@@ -951,6 +1145,28 @@ def telescoping_infonce_train_step(
     return new_params, InfoNCEOptState(step=step_out, adam_m=new_m, adam_v=new_v), metrics
 
 
+def _call_with_optional_w_true_u8(
+    fn: Any,
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    w_true_u8: np.ndarray | None,
+) -> Any:
+    """Call C++ or mock proposal sampler with `w_true_u8`, falling back cleanly on legacy mocks."""
+    if w_true_u8 is None:
+        return fn(*args, **kwargs)
+    try:
+        return fn(*args, **kwargs, w_true_u8=w_true_u8)
+    except TypeError as exc:
+        msg = str(exc)
+        if (
+            "w_true_u8" in msg
+            or "incompatible function arguments" in msg
+            or "unexpected keyword" in msg
+        ):
+            return fn(*args, **kwargs)
+        raise
+
+
 def sample_worlds_batch_b1b2_with_info(
     mext: Any,
     sp: Any,
@@ -970,14 +1186,21 @@ def sample_worlds_batch_b1b2_with_info(
     lpl_calib: dict[str, Any] | None = None,
     joint_dfa_mode: str = "scarcity_imh",
     shortlist_tile_faces: np.ndarray | None = None,
+    w_true_u8: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any] | None]:
-    """Dispatch proposal sampling and return `(worlds_4x37, world_valid, mis_info_or_none)`."""
+    """Dispatch proposal sampling and return `(worlds_4x37, world_valid, info_or_none)`."""
     pmode = str(proposal_mode or "").strip().lower()
     if pmode not in ("", "legacy", "constructive", "joint_dfa_lpl", "defensive_mis"):
         raise ValueError(f"Unsupported proposal_mode={pmode!r}")
     b1_c = np.ascontiguousarray(b1_probs, dtype=np.float32)
     b2_c = np.ascontiguousarray(b2_wait_probs, dtype=np.float32)
     gb_c = np.ascontiguousarray(genbutsu_3x34, dtype=np.uint8)
+    w_true_c: np.ndarray | None = None
+    if w_true_u8 is not None:
+        wt_arr = np.asarray(w_true_u8, dtype=np.uint8)
+        if wt_arr.ndim == 4 and int(wt_arr.shape[1]) == 1:
+            wt_arr = wt_arr[:, 0, :, :]
+        w_true_c = np.ascontiguousarray(wt_arr, dtype=np.uint8)
     eff_bias = 0.0 if bool(b2_is_nwm) else float(b2_logit_bias)
     if pmode == "defensive_mis":
         k_ord, k_ron, k_hv = resolve_defensive_mis_counts(int(k_worlds))
@@ -991,26 +1214,26 @@ def sample_worlds_batch_b1b2_with_info(
             if shortlist_tile_faces is None
             else np.ascontiguousarray(shortlist_tile_faces, dtype=np.int32)
         )
-        sw = mext.sample_defensive_mis_worlds_batch(
-            sp,
-            state_bytes_list,
-            b1_c,
-            b2_c,
-            sl_i32,
-            k_ordinary=k_ord,
-            k_marked_ron=k_ron,
-            k_marked_hv=k_hv,
-            seed=int(seed) & ((1 << 64) - 1),
-            genbutsu_3x34=gb_c,
-            b2_logit_bias=eff_bias,
-            b2_is_nwm=bool(b2_is_nwm),
-            alpha_bag=alpha_bag,
-            alpha_tenpai=alpha_tenpai,
-            beta_bag_34=beta_bag_34,
-            beta_tenpai_34=beta_tenpai_34,
-            use_a2_mixture=True,
-            scarcity_delta=0.25,
-            non_riichi_genbutsu=True,
+        sw = _call_with_optional_w_true_u8(
+            mext.sample_defensive_mis_worlds_batch,
+            (sp, state_bytes_list, b1_c, b2_c, sl_i32),
+            {
+                "k_ordinary": k_ord,
+                "k_marked_ron": k_ron,
+                "k_marked_hv": k_hv,
+                "seed": int(seed) & ((1 << 64) - 1),
+                "genbutsu_3x34": gb_c,
+                "b2_logit_bias": eff_bias,
+                "b2_is_nwm": bool(b2_is_nwm),
+                "alpha_bag": alpha_bag,
+                "alpha_tenpai": alpha_tenpai,
+                "beta_bag_34": beta_bag_34,
+                "beta_tenpai_34": beta_tenpai_34,
+                "use_a2_mixture": True,
+                "scarcity_delta": 0.25,
+                "non_riichi_genbutsu": True,
+            },
+            w_true_c,
         )
         return (
             np.ascontiguousarray(sw["worlds_4x37"], dtype=np.uint8),
@@ -1026,30 +1249,31 @@ def sample_worlds_batch_b1b2_with_info(
         alpha_tenpai = float(calib.get("alpha_tenpai", _DEFAULT_LPL_ALPHA_TENPAI))
         beta_bag_34 = _parse_optional_beta34(calib.get("beta_bag_34"), "beta_bag_34")
         beta_tenpai_34 = _parse_optional_beta34(calib.get("beta_tenpai_34"), "beta_tenpai_34")
-        sw = mext.sample_joint_dfa_worlds_batch(
-            sp,
-            state_bytes_list,
-            b1_c,
-            b2_c,
-            K=int(k_worlds),
-            seed=int(seed) & ((1 << 64) - 1),
-            genbutsu_3x34=gb_c,
-            b2_logit_bias=eff_bias,
-            b2_is_nwm=bool(b2_is_nwm),
-            alpha_bag=alpha_bag,
-            alpha_tenpai=alpha_tenpai,
-            beta_bag_34=beta_bag_34,
-            beta_tenpai_34=beta_tenpai_34,
-            mode=jmode,
-            burn_in=8,
-            n_chains=16,
-            delta=0.25,
-            non_riichi_genbutsu=True,
+        sw = _call_with_optional_w_true_u8(
+            mext.sample_joint_dfa_worlds_batch,
+            (sp, state_bytes_list, b1_c, b2_c),
+            {
+                "K": int(k_worlds),
+                "seed": int(seed) & ((1 << 64) - 1),
+                "genbutsu_3x34": gb_c,
+                "b2_logit_bias": eff_bias,
+                "b2_is_nwm": bool(b2_is_nwm),
+                "alpha_bag": alpha_bag,
+                "alpha_tenpai": alpha_tenpai,
+                "beta_bag_34": beta_bag_34,
+                "beta_tenpai_34": beta_tenpai_34,
+                "mode": jmode,
+                "burn_in": 8,
+                "n_chains": 16,
+                "delta": 0.25,
+                "non_riichi_genbutsu": True,
+            },
+            w_true_c if jmode == "scarcity_seq" else None,
         )
         return (
             np.ascontiguousarray(sw["worlds_4x37"], dtype=np.uint8),
             np.ascontiguousarray(sw["world_valid"], dtype=np.uint8),
-            None,
+            sw if jmode == "scarcity_seq" else None,
         )
     eff_constructive = bool(constructive_tenpai) or (pmode == "constructive")
     extra_kw: dict[str, Any] = {}
@@ -1113,6 +1337,7 @@ def sample_worlds_batch_b1b2(
     lpl_calib: dict[str, Any] | None = None,
     joint_dfa_mode: str = "scarcity_imh",
     shortlist_tile_faces: np.ndarray | None = None,
+    w_true_u8: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Dispatch proposal sampling (`defensive_mis`, `joint_dfa_lpl`, or conserved B1/B2)."""
     w, wv, _ = sample_worlds_batch_b1b2_with_info(
@@ -1133,6 +1358,7 @@ def sample_worlds_batch_b1b2(
         lpl_calib=lpl_calib,
         joint_dfa_mode=joint_dfa_mode,
         shortlist_tile_faces=shortlist_tile_faces,
+        w_true_u8=w_true_u8,
     )
     return w, wv
 
@@ -2352,6 +2578,8 @@ def _finalize_root_chunk(
         raise ValueError("Empty root chunk")
     pmode = str(proposal_mode or "").strip().lower()
     is_def_mis = pmode == "defensive_mis"
+    score_offset_mode = resolve_score_offset_mode(pmode, joint_dfa_mode)
+    uses_score_offset = score_offset_mode != "none"
     tok_arr = np.stack(tok_list, axis=0)
     ev_arr = np.stack(ev_list, axis=0)
     el_arr = np.array(el_list, dtype=np.int32)
@@ -2395,15 +2623,16 @@ def _finalize_root_chunk(
         lpl_calib=lpl_calib,
         joint_dfa_mode=joint_dfa_mode,
         shortlist_tile_faces=(sl_faces_arr if is_def_mis else None),
+        w_true_u8=(w_true[:, 0, :, :] if uses_score_offset else None),
     )
 
     worlds_all = np.concatenate([w_true, w_neg], axis=1)  # [G, 1 + K_neg, 4, 37]
     world_valid = np.concatenate([wv_true, wv_neg], axis=1)  # [G, 1 + K_neg]
 
-    # Keep only roots where w_true is valid and at least 1 non-duplicate negative is valid.
-    is_dup = np.all(w_neg == w_true, axis=(-2, -1))
-    valid_nondup_neg = np.sum((wv_neg > 0) & (~is_dup), axis=-1)
-    keep = (wv_true[:, 0] > 0) & (valid_nondup_neg >= 1)
+    # Keep all roots where w_true is valid and at least 1 negative is valid (Lean Theorem #109:
+    # never drop roots when proposed negatives match w_true).
+    valid_neg = np.sum(wv_neg > 0, axis=-1)
+    keep = (wv_true[:, 0] > 0) & (valid_neg >= 1)
     if not bool(np.any(keep)):
         return (
             np.zeros((0, SEQ_LEN, 1), dtype=np.uint16),
@@ -2411,7 +2640,7 @@ def _finalize_root_chunk(
             np.zeros((0, 1 + k_neg), dtype=np.uint8),
             np.zeros((0,), dtype=np.uint8),
             np.zeros((0, 1 + k_neg, 3, 4), dtype=np.uint32) if use_physics_feats else None,
-            np.zeros((0, 1 + k_neg), dtype=np.float32) if is_def_mis else None,
+            np.zeros((0, 1 + k_neg), dtype=np.float32) if uses_score_offset else None,
             np.zeros((0, 2), dtype=np.uint32) if return_shortlist_mask else None,
         )
 
@@ -2427,10 +2656,22 @@ def _finalize_root_chunk(
     if is_def_mis:
         sw_keep = _slice_mis_info_dict(mis_info, keep_idx, g_n)
         sl_keep = sl_faces_arr[keep_idx] if sl_faces_arr is not None else None
+        wt_lwm_k = _first_present_key(sw_keep, ("w_true_log_w_mis_f64", "w_true_log_w_mis"))
+        wt_val_k = _first_present_key(sw_keep, ("w_true_valid_u8", "w_true_valid"))
+        neg_lwm_k = _first_present_key(sw_keep, ("log_w_mis_f64", "log_w_mis"))
+        all_exact_wt = (
+            wt_lwm_k is not None
+            and neg_lwm_k is not None
+            and bool(np.all(np.isfinite(np.asarray(wt_lwm_k, dtype=np.float64))))
+            and (
+                wt_val_k is None
+                or bool(np.all(np.asarray(wt_val_k, dtype=np.uint8).reshape(-1) > 0))
+            )
+        )
         if phys_keep is not None:
             phys_true_k: np.ndarray | None = phys_keep[:, 0:1]
             phys_neg_k: np.ndarray | None = phys_keep[:, 1:]
-        elif hasattr(mext, "compute_world_physics_batch"):
+        elif (not all_exact_wt) and hasattr(mext, "compute_world_physics_batch"):
             need_neg_phys = (
                 _first_present_key(sw_keep, ("in_e", "in_e_u8")) is None
                 and _first_present_key(sw_keep, ("lam_f64", "lam", "k_eff_i32", "k_eff")) is None
@@ -2468,6 +2709,13 @@ def _finalize_root_chunk(
             shortlist_tile_faces_i32=sl_keep,
             b2_wait_probs=b2_arr[keep_idx],
             tok_pub_128=tok_arr[keep_idx],
+        )
+    elif score_offset_mode == "log_w_base_exact":
+        sw_keep = _slice_mis_info_dict(mis_info, keep_idx, g_n)
+        offset_keep = compute_joint_dfa_seq_symmetric_log_offset(
+            sw_keep,
+            wv_true=wv_keep[:, 0:1],
+            wv_neg=wv_keep[:, 1:],
         )
 
     sl_mask_keep: np.ndarray | None = None
@@ -2565,6 +2813,7 @@ def collect_infonce_roots(
     has_ext = wire_has_tok_ext(wire_version)
     pmode = str(proposal_mode or "").strip().lower()
     is_def_mis = pmode == "defensive_mis"
+    uses_score_offset = resolve_score_offset_mode(pmode, joint_dfa_mode) != "none"
     need_shortlist = is_def_mis or bool(return_shortlist_mask)
     tok_buf: list[np.ndarray] = []
     tok_ext_buf: list[np.ndarray] = []
@@ -2638,7 +2887,7 @@ def collect_infonce_roots(
             if use_physics_feats:
                 assert phys_c is not None
                 phys_out.append(phys_c)
-            if is_def_mis:
+            if uses_score_offset:
                 assert off_c is not None
                 off_out.append(off_c)
             if return_shortlist_mask:
@@ -2743,7 +2992,7 @@ def collect_infonce_roots(
     )
     if out_aux is not None:
         out_aux["score_offset_f32"] = (
-            np.concatenate(off_out, axis=0)[: int(target_roots)] if is_def_mis else None
+            np.concatenate(off_out, axis=0)[: int(target_roots)] if uses_score_offset else None
         )
         out_aux["shortlist_mask_u32"] = (
             np.concatenate(sl_mask_out, axis=0)[: int(target_roots)]
@@ -2897,12 +3146,14 @@ def _init_clearml_task(args: argparse.Namespace, meta_cfg: dict[str, Any]) -> An
         )
         ct_meta = bool(meta_cfg.get("constructive_tenpai", False))
         pmode_meta = str(meta_cfg.get("proposal_mode", "constructive" if ct_meta else "legacy"))
+        som_meta = str(meta_cfg.get("score_offset_mode", "none"))
         ev_w_meta = float(meta_cfg.get("event_loss_weight", 1.0))
         wi_w_meta = float(meta_cfg.get("within_loss_weight", 1.0))
         task.set_comment(
             f"Path C1 InfoNCE World-Plausibility Rescorer ({meta_cfg['rescorer_params']:,} params, "
             f"wire_version={wv_meta}, max_events={max_ev_meta}, "
             f"use_physics_feats={use_phys_meta}, proposal_mode={pmode_meta}, "
+            f"score_offset_mode={som_meta}, exclude_dup_neg=false, "
             f"event_loss_weight={ev_w_meta:.3f}, within_loss_weight={wi_w_meta:.3f}, "
             f"constructive_tenpai={ct_meta}, "
             f"dropout={args.dropout:.2f}, K_neg={args.k_neg}, val_K_prop={args.val_k_prop}, "
@@ -2919,6 +3170,8 @@ def _init_clearml_task(args: argparse.Namespace, meta_cfg: dict[str, Any]) -> An
             max_events=str(max_ev_meta),
             use_physics_feats=str(use_phys_meta),
             proposal_mode=pmode_meta,
+            score_offset_mode=som_meta,
+            exclude_dup_neg="false",
             event_loss_weight=f"{ev_w_meta:.6f}",
             within_loss_weight=f"{wi_w_meta:.6f}",
             constructive_tenpai=str(ct_meta),
@@ -3081,9 +3334,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Proposal sampler mode (`''` falls back to 'constructive' when "
             "--constructive-tenpai is set else 'legacy'; 'joint_dfa_lpl' uses "
-            "L_PL-calibrated Scarcity 3-Seat Joint DFA proposals; 'defensive_mis' uses "
+            "L_PL-calibrated Scarcity 3-Seat Joint DFA proposals (with exact symmetric "
+            "log_w_base offset under 'scarcity_seq'); 'defensive_mis' uses "
             "Report #6 3-branch Defensive MIS proposals with exact symmetric "
-            "-log(r_mix/r_0) score offset)."
+            "log_w_mis score offset)."
         ),
     )
     ap.add_argument(
@@ -3292,17 +3546,19 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError(f"Unsupported proposal_mode={raw_proposal_mode!r}")
         proposal_mode = raw_proposal_mode
     is_defensive_mis = proposal_mode == "defensive_mis"
-    if (is_defensive_mis or use_telescoping) and float(args.label_smoothing) > 0.0:
-        raise ValueError(
-            "defensive_mis proposal offset and telescoping grouped NCE require "
-            f"--label-smoothing == 0.0, got {float(args.label_smoothing)!r}"
-        )
     constructive_tenpai = proposal_mode == "constructive"
     joint_dfa_mode = (
         str(getattr(args, "joint_dfa_mode", "scarcity_imh") or "scarcity_imh").strip().lower()
     )
     if joint_dfa_mode not in ("scarcity_imh", "scarcity_seq"):
         raise ValueError(f"Unsupported joint_dfa_mode={joint_dfa_mode!r}")
+    score_offset_mode = resolve_score_offset_mode(proposal_mode, joint_dfa_mode)
+    uses_score_offset = score_offset_mode != "none"
+    if (uses_score_offset or use_telescoping) and float(args.label_smoothing) > 0.0:
+        raise ValueError(
+            "score_offset (defensive_mis / scarcity_seq) and telescoping grouped NCE require "
+            f"--label-smoothing == 0.0, got {float(args.label_smoothing)!r}"
+        )
     uses_lpl = proposal_mode in ("joint_dfa_lpl", "defensive_mis")
     lpl_calib_json = str(getattr(args, "lpl_calib_json", "") or "").strip()
     lpl_calib: dict[str, Any] | None = _load_lpl_calib_json(lpl_calib_json) if uses_lpl else None
@@ -3312,8 +3568,10 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
     )
     meta_joint_dfa_mode = joint_dfa_mode if proposal_mode == "joint_dfa_lpl" else ""
     meta_lpl_calib_json = lpl_calib_json if uses_lpl else ""
-    need_world_phys = use_physics_feats or use_telescoping
-    collect_shortlist = is_defensive_mis or use_telescoping
+    log_telescoping = hasattr(mext, "compute_world_physics_batch")
+    need_world_phys = use_physics_feats or use_telescoping or log_telescoping
+    collect_shortlist = is_defensive_mis or use_telescoping or log_telescoping
+    store_shortlist_mask = use_telescoping or log_telescoping
 
     rescorer_cfg = InfoNCERescorerConfig(
         actor_width=actor_cfg.width,
@@ -3377,7 +3635,9 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         "min_live_wall": min_live_wall,
         "use_physics_feats": use_physics_feats,
         "constructive_tenpai": constructive_tenpai,
+        "exclude_dup_neg": False,
         "proposal_mode": proposal_mode,
+        "score_offset_mode": score_offset_mode,
         "joint_dfa_mode": meta_joint_dfa_mode,
         "lpl_calib_json": meta_lpl_calib_json,
         "lpl_alpha_bag": lpl_alpha_bag,
@@ -3474,7 +3734,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             rng=None,
         )
         dup_neg = detect_duplicate_negatives(worlds_u8)
-        if use_telescoping:
+        if use_telescoping or log_telescoping:
             assert world_phys_u32 is not None
             _, metrics = telescoping_grouped_infonce_loss_and_metrics(
                 sc,
@@ -3485,6 +3745,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
                 dup_neg_mask=dup_neg,
                 event_loss_weight=event_loss_weight,
                 within_loss_weight=within_loss_weight,
+                exclude_dup_neg=False,
             )
             return metrics
         _, metrics = infonce_loss_and_metrics(
@@ -3493,6 +3754,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             world_valid=wv_u8 > 0,
             dup_neg_mask=dup_neg,
             label_smoothing=0.0,
+            exclude_dup_neg=False,
         )
         return metrics
 
@@ -3512,7 +3774,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         shortlist_mask_u32: jax.Array | None = None,
     ) -> tuple[ParamsDict, InfoNCEOptState, dict[str, jax.Array]]:
         enc_bf16 = lax.bitcast_convert_type(enc_u16, jnp.bfloat16)
-        if use_telescoping:
+        if use_telescoping or log_telescoping:
             assert world_phys_u32 is not None
             return telescoping_infonce_train_step(
                 p,
@@ -3529,6 +3791,8 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
                 dropout_rate=float(args.dropout),
                 event_loss_weight=event_loss_weight,
                 within_loss_weight=within_loss_weight,
+                label_smoothing=float(args.label_smoothing),
+                exclude_dup_neg=False,
                 wd=float(args.wd),
                 max_grad_norm=float(args.max_grad_norm),
             )
@@ -3545,6 +3809,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             rng=drop_rng,
             dropout_rate=float(args.dropout),
             label_smoothing=float(args.label_smoothing),
+            exclude_dup_neg=False,
             wd=float(args.wd),
             max_grad_norm=float(args.max_grad_norm),
         )
@@ -3572,6 +3837,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
     print(
         f"[train_infonce] arch={actor_arch} wire_v={wire_version} max_ev={max_events} "
         f"use_physics_feats={use_physics_feats} proposal_mode={proposal_mode}{lpl_log}{tele_log} "
+        f"score_offset_mode={score_offset_mode} exclude_dup_neg=false "
         f"constructive_tenpai={constructive_tenpai} "
         f"rescorer_params={rescorer_param_cnt:,} "
         f"cfg=(W={rescorer_cfg.width},D={rescorer_cfg.depth},H={rescorer_cfg.heads},"
@@ -3639,7 +3905,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         proposal_mode=proposal_mode,
         lpl_calib=lpl_calib,
         joint_dfa_mode=joint_dfa_mode,
-        return_shortlist_mask=use_telescoping,
+        return_shortlist_mask=store_shortlist_mask,
         out_aux=v_aux,
     )
     val_data = InfoNCEValDataset(
@@ -3704,8 +3970,8 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         actor_cfg.width,
         k_all_train,
         use_physics_feats=need_world_phys,
-        store_score_offset=is_defensive_mis,
-        store_shortlist_mask=use_telescoping,
+        store_score_offset=uses_score_offset,
+        store_shortlist_mask=store_shortlist_mask,
     )
     np_rng = np.random.default_rng(int(args.seed))
 
@@ -3753,7 +4019,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         proposal_mode=proposal_mode,
         lpl_calib=lpl_calib,
         joint_dfa_mode=joint_dfa_mode,
-        return_shortlist_mask=use_telescoping,
+        return_shortlist_mask=store_shortlist_mask,
         out_aux=p_aux,
     )
     ring.append_batch(
@@ -3822,7 +4088,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             proposal_mode=proposal_mode,
             lpl_calib=lpl_calib,
             joint_dfa_mode=joint_dfa_mode,
-            return_shortlist_mask=use_telescoping,
+            return_shortlist_mask=store_shortlist_mask,
             out_aux=g_aux,
         )
         ring.append_batch(
@@ -3848,7 +4114,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             "score_std": 0.0,
             "grad_norm": 0.0,
         }
-        if use_telescoping:
+        if use_telescoping or log_telescoping:
             aux_acc["loss_event"] = 0.0
             aux_acc["loss_within"] = 0.0
             aux_acc["grouped_loss"] = 0.0
@@ -3962,7 +4228,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             )
             tr_tele = (
                 f" ev={aux_acc['loss_event']:.4f} wi={aux_acc['loss_within']:.4f}"
-                if use_telescoping
+                if "loss_event" in aux_acc
                 else ""
             )
             print(
@@ -4004,7 +4270,9 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             "b2_pos_weight": f"{b2_pos_weight:.4f}",
             "b2_logit_bias": f"{b2_logit_bias:.8f}",
             "b2_is_nwm": "true" if b2_is_nwm else "false",
+            "exclude_dup_neg": "false",
             "proposal_mode": proposal_mode,
+            "score_offset_mode": score_offset_mode,
             "joint_dfa_mode": meta_joint_dfa_mode,
             "lpl_calib_json": meta_lpl_calib_json,
             "lpl_alpha_bag": (f"{lpl_alpha_bag:.6f}" if lpl_alpha_bag is not None else ""),
@@ -4032,6 +4300,8 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         wire_version=wire_version,
         constructive_tenpai=constructive_tenpai,
         safebayes_residual_eta=0.0,
+        exclude_dup_neg=False,
+        score_offset_mode=score_offset_mode,
     )
 
     summary = {
@@ -4041,7 +4311,9 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         "max_events": max_events,
         "use_physics_feats": use_physics_feats,
         "constructive_tenpai": constructive_tenpai,
+        "exclude_dup_neg": False,
         "proposal_mode": proposal_mode,
+        "score_offset_mode": score_offset_mode,
         "joint_dfa_mode": meta_joint_dfa_mode,
         "lpl_calib_json": meta_lpl_calib_json,
         "lpl_alpha_bag": lpl_alpha_bag,

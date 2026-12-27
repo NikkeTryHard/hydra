@@ -224,8 +224,9 @@ def test_infonce_save_load_roundtrip_bit_exact(tmp_path: Path | None = None) -> 
 
 
 def test_infonce_loss_drops_and_masks_duplicate_negatives() -> None:
-    """Verify duplicate-negative exclusion + clean InfoNCE loss drop over 10 optimizer steps."""
-    # 1. Exact duplicate-negative masking test.
+    """Verify duplicate multiplicity preservation (default), explicit exclusion, & 10-step drop."""
+    # 1. Duplicate-negative handling: default preserves multiplicity (Lean Theorem #109);
+    #    explicit `exclude_dup_neg=True` masks the duplicate out of loss and rank.
     rng = np.random.default_rng(99)
     G, K_neg = 4, 7
     w_true = rng.integers(0, 3, size=(G, 1, 4, 37), dtype=np.uint8)
@@ -240,13 +241,33 @@ def test_infonce_loss_drops_and_masks_duplicate_negatives() -> None:
     assert int(jnp.sum(dup_mask)) == 1
 
     sc_a = jnp.asarray(rng.normal(0.0, 1.0, (G, 1 + K_neg)), dtype=jnp.float32)
-    sc_b = sc_a.at[0, 1].set(jnp.float32(1.0e4))  # huge score on masked duplicate negative!
-    loss_a, m_a = infonce_loss_and_metrics(sc_a, dup_neg_mask=dup_mask, label_smoothing=0.02)
-    loss_b, m_b = infonce_loss_and_metrics(sc_b, dup_neg_mask=dup_mask, label_smoothing=0.02)
-    assert abs(float(loss_a) - float(loss_b)) < 1.0e-6, (
-        f"Masked duplicate negative leaked into loss: {float(loss_a)} vs {float(loss_b)}"
+    sc_b = sc_a.at[0, 1].set(jnp.float32(1.0e4))  # huge score on duplicate negative at (0, 0)
+    loss_a_ex, m_a_ex = infonce_loss_and_metrics(
+        sc_a, dup_neg_mask=dup_mask, label_smoothing=0.02, exclude_dup_neg=True
     )
-    assert float(m_a["mean_true_rank"]) == float(m_b["mean_true_rank"])
+    loss_b_ex, m_b_ex = infonce_loss_and_metrics(
+        sc_b, dup_neg_mask=dup_mask, label_smoothing=0.02, exclude_dup_neg=True
+    )
+    assert abs(float(loss_a_ex) - float(loss_b_ex)) < 1.0e-6, (
+        f"Masked duplicate negative leaked into loss under exclude_dup_neg=True: "
+        f"{float(loss_a_ex)} vs {float(loss_b_ex)}"
+    )
+    assert float(m_a_ex["mean_true_rank"]) == float(m_b_ex["mean_true_rank"])
+
+    # Default `exclude_dup_neg=False` keeps all valid negatives in the denominator while
+    # preserving `dup_neg_frac` telemetry.
+    loss_a_def, m_a_def = infonce_loss_and_metrics(
+        sc_a, dup_neg_mask=dup_mask, label_smoothing=0.02
+    )
+    loss_b_def, m_b_def = infonce_loss_and_metrics(
+        sc_b, dup_neg_mask=dup_mask, label_smoothing=0.02
+    )
+    assert float(loss_b_def) > float(loss_a_def) + 100.0, (
+        "Default exclude_dup_neg=False must keep duplicate negatives in the InfoNCE denominator"
+    )
+    exp_dup_frac = 1.0 / float(G * K_neg)
+    assert abs(float(m_a_def["dup_neg_frac"]) - exp_dup_frac) < 1.0e-6
+    assert abs(float(m_b_def["dup_neg_frac"]) - exp_dup_frac) < 1.0e-6
 
     # 2. 10-step synthetic InfoNCE optimization must drop loss cleanly.
     cfg = InfoNCERescorerConfig(actor_width=64, width=64, depth=2, heads=2, ff_dim=128, dropout=0.2)
@@ -1013,6 +1034,22 @@ def test_infonce_v73_e2e_save_load_metadata_and_tok_ext_sensitivity(
             assert loaded_res_cfg.ff_dim == 128
             assert loaded_res_meta["wire_version"] == "7"
             assert loaded_res_meta["max_events"] == "96"
+            assert loaded_res_meta["exclude_dup_neg"] == "false"
+            assert loaded_res_meta["score_offset_mode"] == "none"
+
+            # Theorem #110 P2: loss_event & loss_within are always computed & logged at (1.0, 1.0).
+            m_lines = (out_dir / "infonce_metrics.jsonl").read_text(encoding="utf-8").splitlines()
+            assert len(m_lines) == 2
+            for m_line in m_lines:
+                m_row = json.loads(m_line)
+                assert "loss_event" in m_row and math.isfinite(float(m_row["loss_event"]))
+                assert "loss_within" in m_row and math.isfinite(float(m_row["loss_within"]))
+                assert float(m_row["loss_event"]) >= 0.0
+                assert float(m_row["loss_within"]) >= 0.0
+            assert "val_loss_event" in summary["val_best"]
+            assert "val_loss_within" in summary["val_best"]
+            assert math.isfinite(float(summary["val_best"]["val_loss_event"]))
+            assert math.isfinite(float(summary["val_best"]["val_loss_within"]))
 
             rng_s = np.random.default_rng(7335)
             tok_bf16 = jnp.asarray(
@@ -1775,34 +1812,37 @@ def test_infonce_wave24_defensive_frac_default_and_dup_frac_masking() -> None:
     dup_act[2, 5] = True  # exact active dup_frac = 3 / (5 * 8) = 0.075
     expected_dup = 3.0 / float(g_act * k_neg)
 
-    loss_ref, m_ref = infonce_loss_and_metrics(
-        jnp.asarray(sc_act),
-        world_valid=jnp.asarray(wv_act),
-        dup_neg_mask=jnp.asarray(dup_act),
-        label_smoothing=0.0,
-    )
-    assert abs(float(m_ref["dup_neg_frac"]) - expected_dup) < 1.0e-6
-
-    for pad_dup_val in (True, False):
-        sc_pad = np.concatenate(
-            [sc_act, rng.normal(0.0, 5.0, size=(g_pad, k_all)).astype(np.float32)], axis=0
-        )
-        wv_pad = np.concatenate([wv_act, np.zeros((g_pad, k_all), dtype=np.bool_)], axis=0)
-        dup_pad = np.concatenate(
-            [dup_act, np.full((g_pad, k_neg), pad_dup_val, dtype=np.bool_)], axis=0
-        )
-        loss_p, m_p = infonce_loss_and_metrics(
-            jnp.asarray(sc_pad),
-            world_valid=jnp.asarray(wv_pad),
-            dup_neg_mask=jnp.asarray(dup_pad),
+    for ex_dup in (False, True):
+        loss_ref, m_ref = infonce_loss_and_metrics(
+            jnp.asarray(sc_act),
+            world_valid=jnp.asarray(wv_act),
+            dup_neg_mask=jnp.asarray(dup_act),
             label_smoothing=0.0,
+            exclude_dup_neg=ex_dup,
         )
-        assert abs(float(loss_p) - float(loss_ref)) < 1.0e-6
-        assert abs(float(m_p["dup_neg_frac"]) - expected_dup) < 1.0e-6, (
-            f"Padded rows (pad_dup_val={pad_dup_val}) leaked into dup_frac: "
-            f"got {float(m_p['dup_neg_frac']):.6f}, expected {expected_dup:.6f}"
-        )
-        assert float(m_p["active_rows"]) == float(g_act)
+        assert abs(float(m_ref["dup_neg_frac"]) - expected_dup) < 1.0e-6
+
+        for pad_dup_val in (True, False):
+            sc_pad = np.concatenate(
+                [sc_act, rng.normal(0.0, 5.0, size=(g_pad, k_all)).astype(np.float32)], axis=0
+            )
+            wv_pad = np.concatenate([wv_act, np.zeros((g_pad, k_all), dtype=np.bool_)], axis=0)
+            dup_pad = np.concatenate(
+                [dup_act, np.full((g_pad, k_neg), pad_dup_val, dtype=np.bool_)], axis=0
+            )
+            loss_p, m_p = infonce_loss_and_metrics(
+                jnp.asarray(sc_pad),
+                world_valid=jnp.asarray(wv_pad),
+                dup_neg_mask=jnp.asarray(dup_pad),
+                label_smoothing=0.0,
+                exclude_dup_neg=ex_dup,
+            )
+            assert abs(float(loss_p) - float(loss_ref)) < 1.0e-6
+            assert abs(float(m_p["dup_neg_frac"]) - expected_dup) < 1.0e-6, (
+                f"Padded rows (ex_dup={ex_dup}, pad_dup_val={pad_dup_val}) leaked into dup_frac: "
+                f"got {float(m_p['dup_neg_frac']):.6f}, expected {expected_dup:.6f}"
+            )
+            assert float(m_p["active_rows"]) == float(g_act)
 
     # All-inactive chunk must return 0.0 cleanly (zero NaN/Inf).
     loss_zero, m_zero = infonce_loss_and_metrics(
@@ -2071,6 +2111,550 @@ def test_infonce_wave24_mirror_mixed_ratio_and_uniform_persistent_opps() -> None
     assert np.allclose(b2_fast, b2_ovf, atol=1.0e-5), "Flat-pack fast path != fallback b2_h"
 
 
+def test_wave74b_lean109_duplicate_multiplicity_unbiasedness(
+    tmp_path: Path | None = None,
+) -> None:
+    """Lean Theorem #109 analytical counterexample on {A, B} with p=q=(0.9, 0.1), K=2.
+
+    Proves:
+    - Default `exclude_dup_neg=False` has exact `dE[L]/dDelta|_{Delta=0} == 0.0` (unbiased!)
+      for both standard InfoNCE and telescoping grouped InfoNCE.
+    - Legacy `exclude_dup_neg=True` drops 730/1000 rows and exhibits exact nonzero bias
+      `dE[L_row * 1_active]/dDelta|_{Delta=0} == -0.024` (`-4/45` conditioned on active rows).
+    - `_finalize_root_chunk` retains roots where negatives match `w_true` (`valid_neg >= 1`).
+    - `save_infonce_rescorer` stamps `"exclude_dup_neg": "false"` by default.
+    """
+    # Exact 1000-row discrete population for (H_0, H_1, H_2) ~ p x q x q with p = q = (0.9, 0.1).
+    # State A = 1, state B = 0; logit s(A) = delta, s(B) = 0.0.
+    outcomes = (
+        ((1, 1, 1), 729),
+        ((1, 1, 0), 81),
+        ((1, 0, 1), 81),
+        ((1, 0, 0), 9),
+        ((0, 1, 1), 81),
+        ((0, 1, 0), 9),
+        ((0, 0, 1), 9),
+        ((0, 0, 0), 1),
+    )
+    rows_is_a: list[tuple[int, int, int]] = []
+    for triple, cnt in outcomes:
+        rows_is_a.extend([triple] * cnt)
+    assert len(rows_is_a) == 1000
+    is_a_j = jnp.asarray(rows_is_a, dtype=jnp.float32)  # [1000, 3]
+    dup_j = jnp.asarray(
+        [[r[1] == r[0], r[2] == r[0]] for r in rows_is_a], dtype=jnp.bool_
+    )  # [1000, 2]
+    phys_j = jnp.zeros((1000, 3, 3, 4), dtype=jnp.uint32)
+    # Give A and B distinct legal-Ron signatures so telescoping splits across both classes.
+    phys_j = phys_j.at[:, :, 0, 1].set(is_a_j.astype(jnp.uint32))
+
+    def _std_obj(
+        delta: jax.Array, *, exclude_dup_neg: bool
+    ) -> tuple[jax.Array, dict[str, jax.Array]]:
+        loss, m = infonce_loss_and_metrics(
+            is_a_j * delta,
+            dup_neg_mask=dup_j,
+            label_smoothing=0.0,
+            exclude_dup_neg=exclude_dup_neg,
+        )
+        return loss * (m["active_rows"] / jnp.float32(1000.0)), m
+
+    def _tele_obj(
+        delta: jax.Array, *, exclude_dup_neg: bool
+    ) -> tuple[jax.Array, dict[str, jax.Array]]:
+        loss, m = infonce_cli.telescoping_grouped_infonce_loss_and_metrics(
+            is_a_j * delta,
+            phys_j,
+            dup_neg_mask=dup_j,
+            event_loss_weight=1.0,
+            within_loss_weight=1.0,
+            exclude_dup_neg=exclude_dup_neg,
+        )
+        return loss * (m["active_rows"] / jnp.float32(1000.0)), m
+
+    for name, obj_fn in (("standard", _std_obj), ("telescoping", _tele_obj)):
+        (_, m_def), grad_def = jax.value_and_grad(
+            lambda d, fn=obj_fn: fn(d, exclude_dup_neg=False), has_aux=True
+        )(jnp.float32(0.0))
+        assert float(m_def["active_rows"]) == 1000.0, f"{name}: dropped rows under default"
+        assert abs(float(m_def["dup_neg_frac"]) - 0.82) < 1.0e-6
+        assert abs(float(grad_def)) < 1.0e-6, (
+            f"{name} exclude_dup_neg=False must be unbiased (0.0), got {float(grad_def):.6e}"
+        )
+
+        (_, m_ex), grad_ex_uncond = jax.value_and_grad(
+            lambda d, fn=obj_fn: fn(d, exclude_dup_neg=True), has_aux=True
+        )(jnp.float32(0.0))
+        assert float(m_ex["active_rows"]) == 270.0, (
+            f"{name}: expected 270 active rows under exclude_dup_neg=True, "
+            f"got {float(m_ex['active_rows'])}"
+        )
+        assert abs(float(grad_ex_uncond) - (-0.024)) < 1.0e-6, (
+            f"{name} exclude_dup_neg=True expected bias -0.024, got {float(grad_ex_uncond):.6f}"
+        )
+        grad_ex_cond = float(grad_ex_uncond) / 0.270
+        assert abs(grad_ex_cond - (-4.0 / 45.0)) < 1.0e-5
+
+    # Verify `_finalize_root_chunk` never drops a root when all valid negatives match `w_true`.
+    class _AllDupMext:
+        def extract_true_worlds_batch(self, sb_list: list[bytes]) -> dict[str, np.ndarray]:
+            n = len(sb_list)
+            w = np.zeros((n, 1, 4, 37), dtype=np.uint8)
+            w[:, 0, 0, 0] = 2
+            return {"worlds_4x37": w, "world_valid": np.ones((n, 1), dtype=np.uint8)}
+
+        def sample_conserved_worlds_b1_b2_batch(
+            self, _sp: Any, sb_list: list[bytes], **kwargs: Any
+        ) -> dict[str, np.ndarray]:
+            n = len(sb_list)
+            k = int(kwargs["K"])
+            w = np.zeros((n, k, 4, 37), dtype=np.uint8)
+            w[:, :, 0, 0] = 2  # 100% identical to w_true!
+            return {"worlds_4x37": w, "world_valid": np.ones((n, k), dtype=np.uint8)}
+
+    sharding = jax.sharding.SingleDeviceSharding(jax.devices()[0])
+    enc_u16, w_keep, wv_keep, _, _, _, _ = infonce_cli._finalize_root_chunk(
+        mext=_AllDupMext(),
+        sp=None,
+        encode_chunk_jit=lambda _a, tok, _e, _l: jnp.zeros(
+            (tok.shape[0], SEQ_LEN, 16), dtype=jnp.uint16
+        ),
+        frozen_actor_dev={},
+        sharding=sharding,
+        encode_chunk_size=4,
+        tok_list=[np.zeros((SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16) for _ in range(3)],
+        ev_list=[np.zeros((MAX_EVENTS_V72,), dtype=np.uint32) for _ in range(3)],
+        el_list=[1, 1, 1],
+        sb_list=[b"r0", b"r1", b"r2"],
+        b1_list=[np.full((4, 37), 0.25, dtype=np.float32) for _ in range(3)],
+        b2_list=[np.full((3, 34), 0.1, dtype=np.float32) for _ in range(3)],
+        tf_list=[1, 1, 1],
+        k_neg=3,
+        defensive_temp=1.35,
+        defensive_frac=0.0,
+        b2_logit_bias=0.0,
+        seed=7409,
+    )
+    assert enc_u16.shape[0] == 3 and w_keep.shape == (3, 4, 4, 37) and wv_keep.shape == (3, 4)
+
+    # Verify checkpoint metadata stamps `exclude_dup_neg="false"` and `score_offset_mode`.
+    cfg = InfoNCERescorerConfig(actor_width=32, width=32, depth=1, heads=2, ff_dim=64, dropout=0.2)
+    params = init_infonce_rescorer_params(cfg, jax.random.PRNGKey(7409))
+
+    def _check_meta(root: Path) -> None:
+        p_def = root / "lean109_def.safetensors"
+        save_infonce_rescorer(p_def, params, cfg)
+        _, _, m_def_st = load_infonce_rescorer(p_def)
+        assert m_def_st["exclude_dup_neg"] == "false"
+        assert m_def_st["score_offset_mode"] == "none"
+
+        p_mis = root / "lean109_mis.safetensors"
+        save_infonce_rescorer(p_mis, params, cfg, score_offset_mode="log_w_mis_exact")
+        _, _, m_mis_st = load_infonce_rescorer(p_mis)
+        assert m_mis_st["exclude_dup_neg"] == "false"
+        assert m_mis_st["score_offset_mode"] == "log_w_mis_exact"
+
+    if tmp_path is not None:
+        _check_meta(tmp_path)
+    else:
+        with tempfile.TemporaryDirectory() as td:
+            _check_meta(Path(td))
+
+
+def test_wave74b_lean111_defensive_mis_offset_and_k_ord_floor() -> None:
+    """Verify Lean Theorem #111 P1-C (`k_ord` floor), P0-A (zero double-counting), & P0-B (`g_mask`)."""
+    # 1. P1-C: resolve_defensive_mis_counts enforces K / k_ord <= 3/2 for all K >= 1 (incl. 191).
+    assert infonce_cli.resolve_defensive_mis_counts(0) == (0, 0, 0)
+    assert infonce_cli.resolve_defensive_mis_counts(191) == (128, 31, 32)
+    assert 191.0 / 128.0 <= 1.5
+    assert infonce_cli.resolve_defensive_mis_counts(192) == (128, 32, 32)
+    assert infonce_cli.resolve_defensive_mis_counts(63) == (42, 10, 11)
+    for k_w in range(1, 257):
+        k_ord, k_ron, k_hv = infonce_cli.resolve_defensive_mis_counts(k_w)
+        assert k_ord + k_ron + k_hv == k_w
+        assert k_ord >= 1 and k_ron >= 0 and k_hv >= 0
+        assert (float(k_w) / float(k_ord)) <= 1.5 + 1.0e-12, (
+            f"k_worlds={k_w} violated K/k_ord <= 3/2: k_ord={k_ord}"
+        )
+
+    # 2. `resolve_score_offset_mode` metadata mapping.
+    assert infonce_cli.resolve_score_offset_mode("defensive_mis", "scarcity_imh") == (
+        "log_w_mis_exact"
+    )
+    assert infonce_cli.resolve_score_offset_mode("joint_dfa_lpl", "scarcity_seq") == (
+        "log_w_base_exact"
+    )
+    assert infonce_cli.resolve_score_offset_mode("joint_dfa_lpl", "scarcity_imh") == "none"
+    assert infonce_cli.resolve_score_offset_mode("legacy", "scarcity_seq") == "none"
+    assert infonce_cli.resolve_score_offset_mode("constructive", "scarcity_seq") == "none"
+
+    # 3. P0-A: Exact symmetric log_w_mis offset with large unnormalized log_Z (~+70) preserves
+    #    pairwise differences without clipping and yields exact Bayes optimum g*(H) = log(p*/P_gamma).
+    wt_lwm = np.array([72.5, 61.0], dtype=np.float64)
+    neg_lwm = np.array([[72.5, 70.0, 74.25, -np.inf], [59.5, 63.0, 61.0, 58.0]], dtype=np.float64)
+    wv_t = np.ones((2, 1), dtype=np.uint8)
+    wv_n = np.array([[1, 1, 1, 0], [1, 1, 1, 1]], dtype=np.uint8)
+    sw_exact = {
+        "w_true_log_w_mis_f64": wt_lwm,
+        "w_true_valid_u8": np.array([1, 1], dtype=np.uint8),
+        "log_w_mis_f64": neg_lwm,
+    }
+    off_mis = infonce_cli.compute_defensive_mis_symmetric_log_offset(
+        sw_exact,
+        wv_true=wv_t,
+        wv_neg=wv_n,
+        phys_true_u32=None,
+        phys_neg_u32=None,
+        genbutsu_3x34=np.zeros((2, 3, 34), dtype=np.uint8),
+        shortlist_tile_faces_i32=None,
+    )
+    assert off_mis.shape == (2, 5) and off_mis.dtype == np.float32
+    assert bool(np.all(np.isfinite(off_mis)))
+    # Exact pairwise differences preserved despite +70 unnormalized offset (zero clipping!).
+    for g in range(2):
+        for k in range(4):
+            if wv_n[g, k] == 1:
+                got_diff = float(off_mis[g, 1 + k] - off_mis[g, 0])
+                exp_diff = float(neg_lwm[g, k] - wt_lwm[g])
+                assert abs(got_diff - exp_diff) < 1.0e-5, (
+                    f"Row {g} neg {k} diff mismatch: {got_diff} vs {exp_diff}"
+                )
+            else:
+                assert float(off_mis[g, 1 + k]) == 0.0
+    assert float(off_mis[0, 1]) == float(off_mis[0, 0])  # exact match when H_k == H*
+
+    # Analytical zero-double-counting proof on {A, B}:
+    # P_gamma = (0.7, 0.3), r_0 = (0.5, 0.5), r_mix = (0.25, 0.75), p* = (0.8, 0.2), K = 1.
+    # Unnormalized log_w_mis(H) = log(P_gamma(H) / r_mix(H)) + 70.0.
+    p_gam = (0.7, 0.3)
+    r_mix = (0.25, 0.75)
+    lwm_a = math.log(p_gam[0] / r_mix[0]) + 70.0
+    lwm_b = math.log(p_gam[1] / r_mix[1]) + 70.0
+    pairs_2w = (((1, 1), 20), ((1, 0), 60), ((0, 1), 5), ((0, 0), 15))  # exact p* x r_mix * 100
+    rows_2w = [p for p, c in pairs_2w for _ in range(c)]
+    is_a_2w = jnp.asarray(rows_2w, dtype=jnp.float32)  # [100, 2]
+    sw_2w = {
+        "w_true_log_w_mis_f64": np.array(
+            [lwm_a if r[0] == 1 else lwm_b for r in rows_2w], dtype=np.float64
+        ),
+        "w_true_valid_u8": np.ones((100,), dtype=np.uint8),
+        "log_w_mis_f64": np.array(
+            [[lwm_a if r[1] == 1 else lwm_b] for r in rows_2w], dtype=np.float64
+        ),
+    }
+    off_2w = jnp.asarray(
+        infonce_cli.compute_defensive_mis_symmetric_log_offset(
+            sw_2w,
+            wv_true=np.ones((100, 1), dtype=np.uint8),
+            wv_neg=np.ones((100, 1), dtype=np.uint8),
+            phys_true_u32=None,
+            phys_neg_u32=None,
+            genbutsu_3x34=np.zeros((100, 3, 34), dtype=np.uint8),
+            shortlist_tile_faces_i32=None,
+        ),
+        dtype=jnp.float32,
+    )
+    delta_target = math.log((0.8 / 0.7) / (0.2 / 0.3))
+    grad_at_target = float(
+        jax.grad(
+            lambda d: infonce_loss_and_metrics(
+                is_a_2w * d, score_offset=off_2w, label_smoothing=0.0
+            )[0]
+        )(jnp.float32(delta_target))
+    )
+    assert abs(grad_at_target) < 1.0e-5, (
+        f"Expected zero gradient at exact g*=log(p*/P_gamma) (delta={delta_target:.4f}), "
+        f"got {grad_at_target:.6e}"
+    )
+
+    # 4. P0-A (`joint_dfa_lpl` + `scarcity_seq`): symmetric log_w_base offset + invalid row guard.
+    sw_seq = {
+        "w_true_log_w_base_f64": np.array([54.2, -np.inf], dtype=np.float64),
+        "w_true_valid_u8": np.array([1, 0], dtype=np.uint8),
+        "log_weight_f64": np.array([[52.0, 56.5], [50.0, 51.0]], dtype=np.float64),
+    }
+    off_seq = infonce_cli.compute_joint_dfa_seq_symmetric_log_offset(
+        sw_seq,
+        wv_true=np.ones((2, 1), dtype=np.uint8),
+        wv_neg=np.ones((2, 2), dtype=np.uint8),
+    )
+    assert abs(float(off_seq[0, 1] - off_seq[0, 0]) - (52.0 - 54.2)) < 1.0e-5
+    assert abs(float(off_seq[0, 2] - off_seq[0, 0]) - (56.5 - 54.2)) < 1.0e-5
+    # Row 1 has w_true_valid_u8 == 0 -> must emit symmetric 0.0 on all candidates.
+    assert np.array_equal(off_seq[1], np.zeros((3,), dtype=np.float32))
+
+    # 5. P0-B: `eff_g_mask_u64` overrides raw genbutsu_3x34 in `_eval_defensive_mis_events_from_phys`
+    #    and in the fallback path of `compute_defensive_mis_symmetric_log_offset`.
+    phys_t = np.zeros((1, 1, 3, 4), dtype=np.uint32)
+    phys_t[0, 0, 0, 0] = np.uint32(1 << 5)  # can_win on tile 5 only
+    gb_raw = np.zeros((1, 3, 34), dtype=np.uint8)
+    gb_raw[0, 0, 5] = 1  # raw public genbutsu contains tile 5
+    sl_f = np.array([[5, -1, -1, -1]], dtype=np.int32)
+    t_seat = np.array([0], dtype=np.int32)
+
+    in_e_raw, _ = infonce_cli._eval_defensive_mis_events_from_phys(phys_t, gb_raw, sl_f, t_seat)
+    assert bool(in_e_raw[0, 0]) is False  # tile 5 masked out by raw genbutsu
+    in_e_eff, _ = infonce_cli._eval_defensive_mis_events_from_phys(
+        phys_t, gb_raw, sl_f, t_seat, eff_g_mask_u64=np.array([0], dtype=np.uint64)
+    )
+    assert bool(in_e_eff[0, 0]) is True  # relaxed eff_g_mask=0 admits tile 5 identically to C++
+
+    # Fallback path when `w_true_valid_u8 == [0]` uses `eff_g_mask_u64` and `lam_f64` symmetrically.
+    lam = np.array([[0.7, 0.2, 0.1]], dtype=np.float64)
+    p_e_val = 0.05
+    p_v_val = 0.01
+    exp_r_e = 0.7 + 0.2 / p_e_val
+    exp_r_0 = 0.7
+    sw_fb = {
+        "w_true_log_w_mis_f64": np.array([-np.inf], dtype=np.float64),
+        "w_true_valid_u8": np.array([0], dtype=np.uint8),
+        "eff_g_mask_u64": np.array([0], dtype=np.uint64),
+        "lam_f64": lam,
+        "p_e_f64": np.array([p_e_val], dtype=np.float64),
+        "p_v_f64": np.array([p_v_val], dtype=np.float64),
+        "target_seat_i32": t_seat,
+        "log_w_base_f64": np.array([[10.0, 12.0]], dtype=np.float64),
+        "log_w_mis_f64": np.array(
+            [[10.0 - math.log(exp_r_e), 12.0 - math.log(exp_r_0)]], dtype=np.float64
+        ),
+    }
+    off_fb = infonce_cli.compute_defensive_mis_symmetric_log_offset(
+        sw_fb,
+        wv_true=np.ones((1, 1), dtype=np.uint8),
+        wv_neg=np.ones((1, 2), dtype=np.uint8),
+        phys_true_u32=phys_t,
+        phys_neg_u32=None,
+        genbutsu_3x34=gb_raw,
+        shortlist_tile_faces_i32=sl_f,
+    )
+    assert abs(float(off_fb[0, 0]) - (-math.log(exp_r_e))) < 1.0e-5
+    assert abs(float(off_fb[0, 1]) - (-math.log(exp_r_e))) < 1.0e-5
+    assert abs(float(off_fb[0, 2]) - (-math.log(exp_r_0))) < 1.0e-5
+
+    # 6. Verify `sample_worlds_batch_b1b2_with_info` passes `w_true_u8` and falls back on old mocks.
+    seen_calls: list[tuple[str, bool, tuple[int, ...] | None]] = []
+
+    class _Wave74AMock:
+        def sample_defensive_mis_worlds_batch(
+            self, _sp: Any, sb: list[bytes], *_args: Any, **kw: Any
+        ) -> dict[str, Any]:
+            wt = kw.get("w_true_u8")
+            seen_calls.append(("mis", wt is not None, None if wt is None else tuple(wt.shape)))
+            g, k = len(sb), kw["k_ordinary"] + kw["k_marked_ron"] + kw["k_marked_hv"]
+            return {
+                "worlds_4x37": np.zeros((g, k, 4, 37), dtype=np.uint8),
+                "world_valid": np.ones((g, k), dtype=np.uint8),
+                "log_w_mis_f64": np.zeros((g, k), dtype=np.float64),
+                "w_true_log_w_mis_f64": np.zeros((g,), dtype=np.float64),
+                "w_true_valid_u8": np.ones((g,), dtype=np.uint8),
+            }
+
+        def sample_joint_dfa_worlds_batch(
+            self, _sp: Any, sb: list[bytes], *_args: Any, **kw: Any
+        ) -> dict[str, Any]:
+            wt = kw.get("w_true_u8")
+            seen_calls.append((kw["mode"], wt is not None, None if wt is None else tuple(wt.shape)))
+            g, k = len(sb), int(kw["K"])
+            return {
+                "worlds_4x37": np.zeros((g, k, 4, 37), dtype=np.uint8),
+                "world_valid": np.ones((g, k), dtype=np.uint8),
+                "log_weight_f64": np.zeros((g, k), dtype=np.float64),
+                "w_true_log_w_base_f64": np.zeros((g,), dtype=np.float64),
+                "w_true_valid_u8": np.ones((g,), dtype=np.uint8),
+            }
+
+    class _LegacyNoWTrueMock:
+        def sample_defensive_mis_worlds_batch(
+            self,
+            _sp: Any,
+            sb: list[bytes],
+            _b1: Any,
+            _b2: Any,
+            _sl: Any,
+            *,
+            k_ordinary: int,
+            k_marked_ron: int,
+            k_marked_hv: int,
+            seed: int,
+            genbutsu_3x34: Any,
+            b2_logit_bias: float,
+            b2_is_nwm: bool,
+            alpha_bag: float,
+            alpha_tenpai: float,
+            beta_bag_34: Any,
+            beta_tenpai_34: Any,
+            use_a2_mixture: bool,
+            scarcity_delta: float,
+            non_riichi_genbutsu: bool,
+        ) -> dict[str, Any]:
+            del seed, genbutsu_3x34, b2_logit_bias, b2_is_nwm, alpha_bag, alpha_tenpai
+            del beta_bag_34, beta_tenpai_34, use_a2_mixture, scarcity_delta, non_riichi_genbutsu
+            g, k = len(sb), k_ordinary + k_marked_ron + k_marked_hv
+            return {
+                "worlds_4x37": np.zeros((g, k, 4, 37), dtype=np.uint8),
+                "world_valid": np.ones((g, k), dtype=np.uint8),
+            }
+
+    b1_m = np.full((2, 4, 37), 0.25, dtype=np.float32)
+    b2_m = np.full((2, 3, 34), 0.1, dtype=np.float32)
+    gb_m = np.zeros((2, 3, 34), dtype=np.uint8)
+    wt_m = np.zeros((2, 1, 4, 37), dtype=np.uint8)
+
+    _, _, info_mis = infonce_cli.sample_worlds_batch_b1b2_with_info(
+        _Wave74AMock(),
+        None,
+        [b"a", b"b"],
+        b1_probs=b1_m,
+        b2_wait_probs=b2_m,
+        genbutsu_3x34=gb_m,
+        k_worlds=6,
+        seed=1,
+        defensive_temp=1.35,
+        defensive_count=0,
+        b2_logit_bias=0.0,
+        proposal_mode="defensive_mis",
+        w_true_u8=wt_m,
+    )
+    assert info_mis is not None
+    _, _, info_seq = infonce_cli.sample_worlds_batch_b1b2_with_info(
+        _Wave74AMock(),
+        None,
+        [b"a", b"b"],
+        b1_probs=b1_m,
+        b2_wait_probs=b2_m,
+        genbutsu_3x34=gb_m,
+        k_worlds=6,
+        seed=2,
+        defensive_temp=1.35,
+        defensive_count=0,
+        b2_logit_bias=0.0,
+        proposal_mode="joint_dfa_lpl",
+        joint_dfa_mode="scarcity_seq",
+        w_true_u8=wt_m,
+    )
+    assert info_seq is not None
+    _, _, info_imh = infonce_cli.sample_worlds_batch_b1b2_with_info(
+        _Wave74AMock(),
+        None,
+        [b"a", b"b"],
+        b1_probs=b1_m,
+        b2_wait_probs=b2_m,
+        genbutsu_3x34=gb_m,
+        k_worlds=6,
+        seed=3,
+        defensive_temp=1.35,
+        defensive_count=0,
+        b2_logit_bias=0.0,
+        proposal_mode="joint_dfa_lpl",
+        joint_dfa_mode="scarcity_imh",
+        w_true_u8=wt_m,
+    )
+    assert info_imh is None
+    assert seen_calls == [
+        ("mis", True, (2, 4, 37)),
+        ("scarcity_seq", True, (2, 4, 37)),
+        ("scarcity_imh", False, None),
+    ]
+    w_leg_mis, wv_leg_mis, _ = infonce_cli.sample_worlds_batch_b1b2_with_info(
+        _LegacyNoWTrueMock(),
+        None,
+        [b"a", b"b"],
+        b1_probs=b1_m,
+        b2_wait_probs=b2_m,
+        genbutsu_3x34=gb_m,
+        k_worlds=6,
+        seed=4,
+        defensive_temp=1.35,
+        defensive_count=0,
+        b2_logit_bias=0.0,
+        proposal_mode="defensive_mis",
+        w_true_u8=wt_m,
+    )
+    assert w_leg_mis.shape == (2, 6, 4, 37) and wv_leg_mis.shape == (2, 6)
+
+
+def test_wave74b_lean110_clamping_nan_safety_and_unconditional_metrics() -> None:
+    """Verify Lean Theorem #110 P2 clamping, NaN-safe inactive row gradients, & (1,1) metrics."""
+    rng = np.random.default_rng(7410)
+
+    # 1. Clamp: same-signature candidates across extreme logits never emit negative loss_event.
+    sc_same = jnp.asarray(
+        [
+            [12.34567, 12.34567, 12.34567, -30.0, 0.0, 12.34567],
+            [-5.0, -5.0, -5.0, -5.0, -5.0, -5.0],
+            [0.0, -100.0, -100.0, -100.0, -100.0, -100.0],
+        ],
+        dtype=jnp.float32,
+    )
+    phys_same = jnp.zeros((3, 6, 3, 4), dtype=jnp.uint32)  # all sig_id == 0
+    loss_s, m_s = infonce_cli.telescoping_grouped_infonce_loss_and_metrics(
+        sc_same, phys_same, event_loss_weight=1.0, within_loss_weight=1.0
+    )
+    assert float(m_s["loss_event"]) >= 0.0 and float(m_s["loss_event"]) < 1.0e-6
+    assert float(m_s["loss_within"]) >= 0.0
+    assert abs(float(loss_s) - float(m_s["nce_loss"])) < 1.0e-6
+
+    # 2. NaN-safety on inactive rows (both scores=NaN and score_offset=-inf/NaN).
+    sc_clean = jnp.asarray(rng.normal(0.0, 1.0, size=(3, 5)), dtype=jnp.float32)
+    off_clean = jnp.asarray(rng.normal(0.0, 0.5, size=(3, 5)), dtype=jnp.float32)
+    wv_clean = jnp.ones((3, 5), dtype=jnp.bool_)
+    phys_clean = jnp.zeros((3, 5, 3, 4), dtype=jnp.uint32)
+    phys_clean = phys_clean.at[:, :2, 0, 1].set(jnp.uint32(1))
+
+    sc_nan = jnp.concatenate([sc_clean, jnp.full((1, 5), jnp.nan, dtype=jnp.float32)], axis=0)
+    off_nan = jnp.concatenate(
+        [off_clean, jnp.asarray([[-jnp.inf, jnp.nan, jnp.inf, 0.0, jnp.nan]], dtype=jnp.float32)],
+        axis=0,
+    )
+    wv_nan = jnp.concatenate([wv_clean, jnp.zeros((1, 5), dtype=jnp.bool_)], axis=0)
+    phys_nan = jnp.concatenate([phys_clean, jnp.zeros((1, 5, 3, 4), dtype=jnp.uint32)], axis=0)
+
+    # Telescoping loss & grad check.
+    (l_c_t, m_c_t), g_c_t = jax.value_and_grad(
+        lambda s: infonce_cli.telescoping_grouped_infonce_loss_and_metrics(
+            s, phys_clean, score_offset=off_clean, world_valid=wv_clean
+        ),
+        has_aux=True,
+    )(sc_clean)
+    (l_n_t, m_n_t), g_n_t = jax.value_and_grad(
+        lambda s: infonce_cli.telescoping_grouped_infonce_loss_and_metrics(
+            s, phys_nan, score_offset=off_nan, world_valid=wv_nan
+        ),
+        has_aux=True,
+    )(sc_nan)
+    assert math.isfinite(float(l_n_t)) and bool(jnp.all(jnp.isfinite(g_n_t)))
+    assert abs(float(l_n_t) - float(l_c_t)) < 1.0e-6
+    assert np.allclose(np.asarray(g_n_t[:3]), np.asarray(g_c_t), atol=1.0e-6)
+    assert np.array_equal(np.asarray(g_n_t[3]), np.zeros((5,), dtype=np.float32))
+    for k in ("nce_loss", "loss_event", "loss_within", "grouped_loss", "score_std"):
+        assert math.isfinite(float(m_n_t[k]))
+        assert abs(float(m_n_t[k]) - float(m_c_t[k])) < 1.0e-6
+
+    # Standard InfoNCE loss & grad check.
+    (l_c_s, _), g_c_s = jax.value_and_grad(
+        lambda s: infonce_loss_and_metrics(
+            s, score_offset=off_clean, world_valid=wv_clean, label_smoothing=0.0
+        ),
+        has_aux=True,
+    )(sc_clean)
+    (l_n_s, m_n_s), g_n_s = jax.value_and_grad(
+        lambda s: infonce_loss_and_metrics(
+            s, score_offset=off_nan, world_valid=wv_nan, label_smoothing=0.0
+        ),
+        has_aux=True,
+    )(sc_nan)
+    assert math.isfinite(float(l_n_s)) and bool(jnp.all(jnp.isfinite(g_n_s)))
+    assert abs(float(l_n_s) - float(l_c_s)) < 1.0e-6
+    assert np.allclose(np.asarray(g_n_s[:3]), np.asarray(g_c_s), atol=1.0e-6)
+    assert np.array_equal(np.asarray(g_n_s[3]), np.zeros((5,), dtype=np.float32))
+    assert math.isfinite(float(m_n_s["score_std"]))
+
+    # 3. Exact telescoping identity at (1.0, 1.0): loss_event + loss_within == nce_loss.
+    assert float(m_c_t["loss_event"]) > 0.0 and float(m_c_t["loss_within"]) > 0.0
+    assert abs(float(m_c_t["loss_event"]) + float(m_c_t["loss_within"]) - float(l_c_s)) < 1.0e-6
+    assert abs(float(l_c_t) - float(l_c_s)) < 1.0e-6
+
+
 def main() -> int:
     for fn in (
         test_infonce_param_count_shape_determinism_dropout_and_grads,
@@ -2083,6 +2667,9 @@ def main() -> int:
         test_rank1_physics_augmented_infonce_e2e_and_serve,
         test_infonce_wave24_defensive_frac_default_and_dup_frac_masking,
         test_infonce_wave24_mirror_mixed_ratio_and_uniform_persistent_opps,
+        test_wave74b_lean109_duplicate_multiplicity_unbiasedness,
+        test_wave74b_lean111_defensive_mis_offset_and_k_ord_floor,
+        test_wave74b_lean110_clamping_nan_safety_and_unconditional_metrics,
     ):
         fn()
         print(f"PASS: {fn.__name__}", flush=True)
