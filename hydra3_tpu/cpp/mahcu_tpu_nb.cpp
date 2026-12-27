@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -28,7 +29,7 @@
 #include "ext_eval_pool_tpu.hpp"
 #include "mahcu_tpu_belief_search.hpp"
 #include "mahcu_tpu_pool.hpp"
-#include "v8_joint_dfa_sampler.hpp"
+#include "v8_defensive_mis_sampler.hpp"
 #ifdef HYDRA3_HAS_BC_RUST
 #include "mahcu_tpu_bc.hpp"
 #endif
@@ -4149,6 +4150,883 @@ nb::dict sample_joint_dfa_worlds_batch_py(
     return out;
 }
 
+struct ThreadLocalDefensiveMisState {
+    hydra3::v8_joint_dfa::DefensiveMisWorkspace mis_ws{};
+    std::vector<hydra3::v8_joint_dfa::DefensiveMisSample> samples{};
+};
+
+inline ThreadLocalDefensiveMisState& get_tls_defensive_mis_state() {
+    thread_local std::unique_ptr<ThreadLocalDefensiveMisState> state;
+    if (!state) {
+        state = std::make_unique<ThreadLocalDefensiveMisState>();
+    }
+    return *state;
+}
+
+inline hydra3::v8_joint_dfa::MarkedWaitPartitionWorkspace& get_tls_marked_wait_ws() {
+    thread_local std::unique_ptr<hydra3::v8_joint_dfa::MarkedWaitPartitionWorkspace> ws;
+    if (!ws) {
+        ws = std::make_unique<hydra3::v8_joint_dfa::MarkedWaitPartitionWorkspace>();
+    }
+    return *ws;
+}
+
+inline void parse_opt_shortlist_masks(
+    const nb::object& shortlist_tile_faces,
+    int G,
+    std::vector<std::uint64_t>& out_masks
+) {
+    out_masks.assign(static_cast<std::size_t>(G), 0ULL);
+    if (shortlist_tile_faces.is_none()) {
+        return;
+    }
+    auto arr = nb::cast<nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>>(shortlist_tile_faces);
+    if (arr.ndim() != 2U || static_cast<int>(arr.shape(0)) != G) {
+        throw std::invalid_argument(
+            "sample_defensive_mis_worlds_batch: shortlist_tile_faces must have shape (G, M)"
+        );
+    }
+    const auto dt = arr.dtype();
+    const bool is_i32 =
+        (dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int) && dt.bits == 32U);
+    const bool is_i64 =
+        (dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int) && dt.bits == 64U);
+    if (!is_i32 && !is_i64) {
+        throw std::invalid_argument(
+            "sample_defensive_mis_worlds_batch: shortlist_tile_faces must be contiguous int32[G, M]"
+        );
+    }
+    const std::size_t M = arr.shape(1);
+    if (M == 0U || G == 0) {
+        return;
+    }
+    if (is_i32) {
+        const auto* ptr = static_cast<const std::int32_t*>(arr.data());
+        for (int g = 0; g < G; ++g) {
+            const auto gu = static_cast<std::size_t>(g);
+            std::uint64_t mask = 0ULL;
+            for (std::size_t m = 0U; m < M; ++m) {
+                const std::int32_t f = ptr[gu * M + m];
+                if (f >= kJointDfaFaces) {
+                    throw std::invalid_argument(
+                        "sample_defensive_mis_worlds_batch: shortlist_tile_faces values must be < "
+                        "34"
+                    );
+                }
+                if (f >= 0) {
+                    mask |= (1ULL << static_cast<unsigned>(f));
+                }
+            }
+            out_masks[gu] = mask;
+        }
+    } else {
+        const auto* ptr = static_cast<const std::int64_t*>(arr.data());
+        for (int g = 0; g < G; ++g) {
+            const auto gu = static_cast<std::size_t>(g);
+            std::uint64_t mask = 0ULL;
+            for (std::size_t m = 0U; m < M; ++m) {
+                const std::int64_t f = ptr[gu * M + m];
+                if (f >= static_cast<std::int64_t>(kJointDfaFaces)) {
+                    throw std::invalid_argument(
+                        "sample_defensive_mis_worlds_batch: shortlist_tile_faces values must be < "
+                        "34"
+                    );
+                }
+                if (f >= 0) {
+                    mask |= (1ULL << static_cast<unsigned>(f));
+                }
+            }
+            out_masks[gu] = mask;
+        }
+    }
+}
+
+struct DefensiveMisWorldsBatchWorker {
+    const mahcu::State* roots = nullptr;
+    const mahcu::RuleConfig* rules = nullptr;
+    const float* b1_ptr = nullptr;
+    const float* b2_ptr = nullptr;
+    const std::uint8_t* gb_ptr = nullptr;
+    const std::uint64_t* req_masks_ptr = nullptr;
+    std::uint8_t* out_worlds = nullptr;
+    std::uint8_t* out_valid = nullptr;
+    double* out_log_w_mis = nullptr;
+    double* out_log_w_base = nullptr;
+    std::uint8_t* out_branch_id = nullptr;
+    std::uint8_t* out_in_e = nullptr;
+    std::uint8_t* out_in_v = nullptr;
+    double* out_p_e = nullptr;
+    double* out_p_v = nullptr;
+    std::int32_t* out_target_seat = nullptr;
+    std::atomic<std::int64_t>* dead_end_total = nullptr;
+    std::atomic<std::int64_t>* fallback_total = nullptr;
+    std::atomic<std::int64_t>* raw_riichi_invalid_total = nullptr;
+    int k_ordinary = 128;
+    int k_marked_ron = 32;
+    int k_marked_hv = 32;
+    int K = 192;
+    std::uint64_t seed = 0ULL;
+    float b2_logit_bias = 0.0F;
+    bool b2_is_nwm = false;
+    double alpha_bag = 0.9785;
+    double alpha_tenpai = 0.4271;
+    std::array<double, kJointDfaFaces> beta_bag{};
+    std::array<double, kJointDfaFaces> beta_tenpai{};
+    bool use_a2_mixture = true;
+    double scarcity_delta = 0.25;
+    bool non_riichi_genbutsu = true;
+
+    static bool relax_one_step_mis(
+        hydra3::v8_joint_dfa::Joint3SeatSpec& spec,
+        const bool (&is_rii)[kJointDfaOpps],
+        const std::array<double, kJointDfaFaces> (&theta_bag)[kJointDfaOpps],
+        std::int64_t& loc_fallback,
+        bool& riichi_dropped
+    ) noexcept {
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool target_rii = (pass == 1);
+            for (int s = 0; s < kJointDfaOpps; ++s) {
+                const auto su = static_cast<std::size_t>(s);
+                if (spec.seats[su].tenpai_required && is_rii[s] == target_rii &&
+                    spec.seats[su].genbutsu_mask != 0ULL) {
+                    spec.seats[su].genbutsu_mask = 0ULL;
+                    ++loc_fallback;
+                    return true;
+                }
+            }
+        }
+        for (int pass = 0; pass < 2; ++pass) {
+            const bool target_rii = (pass == 1);
+            for (int s = 0; s < kJointDfaOpps; ++s) {
+                const auto su = static_cast<std::size_t>(s);
+                if (spec.seats[su].tenpai_required && is_rii[s] == target_rii) {
+                    spec.seats[su].tenpai_required = false;
+                    spec.seats[su].use_tenpai_mixture = false;
+                    spec.seats[su].genbutsu_mask = 0ULL;
+                    spec.seats[su].theta = theta_bag[s];
+                    ++loc_fallback;
+                    if (target_rii) {
+                        riichi_dropped = true;
+                    }
+                    return true;
+                }
+            }
+        }
+        for (int s = 0; s < kJointDfaOpps; ++s) {
+            const auto su = static_cast<std::size_t>(s);
+            if (spec.seats[su].use_tenpai_mixture) {
+                spec.seats[su].use_tenpai_mixture = false;
+                spec.seats[su].tenpai_required = false;
+                spec.seats[su].genbutsu_mask = 0ULL;
+                spec.seats[su].theta = theta_bag[s];
+                ++loc_fallback;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void run_root(
+        int g,
+        ThreadLocalDefensiveMisState& tls,
+        const hydra3::v8_dfa::UnifiedTenpaiAutomaton& fast_dfa,
+        const hydra3::v8_joint_dfa::MarkedGenbutsuAutomaton& marked_aut,
+        std::int64_t& loc_dead_ends,
+        std::int64_t& loc_fallback,
+        std::int64_t& loc_raw_riichi_invalid
+    ) const {
+        using hydra3::tpu_host::belief_detail::BeliefGameMeta;
+        using hydra3::tpu_host::belief_detail::build_belief_game_meta;
+        using hydra3::tpu_host::belief_detail::compute_non_riichi_tenpai_prob;
+        using hydra3::tpu_host::belief_detail::hoist_belief_game_meta_caches;
+        using hydra3::tpu_host::belief_detail::red_slot;
+        using hydra3::v8_joint_dfa::DefensiveMisBatchSummary;
+        using hydra3::v8_joint_dfa::DefensiveMisConfig;
+        using hydra3::v8_joint_dfa::DefensiveMisSample;
+        using hydra3::v8_joint_dfa::Joint3SeatSpec;
+
+        const auto gu = static_cast<std::size_t>(g);
+        const auto ku = static_cast<std::size_t>(K);
+        const std::size_t gk0 = gu * ku;
+        const double kNegInf = -std::numeric_limits<double>::infinity();
+
+        out_p_e[gu] = 0.0;
+        out_p_v[gu] = 0.0;
+        for (int k = 0; k < K; ++k) {
+            const std::size_t gk = gk0 + static_cast<std::size_t>(k);
+            out_valid[gk] = 0U;
+            out_log_w_mis[gk] = kNegInf;
+            out_log_w_base[gk] = kNegInf;
+            out_branch_id[gk] = 0U;
+            out_in_e[gk] = 0U;
+            out_in_v[gk] = 0U;
+        }
+
+        const mahcu::State& root = roots[gu];
+        const float* b1_g = (b1_ptr != nullptr) ? (b1_ptr + gu * 148U) : nullptr;
+        const float* b2_g = (b2_ptr != nullptr) ? (b2_ptr + gu * 102U) : nullptr;
+        const std::uint8_t* gb_g = (gb_ptr != nullptr) ? (gb_ptr + gu * 102U) : nullptr;
+
+        BeliefGameMeta meta{};
+        build_belief_game_meta(root, *rules, gb_g, nullptr, meta);
+        hoist_belief_game_meta_caches(meta, b1_g, b2_g, b2_logit_bias, b2_is_nwm);
+
+        std::array<std::uint8_t, kJointDfaFaces> supply34{};
+        for (int f = 0; f < kJointDfaFaces; ++f) {
+            const int rf = red_slot(f);
+            const int cnt = meta.unseen_37[f] + ((rf >= 0) ? meta.unseen_37[rf] : 0);
+            supply34[static_cast<std::size_t>(f)] =
+                static_cast<std::uint8_t>(std::clamp(cnt, 0, 4));
+        }
+
+        // Public omote dora multipliers, exposed meld dora per opponent, and unseen red-5 mask.
+        const int n_dora = mahcu::revealed_omote_dora_count(
+            static_cast<int>(root.round.n_kan_doras),
+            rules->enable_kan_dora
+        );
+        std::array<std::uint8_t, kJointDfaFaces> dora_mult34{};
+        for (int d = 0; d < n_dora; ++d) {
+            const int di = static_cast<int>(root.round.dora_indicators[d]);
+            if (di >= 0 && di < mahcu::kTileTypesWithRed) {
+                const int df = mahcu::dora_of_indicator(mahcu::to_tile_type(di));
+                ++dora_mult34[static_cast<std::size_t>(df)];
+            }
+        }
+        const int hero = static_cast<int>(root.current_player) & 3;
+        const bool use_red = rules->use_red_fives;
+        std::uint8_t opp_d_meld[kJointDfaOpps] = {};
+        for (int s = 0; s < kJointDfaOpps; ++s) {
+            const int op = (hero + 1 + s) & 3;
+            const int op_mc =
+                std::min<int>(static_cast<int>(root.players.meld_counts[op]), mahcu::kMaxMelds);
+            int meld_dora = 0;
+            for (int m = 0; m < op_mc; ++m) {
+                const mahcu::u16 mw = root.players.melds[op][m];
+                if (mahcu::meld_is_empty(mw)) {
+                    continue;
+                }
+                const int tf = mahcu::meld_target_type(mw);
+                if (mahcu::meld_is_chi(mw)) {
+                    const int lo =
+                        mahcu::clamp_int(tf - mahcu::chi_index(mahcu::meld_action(mw)), 0, 31);
+                    meld_dora += static_cast<int>(dora_mult34[static_cast<std::size_t>(lo)]) +
+                        static_cast<int>(dora_mult34[static_cast<std::size_t>(lo + 1)]) +
+                        static_cast<int>(dora_mult34[static_cast<std::size_t>(lo + 2)]);
+                } else if (tf >= 0 && tf < mahcu::kTileTypes) {
+                    const int mult = mahcu::meld_is_kan(mw) ? 4 : 3;
+                    meld_dora += mult * static_cast<int>(dora_mult34[static_cast<std::size_t>(tf)]);
+                }
+                if (use_red && mahcu::meld_contains_red(mw)) {
+                    ++meld_dora;
+                }
+            }
+            opp_d_meld[s] = static_cast<std::uint8_t>(std::clamp(meld_dora, 0, 255));
+        }
+
+        std::uint8_t red_unseen_mask3 = 0U;
+        if (use_red) {
+            for (int m = 0; m < 3; ++m) {
+                if (meta.unseen_37[34 + m] > 0) {
+                    red_unseen_mask3 = static_cast<std::uint8_t>(
+                        red_unseen_mask3 | (1U << static_cast<unsigned>(m))
+                    );
+                }
+            }
+        }
+
+        const std::uint64_t req_wait_mask =
+            (req_masks_ptr != nullptr) ? (req_masks_ptr[gu] & kJointDfaMask34) : 0ULL;
+
+        int rc_o[kJointDfaOpps] = {};
+        bool is_rii[kJointDfaOpps] = {};
+        double p_ten[kJointDfaOpps] = {};
+        for (int s = 0; s < kJointDfaOpps; ++s) {
+            int rc = meta.zone_sz[s];
+            if (!hydra3::v8_dfa::detail::is_valid_rc_o(rc)) {
+                rc = 13 - 3 * std::clamp(meta.opp_melds[s], 0, 4);
+            }
+            rc_o[s] = rc;
+            is_rii[s] = (((meta.riichi_mask >> s) & 1) != 0);
+            if (is_rii[s]) {
+                p_ten[s] = 1.0;
+            } else if (b2_is_nwm) {
+                p_ten[s] = std::clamp(static_cast<double>(meta.p_b2_tenpai[s]), 0.0, 1.0);
+            } else {
+                const float pt = compute_non_riichi_tenpai_prob(
+                    meta.opp_melds[s],
+                    meta.opp_disc_cnt[s],
+                    meta.p_b2_tenpai[s],
+                    false
+                );
+                p_ten[s] = std::clamp(static_cast<double>(pt), 0.0, 1.0);
+            }
+        }
+
+        // Public-only target_seat selection (tie-break lowest seat index).
+        int target_seat = 0;
+        double best_score = kNegInf;
+        for (int s = 0; s < kJointDfaOpps; ++s) {
+            double score_s = p_ten[s];
+            if (is_rii[s]) {
+                score_s += 0.5;
+            }
+            if (b2_g != nullptr && req_wait_mask != 0ULL) {
+                const float* b2_row = b2_g + static_cast<std::size_t>(s) * 34U;
+                double sum_a = 0.0;
+                std::uint64_t bits = req_wait_mask;
+                while (bits != 0ULL) {
+                    const int f = std::countr_zero(bits);
+                    bits &= bits - 1ULL;
+                    const float v = b2_row[f];
+                    if (std::isfinite(v) && v > 0.0F) {
+                        sum_a += static_cast<double>(v);
+                    }
+                }
+                score_s += 0.25 * sum_a;
+            }
+            if (score_s > best_score) {
+                best_score = score_s;
+                target_seat = s;
+            }
+        }
+        out_target_seat[gu] = static_cast<std::int32_t>(target_seat);
+
+        // Gauge-invariant 34-face B1 log-odds matching sample_joint_dfa_worlds_batch.
+        double base_theta[kJointDfaOpps][kJointDfaFaces] = {};
+        if (b1_g != nullptr) {
+            auto safe_b1 = [](float v) noexcept -> double {
+                return std::isfinite(v) ? static_cast<double>(v) : 0.0;
+            };
+            for (int f = 0; f < kJointDfaFaces; ++f) {
+                if (supply34[static_cast<std::size_t>(f)] == 0U) {
+                    continue;
+                }
+                const int rf = red_slot(f);
+                const double cb = static_cast<double>(meta.unseen_37[f]);
+                const double cr = (rf >= 0) ? static_cast<double>(meta.unseen_37[rf]) : 0.0;
+                const double tot = cb + cr;
+                double p34[4] = {};
+                for (int z = 0; z < 4; ++z) {
+                    const float* b1_z = b1_g + static_cast<std::size_t>(z) * 37U;
+                    double pf = safe_b1(b1_z[f]);
+                    if (rf >= 0) {
+                        pf = (tot > 0.0) ? ((cb * safe_b1(b1_z[f]) + cr * safe_b1(b1_z[rf])) / tot)
+                                         : 0.25;
+                    }
+                    p34[z] = std::clamp(pf, 1.0e-6, 1.0);
+                }
+                for (int s = 0; s < kJointDfaOpps; ++s) {
+                    base_theta[s][f] = std::clamp(std::log(p34[s] / p34[3]), -12.0, 12.0);
+                }
+            }
+        }
+
+        std::array<double, kJointDfaFaces> theta_bag[kJointDfaOpps]{};
+        std::array<double, kJointDfaFaces> theta_ten[kJointDfaOpps]{};
+        for (int s = 0; s < kJointDfaOpps; ++s) {
+            for (int f = 0; f < kJointDfaFaces; ++f) {
+                const auto fu = static_cast<std::size_t>(f);
+                theta_bag[s][fu] = alpha_bag * base_theta[s][f] + beta_bag[fu];
+                theta_ten[s][fu] = alpha_tenpai * base_theta[s][f] + beta_tenpai[fu];
+            }
+        }
+
+        Joint3SeatSpec spec{};
+        spec.supply = supply34;
+        for (int s = 0; s < kJointDfaOpps; ++s) {
+            const auto su = static_cast<std::size_t>(s);
+            auto& seat = spec.seats[su];
+            seat.rc_o = rc_o[s];
+            seat.allow_chiitoi = (rc_o[s] == hydra3::v8_joint_dfa::kMaxConcealed);
+            seat.allow_kokushi = (rc_o[s] == hydra3::v8_joint_dfa::kMaxConcealed);
+            seat.mix_shared_theta = false;
+            seat.mix_b0 = 0.0;
+            seat.mix_b1 = 0.0;
+
+            const std::uint64_t nr_gb =
+                non_riichi_genbutsu ? (meta.genb[s] & kJointDfaMask34) : 0ULL;
+            if (is_rii[s]) {
+                seat.tenpai_required = true;
+                seat.use_tenpai_mixture = false;
+                seat.theta = theta_ten[s];
+                seat.genbutsu_mask = meta.genb[s] & kJointDfaMask34;
+            } else if (use_a2_mixture && p_ten[s] > 1.0e-4 && p_ten[s] < 1.0 - 1.0e-4) {
+                seat.tenpai_required = false;
+                seat.use_tenpai_mixture = true;
+                seat.mix_shared_theta = false;
+                seat.theta = theta_bag[s];
+                seat.theta_tenpai = theta_ten[s];
+                seat.genbutsu_mask = nr_gb;
+
+                // Calibrate (mix_b0, mix_b1) so conditional tenpai branch mass matches p_ten[s].
+                auto& calib_ws = tls.mis_ws.joint_ws.seat(0);
+                const bool prep_ok =
+                    calib_ws
+                        .prepare_with_automata(fast_dfa, marked_aut, seat, supply34.data(), true);
+                if (prep_ok && calib_ws.mix_bag_valid() && calib_ws.mix_tenpai_valid()) {
+                    const double log_z_bag = calib_ws.mix_log_z_bag();
+                    const double log_z_ten = calib_ws.mix_log_z_tenpai();
+                    if (std::isfinite(log_z_bag) && std::isfinite(log_z_ten)) {
+                        seat.mix_b0 = 0.0;
+                        seat.mix_b1 = std::clamp(
+                            std::log(p_ten[s] / (1.0 - p_ten[s])) + (log_z_bag - log_z_ten),
+                            -20.0,
+                            20.0
+                        );
+                    } else {
+                        seat.use_tenpai_mixture = false;
+                        seat.tenpai_required = false;
+                    }
+                } else {
+                    seat.use_tenpai_mixture = false;
+                    seat.tenpai_required = false;
+                }
+            } else if (p_ten[s] >= 1.0 - 1.0e-4) {
+                seat.tenpai_required = true;
+                seat.use_tenpai_mixture = false;
+                seat.theta = theta_ten[s];
+                seat.genbutsu_mask = nr_gb;
+            } else {
+                seat.tenpai_required = false;
+                seat.use_tenpai_mixture = false;
+                seat.theta = theta_bag[s];
+                seat.genbutsu_mask = nr_gb;
+            }
+        }
+
+        DefensiveMisConfig cfg{};
+        cfg.target_seat = target_seat;
+        cfg.req_wait_mask = req_wait_mask;
+        cfg.dora_mult34 = dora_mult34;
+        cfg.d_meld = opp_d_meld[target_seat];
+        cfg.red_unseen_mask3 = red_unseen_mask3;
+        cfg.k_ordinary = k_ordinary;
+        cfg.k_marked_ron = k_marked_ron;
+        cfg.k_marked_hv = k_marked_hv;
+        cfg.scarcity_delta = scarcity_delta;
+
+        DefensiveMisBatchSummary summary{};
+        auto try_sample = [&]() -> bool {
+            std::uint64_t rng = derive_joint_root_seed(seed, g);
+            return hydra3::v8_joint_dfa::sample_3seat_defensive_mis_batch(
+                       fast_dfa,
+                       marked_aut,
+                       spec,
+                       cfg,
+                       tls.mis_ws,
+                       rng,
+                       tls.samples,
+                       summary
+                   ) &&
+                summary.ok;
+        };
+
+        bool riichi_dropped = false;
+        bool ok = try_sample();
+        if (!ok) {
+            bool relaxed_any = false;
+            for (int s = 0; s < kJointDfaOpps; ++s) {
+                const auto su = static_cast<std::size_t>(s);
+                if (!spec.seats[su].tenpai_required || spec.seats[su].genbutsu_mask == 0ULL) {
+                    continue;
+                }
+                if (!tls.mis_ws.joint_ws.seat(0).prepare_with_automata(
+                        fast_dfa,
+                        marked_aut,
+                        spec.seats[su],
+                        spec.supply.data(),
+                        true
+                    )) {
+                    spec.seats[su].genbutsu_mask = 0ULL;
+                    ++loc_fallback;
+                    relaxed_any = true;
+                }
+            }
+            if (relaxed_any) {
+                ok = try_sample();
+            }
+            for (int pass = 0; !ok && pass < 2; ++pass) {
+                const bool target_rii = (pass == 1);
+                relaxed_any = false;
+                for (int s = 0; s < kJointDfaOpps; ++s) {
+                    const auto su = static_cast<std::size_t>(s);
+                    if (!spec.seats[su].tenpai_required || is_rii[s] != target_rii) {
+                        continue;
+                    }
+                    if (!tls.mis_ws.joint_ws.seat(0).prepare_with_automata(
+                            fast_dfa,
+                            marked_aut,
+                            spec.seats[su],
+                            spec.supply.data(),
+                            true
+                        )) {
+                        spec.seats[su].tenpai_required = false;
+                        spec.seats[su].use_tenpai_mixture = false;
+                        spec.seats[su].genbutsu_mask = 0ULL;
+                        spec.seats[su].theta = theta_bag[s];
+                        ++loc_fallback;
+                        if (target_rii) {
+                            riichi_dropped = true;
+                        }
+                        relaxed_any = true;
+                    }
+                }
+                if (relaxed_any) {
+                    ok = try_sample();
+                }
+            }
+            while (!ok &&
+                   relax_one_step_mis(spec, is_rii, theta_bag, loc_fallback, riichi_dropped)) {
+                ok = try_sample();
+            }
+        }
+        if (riichi_dropped) {
+            ++loc_raw_riichi_invalid;
+        }
+        if (!ok) {
+            loc_dead_ends += static_cast<std::int64_t>(K);
+            return;
+        }
+
+        out_p_e[gu] = summary.p_e;
+        out_p_v[gu] = summary.p_v;
+        loc_dead_ends += static_cast<std::int64_t>(summary.dead_end_count);
+
+        const int n_out = std::min(K, static_cast<int>(tls.samples.size()));
+        for (int k = 0; k < n_out; ++k) {
+            const DefensiveMisSample& samp = tls.samples[static_cast<std::size_t>(k)];
+            const std::size_t gk = gk0 + static_cast<std::size_t>(k);
+            out_branch_id[gk] = samp.branch_id;
+            if (!samp.valid) {
+                continue;
+            }
+            std::uint8_t* dst = out_worlds + gk * 148U;
+            for (int s = 0; s < kJointDfaOpps; ++s) {
+                std::memcpy(dst + static_cast<std::size_t>(s) * 37U, samp.hands37[s], 37U);
+            }
+            std::memcpy(dst + 3U * 37U, samp.wall37, 37U);
+            out_valid[gk] = 1U;
+            out_log_w_mis[gk] = samp.log_w_mis;
+            out_log_w_base[gk] = samp.log_w_base;
+            out_in_e[gk] = samp.in_e ? 1U : 0U;
+            out_in_v[gk] = samp.in_v ? 1U : 0U;
+        }
+    }
+
+    void operator()(int lo, int hi) const {
+        ThreadLocalDefensiveMisState& tls = get_tls_defensive_mis_state();
+        const auto& fast_dfa = hydra3::v8_dfa::UnifiedTenpaiAutomaton::global();
+        const auto& marked_aut = hydra3::v8_joint_dfa::MarkedGenbutsuAutomaton::global();
+        std::int64_t loc_dead_ends = 0;
+        std::int64_t loc_fallback = 0;
+        std::int64_t loc_raw_riichi_invalid = 0;
+        for (int g = lo; g < hi; ++g) {
+            run_root(
+                g,
+                tls,
+                fast_dfa,
+                marked_aut,
+                loc_dead_ends,
+                loc_fallback,
+                loc_raw_riichi_invalid
+            );
+        }
+        dead_end_total->fetch_add(loc_dead_ends, std::memory_order_relaxed);
+        fallback_total->fetch_add(loc_fallback, std::memory_order_relaxed);
+        raw_riichi_invalid_total->fetch_add(loc_raw_riichi_invalid, std::memory_order_relaxed);
+    }
+};
+
+nb::dict sample_defensive_mis_worlds_batch_py(
+    BeliefSearchPool& sp,
+    const nb::object& state_bytes_list,
+    const nb::object& b1_probs,
+    const nb::object& b2_probs,
+    const nb::object& shortlist_tile_faces,
+    int k_ordinary,
+    int k_marked_ron,
+    int k_marked_hv,
+    std::uint64_t seed,
+    const nb::object& genbutsu_3x34,
+    float b2_logit_bias,
+    bool b2_is_nwm,
+    double alpha_bag,
+    double alpha_tenpai,
+    const nb::object& beta_bag_34,
+    const nb::object& beta_tenpai_34,
+    bool use_a2_mixture,
+    double scarcity_delta,
+    bool non_riichi_genbutsu
+) {
+    const std::vector<mahcu::State> roots =
+        parse_state_bytes_list(state_bytes_list, "sample_defensive_mis_worlds_batch");
+    const int G = static_cast<int>(roots.size());
+    const auto gu = static_cast<std::size_t>(G);
+
+    if (k_ordinary < 1) {
+        throw std::invalid_argument("sample_defensive_mis_worlds_batch: k_ordinary must be >= 1");
+    }
+    if (k_marked_ron < 0) {
+        throw std::invalid_argument("sample_defensive_mis_worlds_batch: k_marked_ron must be >= 0");
+    }
+    if (k_marked_hv < 0) {
+        throw std::invalid_argument("sample_defensive_mis_worlds_batch: k_marked_hv must be >= 0");
+    }
+    const std::int64_t k_tot64 = static_cast<std::int64_t>(k_ordinary) +
+        static_cast<std::int64_t>(k_marked_ron) + static_cast<std::int64_t>(k_marked_hv);
+    if (k_tot64 <= 0 || k_tot64 > static_cast<std::int64_t>(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument(
+            "sample_defensive_mis_worlds_batch: total K out of valid range"
+        );
+    }
+    const int K = static_cast<int>(k_tot64);
+    if (!std::isfinite(scarcity_delta) || scarcity_delta <= 0.0 || scarcity_delta > 1.0) {
+        throw std::invalid_argument(
+            "sample_defensive_mis_worlds_batch: scarcity_delta must be in (0, 1]"
+        );
+    }
+    if (!std::isfinite(b2_logit_bias) || !std::isfinite(alpha_bag) ||
+        !std::isfinite(alpha_tenpai)) {
+        throw std::invalid_argument(
+            "sample_defensive_mis_worlds_batch: b2_logit_bias, alpha_bag, and alpha_tenpai must "
+            "be finite"
+        );
+    }
+
+    nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> h_b1, h_b2, h_gb;
+    const float* p_b1 = parse_opt_f32_flat(b1_probs, gu * 148U, "b1_probs", h_b1);
+    const float* p_b2 = parse_opt_f32_flat(b2_probs, gu * 102U, "b2_probs", h_b2);
+    const std::uint8_t* p_gb = parse_opt_u8_flat(genbutsu_3x34, gu * 102U, "genbutsu_3x34", h_gb);
+
+    std::vector<std::uint64_t> req_masks;
+    parse_opt_shortlist_masks(shortlist_tile_faces, G, req_masks);
+
+    std::array<double, kJointDfaFaces> beta_bag{};
+    std::array<double, kJointDfaFaces> beta_tenpai{};
+    parse_opt_f64_34(beta_bag_34, "beta_bag_34", beta_bag);
+    parse_opt_f64_34(beta_tenpai_34, "beta_tenpai_34", beta_tenpai);
+
+    const auto ku = static_cast<std::size_t>(K);
+    const std::size_t gk = gu * ku;
+    auto worlds_buf = std::make_unique<std::uint8_t[]>(std::max<std::size_t>(1U, gk * 148U));
+    auto valid_buf = std::make_unique<std::uint8_t[]>(std::max<std::size_t>(1U, gk));
+    auto log_w_mis_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gk));
+    auto log_w_base_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gk));
+    auto branch_id_buf = std::make_unique<std::uint8_t[]>(std::max<std::size_t>(1U, gk));
+    auto in_e_buf = std::make_unique<std::uint8_t[]>(std::max<std::size_t>(1U, gk));
+    auto in_v_buf = std::make_unique<std::uint8_t[]>(std::max<std::size_t>(1U, gk));
+    auto p_e_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu));
+    auto p_v_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu));
+    auto target_seat_buf = std::make_unique<std::int32_t[]>(std::max<std::size_t>(1U, gu));
+
+    std::atomic<std::int64_t> dead_end_total{0};
+    std::atomic<std::int64_t> fallback_total{0};
+    std::atomic<std::int64_t> raw_riichi_invalid_total{0};
+
+    if (G > 0) {
+        DefensiveMisWorldsBatchWorker worker{};
+        worker.roots = roots.data();
+        worker.rules = &sp.rules();
+        worker.b1_ptr = p_b1;
+        worker.b2_ptr = p_b2;
+        worker.gb_ptr = p_gb;
+        worker.req_masks_ptr = req_masks.data();
+        worker.out_worlds = worlds_buf.get();
+        worker.out_valid = valid_buf.get();
+        worker.out_log_w_mis = log_w_mis_buf.get();
+        worker.out_log_w_base = log_w_base_buf.get();
+        worker.out_branch_id = branch_id_buf.get();
+        worker.out_in_e = in_e_buf.get();
+        worker.out_in_v = in_v_buf.get();
+        worker.out_p_e = p_e_buf.get();
+        worker.out_p_v = p_v_buf.get();
+        worker.out_target_seat = target_seat_buf.get();
+        worker.dead_end_total = &dead_end_total;
+        worker.fallback_total = &fallback_total;
+        worker.raw_riichi_invalid_total = &raw_riichi_invalid_total;
+        worker.k_ordinary = k_ordinary;
+        worker.k_marked_ron = k_marked_ron;
+        worker.k_marked_hv = k_marked_hv;
+        worker.K = K;
+        worker.seed = seed;
+        worker.b2_logit_bias = b2_logit_bias;
+        worker.b2_is_nwm = b2_is_nwm;
+        worker.alpha_bag = alpha_bag;
+        worker.alpha_tenpai = alpha_tenpai;
+        worker.beta_bag = beta_bag;
+        worker.beta_tenpai = beta_tenpai;
+        worker.use_a2_mixture = use_a2_mixture;
+        worker.scarcity_delta = scarcity_delta;
+        worker.non_riichi_genbutsu = non_riichi_genbutsu;
+
+        nb::gil_scoped_release release;
+        (void)hydra3::v8_dfa::UnifiedTenpaiAutomaton::global();
+        (void)hydra3::v8_joint_dfa::MarkedGenbutsuAutomaton::global();
+        (void)hydra3::v8_joint_dfa::HalfSuitGenbutsuWitness::global();
+        if (sp.num_threads() <= 1 || G <= 1) {
+            worker(0, G);
+        } else {
+            sp.pool().parallel_for_dynamic(G, 1, worker);
+        }
+    }
+
+    nb::dict out;
+    out["worlds_4x37"] = wrap_owned_nd(worlds_buf, {gu, ku, 4U, 37U});
+    out["world_valid"] = wrap_owned_nd(valid_buf, {gu, ku});
+    out["log_w_mis_f64"] = wrap_owned_nd(log_w_mis_buf, {gu, ku});
+    out["log_w_base_f64"] = wrap_owned_nd(log_w_base_buf, {gu, ku});
+    out["branch_id_u8"] = wrap_owned_nd(branch_id_buf, {gu, ku});
+    out["in_e_u8"] = wrap_owned_nd(in_e_buf, {gu, ku});
+    out["in_v_u8"] = wrap_owned_nd(in_v_buf, {gu, ku});
+    out["p_e_f64"] = wrap_owned_nd(p_e_buf, {gu});
+    out["p_v_f64"] = wrap_owned_nd(p_v_buf, {gu});
+    out["target_seat_i32"] = wrap_owned_nd(target_seat_buf, {gu});
+    out["dead_end_count"] = nb::int_(dead_end_total.load(std::memory_order_relaxed));
+    out["fallback_count"] = nb::int_(fallback_total.load(std::memory_order_relaxed));
+    out["raw_riichi_invalid"] = nb::int_(raw_riichi_invalid_total.load(std::memory_order_relaxed));
+    return out;
+}
+
+struct MarkedWait4CellBatchWorker {
+    const std::uint8_t* supply_ptr = nullptr;
+    const std::int32_t* rc_o_ptr = nullptr;
+    const double* theta_ptr = nullptr;
+    const std::uint64_t* genbutsu_ptr = nullptr;
+    const std::int32_t* face_f_ptr = nullptr;
+    const std::int32_t* face_g_ptr = nullptr;
+    double* out_probs_4 = nullptr;
+    std::uint8_t* out_valid = nullptr;
+    bool allow_chiitoi = true;
+    bool allow_kokushi = true;
+    bool include_copy_mult = true;
+
+    void operator()(int lo, int hi) const {
+        auto& ws = get_tls_marked_wait_ws();
+        const auto& aut = hydra3::v8_joint_dfa::MarkedGenbutsuAutomaton::global();
+        std::array<double, kJointDfaFaces> theta{};
+        for (int g = lo; g < hi; ++g) {
+            const auto gu = static_cast<std::size_t>(g);
+            double* p4 = out_probs_4 + gu * 4U;
+            p4[0] = 0.0;
+            p4[1] = 0.0;
+            p4[2] = 0.0;
+            p4[3] = 0.0;
+            out_valid[gu] = 0U;
+
+            std::memcpy(
+                theta.data(),
+                theta_ptr + gu * static_cast<std::size_t>(kJointDfaFaces),
+                static_cast<std::size_t>(kJointDfaFaces) * sizeof(double)
+            );
+            const std::uint64_t gm =
+                (genbutsu_ptr != nullptr) ? (genbutsu_ptr[gu] & kJointDfaMask34) : 0ULL;
+
+            hydra3::v8_joint_dfa::TwoActionFourCellResult res{};
+            if (!ws.compute_two_action_4cell(
+                    aut,
+                    rc_o_ptr[gu],
+                    supply_ptr + gu * static_cast<std::size_t>(kJointDfaFaces),
+                    theta,
+                    gm,
+                    face_f_ptr[gu],
+                    face_g_ptr[gu],
+                    res,
+                    allow_chiitoi,
+                    allow_kokushi,
+                    include_copy_mult
+                ) ||
+                !res.valid) {
+                continue;
+            }
+            p4[0] = res.p_fn_gn;
+            p4[1] = res.p_fp_gn;
+            p4[2] = res.p_fn_gp;
+            p4[3] = res.p_fp_gp;
+            out_valid[gu] = 1U;
+        }
+    }
+};
+
+nb::dict marked_wait_4cell_batch_py(
+    nb::ndarray<const std::uint8_t, nb::shape<-1, 34>, nb::c_contig, nb::device::cpu> supply_u8,
+    nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> rc_o_i32,
+    nb::ndarray<const double, nb::shape<-1, 34>, nb::c_contig, nb::device::cpu> theta_f64,
+    const nb::object& genbutsu_u64,
+    nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> face_f_i32,
+    nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> face_g_i32,
+    bool allow_chiitoi,
+    bool allow_kokushi,
+    bool include_copy_mult,
+    int num_threads
+) {
+    const int G = static_cast<int>(supply_u8.shape(0));
+    if (static_cast<int>(rc_o_i32.shape(0)) != G) {
+        throw std::invalid_argument("marked_wait_4cell_batch: rc_o_i32 length must equal G");
+    }
+    if (static_cast<int>(theta_f64.shape(0)) != G) {
+        throw std::invalid_argument(
+            "marked_wait_4cell_batch: theta_f64 first dimension must equal G"
+        );
+    }
+    if (static_cast<int>(face_f_i32.shape(0)) != G) {
+        throw std::invalid_argument("marked_wait_4cell_batch: face_f_i32 length must equal G");
+    }
+    if (static_cast<int>(face_g_i32.shape(0)) != G) {
+        throw std::invalid_argument("marked_wait_4cell_batch: face_g_i32 length must equal G");
+    }
+
+    nb::ndarray<const std::uint64_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> gb_arr;
+    const std::uint64_t* gb_ptr = nullptr;
+    if (!genbutsu_u64.is_none()) {
+        gb_arr = nb::cast<
+            nb::ndarray<const std::uint64_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>>(
+            genbutsu_u64
+        );
+        if (static_cast<int>(gb_arr.shape(0)) != G) {
+            throw std::invalid_argument(
+                "marked_wait_4cell_batch: genbutsu_u64 length must equal G"
+            );
+        }
+        gb_ptr = gb_arr.data();
+    }
+
+    const int eff_threads = resolve_joint_num_threads(num_threads, G, "marked_wait_4cell_batch");
+
+    const auto gu = static_cast<std::size_t>(G);
+    auto probs_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu * 4U));
+    auto valid_buf = std::make_unique<std::uint8_t[]>(std::max<std::size_t>(1U, gu));
+
+    if (G > 0) {
+        MarkedWait4CellBatchWorker worker{};
+        worker.supply_ptr = supply_u8.data();
+        worker.rc_o_ptr = rc_o_i32.data();
+        worker.theta_ptr = theta_f64.data();
+        worker.genbutsu_ptr = gb_ptr;
+        worker.face_f_ptr = face_f_i32.data();
+        worker.face_g_ptr = face_g_i32.data();
+        worker.out_probs_4 = probs_buf.get();
+        worker.out_valid = valid_buf.get();
+        worker.allow_chiitoi = allow_chiitoi;
+        worker.allow_kokushi = allow_kokushi;
+        worker.include_copy_mult = include_copy_mult;
+
+        nb::gil_scoped_release release;
+        (void)hydra3::v8_joint_dfa::MarkedGenbutsuAutomaton::global();
+        if (eff_threads <= 1) {
+            worker(0, G);
+        } else {
+            JointDfaPoolLease lease(eff_threads);
+            const int chunk = std::max(1, std::min(16, G / (eff_threads * 4)));
+            lease.pool->parallel_for_dynamic(G, chunk, worker);
+        }
+    }
+
+    nb::dict out;
+    out["probs_4"] = wrap_owned_nd(probs_buf, {gu, 4U});
+    out["valid_u8"] = wrap_owned_nd(valid_buf, {gu});
+    return out;
+}
+
 }  // namespace
 
 NB_MODULE(_mahcu_tpu_ext, m) {
@@ -7914,6 +8792,52 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         "Sample Stage-7 L_PL-calibrated Scarcity 3-Seat Joint DFA worlds [G, K, 4, 37] with "
         "stratified <=8-mode P(tenpai) mixtures, automatic empty-support furiten relaxation, "
         "and B1-weighted red-five 34->37 physical lifting."
+    );
+
+    m.def(
+        "sample_defensive_mis_worlds_batch",
+        &sample_defensive_mis_worlds_batch_py,
+        nb::arg("sp"),
+        nb::arg("state_bytes_list"),
+        nb::arg("b1_probs") = nb::none(),
+        nb::arg("b2_probs") = nb::none(),
+        nb::arg("shortlist_tile_faces") = nb::none(),
+        nb::kw_only(),
+        nb::arg("k_ordinary") = 128,
+        nb::arg("k_marked_ron") = 32,
+        nb::arg("k_marked_hv") = 32,
+        nb::arg("seed") = 0ULL,
+        nb::arg("genbutsu_3x34") = nb::none(),
+        nb::arg("b2_logit_bias") = 0.0F,
+        nb::arg("b2_is_nwm") = false,
+        nb::arg("alpha_bag") = 0.9785,
+        nb::arg("alpha_tenpai") = 0.4271,
+        nb::arg("beta_bag_34") = nb::none(),
+        nb::arg("beta_tenpai_34") = nb::none(),
+        nb::arg("use_a2_mixture") = true,
+        nb::arg("scarcity_delta") = 0.25,
+        nb::arg("non_riichi_genbutsu") = true,
+        "Sample Deep Report #6 Primitives A2+A3+A4+A5 3-seat Defensive MIS worlds [G, K, 4, 37] "
+        "with exact balance-heuristic log-weights, calibrated A2 bag+tenpai mixtures, forced-wait "
+        "Ron & high-dora (dora>=3) branches, and zero-retry dead-end semantics."
+    );
+
+    m.def(
+        "marked_wait_4cell_batch",
+        &marked_wait_4cell_batch_py,
+        nb::arg("supply_u8"),
+        nb::arg("rc_o_i32"),
+        nb::arg("theta_f64"),
+        nb::arg("genbutsu_u64").none(),
+        nb::arg("face_f_i32"),
+        nb::arg("face_g_i32"),
+        nb::kw_only(),
+        nb::arg("allow_chiitoi") = true,
+        nb::arg("allow_kokushi") = true,
+        nb::arg("include_copy_mult") = true,
+        nb::arg("num_threads") = 0,
+        "Compute exact Report #6 Primitive A3 two-action 4-cell marked-wait simplex probabilities "
+        "(p_fn_gn, p_fp_gn, p_fn_gp, p_fp_gp) across G single-seat configurations."
     );
 
     m.attr("STEP_STATS_EXT_COUNT") = nb::int_(kStepStatsExtCount);

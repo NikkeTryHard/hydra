@@ -18,8 +18,14 @@ from typing import Any
 
 import numpy as np
 
-VALID_PROPOSAL_MODES: tuple[str, ...] = ("", "legacy", "constructive", "joint_dfa_lpl")
-VALID_RESAMPLERS: tuple[str, ...] = ("", "vdc", "box_split_cube")
+VALID_PROPOSAL_MODES: tuple[str, ...] = (
+    "",
+    "legacy",
+    "constructive",
+    "joint_dfa_lpl",
+    "defensive_mis",
+)
+VALID_RESAMPLERS: tuple[str, ...] = ("", "vdc", "box_split_cube", "rank_cube")
 VALID_JOINT_DFA_MODES: tuple[str, ...] = ("scarcity_imh", "scarcity_seq")
 
 _ORPHANS_13: tuple[int, ...] = (0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33)
@@ -157,23 +163,39 @@ def load_lpl_calibration_cached(path: str = "") -> LplCalibrationParams:
 
 
 def resolve_proposal_mode(proposal_mode: str, constructive_tenpai: bool) -> str:
-    """Resolve effective proposal mode (`legacy` | `constructive` | `joint_dfa_lpl`)."""
+    """Resolve effective proposal mode (`legacy` | `constructive` | `joint_dfa_lpl` | `defensive_mis`)."""
     pm = str(proposal_mode or "").strip().lower()
     if pm == "":
         return "constructive" if bool(constructive_tenpai) else "legacy"
-    if pm in ("legacy", "constructive", "joint_dfa_lpl"):
+    if pm in ("legacy", "constructive", "joint_dfa_lpl", "defensive_mis"):
         return pm
     raise ValueError(f"Unsupported --proposal-mode={proposal_mode!r}; valid={VALID_PROPOSAL_MODES}")
 
 
 def resolve_resampler(resampler: str, cube_compress: bool) -> str:
-    """Resolve effective world resampler (`vdc` | `box_split_cube`)."""
+    """Resolve effective world resampler (`vdc` | `box_split_cube` | `rank_cube`)."""
     rm = str(resampler or "").strip().lower()
     if rm == "":
         return "box_split_cube" if bool(cube_compress) else "vdc"
-    if rm in ("vdc", "box_split_cube"):
+    if rm in ("vdc", "box_split_cube", "rank_cube"):
         return rm
     raise ValueError(f"Unsupported --resampler={resampler!r}; valid={VALID_RESAMPLERS}")
+
+
+def split_defensive_mis_budget(k_prop: int) -> tuple[int, int, int]:
+    """Split proposal budget `k_prop` into `(k_ordinary, k_marked_ron, k_marked_hv)`.
+
+    Maps `192 -> (128, 32, 32)` and guarantees `k_ord + k_ron + k_hv == k_prop` with
+    strict Defensive MIS ordinary weight `k_ord / k_prop >= 2/3` (`w_mis / w_base <= 3/2`).
+    """
+    k_i = int(k_prop)
+    if k_i <= 0:
+        raise ValueError(f"k_prop must be > 0, got {k_prop!r}")
+    k_ord = max(1, (2 * k_i + 2) // 3)
+    k_rem = k_i - k_ord
+    k_ron = k_rem // 2
+    k_hv = k_rem - k_ron
+    return k_ord, k_ron, k_hv
 
 
 def sample_joint_dfa_lpl_worlds(
@@ -278,5 +300,163 @@ def sample_joint_dfa_lpl_worlds(
         "accept_rate_f64": acc,
         "fallback_count": int(raw.get("fallback_count", 0)),
         "active_modes_total": int(raw.get("active_modes_total", 0)),
+        "raw_riichi_invalid": int(raw.get("raw_riichi_invalid", 0)),
+    }
+
+
+def sample_defensive_mis_worlds(
+    mext: Any,
+    sp: Any,
+    sb_list: list[bytes],
+    b1_probs: np.ndarray | None,
+    b2_wait_probs: np.ndarray | None,
+    shortlist_tile_faces: np.ndarray | None,
+    *,
+    k_sample: int,
+    seed: int,
+    genbutsu_3x34: np.ndarray | None,
+    b2_logit_bias: float,
+    b2_is_nwm: bool,
+    lpl: LplCalibrationParams,
+    use_a2_mixture: bool = True,
+    scarcity_delta: float = 0.25,
+    non_riichi_genbutsu: bool = True,
+    k_ordinary: int | None = None,
+    k_marked_ron: int | None = None,
+    k_marked_hv: int | None = None,
+) -> dict[str, Any]:
+    """Validate C-contiguous arrays and invoke C++ `mext.sample_defensive_mis_worlds_batch`."""
+    if k_ordinary is None and k_marked_ron is None and k_marked_hv is None:
+        k_ord, k_ron, k_hv = split_defensive_mis_budget(int(k_sample))
+    else:
+        if k_ordinary is None or k_marked_ron is None or k_marked_hv is None:
+            raise ValueError("k_ordinary, k_marked_ron, and k_marked_hv must all be set or None")
+        k_ord, k_ron, k_hv = int(k_ordinary), int(k_marked_ron), int(k_marked_hv)
+        if min(k_ord, k_ron, k_hv) < 0 or (k_ord + k_ron + k_hv) <= 0:
+            raise ValueError(
+                f"Invalid defensive MIS budget ({k_ord}, {k_ron}, {k_hv}); sum must be > 0"
+            )
+    k_tot = k_ord + k_ron + k_hv
+    g_cnt = len(sb_list)
+    b1_in: np.ndarray | None = None
+    if b1_probs is not None:
+        b1_in = np.ascontiguousarray(b1_probs, dtype=np.float32)
+        if b1_in.shape != (g_cnt, 4, 37) or not bool(np.all(np.isfinite(b1_in))):
+            raise ValueError(f"b1_probs must be finite float32[{g_cnt}, 4, 37], got {b1_in.shape}")
+    b2_in: np.ndarray | None = None
+    if b2_wait_probs is not None:
+        b2_in = np.ascontiguousarray(b2_wait_probs, dtype=np.float32)
+        if b2_in.shape != (g_cnt, 3, 34) or not bool(np.all(np.isfinite(b2_in))):
+            raise ValueError(
+                f"b2_wait_probs must be finite float32[{g_cnt}, 3, 34], got {b2_in.shape}"
+            )
+    sl_in: np.ndarray | None = None
+    if shortlist_tile_faces is not None:
+        sl_arr = np.asarray(shortlist_tile_faces, dtype=np.int32)
+        if sl_arr.ndim == 1:
+            if sl_arr.shape[0] != g_cnt:
+                raise ValueError(f"1D shortlist_tile_faces length {sl_arr.shape[0]} != G={g_cnt}")
+            sl_in = np.ascontiguousarray(sl_arr[:, None], dtype=np.int32)
+        elif sl_arr.ndim == 2 and sl_arr.shape[0] == g_cnt:
+            sl_in = np.ascontiguousarray(sl_arr, dtype=np.int32)
+        else:
+            raise ValueError(
+                f"shortlist_tile_faces must have shape ({g_cnt}, M), got {sl_arr.shape}"
+            )
+    genb_in: np.ndarray | None = None
+    if genbutsu_3x34 is not None:
+        genb_in = np.ascontiguousarray(genbutsu_3x34, dtype=np.uint8)
+        if genb_in.shape != (g_cnt, 3, 34):
+            raise ValueError(f"genbutsu_3x34 must have shape ({g_cnt}, 3, 34), got {genb_in.shape}")
+
+    eff_nwm = bool(b2_is_nwm)
+    eff_bias = 0.0 if eff_nwm else float(b2_logit_bias)
+    if not math.isfinite(eff_bias):
+        raise ValueError(f"b2_logit_bias must be finite, got {b2_logit_bias!r}")
+    delta_f = float(scarcity_delta)
+    if (not math.isfinite(delta_f)) or not (0.0 < delta_f <= 1.0):
+        raise ValueError(f"scarcity_delta must be finite in (0.0, 1.0], got {scarcity_delta!r}")
+
+    beta_bag = (
+        None if lpl.beta_bag_34 is None else np.ascontiguousarray(lpl.beta_bag_34, dtype=np.float64)
+    )
+    beta_ten = (
+        None
+        if lpl.beta_tenpai_34 is None
+        else np.ascontiguousarray(lpl.beta_tenpai_34, dtype=np.float64)
+    )
+
+    raw = mext.sample_defensive_mis_worlds_batch(
+        sp,
+        sb_list,
+        b1_in,
+        b2_in,
+        sl_in,
+        k_ordinary=k_ord,
+        k_marked_ron=k_ron,
+        k_marked_hv=k_hv,
+        seed=int(seed),
+        genbutsu_3x34=genb_in,
+        b2_logit_bias=eff_bias,
+        b2_is_nwm=eff_nwm,
+        alpha_bag=float(lpl.alpha_bag),
+        alpha_tenpai=float(lpl.alpha_tenpai),
+        beta_bag_34=beta_bag,
+        beta_tenpai_34=beta_ten,
+        use_a2_mixture=bool(use_a2_mixture),
+        scarcity_delta=delta_f,
+        non_riichi_genbutsu=bool(non_riichi_genbutsu),
+    )
+    worlds = np.ascontiguousarray(raw["worlds_4x37"], dtype=np.uint8)
+    wv = np.ascontiguousarray(raw["world_valid"], dtype=np.uint8)
+    lw_mis = np.ascontiguousarray(raw["log_w_mis_f64"], dtype=np.float64)
+    lw_base = np.ascontiguousarray(raw["log_w_base_f64"], dtype=np.float64)
+    branch_id = np.ascontiguousarray(raw["branch_id_u8"], dtype=np.uint8)
+    in_e = np.ascontiguousarray(raw["in_e_u8"], dtype=np.uint8)
+    in_v = np.ascontiguousarray(raw["in_v_u8"], dtype=np.uint8)
+    p_e = np.ascontiguousarray(raw["p_e_f64"], dtype=np.float64)
+    p_v = np.ascontiguousarray(raw["p_v_f64"], dtype=np.float64)
+    target_seat = np.ascontiguousarray(raw["target_seat_i32"], dtype=np.int32)
+    if (
+        worlds.shape != (g_cnt, k_tot, 4, 37)
+        or wv.shape != (g_cnt, k_tot)
+        or lw_mis.shape != (g_cnt, k_tot)
+        or lw_base.shape != (g_cnt, k_tot)
+        or branch_id.shape != (g_cnt, k_tot)
+        or in_e.shape != (g_cnt, k_tot)
+        or in_v.shape != (g_cnt, k_tot)
+    ):
+        raise ValueError(
+            f"Unexpected sample_defensive_mis_worlds_batch shapes: worlds={worlds.shape}, "
+            f"world_valid={wv.shape}, log_w_mis_f64={lw_mis.shape}, branch_id={branch_id.shape}"
+        )
+    if (
+        p_e.shape != (g_cnt,)
+        or p_v.shape != (g_cnt,)
+        or target_seat.shape != (g_cnt,)
+        or not bool(np.all(np.isfinite(p_e)))
+        or not bool(np.all(np.isfinite(p_v)))
+    ):
+        raise ValueError(
+            f"Unexpected per-root shapes/values in sample_defensive_mis_worlds_batch: "
+            f"p_e={p_e.shape}, p_v={p_v.shape}, target_seat={target_seat.shape}"
+        )
+    if bool(np.any((wv > 0) & (~np.isfinite(lw_mis)))):
+        raise ValueError("sample_defensive_mis_worlds_batch returned non-finite log_w_mis_f64")
+    if bool(np.any((wv > 0) & (~np.isfinite(lw_base)))):
+        raise ValueError("sample_defensive_mis_worlds_batch returned non-finite log_w_base_f64")
+    return {
+        "worlds_4x37": worlds,
+        "world_valid": wv,
+        "log_w_mis_f64": lw_mis,
+        "log_w_base_f64": lw_base,
+        "branch_id_u8": branch_id,
+        "in_e_u8": in_e,
+        "in_v_u8": in_v,
+        "p_e_f64": p_e,
+        "p_v_f64": p_v,
+        "target_seat_i32": target_seat,
+        "dead_end_count": int(raw.get("dead_end_count", 0)),
+        "fallback_count": int(raw.get("fallback_count", 0)),
         "raw_riichi_invalid": int(raw.get("raw_riichi_invalid", 0)),
     }

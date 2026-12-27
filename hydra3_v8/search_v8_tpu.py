@@ -58,6 +58,7 @@ from hydra3_v8._runtime import (
     prefetch_d2h,
     print_tick_progress,
     print_v8_summary,
+    recompress_rank_cube_stage2_survivors_np,
     resolve_b2_logit_bias,
     resolve_vgrp_ckpt_path,
     sample_hard_worlds,
@@ -223,6 +224,13 @@ class V8SearchTelemetry:
     joint_dfa_accept_rate_sum: float = 0.0
     joint_dfa_fallbacks: int = 0
     joint_dfa_active_modes_total: int = 0
+    mis_roots: int = 0
+    mis_dead_ends: int = 0
+    mis_in_e_count: int = 0
+    mis_in_v_count: int = 0
+    cube_ess_slot_sum: float = 0.0
+    cube_ess_hidden_sum: float = 0.0
+    cube_ess_roots: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         dec, hard = max(self.decision_turns, 1), max(self.hard_turns, 1)
@@ -231,10 +239,15 @@ class V8SearchTelemetry:
         lanes, waves = max(self.total_lanes, 1), max(self.rollout_waves, 1)
         sb_r = self.safebayes_riichi_roots
         jdfa_r = self.joint_dfa_roots
+        mis_r = self.mis_roots
+        cess_r = self.cube_ess_roots
         out = {
             k: v
             for k, v in asdict(self).items()
-            if (not k.endswith("_sum")) and (jdfa_r > 0 or not k.startswith("joint_dfa_"))
+            if (not k.endswith("_sum"))
+            and (jdfa_r > 0 or not k.startswith("joint_dfa_"))
+            and (mis_r > 0 or not k.startswith("mis_"))
+            and (cess_r > 0 or not k.startswith("cube_ess_"))
         }
         out.update(
             hard_turn_rate=self.hard_turns / float(dec),
@@ -258,6 +271,11 @@ class V8SearchTelemetry:
             out.update(
                 joint_dfa_accept_rate=self.joint_dfa_accept_rate_sum / float(jdfa_r),
                 joint_dfa_active_modes_mean=self.joint_dfa_active_modes_total / float(jdfa_r),
+            )
+        if cess_r > 0:
+            out.update(
+                cube_ess_slot=self.cube_ess_slot_sum / float(cess_r),
+                cube_ess_hidden=self.cube_ess_hidden_sum / float(cess_r),
             )
         return out
 
@@ -435,12 +453,9 @@ class V8SearchEngine:
         self._has_fused_step_pack = hasattr(self.sp, "step_wave_and_pack_pub")
         if (not self.is_cpu) and (self.sharding is not None):
             self._h2d_exec = ThreadPoolExecutor(max_workers=2, thread_name_prefix="v8-h2d")
-        use_cube = (
-            resolve_resampler(
-                getattr(self.cfg, "resampler", ""), bool(getattr(self.cfg, "cube_compress", False))
-            )
-            == "box_split_cube"
-        )
+        use_cube = resolve_resampler(
+            getattr(self.cfg, "resampler", ""), bool(getattr(self.cfg, "cube_compress", False))
+        ) in ("box_split_cube", "rank_cube")
         has_dep_g = bool(self.cfg.dep_phys_gamma) and any(x != 0.0 for x in self.cfg.dep_phys_gamma)
         if (self.infonce_use_physics or has_dep_g or use_cube) and float(
             self.cfg.safebayes_eta
@@ -478,6 +493,7 @@ class V8SearchEngine:
         snap_mask: np.ndarray | None = None,
         shortlist_tile_faces: np.ndarray | None = None,
         enc_indices: np.ndarray | None = None,
+        rank_cube_stage2_ctx: dict[str, Any] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         return sample_hard_worlds(
             cfg=self.cfg,
@@ -505,6 +521,7 @@ class V8SearchEngine:
             shortlist_tile_faces=shortlist_tile_faces,
             enc_indices=enc_indices,
             infonce_indexed_fn=self.infonce_indexed_fn,
+            rank_cube_stage2_ctx=rank_cube_stage2_ctx,
         )
 
     def _submit_flat(self, flat_np: np.ndarray, bucket: int, m_idx: int) -> Any:
@@ -874,10 +891,26 @@ class V8SearchEngine:
 
         seq_c, seed_c = self._next_cohort_seed(cohort_idx)
         cand_mask = extract_top2_cand_tile_mask_np(desc_h[h_slots], h_cands)
-        sl_faces = extract_shortlist_tile_faces_np(desc_h[h_slots], h_cands)
+        sl_faces = extract_shortlist_tile_faces_np(
+            desc_h[h_slots], h_cands, max_m=max(4, int(self.cfg.shortlist_m))
+        )
         snaps_bytes, snap_mask = fetch_hero_riichi_snaps(
             self.eval_pool, cohort_idx, h_slots, self.cfg
         )
+        resamp_mode = resolve_resampler(
+            getattr(self.cfg, "resampler", ""), bool(getattr(self.cfg, "cube_compress", False))
+        )
+        want_s2_ctx = (resamp_mode == "rank_cube") and (not self.cfg.oracle_belief)
+        s2_ctx: dict[str, Any] | None = {} if want_s2_ctx else None
+        shw_kw: dict[str, Any] = {
+            "cand_tile_mask": cand_mask,
+            "snaps_bytes": snaps_bytes,
+            "snap_mask": snap_mask,
+            "shortlist_tile_faces": sl_faces,
+            "enc_indices": enc_idx,
+        }
+        if want_s2_ctx:
+            shw_kw["rank_cube_stage2_ctx"] = s2_ctx
         worlds, wv, weights = self._sample_hard_worlds(
             sb_list,
             tok_h[h_slots],
@@ -885,11 +918,7 @@ class V8SearchEngine:
             b2_h,
             enc_all,
             seed_c,
-            cand_tile_mask=cand_mask,
-            snaps_bytes=snaps_bytes,
-            snap_mask=snap_mask,
-            shortlist_tile_faces=sl_faces,
-            enc_indices=enc_idx,
+            **shw_kw,
         )
         copy_ids = np.asarray(
             [_make_root_copy_id(cohort_idx, int(si), seq_c) for si in h_slots_l], dtype=np.int32
@@ -906,6 +935,8 @@ class V8SearchEngine:
             "weights": weights,
             "copy_ids": copy_ids,
             "is_s4w_hard": is_s4w_hard,
+            "desc_hard": desc_h[h_slots],
+            "rank_cube_stage2_ctx": s2_ctx if (s2_ctx is not None and len(s2_ctx) > 0) else None,
         }
 
     def _run_hard_roots_rollouts_and_select(
@@ -919,6 +950,9 @@ class V8SearchEngine:
         weights: np.ndarray,
         is_s4w_hard: np.ndarray,
         root_copy_ids: np.ndarray,
+        *,
+        desc_hard: np.ndarray | None = None,
+        rank_cube_stage2_slices: Sequence[tuple[int, int, dict[str, Any]]] | None = None,
     ) -> list[int | None]:
         n_hard = len(h_cands)
         k_tot = int(self.cfg.k_worlds)
@@ -933,6 +967,38 @@ class V8SearchEngine:
             max_m = max(int(c.size) for c in h_cands)
             sh_st = plan_seq_halving_stages(max_m, k_tot, seq_halving=self.cfg.seq_halving)
             stages = tuple((ws, we) for ws, we, _ in sh_st)
+
+        def _maybe_recompress_stage2(target_roots: Sequence[int], w_e: int, r_i: int) -> None:
+            if (
+                (not rank_cube_stage2_slices)
+                or desc_hard is None
+                or self.cfg.adaptive_k
+                or (r_i + 1) >= len(stages)
+            ):
+                return
+            nxt_ws, nxt_we = stages[r_i + 1]
+            if nxt_ws != w_e or nxt_we != k_tot:
+                return
+            for s_off, s_end, s_ctx in rank_cube_stage2_slices:
+                if int(s_ctx.get("k0", -1)) != nxt_ws or int(s_ctx.get("k1", -1)) != (
+                    nxt_we - nxt_ws
+                ):
+                    continue
+                g_sel = [g for g in target_roots if s_off <= g < s_end and int(surv[g].size) == 2]
+                if not g_sel:
+                    continue
+                l_sel = [g - s_off for g in g_sel]
+                recompress_rank_cube_stage2_survivors_np(
+                    s_ctx,
+                    worlds,
+                    wv,
+                    weights,
+                    global_roots=g_sel,
+                    local_roots=l_sel,
+                    surv=surv,
+                    h_cands=h_cands,
+                    desc_hard=desc_hard,
+                )
 
         empty_i32 = np.zeros((0,), dtype=np.int32)
         has_e1 = bool(np.any(~is_s4w_hard))
@@ -1003,6 +1069,7 @@ class V8SearchEngine:
                     surv[g] = np.sort(s[np.argsort(-ds.scores, kind="stable")[:keep]]).astype(
                         np.int32
                     )
+                _maybe_recompress_stage2(grp_roots[grp], w_e, r_i)
                 return _plan_group_stage(grp, r_i + 1)
 
             init_waves = _plan_group_stage(1, 0) + _plan_group_stage(0, 0)
@@ -1110,6 +1177,7 @@ class V8SearchEngine:
                         surv[g] = np.sort(s[np.argsort(-ds.scores, kind="stable")[:keep]]).astype(
                             np.int32
                         )
+                    _maybe_recompress_stage2(range(n_hard), w_e, r_i)
 
         selected: list[int | None] = [None] * n_hard
         for g in range(n_hard):
@@ -1192,6 +1260,8 @@ class V8SearchEngine:
         if bundle is None:
             return chosen
 
+        s2_ctx = bundle.get("rank_cube_stage2_ctx")
+        s2_slices = [(0, len(bundle["h_cands"]), s2_ctx)] if s2_ctx is not None else None
         selected = self._run_hard_roots_rollouts_and_select(
             bundle["sb_list"],
             bundle["aids"],
@@ -1202,6 +1272,8 @@ class V8SearchEngine:
             bundle["weights"],
             bundle["is_s4w_hard"],
             bundle["copy_ids"],
+            desc_hard=bundle["desc_hard"],
+            rank_cube_stage2_slices=s2_slices,
         )
         h_slots = bundle["h_slots"]
         for g, best_slot in enumerate(selected):
@@ -1318,6 +1390,8 @@ class V8SearchEngine:
         weights_parts: list[np.ndarray] = []
         s4w_parts: list[np.ndarray] = []
         copy_parts: list[np.ndarray] = []
+        desc_parts: list[np.ndarray] = []
+        s2_slices_m: list[tuple[int, int, dict[str, Any]]] = []
         scatter_map: list[tuple[int, int]] = []
 
         off = 0
@@ -1338,6 +1412,7 @@ class V8SearchEngine:
             )
             results[out_idx] = chosen_c
             if bundle is not None:
+                s_off = len(sb_all)
                 sb_all.extend(bundle["sb_list"])
                 h_cands_all.extend(bundle["h_cands"])
                 h_lps_all.extend(bundle["h_lps"])
@@ -1347,6 +1422,10 @@ class V8SearchEngine:
                 weights_parts.append(bundle["weights"])
                 s4w_parts.append(bundle["is_s4w_hard"])
                 copy_parts.append(bundle["copy_ids"])
+                desc_parts.append(bundle["desc_hard"])
+                s2_c = bundle.get("rank_cube_stage2_ctx")
+                if s2_c is not None:
+                    s2_slices_m.append((s_off, len(sb_all), s2_c))
                 for si in bundle["h_slots"].tolist():
                     scatter_map.append((out_idx, int(si)))
             off = end
@@ -1364,6 +1443,8 @@ class V8SearchEngine:
             np.concatenate(weights_parts, axis=0),
             np.concatenate(s4w_parts, axis=0),
             np.concatenate(copy_parts, axis=0),
+            desc_hard=np.concatenate(desc_parts, axis=0),
+            rank_cube_stage2_slices=s2_slices_m or None,
         )
         for g, best_slot in enumerate(selected):
             if best_slot is None:

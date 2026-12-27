@@ -24,6 +24,7 @@ from hydra3_v8.joint_dfa_proposal import (
     load_lpl_calibration_cached,
     resolve_proposal_mode,
     resolve_resampler,
+    sample_defensive_mis_worlds,
     sample_joint_dfa_lpl_worlds,
 )
 
@@ -561,6 +562,37 @@ def _tile_mask_to_shortlist_faces_np(cand_tile_mask: np.ndarray, *, max_m: int =
     return out
 
 
+def _softmax_valid_p_norm_np(
+    wv_raw: np.ndarray,
+    lw_final: np.ndarray,
+    temp: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute exact masked softmax `(p_norm [G, K], has_mass [G], valid_mask [G, K])`."""
+    wv_in = np.asarray(wv_raw, dtype=np.uint8)
+    lw_in = np.asarray(lw_final, dtype=np.float64)
+    valid = (wv_in > 0) & np.isfinite(lw_in)
+    n_v = np.sum(valid, axis=1)
+    has_valid = n_v > 0
+    inv_temp = 1.0 / max(float(temp), 1.0e-6)
+    with np.errstate(invalid="ignore", over="ignore"):
+        scaled = np.where(valid, lw_in * inv_temp, -np.inf)
+        mx_raw = np.max(scaled, axis=1, keepdims=True)
+        mx = np.where(has_valid[:, None] & np.isfinite(mx_raw), mx_raw, 0.0)
+        diff = np.where(valid, scaled - mx, -700.0)
+        ex = np.where(valid, np.exp(np.clip(diff, -700.0, 0.0)), 0.0)
+    se = np.sum(ex, axis=1, keepdims=True)
+    p_soft = np.where(valid & (se > 1.0e-300), ex / np.maximum(se, 1.0e-300), 0.0)
+    p_eff = np.where(
+        has_valid[:, None] & (se <= 1.0e-300),
+        np.where(valid, 1.0 / np.maximum(n_v[:, None], 1), 0.0),
+        p_soft,
+    )
+    row_sums = np.sum(p_eff, axis=1)
+    has_mass = row_sums > 0.0
+    p_norm = np.where(has_mass[:, None], p_eff / np.maximum(row_sums[:, None], 1.0e-300), 0.0)
+    return p_norm, has_mass, valid
+
+
 def cube_compress_two_stage_packed_np(
     w_raw: np.ndarray,
     wv_raw: np.ndarray,
@@ -573,9 +605,14 @@ def cube_compress_two_stage_packed_np(
     temp: float = 1.0,
     shortlist_tile_faces: np.ndarray | None = None,
     cand_tile_mask: np.ndarray | None = None,
+    rank_cap_mode: bool = False,
+    use_action_diff_features: bool = False,
+    telemetry: Any = None,
+    stage2_ctx_out: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Run two-stage `K_prop -> k0 + k1` moment-preserving compression and pack `[G, k_w]`."""
     from hydra3_v8.balanced_compress import (
+        build_action_diff_compression_features_np,
         build_mahjong_compression_features_np,
         compress_worlds_two_stage_np,
     )
@@ -584,18 +621,27 @@ def cube_compress_two_stage_packed_np(
     k0 = int(k_w) // 2
     k1 = int(k_w) - k0
     if shortlist_tile_faces is not None:
-        sl_faces = shortlist_tile_faces
+        sl_faces = np.ascontiguousarray(shortlist_tile_faces, dtype=np.int32)
     elif cand_tile_mask is not None:
         sl_faces = _tile_mask_to_shortlist_faces_np(cand_tile_mask, max_m=4)
     else:
         sl_faces = np.full((g_cnt, 0), -1, dtype=np.int32)
-    phi = build_mahjong_compression_features_np(
-        w_raw,
-        phys_u32,
-        tok_h,
-        sl_faces,
-        max_features=min(31, max(0, min(k0, k1) - 1)),
-    )
+
+    ctrl_all: np.ndarray | None = None
+    if use_action_diff_features:
+        phi, ctrl_all = build_action_diff_compression_features_np(
+            phys_u32,
+            tok_h,
+            sl_faces,
+        )
+    else:
+        phi = build_mahjong_compression_features_np(
+            w_raw,
+            phys_u32,
+            tok_h,
+            sl_faces,
+            max_features=min(31, max(0, min(k0, k1) - 1)),
+        )
     res = compress_worlds_two_stage_np(
         w_raw,
         wv_raw,
@@ -605,7 +651,33 @@ def cube_compress_two_stage_packed_np(
         k_stage1=k1,
         seed=(int(seed_u64) ^ 0x43554245) & ((1 << 64) - 1),
         temp=float(temp),
+        box_split=True,
+        rank_cap_mode=bool(rank_cap_mode),
     )
+    if telemetry is not None and hasattr(telemetry, "cube_ess_roots"):
+        ess_slot0 = res.ess_slot_stage0
+        ess_hid0 = res.ess_hidden_stage0
+        ok_g = ess_slot0 > 0.0
+        n_ok = int(np.sum(ok_g))
+        if n_ok > 0:
+            telemetry.cube_ess_slot_sum += float(np.sum(ess_slot0[ok_g]))
+            telemetry.cube_ess_hidden_sum += float(np.sum(ess_hid0[ok_g]))
+            telemetry.cube_ess_roots += n_ok
+    if stage2_ctx_out is not None and use_action_diff_features and ctrl_all is not None:
+        p_norm, has_mass, valid_raw = _softmax_valid_p_norm_np(wv_raw, lw_final, temp)
+        stage2_ctx_out.clear()
+        stage2_ctx_out.update(
+            w_raw=w_raw,
+            wv_raw=wv_raw,
+            p_norm=p_norm,
+            has_mass=has_mass,
+            valid_mask=valid_raw,
+            ctrl_all=ctrl_all,
+            sl_faces=sl_faces,
+            k0=k0,
+            k1=k1,
+            seed=(int(seed_u64) ^ 0x52414E4B32) & ((1 << 64) - 1),
+        )
     w_out = np.ascontiguousarray(
         np.concatenate([res.worlds_stage0, res.worlds_stage1], axis=1), dtype=np.uint8
     )
@@ -615,6 +687,114 @@ def cube_compress_two_stage_packed_np(
     wv_cat = np.concatenate([res.wv_stage0, res.wv_stage1], axis=1)
     wv_out = np.ascontiguousarray((wv_cat > 0) & (wt_out > 0.0), dtype=np.uint8)
     return w_out, wv_out, wt_out, res.ess_frac
+
+
+def recompress_rank_cube_stage2_survivors_np(
+    stage2_ctx: Mapping[str, Any],
+    worlds: np.ndarray,
+    wv: np.ndarray,
+    weights: np.ndarray,
+    *,
+    global_roots: Sequence[int] | None = None,
+    local_roots: Sequence[int] | None = None,
+    survivor_cols: np.ndarray | None = None,
+    surv: Sequence[np.ndarray] | None = None,
+    h_cands: Sequence[np.ndarray] | None = None,
+    desc_hard: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """On-the-fly Stage-2 survivor-pair rank<=2 Box-Cube compression (`max_w <= 1/31`, `ESS >= 31/32`).
+
+    Overwrites `worlds[g, k0:k0+k1]`, `wv[g, k0:k0+k1]`, and `weights[g, k0:k0+k1]` in place
+    using exact paired control difference `C_{s0} - C_{s1}` and returns `(ess_slot_s1, ess_hidden_s1)`.
+    """
+    from hydra3_v8.balanced_compress import (
+        compute_compression_ess_stats,
+        randomized_moment_compress_batch,
+    )
+
+    if not stage2_ctx or "ctrl_all" not in stage2_ctx or "p_norm" not in stage2_ctx:
+        z = np.zeros((0,), dtype=np.float64)
+        return z, z.copy()
+    w_raw: np.ndarray = stage2_ctx["w_raw"]
+    wv_raw: np.ndarray = stage2_ctx["wv_raw"]
+    p_norm: np.ndarray = stage2_ctx["p_norm"]
+    has_mass: np.ndarray = stage2_ctx["has_mass"]
+    valid_mask: np.ndarray = stage2_ctx["valid_mask"]
+    ctrl_all: np.ndarray = stage2_ctx["ctrl_all"]
+    sl_faces: np.ndarray = stage2_ctx["sl_faces"]
+    k0, k1 = int(stage2_ctx["k0"]), int(stage2_ctx["k1"])
+    seed_s2 = int(stage2_ctx["seed"])
+    g_ctx, k_prop, m_sl = int(ctrl_all.shape[0]), int(ctrl_all.shape[1]), int(ctrl_all.shape[2])
+
+    if global_roots is None and local_roots is None:
+        g_idx = list(range(g_ctx))
+        l_idx = list(range(g_ctx))
+    else:
+        assert global_roots is not None and local_roots is not None
+        g_idx = [int(x) for x in global_roots]
+        l_idx = [int(x) for x in local_roots]
+        if len(g_idx) != len(l_idx):
+            raise ValueError(f"global_roots ({len(g_idx)}) != local_roots ({len(l_idx)})")
+    n_sel = len(g_idx)
+    if n_sel == 0:
+        z = np.zeros((0,), dtype=np.float64)
+        return z, z.copy()
+
+    phi_pair = np.zeros((n_sel, k_prop, 1), dtype=np.float64)
+    if survivor_cols is not None:
+        sc = np.asarray(survivor_cols, dtype=np.int32)
+        if sc.shape != (n_sel, 2):
+            raise ValueError(f"survivor_cols must have shape ({n_sel}, 2), got {sc.shape}")
+        for i, li in enumerate(l_idx):
+            c0, c1 = int(sc[i, 0]), int(sc[i, 1])
+            if 0 <= c0 < m_sl:
+                phi_pair[i, :, 0] += ctrl_all[li, :, c0]
+            if 0 <= c1 < m_sl:
+                phi_pair[i, :, 0] -= ctrl_all[li, :, c1]
+    else:
+        if surv is None or h_cands is None or desc_hard is None:
+            raise ValueError("Provide either survivor_cols or (surv, h_cands, desc_hard)")
+        db = np.asarray(desc_hard, dtype=np.int32)
+        for i, (gi, li) in enumerate(zip(g_idx, l_idx)):
+            s_pair = surv[gi]
+            if int(s_pair.size) < 2:
+                continue
+            row_faces = sl_faces[li].tolist()
+            for sign, cpos in ((1.0, int(s_pair[0])), (-1.0, int(s_pair[1]))):
+                slot = int(h_cands[gi][cpos])
+                kind = int(db[gi, slot, DESC_COL_KIND])
+                face = int(db[gi, slot, DESC_COL_PRIMARY_FACE])
+                if (
+                    kind in (KIND_DISCARD, KIND_TSUMOGIRI, KIND_RIICHI_DISCARD)
+                    and 0 <= face < 34
+                    and face in row_faces
+                ):
+                    col = row_faces.index(face)
+                    if 0 <= col < m_sl:
+                        phi_pair[i, :, 0] += sign * ctrl_all[li, :, col]
+
+    l_arr = np.asarray(l_idx, dtype=np.intp)
+    idx1, w1 = randomized_moment_compress_batch(
+        p_norm[l_arr],
+        phi_pair,
+        k1,
+        seed=seed_s2,
+        valid_mask=valid_mask[l_arr],
+        box_split=True,
+        rank_cap_mode=True,
+    )
+    hm_sel = has_mass[l_arr]
+    w_s1 = np.ascontiguousarray(w_raw[l_arr[:, None], idx1], dtype=np.uint8)
+    wv_s1_raw = np.where(hm_sel[:, None], wv_raw[l_arr[:, None], idx1], np.uint8(0))
+    wt_s1 = np.where(hm_sel[:, None], 0.5 * w1, 0.0)
+    wv_s1 = np.ascontiguousarray((wv_s1_raw > 0) & (wt_s1 > 0.0), dtype=np.uint8)
+    if not bool(np.all(hm_sel)):
+        w_s1[~hm_sel] = 0
+    g_arr = np.asarray(g_idx, dtype=np.intp)
+    worlds[g_arr, k0 : k0 + k1] = w_s1
+    wv[g_arr, k0 : k0 + k1] = wv_s1
+    weights[g_arr, k0 : k0 + k1] = wt_s1
+    return compute_compression_ess_stats(idx1, w1)
 
 
 def compute_world_threat_keys_np(
@@ -2444,15 +2624,15 @@ def validate_v8_config(
             f"Unsupported --joint-dfa-mode={getattr(cfg, 'joint_dfa_mode', '')!r}; "
             f"valid={VALID_JOINT_DFA_MODES}"
         )
-    if prop_mode == "joint_dfa_lpl" and float(cfg.safebayes_eta) > 0.0:
-        raise ValueError("joint_dfa_lpl requires --safebayes-eta 0.0 (ADR-V8-KILL-SAFEBAYES)")
+    if prop_mode in ("joint_dfa_lpl", "defensive_mis") and float(cfg.safebayes_eta) > 0.0:
+        raise ValueError(f"{prop_mode} requires --safebayes-eta 0.0 (ADR-V8-KILL-SAFEBAYES)")
     if (
-        resamp_mode == "box_split_cube"
+        resamp_mode in ("box_split_cube", "rank_cube")
         and int(cfg.k_worlds) > 0
         and (int(cfg.k_worlds) < 32 or (int(cfg.k_worlds) % 2) != 0)
     ):
         raise ValueError(
-            f"--cube-compress / --resampler box_split_cube requires even --k-worlds >= 32, "
+            f"--cube-compress / --resampler {resamp_mode} requires even --k-worlds >= 32, "
             f"got {cfg.k_worlds}"
         )
     if (
@@ -2825,6 +3005,7 @@ def sample_hard_worlds(
     shortlist_tile_faces: np.ndarray | None = None,
     enc_indices: np.ndarray | None = None,
     infonce_indexed_fn: Callable[..., Any] | None = None,
+    rank_cube_stage2_ctx: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Sample `[G, K, 4, 37]` opponent worlds via oracle, SWAR b1+b2, SQMC, Cube, SafeBayes, or InfoNCE."""
     g_cnt, k_w = len(sb_list), int(cfg.k_worlds)
@@ -2834,8 +3015,11 @@ def sample_hard_worlds(
     resamp_mode = resolve_resampler(
         getattr(cfg, "resampler", ""), bool(getattr(cfg, "cube_compress", False))
     )
-    if prop_mode == "joint_dfa_lpl" and float(getattr(cfg, "safebayes_eta", 0.0)) > 0.0:
-        raise ValueError("joint_dfa_lpl requires --safebayes-eta 0.0 (ADR-V8-KILL-SAFEBAYES)")
+    if (
+        prop_mode in ("joint_dfa_lpl", "defensive_mis")
+        and float(getattr(cfg, "safebayes_eta", 0.0)) > 0.0
+    ):
+        raise ValueError(f"{prop_mode} requires --safebayes-eta 0.0 (ADR-V8-KILL-SAFEBAYES)")
     if cfg.oracle_belief:
         tw = mext.extract_true_worlds_batch(sb_list)
         wt = np.asarray(tw["worlds_4x37"], dtype=np.uint8)
@@ -2851,7 +3035,8 @@ def sample_hard_worlds(
         and infonce_params is not None
         and enc_h is not None
     )
-    use_cube = resamp_mode == "box_split_cube"
+    use_cube = resamp_mode in ("box_split_cube", "rank_cube")
+    use_rank_cube = resamp_mode == "rank_cube"
     use_sqmc_s0 = (not use_ic) and bool(getattr(cfg, "sqmc_stage0", False))
     k_sample = (
         max(int(cfg.k_prop), k_w)
@@ -2864,7 +3049,37 @@ def sample_hard_worlds(
         bool(getattr(root_actor_fn, "b2_is_nwm", False)) if b2_is_nwm is None else bool(b2_is_nwm)
     )
     seq_lw: np.ndarray | None = None
-    if prop_mode == "joint_dfa_lpl":
+    if prop_mode == "defensive_mis":
+        lpl = load_lpl_calibration_cached(str(getattr(cfg, "lpl_calib_json", "") or ""))
+        sl_for_mis = shortlist_tile_faces
+        if sl_for_mis is None and cand_tile_mask is not None:
+            sl_for_mis = _tile_mask_to_shortlist_faces_np(cand_tile_mask, max_m=4)
+        sw = sample_defensive_mis_worlds(
+            mext,
+            sp,
+            sb_list,
+            b1_in,
+            b2_in,
+            sl_for_mis,
+            k_sample=k_sample,
+            seed=seed_u64,
+            genbutsu_3x34=extract_genbutsu_np(tok_h),
+            b2_logit_bias=0.0 if eff_b2_is_nwm else b2_logit_bias,
+            b2_is_nwm=eff_b2_is_nwm,
+            lpl=lpl,
+            use_a2_mixture=True,
+            scarcity_delta=0.25,
+            non_riichi_genbutsu=True,
+        )
+        telemetry.riichi_invalid_worlds += int(sw["raw_riichi_invalid"])
+        if hasattr(telemetry, "mis_roots"):
+            wv_mis = sw["world_valid"] > 0
+            telemetry.mis_roots += g_cnt
+            telemetry.mis_dead_ends += int(sw["dead_end_count"])
+            telemetry.mis_in_e_count += int(np.sum(wv_mis & (sw["in_e_u8"] > 0)))
+            telemetry.mis_in_v_count += int(np.sum(wv_mis & (sw["in_v_u8"] > 0)))
+        seq_lw = np.asarray(sw["log_w_mis_f64"], dtype=np.float64)
+    elif prop_mode == "joint_dfa_lpl":
         jdfa_mode = str(getattr(cfg, "joint_dfa_mode", "scarcity_imh")).strip().lower()
         lpl = load_lpl_calibration_cached(str(getattr(cfg, "lpl_calib_json", "") or ""))
         sw = sample_joint_dfa_lpl_worlds(
@@ -3003,7 +3218,7 @@ def sample_hard_worlds(
         elif has_dep_gamma or seq_lw is not None:
             base_lw_ic = np.asarray(sc_ic, dtype=np.float64) / max(float(cfg.infonce_temp), 1.0e-6)
             if seq_lw is not None:
-                base_lw_ic = base_lw_ic + seq_lw
+                base_lw_ic = np.where(wv_raw > 0, base_lw_ic + seq_lw, -np.inf)
             lw_final = (
                 apply_dep_phys_residual_np(
                     base_lw_ic, wv_raw, phys, tok_h, dep_gamma, cand_tile_mask=cand_tile_mask
@@ -3029,6 +3244,10 @@ def sample_hard_worlds(
                 temp=resamp_temp,
                 shortlist_tile_faces=shortlist_tile_faces,
                 cand_tile_mask=cand_tile_mask,
+                rank_cap_mode=use_rank_cube,
+                use_action_diff_features=use_rank_cube,
+                telemetry=telemetry,
+                stage2_ctx_out=rank_cube_stage2_ctx if use_rank_cube else None,
             )
             telemetry.infonce_ess_sum += float(np.sum(ess))
             telemetry.infonce_roots += g_cnt
@@ -3049,7 +3268,10 @@ def sample_hard_worlds(
         raw_p = mext.compute_world_physics_batch(sp, sb_list, w_raw, wv_raw, True)
         phys = np.ascontiguousarray(raw_p, dtype=np.uint32)
 
-    if prop_mode == "joint_dfa_lpl":
+    if prop_mode == "defensive_mis":
+        assert seq_lw is not None
+        ll = seq_lw
+    elif prop_mode == "joint_dfa_lpl":
         ll = seq_lw if seq_lw is not None else np.zeros((g_cnt, k_sample), dtype=np.float64)
     else:
         ll = np.clip(np.asarray(sw["log_lik_delta"], dtype=np.float64), -12.0, 12.0)
@@ -3103,6 +3325,10 @@ def sample_hard_worlds(
             temp=1.0,
             shortlist_tile_faces=shortlist_tile_faces,
             cand_tile_mask=cand_tile_mask,
+            rank_cap_mode=use_rank_cube,
+            use_action_diff_features=use_rank_cube,
+            telemetry=telemetry,
+            stage2_ctx_out=rank_cube_stage2_ctx if use_rank_cube else None,
         )
         telemetry.infonce_ess_sum += float(np.sum(ess))
         telemetry.infonce_roots += g_cnt
@@ -3133,7 +3359,7 @@ def sample_hard_worlds(
     return (
         w_raw,
         wv_raw,
-        np.where(vb, np.exp(np.clip(np.where(vb, ll - mx, -80.0), -80.0, 0.0)), 0.0),
+        np.where(vb, np.exp(np.clip(np.where(vb, ll - mx, -700.0), -700.0, 0.0)), 0.0),
     )
 
 
@@ -3181,13 +3407,21 @@ def build_v8_summary_dict(
         getattr(cfg, "resampler", ""), bool(getattr(cfg, "cube_compress", False))
     )
     has_jdfa = int(tel.get("joint_dfa_roots", 0)) > 0
-    tel_eff = {k: v for k, v in tel.items() if has_jdfa or not k.startswith("joint_dfa_")}
+    has_mis = int(tel.get("mis_roots", 0)) > 0
+    has_cess = int(tel.get("cube_ess_roots", 0)) > 0
+    tel_eff = {
+        k: v
+        for k, v in tel.items()
+        if (has_jdfa or not k.startswith("joint_dfa_"))
+        and (has_mis or not k.startswith("mis_"))
+        and (has_cess or not k.startswith("cube_ess_"))
+    }
     return {
         **raw_eval,
         **tel_eff,
         **{f"search_{k}": getattr(cfg, k) for k in meta_k},
         "agari_certified": bool(getattr(cfg, "agari_certified", True)),
-        "search_cube_compress": bool(resamp_mode == "box_split_cube"),
+        "search_cube_compress": bool(resamp_mode in ("box_split_cube", "rank_cube")),
         "search_proposal_mode": prop_mode,
         "search_resampler": resamp_mode,
         "search_lpl_calib_json": str(getattr(cfg, "lpl_calib_json", "")),
@@ -3418,11 +3652,26 @@ def print_tick_progress(tick: int, elapsed_s: float, td: Mapping[str, Any]) -> N
         if jdfa_n > 0
         else ""
     )
+    mis_n = int(td.get("mis_roots", 0))
+    mis_s = (
+        f" mis={mis_n}(de={int(td.get('mis_dead_ends', 0))},"
+        f"E={int(td.get('mis_in_e_count', 0))},V={int(td.get('mis_in_v_count', 0))})"
+        if mis_n > 0
+        else ""
+    )
+    cess_n = int(td.get("cube_ess_roots", 0))
+    cess_s = (
+        f" cess=(slot={float(td.get('cube_ess_slot', 0.0)):.1f},"
+        f"hid={float(td.get('cube_ess_hidden', 0.0)):.1f})"
+        if cess_n > 0
+        else ""
+    )
     print(
         f"[search-v8] tick={tick} t={elapsed_s:.1f}s dec={td['decision_turns']} "
         f"hard={100.0 * td['hard_turn_rate']:.1f}% ov={100.0 * td['search_override_rate']:.1f}% "
         f"latch={100.0 * td['latch_frac']:.2f}% ess={td['ess_ratio']:.3f} "
-        f"jensen={td['jensen_gap']:.4f}{sb_s}{jdfa_s} ms/tick={1000.0 * elapsed_s / tick:.1f}",
+        f"jensen={td['jensen_gap']:.4f}{sb_s}{jdfa_s}{mis_s}{cess_s} "
+        f"ms/tick={1000.0 * elapsed_s / tick:.1f}",
         flush=True,
     )
 
@@ -3453,12 +3702,26 @@ def print_v8_summary(rec: Mapping[str, Any]) -> None:
         if jdfa_n > 0
         else ""
     )
+    mis_n = int(rec.get("mis_roots", 0))
+    mis_s = (
+        f" mis={mis_n}(de={int(rec.get('mis_dead_ends', 0))},"
+        f"E={int(rec.get('mis_in_e_count', 0))},V={int(rec.get('mis_in_v_count', 0))})"
+        if mis_n > 0
+        else ""
+    )
+    cess_n = int(rec.get("cube_ess_roots", 0))
+    cess_s = (
+        f" cess=(slot={float(rec.get('cube_ess_slot', 0.0)):.1f},"
+        f"hid={float(rec.get('cube_ess_hidden', 0.0)):.1f})"
+        if cess_n > 0
+        else ""
+    )
     print(
         f"[search-v8] DONE PL120={pl120:+.2f} +/- {se:.2f} (1v3={p1:+.2f}, 3v1={p3:+.2f}) "
         f"hard={100.0 * float(rec.get('hard_turn_rate', 0.0)):.1f}% "
         f"ov={100.0 * float(rec.get('search_override_rate', 0.0)):.2f}% "
         f"latch={100.0 * float(rec.get('latch_frac', 0.0)):.2f}% "
         f"ess={float(rec.get('ess_ratio', 1.0)):.3f} jensen={float(rec.get('jensen_gap', 0.0)):.5f}"
-        f"{sb_s}{jdfa_s}",
+        f"{sb_s}{jdfa_s}{mis_s}{cess_s}",
         flush=True,
     )

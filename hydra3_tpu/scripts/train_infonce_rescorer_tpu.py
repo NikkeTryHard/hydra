@@ -51,6 +51,7 @@ from hydra3_tpu.infonce_rescorer import (
     InfoNCERescorerConfig,
     detect_duplicate_negatives,
     infonce_loss_and_metrics,
+    infonce_param_allows_wd,
     infonce_train_step,
     init_infonce_opt_state,
     init_infonce_rescorer_params,
@@ -105,6 +106,15 @@ TACT_BIT_OPP_RIICHI: int = 1
 TACT_BIT_OPP_MELD: int = 2
 TACT_BIT_LATE_WALL: int = 4
 TACT_BIT_HERO_TENPAI_1SH: int = 8
+
+_DESC_COL_KIND: int = 1
+_DESC_COL_PRIMARY_FACE: int = 3
+_KIND_DISCARD: int = 1
+_KIND_TSUMOGIRI: int = 2
+_KIND_RIICHI_DISCARD: int = 3
+_SHORTLIST_MAX_M: int = 4
+_DEFENSIVE_MIS_OFFSET_CLIP: float = 20.0
+_DEFENSIVE_MIS_FALLBACK_WARNED: bool = False
 
 
 def _tok_to_f32_np(tok: np.ndarray) -> np.ndarray:
@@ -304,7 +314,642 @@ def _load_lpl_calib_json(path: str) -> dict[str, Any]:
     }
 
 
-def sample_worlds_batch_b1b2(
+def resolve_defensive_mis_counts(k_worlds: int) -> tuple[int, int, int]:
+    """Split proposal budget `K` into `(k_ordinary, k_marked_ron, k_marked_hv)` (Report #6 §11.1)."""
+    k_w = int(k_worlds)
+    if k_w <= 0:
+        return (0, 0, 0)
+    k_ord = max(1, (2 * k_w) // 3)
+    k_rem = k_w - k_ord
+    k_ron = k_rem // 2
+    k_hv = k_rem - k_ron
+    return (k_ord, k_ron, k_hv)
+
+
+def extract_hero_shortlist_faces_one_np(
+    desc_bk_row: np.ndarray | None,
+    legal_count: int,
+    *,
+    ranked_slots: np.ndarray | None = None,
+    chosen_slot: int | None = None,
+    max_m: int = _SHORTLIST_MAX_M,
+) -> np.ndarray:
+    """Extract up to `max_m` distinct Hero legal discard faces (`0..33`, `-1` padded)."""
+    m_cap = max(1, int(max_m))
+    out = np.full((m_cap,), -1, dtype=np.int32)
+    lc = int(legal_count)
+    if desc_bk_row is None or lc <= 0:
+        return out
+    db = np.asarray(desc_bk_row, dtype=np.int32)
+    lc_lim = min(lc, int(db.shape[0]))
+    ordered_slots: list[int] = []
+    seen_slots: set[int] = set()
+    if ranked_slots is not None:
+        for s_raw in np.asarray(ranked_slots, dtype=np.int32).ravel().tolist():
+            if 0 <= s_raw < lc_lim and s_raw not in seen_slots:
+                seen_slots.add(s_raw)
+                ordered_slots.append(s_raw)
+    if chosen_slot is not None:
+        cs = int(chosen_slot)
+        if 0 <= cs < lc_lim and cs not in seen_slots:
+            seen_slots.add(cs)
+            ordered_slots.append(cs)
+    for s in range(lc_lim):
+        if s not in seen_slots:
+            ordered_slots.append(s)
+
+    seen_faces: set[int] = set()
+    n_out = 0
+    for s in ordered_slots:
+        kind = int(db[s, _DESC_COL_KIND])
+        face = int(db[s, _DESC_COL_PRIMARY_FACE])
+        if (
+            kind in (_KIND_DISCARD, _KIND_TSUMOGIRI, _KIND_RIICHI_DISCARD)
+            and 0 <= face < 34
+            and face not in seen_faces
+        ):
+            seen_faces.add(face)
+            out[n_out] = face
+            n_out += 1
+            if n_out >= m_cap:
+                break
+    return out
+
+
+def shortlist_faces_to_req_mask_u64(
+    shortlist_tile_faces_i32: np.ndarray | None, g_n: int
+) -> np.ndarray:
+    """Pack `[G, M]` int32 shortlist discard faces (`0..33`, `-1` pad) into `[G]` uint64 mask."""
+    out = np.zeros((int(g_n),), dtype=np.uint64)
+    if shortlist_tile_faces_i32 is None or int(g_n) == 0:
+        return out
+    arr = np.asarray(shortlist_tile_faces_i32, dtype=np.int32)
+    if arr.ndim == 1:
+        arr = arr[:, None]
+    if arr.shape[0] != int(g_n) or arr.shape[1] == 0:
+        return out
+    valid = (arr >= 0) & (arr < 34)
+    safe = np.where(valid, arr, 0).astype(np.uint64)
+    bits = np.where(valid, np.uint64(1) << safe, np.uint64(0))
+    return np.bitwise_or.reduce(bits, axis=-1).astype(np.uint64)
+
+
+def shortlist_faces_to_ron_mask_u32(
+    shortlist_tile_faces_i32: np.ndarray | None, g_n: int
+) -> np.ndarray:
+    """Pack `[G, M]` shortlist discard faces into `[G, 2]` uint32 `(lo32, hi2)` Ron mask.
+
+    Rows with no legal discard faces (e.g. call/pass reaction roots) fall back to all 34 tiles
+    `(0xFFFFFFFF, 0x3)` so grouped legal-Ron signatures remain informative.
+    """
+    mask64 = shortlist_faces_to_req_mask_u64(shortlist_tile_faces_i32, g_n)
+    all34 = np.uint64((1 << 34) - 1)
+    eff64 = np.where(mask64 != np.uint64(0), mask64, all34)
+    out = np.empty((int(g_n), 2), dtype=np.uint32)
+    out[:, 0] = (eff64 & np.uint64(0xFFFFFFFF)).astype(np.uint32)
+    out[:, 1] = ((eff64 >> np.uint64(32)) & np.uint64(3)).astype(np.uint32)
+    return out
+
+
+def _first_present_key(d: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    for k in keys:
+        if k in d and d[k] is not None:
+            return d[k]
+    return None
+
+
+def _slice_mis_info_dict(
+    mis_info: dict[str, Any] | None, keep_idx: np.ndarray, g_orig: int
+) -> dict[str, Any]:
+    if mis_info is None:
+        return {}
+    out: dict[str, Any] = {}
+    for k, v in mis_info.items():
+        if isinstance(v, np.ndarray) and v.ndim >= 1 and int(v.shape[0]) == int(g_orig):
+            out[k] = np.ascontiguousarray(v[keep_idx])
+        else:
+            out[k] = v
+    return out
+
+
+def _select_public_target_seat_np(
+    g_n: int,
+    *,
+    b2_wait_probs: np.ndarray | None = None,
+    tok_pub_128: np.ndarray | None = None,
+) -> np.ndarray:
+    """Fallback strictly public target opponent seat selector in `{0, 1, 2}`."""
+    if g_n <= 0:
+        return np.zeros((0,), dtype=np.int32)
+    score = np.zeros((g_n, 3), dtype=np.float64)
+    if b2_wait_probs is not None:
+        b2 = np.asarray(b2_wait_probs, dtype=np.float64)
+        score += np.clip(np.sum(np.clip(b2, 0.0, 1.0), axis=-1), 0.0, 34.0)
+    if tok_pub_128 is not None:
+        opp_rii = _tok_to_f32_np(
+            np.asarray(tok_pub_128)[:, _TOK_OPP_SEAT_SLICE, _TOK_SEAT_COL_RIICHI]
+        )
+        score += (opp_rii > 0.5).astype(np.float64) * 100.0
+    return np.argmax(score, axis=-1).astype(np.int32)
+
+
+def _eval_defensive_mis_events_from_phys(
+    phys_u32: np.ndarray,
+    genbutsu_3x34: np.ndarray,
+    shortlist_tile_faces_i32: np.ndarray | None,
+    target_seat: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate exact `(in_e, in_v)` booleans (`[G, K]`) matching `v8_defensive_mis_sampler.hpp`."""
+    phys = np.asarray(phys_u32, dtype=np.uint32)
+    g_n = int(phys.shape[0])
+    if g_n == 0 or int(phys.shape[1]) == 0:
+        empty = np.zeros((g_n, int(phys.shape[1])), dtype=np.bool_)
+        return empty, empty.copy()
+    t_seat = np.clip(np.asarray(target_seat, dtype=np.int32).reshape(g_n), 0, 2)
+    rows = np.arange(g_n, dtype=np.int32)
+    req_mask = shortlist_faces_to_req_mask_u64(shortlist_tile_faces_i32, g_n)
+    gb_s = np.asarray(genbutsu_3x34, dtype=np.uint8)[rows, t_seat]
+    shifts34 = np.arange(34, dtype=np.uint64)
+    g_mask = np.sum((gb_s > 0).astype(np.uint64) << shifts34[None, :], axis=-1)
+    mask34 = np.uint64((1 << 34) - 1)
+    req_eff = (req_mask & mask34) & ((~g_mask) & mask34)
+
+    p_s = phys[rows, :, t_seat, :]
+    w0 = p_s[..., 0].astype(np.uint64)
+    w2 = p_s[..., 2].astype(np.uint64)
+    can_win_34 = w0 | ((w2 & np.uint64(3)) << np.uint64(32))
+    dora_plus_red = (w2 >> np.uint64(24)) & np.uint64(0xFF)
+
+    in_e = (
+        (req_eff[:, None] != np.uint64(0))
+        & (can_win_34 != np.uint64(0))
+        & ((can_win_34 & g_mask[:, None]) == np.uint64(0))
+        & ((can_win_34 & req_eff[:, None]) != np.uint64(0))
+    )
+    in_v = in_e & (dora_plus_red >= np.uint64(3))
+    return in_e, in_v
+
+
+def compute_defensive_mis_symmetric_log_offset(
+    sw: dict[str, Any],
+    *,
+    wv_true: np.ndarray,
+    wv_neg: np.ndarray,
+    phys_true_u32: np.ndarray | None,
+    phys_neg_u32: np.ndarray | None,
+    genbutsu_3x34: np.ndarray,
+    shortlist_tile_faces_i32: np.ndarray | None,
+    b2_wait_probs: np.ndarray | None = None,
+    tok_pub_128: np.ndarray | None = None,
+    clip_abs: float = _DEFENSIVE_MIS_OFFSET_CLIP,
+) -> np.ndarray:
+    """Compute exact symmetric `-log(r_mix(H) / r_0(H))` offset `[G, 1 + K_neg]` f32 (Report #6 §9.2).
+
+    Evaluates `ratio = lam_0 + lam_1 * 1_E / p_E + lam_2 * 1_V / p_V` identically on BOTH the true
+    world `k = 0` (`H*`) and every negative `k = 1..K_neg` (`H_k`) so InfoNCE targets `log(p*/r_0)`
+    with zero positive/negative asymmetry. Invalid candidates receive `0.0` (masked by `world_valid`).
+    """
+    global _DEFENSIVE_MIS_FALLBACK_WARNED
+    valid_true = np.asarray(wv_true, dtype=np.uint8).reshape(-1) > 0
+    valid_neg = np.asarray(wv_neg, dtype=np.uint8) > 0
+    g_n = int(valid_true.shape[0])
+    k_neg = int(valid_neg.shape[1]) if valid_neg.ndim == 2 else 0
+    offsets = np.zeros((g_n, 1 + k_neg), dtype=np.float32)
+    if g_n == 0 or k_neg == 0 or phys_true_u32 is None:
+        return offsets
+
+    lam_raw = _first_present_key(sw, ("lam_f64", "lam"))
+    if lam_raw is None:
+        k_eff_raw = _first_present_key(sw, ("k_eff_i32", "k_eff"))
+        if k_eff_raw is not None:
+            k_eff = np.asarray(k_eff_raw, dtype=np.float64).reshape(g_n, 3)
+            lam_raw = k_eff / np.maximum(np.sum(k_eff, axis=-1, keepdims=True), 1.0)
+        else:
+            branch_id_raw = _first_present_key(sw, ("branch_id_u8", "branch_id"))
+            if branch_id_raw is not None:
+                bid = np.asarray(branch_id_raw, dtype=np.uint8).reshape(g_n, k_neg)
+                k_eff = np.stack(
+                    [
+                        np.sum(bid == 0, axis=-1),
+                        np.sum(bid == 1, axis=-1),
+                        np.sum(bid == 2, axis=-1),
+                    ],
+                    axis=-1,
+                ).astype(np.float64)
+                lam_raw = k_eff / np.maximum(np.sum(k_eff, axis=-1, keepdims=True), 1.0)
+    p_e_raw = _first_present_key(sw, ("p_e_f64", "p_e"))
+    p_v_raw = _first_present_key(sw, ("p_v_f64", "p_v"))
+    t_seat_raw = _first_present_key(sw, ("target_seat_i32", "target_seat"))
+    ratio_neg_raw = _first_present_key(
+        sw, ("ratio_rmix_over_r0_f64", "ratio_f64", "ratio_rmix_over_r0")
+    )
+    log_w_base_raw = _first_present_key(sw, ("log_w_base_f64", "log_w_base"))
+    log_w_mis_raw = _first_present_key(sw, ("log_w_mis_f64", "log_w_mis"))
+    in_e_neg_raw = _first_present_key(sw, ("in_e", "in_e_u8"))
+    in_v_neg_raw = _first_present_key(sw, ("in_v", "in_v_u8"))
+
+    if t_seat_raw is not None:
+        target_seat = np.clip(np.asarray(t_seat_raw, dtype=np.int32).reshape(g_n), 0, 2)
+    else:
+        target_seat = _select_public_target_seat_np(
+            g_n, b2_wait_probs=b2_wait_probs, tok_pub_128=tok_pub_128
+        )
+
+    in_e_0_arr, in_v_0_arr = _eval_defensive_mis_events_from_phys(
+        phys_true_u32, genbutsu_3x34, shortlist_tile_faces_i32, target_seat
+    )
+    in_e_0 = in_e_0_arr[:, 0]
+    in_v_0 = in_v_0_arr[:, 0]
+
+    log_ratio_neg: np.ndarray | None = None
+    if ratio_neg_raw is not None:
+        r_neg = np.asarray(ratio_neg_raw, dtype=np.float64).reshape(g_n, k_neg)
+        ok_r = valid_neg & np.isfinite(r_neg) & (r_neg > 0.0)
+        log_ratio_neg = np.where(ok_r, np.log(np.maximum(r_neg, 1.0e-300)), np.nan)
+    elif log_w_base_raw is not None and log_w_mis_raw is not None:
+        lwb = np.asarray(log_w_base_raw, dtype=np.float64).reshape(g_n, k_neg)
+        lwm = np.asarray(log_w_mis_raw, dtype=np.float64).reshape(g_n, k_neg)
+        diff = lwb - lwm
+        ok_d = valid_neg & np.isfinite(diff)
+        log_ratio_neg = np.where(ok_d, diff, np.nan)
+
+    c_lim = float(clip_abs)
+
+    # Path 1: exact analytical symmetric -log(ratio) from (lam, p_e, p_v).
+    if lam_raw is not None and p_e_raw is not None and p_v_raw is not None:
+        lam = np.asarray(lam_raw, dtype=np.float64).reshape(g_n, 3)
+        p_e = np.asarray(p_e_raw, dtype=np.float64).reshape(g_n)
+        p_v = np.asarray(p_v_raw, dtype=np.float64).reshape(g_n)
+        lam0, lam1, lam2 = lam[:, 0], lam[:, 1], lam[:, 2]
+
+        ratio_0 = (
+            lam0
+            + np.where(in_e_0 & (lam1 > 0.0) & (p_e > 0.0), lam1 / np.maximum(p_e, 1.0e-300), 0.0)
+            + np.where(in_v_0 & (lam2 > 0.0) & (p_v > 0.0), lam2 / np.maximum(p_v, 1.0e-300), 0.0)
+        )
+        ok_0 = valid_true & np.isfinite(ratio_0) & (ratio_0 > 0.0)
+        log_ratio_0 = np.where(ok_0, np.log(np.maximum(ratio_0, 1.0e-300)), 0.0)
+
+        if log_ratio_neg is None:
+            if in_e_neg_raw is not None and in_v_neg_raw is not None:
+                in_e_neg = np.asarray(in_e_neg_raw).reshape(g_n, k_neg) > 0
+                in_v_neg = np.asarray(in_v_neg_raw).reshape(g_n, k_neg) > 0
+            elif phys_neg_u32 is not None:
+                in_e_neg, in_v_neg = _eval_defensive_mis_events_from_phys(
+                    phys_neg_u32, genbutsu_3x34, shortlist_tile_faces_i32, target_seat
+                )
+            else:
+                return offsets
+            ratio_neg_calc = (
+                lam0[:, None]
+                + np.where(
+                    in_e_neg & (lam1[:, None] > 0.0) & (p_e[:, None] > 0.0),
+                    lam1[:, None] / np.maximum(p_e[:, None], 1.0e-300),
+                    0.0,
+                )
+                + np.where(
+                    in_v_neg & (lam2[:, None] > 0.0) & (p_v[:, None] > 0.0),
+                    lam2[:, None] / np.maximum(p_v[:, None], 1.0e-300),
+                    0.0,
+                )
+            )
+            ok_rn = valid_neg & np.isfinite(ratio_neg_calc) & (ratio_neg_calc > 0.0)
+            log_ratio_neg = np.where(ok_rn, np.log(np.maximum(ratio_neg_calc, 1.0e-300)), np.nan)
+
+        neg_fin = valid_neg & np.isfinite(log_ratio_neg)
+        safe_neg = np.where(neg_fin, log_ratio_neg, 0.0)
+        offsets[:, 0] = np.where(ok_0, np.clip(-log_ratio_0, -c_lim, c_lim), 0.0).astype(np.float32)
+        offsets[:, 1:] = np.where(
+            ok_0[:, None] & neg_fin, np.clip(-safe_neg, -c_lim, c_lim), 0.0
+        ).astype(np.float32)
+        return offsets
+
+    # Path 2: recover exact piecewise-constant 3-class ratio on (~E, E\V, V) from valid negatives.
+    if log_ratio_neg is not None:
+        if in_e_neg_raw is not None and in_v_neg_raw is not None:
+            in_e_neg = np.asarray(in_e_neg_raw).reshape(g_n, k_neg) > 0
+            in_v_neg = np.asarray(in_v_neg_raw).reshape(g_n, k_neg) > 0
+        elif phys_neg_u32 is not None:
+            in_e_neg, in_v_neg = _eval_defensive_mis_events_from_phys(
+                phys_neg_u32, genbutsu_3x34, shortlist_tile_faces_i32, target_seat
+            )
+        else:
+            in_e_neg = None
+            in_v_neg = None
+
+        if in_e_neg is not None and in_v_neg is not None:
+            cls_neg = np.where(in_v_neg, 2, np.where(in_e_neg, 1, 0))
+            cls_0 = np.where(in_v_0, 2, np.where(in_e_0, 1, 0))
+            neg_fin = valid_neg & np.isfinite(log_ratio_neg)
+            for g in range(g_n):
+                if not valid_true[g]:
+                    continue
+                same_cls = neg_fin[g] & (cls_neg[g] == cls_0[g])
+                if not bool(np.any(same_cls)):
+                    continue
+                lr0 = float(np.median(log_ratio_neg[g, same_cls]))
+                if not math.isfinite(lr0):
+                    continue
+                offsets[g, 0] = np.float32(np.clip(-lr0, -c_lim, c_lim))
+                safe_row = np.where(neg_fin[g], log_ratio_neg[g], 0.0)
+                offsets[g, 1:] = np.where(
+                    neg_fin[g], np.clip(-safe_row, -c_lim, c_lim), 0.0
+                ).astype(np.float32)
+            return offsets
+
+    # Path 3: never apply log_w_mis asymmetrically to negatives only; emit symmetric 0.0.
+    if not _DEFENSIVE_MIS_FALLBACK_WARNED:
+        _DEFENSIVE_MIS_FALLBACK_WARNED = True
+        print(
+            "[train_infonce] WARN: sample_defensive_mis_worlds_batch did not return "
+            "(lam, p_e, p_v) or ratio_rmix_over_r0/log_w_base; emitting symmetric 0.0 "
+            "score_offset to avoid positive/negative asymmetry.",
+            file=sys.stderr,
+        )
+    return offsets
+
+
+def extract_legal_ron_sig_id(
+    world_phys_u32: jax.Array,
+    shortlist_mask_u32: jax.Array | None = None,
+) -> jax.Array:
+    """Return `[G, K]` int32 3-bit opponent legal-Ron identity signature in `{0..7}`.
+
+    Bit `o in {0, 1, 2}` is 1 iff opponent `o` has ANY legal Ron on the root's shortlist/discard
+    faces (or across all 34 faces when `shortlist_mask_u32` is None). Matches `world_phys_u32`
+    layout (`word1` = `legal_ron_34[0..31]`, `(word2 >> 2) & 3` = `legal_ron_34[32..33]`).
+    """
+    u = world_phys_u32.astype(jnp.uint32)
+    lr_lo = u[..., 1]  # [G, K, 3]
+    lr_hi = (u[..., 2] >> jnp.uint32(2)) & jnp.uint32(3)  # [G, K, 3]
+    if shortlist_mask_u32 is not None:
+        m = shortlist_mask_u32.astype(jnp.uint32)  # [G, 2]
+        lr_lo = lr_lo & m[:, None, None, 0]
+        lr_hi = lr_hi & m[:, None, None, 1]
+    has_lr = (lr_lo != jnp.uint32(0)) | (lr_hi != jnp.uint32(0))  # [G, K, 3] bool
+    return (
+        has_lr[..., 0].astype(jnp.int32)
+        | (has_lr[..., 1].astype(jnp.int32) << jnp.int32(1))
+        | (has_lr[..., 2].astype(jnp.int32) << jnp.int32(2))
+    )
+
+
+def _masked_logsumexp(x: jax.Array, mask: jax.Array) -> jax.Array:
+    """NaN-free masked logsumexp over the last axis (`mask` must have >= 1 True per row)."""
+    mx = jnp.max(jnp.where(mask, x, jnp.float32(-1.0e30)), axis=-1, keepdims=True)
+    shifted = jnp.where(mask, x - mx, jnp.float32(0.0))
+    ex = jnp.where(mask, jnp.exp(shifted), jnp.float32(0.0))
+    sum_ex = jnp.maximum(jnp.sum(ex, axis=-1, keepdims=True), jnp.float32(1.0e-30))
+    return (mx + jnp.log(sum_ex))[..., 0]
+
+
+def telescoping_grouped_infonce_loss_and_metrics(
+    scores: jax.Array,
+    world_phys_u32: jax.Array,
+    *,
+    shortlist_mask_u32: jax.Array | None = None,
+    score_offset: jax.Array | None = None,
+    world_valid: jax.Array | None = None,
+    dup_neg_mask: jax.Array | None = None,
+    event_loss_weight: float = 1.0,
+    within_loss_weight: float = 1.0,
+    center_residual: bool = False,
+) -> tuple[jax.Array, dict[str, jax.Array]]:
+    """Telescoping Legal-Ron / Within-Class NCE (Report #6 §10.1-§10.2, Lean Theorem #110).
+
+    Decomposes exact masked NCE into:
+      `-log pi_0 = (-log P_{z_0}) + (-log(pi_0 / P_{z_0})) = loss_event + loss_within`
+    where `z_j in {0..7}` is the 3-bit opponent legal-Ron identity signature and `P_{z_0}` is the
+    total softmax probability assigned to candidates sharing the true world's signature.
+    Optimizes `event_loss_weight * loss_event + within_loss_weight * loss_within`.
+    """
+    w_ev = float(event_loss_weight)
+    w_wi = float(within_loss_weight)
+    if (not math.isfinite(w_ev)) or (not math.isfinite(w_wi)) or w_ev < 0.0 or w_wi < 0.0:
+        raise ValueError(
+            f"event_loss_weight and within_loss_weight must be finite and >= 0, "
+            f"got ({w_ev!r}, {w_wi!r})"
+        )
+    if (w_ev + w_wi) <= 0.0:
+        raise ValueError("event_loss_weight + within_loss_weight must be strictly positive")
+
+    sc_res = scores.astype(jnp.float32)
+    off: jax.Array | None = None
+    if score_offset is not None:
+        off = jax.lax.stop_gradient(score_offset.astype(jnp.float32))
+        if off.shape != sc_res.shape:
+            raise ValueError(
+                f"score_offset shape {off.shape} must match scores shape {sc_res.shape}"
+            )
+    g_n, k_all = sc_res.shape
+    if k_all < 2:
+        raise ValueError(f"InfoNCE requires at least 2 candidates (1 true + >=1 neg), got {k_all}")
+    k_neg = k_all - 1
+
+    valid_cand = (
+        jnp.ones((g_n, k_all), dtype=jnp.bool_)
+        if world_valid is None
+        else world_valid.astype(jnp.bool_)
+    )
+    if dup_neg_mask is not None:
+        dup_b: jax.Array | None = dup_neg_mask.astype(jnp.bool_)
+        neg_ok = valid_cand[:, 1:] & (~dup_b)
+    else:
+        dup_b = None
+        neg_ok = valid_cand[:, 1:]
+
+    true_ok = valid_cand[:, 0]
+    n_valid_neg = jnp.sum(neg_ok.astype(jnp.int32), axis=-1)
+    row_active = true_ok & (n_valid_neg >= jnp.int32(1))
+    row_f = row_active.astype(jnp.float32)
+    n_act = jnp.maximum(jnp.sum(row_f), jnp.float32(1.0))
+    if dup_b is not None:
+        dup_frac = jnp.sum(dup_b.astype(jnp.float32) * row_f[:, None]) / jnp.maximum(
+            jnp.sum(row_f) * jnp.float32(dup_b.shape[1]), jnp.float32(1.0)
+        )
+    else:
+        dup_frac = jnp.float32(0.0)
+
+    cand_ok = jnp.concatenate([jnp.ones((g_n, 1), dtype=jnp.bool_), neg_ok], axis=1)
+    n_cand_f = jnp.maximum(jnp.sum(cand_ok.astype(jnp.float32), axis=-1, keepdims=True), 1.0)
+
+    if center_residual:
+        r_mean = (
+            jnp.sum(jnp.where(cand_ok, sc_res, jnp.float32(0.0)), axis=-1, keepdims=True) / n_cand_f
+        )
+        sc_res = jnp.where(cand_ok, sc_res - r_mean, jnp.float32(0.0))
+
+    sc = sc_res + off if off is not None else sc_res
+
+    sig_id = jax.lax.stop_gradient(extract_legal_ron_sig_id(world_phys_u32, shortlist_mask_u32))
+    same_sig = (sig_id == sig_id[:, 0:1]) & cand_ok  # always True at j=0
+
+    log_z_all = _masked_logsumexp(sc, cand_ok)
+    log_z_same = _masked_logsumexp(sc, same_sig)
+    log_pi = jnp.where(cand_ok, sc - log_z_all[:, None], jnp.float32(0.0))
+    log_p_z = log_z_same - log_z_all
+    row_loss_event = -log_p_z
+    row_loss_within = log_z_same - sc[:, 0]
+    row_nce = -log_pi[:, 0]
+    row_grouped = jnp.float32(w_ev) * row_loss_event + jnp.float32(w_wi) * row_loss_within
+
+    loss_event = jnp.sum(row_loss_event * row_f) / n_act
+    loss_within = jnp.sum(row_loss_within * row_f) / n_act
+    nce_loss = jnp.sum(row_nce * row_f) / n_act
+    total_loss = jnp.sum(row_grouped * row_f) / n_act
+
+    probs = jnp.where(
+        cand_ok,
+        jnp.exp(jnp.where(cand_ok, log_pi, jnp.float32(-80.0))),
+        jnp.float32(0.0),
+    )
+
+    sc_true = sc[:, 0:1]
+    n_ge = jnp.sum((neg_ok & (sc[:, 1:] >= sc_true)).astype(jnp.int32), axis=-1)
+    true_rank = jnp.float32(1.0) + n_ge.astype(jnp.float32)
+    top1 = jnp.sum((true_rank <= jnp.float32(1.0)).astype(jnp.float32) * row_f) / n_act
+    top5 = jnp.sum((true_rank <= jnp.float32(5.0)).astype(jnp.float32) * row_f) / n_act
+    top16 = jnp.sum((true_rank <= jnp.float32(16.0)).astype(jnp.float32) * row_f) / n_act
+    mean_rank = jnp.sum(true_rank * row_f) / n_act
+
+    ess = jnp.float32(1.0) / jnp.maximum(jnp.sum(probs * probs, axis=-1), jnp.float32(1.0e-30))
+    ess_frac = jnp.sum((ess / n_cand_f[:, 0]) * row_f) / n_act
+
+    sc_neg_mean = jnp.sum(jnp.where(neg_ok, sc[:, 1:], jnp.float32(0.0))) / jnp.maximum(
+        jnp.sum(neg_ok.astype(jnp.float32)), jnp.float32(1.0)
+    )
+    sc_true_mean = jnp.sum(sc[:, 0] * row_f) / n_act
+    sc_mean_all = jnp.sum(jnp.where(cand_ok, sc, jnp.float32(0.0))) / jnp.maximum(
+        jnp.sum(cand_ok.astype(jnp.float32)), jnp.float32(1.0)
+    )
+    sc_var = jnp.sum(jnp.where(cand_ok, (sc - sc_mean_all) ** 2, jnp.float32(0.0))) / jnp.maximum(
+        jnp.sum(cand_ok.astype(jnp.float32)), jnp.float32(1.0)
+    )
+
+    metrics = {
+        "nce_loss": nce_loss,
+        "loss_event": loss_event,
+        "loss_within": loss_within,
+        "grouped_loss": total_loss,
+        "top1": top1,
+        "top5": top5,
+        "top16": top16,
+        "mean_true_rank": mean_rank,
+        "ess_frac": ess_frac,
+        "dup_neg_frac": dup_frac,
+        "valid_neg_mean": jnp.mean(n_valid_neg.astype(jnp.float32)),
+        "active_rows": jnp.sum(row_f),
+        "score_true_mean": sc_true_mean,
+        "score_neg_mean": sc_neg_mean,
+        "score_std": jnp.sqrt(jnp.maximum(sc_var, jnp.float32(0.0))),
+        "k_neg": jnp.float32(k_neg),
+    }
+    return total_loss, metrics
+
+
+def telescoping_infonce_train_step(
+    params: ParamsDict,
+    opt_state: InfoNCEOptState,
+    cfg: InfoNCERescorerConfig,
+    encoded_hero: jax.Array,
+    worlds_all: jax.Array,
+    world_phys_u32: jax.Array,
+    *,
+    shortlist_mask_u32: jax.Array | None = None,
+    score_offset: jax.Array | None = None,
+    world_valid: jax.Array | None = None,
+    lr: jax.Array,
+    rng: jax.Array | None = None,
+    dropout_rate: float | None = None,
+    event_loss_weight: float = 1.0,
+    within_loss_weight: float = 1.0,
+    center_residual: bool = False,
+    wd: float = 0.01,
+    max_grad_norm: float = 1.0,
+    beta1: float = 0.9,
+    beta2: float = 0.95,
+    eps: float = 1.0e-8,
+) -> tuple[ParamsDict, InfoNCEOptState, dict[str, jax.Array]]:
+    """Run one AdamW step optimizing Telescoping Grouped Legal-Ron / Within-Class NCE."""
+    dr = float(cfg.dropout if dropout_rate is None else dropout_rate)
+    dup_neg = detect_duplicate_negatives(worlds_all)
+    phys_for_net = world_phys_u32 if cfg.use_physics_feats else None
+
+    def _loss_fn(p: ParamsDict) -> tuple[jax.Array, dict[str, jax.Array]]:
+        sc = score_worlds(
+            p,
+            cfg,
+            encoded_hero,
+            worlds_all,
+            world_phys_u32=phys_for_net,
+            dropout_rate=dr,
+            rng=rng,
+        )
+        return telescoping_grouped_infonce_loss_and_metrics(
+            sc,
+            world_phys_u32,
+            shortlist_mask_u32=shortlist_mask_u32,
+            score_offset=score_offset,
+            world_valid=world_valid,
+            dup_neg_mask=dup_neg,
+            event_loss_weight=event_loss_weight,
+            within_loss_weight=within_loss_weight,
+            center_residual=center_residual,
+        )
+
+    (_, metrics), grads = jax.value_and_grad(_loss_fn, has_aux=True)(params)
+
+    sum_sq = jnp.float32(0.0)
+    has_nf = jnp.bool_(False)
+    for g in grads.values():
+        gf = g.astype(jnp.float32)
+        has_nf = has_nf | (~jnp.all(jnp.isfinite(gf)))
+        sum_sq = sum_sq + jnp.sum(gf * gf)
+    has_nf = has_nf | (~jnp.isfinite(sum_sq))
+    grad_norm = jnp.sqrt(jnp.maximum(sum_sq, jnp.float32(0.0)))
+
+    max_gn = float(max_grad_norm)
+    clip = jnp.where(
+        has_nf,
+        jnp.float32(0.0),
+        jnp.where(
+            (max_gn > 0.0) & (grad_norm > max_gn) & (grad_norm > 1.0e-12),
+            jnp.float32(max_gn) / jnp.maximum(grad_norm, jnp.float32(1.0e-12)),
+            jnp.float32(1.0),
+        ),
+    )
+
+    step_next = opt_state.step + jnp.int32(1)
+    step_out = jnp.where(has_nf, opt_state.step, step_next)
+    t_f = jnp.maximum(step_next, jnp.int32(1)).astype(jnp.float32)
+    bc1_inv = jnp.float32(1.0) / (jnp.float32(1.0) - (jnp.float32(beta1) ** t_f))
+    bc2_inv = jnp.float32(1.0) / (jnp.float32(1.0) - (jnp.float32(beta2) ** t_f))
+    lr_f = jnp.asarray(lr, dtype=jnp.float32)
+    b1 = jnp.float32(beta1)
+    b2 = jnp.float32(beta2)
+    eps_f = jnp.float32(eps)
+
+    new_params: ParamsDict = {}
+    new_m: ParamsDict = {}
+    new_v: ParamsDict = {}
+    for k, w in params.items():
+        wf = w.astype(jnp.float32)
+        g = jnp.where(has_nf, jnp.float32(0.0), grads[k].astype(jnp.float32)) * clip
+        m_n = b1 * opt_state.adam_m[k] + (jnp.float32(1.0) - b1) * g
+        v_n = b2 * opt_state.adam_v[k] + (jnp.float32(1.0) - b2) * (g * g)
+        wd_k = jnp.float32(wd) if infonce_param_allows_wd(k) else jnp.float32(0.0)
+        upd = (m_n * bc1_inv) / (jnp.sqrt(v_n * bc2_inv) + eps_f) + wd_k * wf
+        w_n = wf - lr_f * upd
+        new_params[k] = jnp.where(has_nf, w, w_n.astype(w.dtype))
+        new_m[k] = jnp.where(has_nf, opt_state.adam_m[k], m_n)
+        new_v[k] = jnp.where(has_nf, opt_state.adam_v[k], v_n)
+
+    metrics["grad_norm"] = grad_norm
+    metrics["nonfinite"] = has_nf.astype(jnp.float32)
+    return new_params, InfoNCEOptState(step=step_out, adam_m=new_m, adam_v=new_v), metrics
+
+
+def sample_worlds_batch_b1b2_with_info(
     mext: Any,
     sp: Any,
     state_bytes_list: list[bytes],
@@ -322,15 +967,54 @@ def sample_worlds_batch_b1b2(
     proposal_mode: str = "",
     lpl_calib: dict[str, Any] | None = None,
     joint_dfa_mode: str = "scarcity_imh",
-) -> tuple[np.ndarray, np.ndarray]:
-    """Dispatch proposal sampling (`joint_dfa_lpl` or `sample_conserved_worlds_b1_b2_batch`)."""
+    shortlist_tile_faces: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any] | None]:
+    """Dispatch proposal sampling and return `(worlds_4x37, world_valid, mis_info_or_none)`."""
     pmode = str(proposal_mode or "").strip().lower()
-    if pmode not in ("", "legacy", "constructive", "joint_dfa_lpl"):
+    if pmode not in ("", "legacy", "constructive", "joint_dfa_lpl", "defensive_mis"):
         raise ValueError(f"Unsupported proposal_mode={pmode!r}")
     b1_c = np.ascontiguousarray(b1_probs, dtype=np.float32)
     b2_c = np.ascontiguousarray(b2_wait_probs, dtype=np.float32)
     gb_c = np.ascontiguousarray(genbutsu_3x34, dtype=np.uint8)
     eff_bias = 0.0 if bool(b2_is_nwm) else float(b2_logit_bias)
+    if pmode == "defensive_mis":
+        k_ord, k_ron, k_hv = resolve_defensive_mis_counts(int(k_worlds))
+        calib = _load_lpl_calib_json("") if lpl_calib is None else lpl_calib
+        alpha_bag = float(calib.get("alpha_bag", _DEFAULT_LPL_ALPHA_BAG))
+        alpha_tenpai = float(calib.get("alpha_tenpai", _DEFAULT_LPL_ALPHA_TENPAI))
+        beta_bag_34 = _parse_optional_beta34(calib.get("beta_bag_34"), "beta_bag_34")
+        beta_tenpai_34 = _parse_optional_beta34(calib.get("beta_tenpai_34"), "beta_tenpai_34")
+        sl_i32 = (
+            None
+            if shortlist_tile_faces is None
+            else np.ascontiguousarray(shortlist_tile_faces, dtype=np.int32)
+        )
+        sw = mext.sample_defensive_mis_worlds_batch(
+            sp,
+            state_bytes_list,
+            b1_c,
+            b2_c,
+            sl_i32,
+            k_ordinary=k_ord,
+            k_marked_ron=k_ron,
+            k_marked_hv=k_hv,
+            seed=int(seed) & ((1 << 64) - 1),
+            genbutsu_3x34=gb_c,
+            b2_logit_bias=eff_bias,
+            b2_is_nwm=bool(b2_is_nwm),
+            alpha_bag=alpha_bag,
+            alpha_tenpai=alpha_tenpai,
+            beta_bag_34=beta_bag_34,
+            beta_tenpai_34=beta_tenpai_34,
+            use_a2_mixture=True,
+            scarcity_delta=0.25,
+            non_riichi_genbutsu=True,
+        )
+        return (
+            np.ascontiguousarray(sw["worlds_4x37"], dtype=np.uint8),
+            np.ascontiguousarray(sw["world_valid"], dtype=np.uint8),
+            sw,
+        )
     if pmode == "joint_dfa_lpl":
         jmode = str(joint_dfa_mode or "scarcity_imh").strip().lower()
         if jmode not in ("scarcity_imh", "scarcity_seq"):
@@ -363,6 +1047,7 @@ def sample_worlds_batch_b1b2(
         return (
             np.ascontiguousarray(sw["worlds_4x37"], dtype=np.uint8),
             np.ascontiguousarray(sw["world_valid"], dtype=np.uint8),
+            None,
         )
     eff_constructive = bool(constructive_tenpai) or (pmode == "constructive")
     extra_kw: dict[str, Any] = {}
@@ -403,7 +1088,51 @@ def sample_worlds_batch_b1b2(
     return (
         np.ascontiguousarray(sw["worlds_4x37"], dtype=np.uint8),
         np.ascontiguousarray(sw["world_valid"], dtype=np.uint8),
+        None,
     )
+
+
+def sample_worlds_batch_b1b2(
+    mext: Any,
+    sp: Any,
+    state_bytes_list: list[bytes],
+    *,
+    b1_probs: np.ndarray,
+    b2_wait_probs: np.ndarray,
+    genbutsu_3x34: np.ndarray,
+    k_worlds: int,
+    seed: int,
+    defensive_temp: float,
+    defensive_count: int,
+    b2_logit_bias: float,
+    constructive_tenpai: bool = False,
+    b2_is_nwm: bool = False,
+    proposal_mode: str = "",
+    lpl_calib: dict[str, Any] | None = None,
+    joint_dfa_mode: str = "scarcity_imh",
+    shortlist_tile_faces: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Dispatch proposal sampling (`defensive_mis`, `joint_dfa_lpl`, or conserved B1/B2)."""
+    w, wv, _ = sample_worlds_batch_b1b2_with_info(
+        mext,
+        sp,
+        state_bytes_list,
+        b1_probs=b1_probs,
+        b2_wait_probs=b2_wait_probs,
+        genbutsu_3x34=genbutsu_3x34,
+        k_worlds=k_worlds,
+        seed=seed,
+        defensive_temp=defensive_temp,
+        defensive_count=defensive_count,
+        b2_logit_bias=b2_logit_bias,
+        constructive_tenpai=constructive_tenpai,
+        b2_is_nwm=b2_is_nwm,
+        proposal_mode=proposal_mode,
+        lpl_calib=lpl_calib,
+        joint_dfa_mode=joint_dfa_mode,
+        shortlist_tile_faces=shortlist_tile_faces,
+    )
+    return w, wv
 
 
 def resolve_cohort_opp_rotation(cohort: int, episode_idx: int = 0) -> int:
@@ -717,6 +1446,32 @@ def _unpack_flat_part4(
     return tuple(out)
 
 
+def _select_top_discard_slots(
+    logits: jax.Array,
+    desc_bk: jax.Array,
+    legal_counts: jax.Array,
+    k_top: int = 8,
+) -> jax.Array:
+    """Return `[B, k_top]` int32 top actor discard action slots (`-1` where absent)."""
+    lc_safe = jnp.maximum(legal_counts.astype(jnp.int32), jnp.int32(1))
+    valid = jnp.arange(32, dtype=jnp.int32)[None, :] < lc_safe[:, None]
+    kind = desc_bk[:, :, _DESC_COL_KIND].astype(jnp.int32)
+    face = desc_bk[:, :, _DESC_COL_PRIMARY_FACE].astype(jnp.int32)
+    is_disc = (
+        valid
+        & (
+            (kind == jnp.int32(_KIND_DISCARD))
+            | (kind == jnp.int32(_KIND_TSUMOGIRI))
+            | (kind == jnp.int32(_KIND_RIICHI_DISCARD))
+        )
+        & (face >= jnp.int32(0))
+        & (face < jnp.int32(34))
+    )
+    disc_lg = jnp.where(is_disc, logits.astype(jnp.float32), jnp.float32(-1.0e30))
+    top_vals, top_idx = lax.top_k(disc_lg, k_top)
+    return jnp.where(top_vals > jnp.float32(-1.0e20), top_idx.astype(jnp.int32), jnp.int32(-1))
+
+
 def _select_actions(
     logits: jax.Array,
     legal_counts: jax.Array,
@@ -809,6 +1564,7 @@ class _BeliefRolloutRunner:
         sharding: jax.sharding.SingleDeviceSharding,
         is_cpu: bool,
         b2_is_nwm: bool = False,
+        collect_shortlist: bool = False,
     ) -> None:
         self.mext = mext
         self.actor_cfg = actor_cfg
@@ -821,6 +1577,8 @@ class _BeliefRolloutRunner:
         self.sharding = sharding
         self.is_cpu = bool(is_cpu)
         self.b2_is_nwm = bool(b2_is_nwm)
+        self.collect_shortlist = bool(collect_shortlist)
+        self.last_hero_top_slots: np.ndarray | None = None
         self.rollout_ops = rollout_ops
         self.opp_ops_by_dir: dict[bool, dict[str, Any]] = (
             dict(opp_ops_by_dir)
@@ -884,7 +1642,7 @@ class _BeliefRolloutRunner:
             cand_feat_u16: jax.Array | None = None,
             *,
             explore: bool,
-        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        ) -> Any:
             lc_safe = jnp.maximum(lc_i32, jnp.int32(1))
             tok_bf16 = lax.bitcast_convert_type(tok_u16, jnp.bfloat16)
             out = forward_model(
@@ -923,9 +1681,12 @@ class _BeliefRolloutRunner:
             )
             b1_p = b1_sinkhorn_probs_from_logits(out.b1_logits, tok_bf16)
             b2_p = decode_b2_wait_probs_jax(out.b2_wait_logits, is_nwm=self.b2_is_nwm)
+            if self.collect_shortlist:
+                top_sl = _select_top_discard_slots(out.action_logits, desc_bk, lc_i32)
+                return ch, b1_p, b2_p, next_key, top_sl
             return ch, b1_p, b2_p, next_key
 
-        self._selfplay_jit = _selfplay_jit
+        self._selfplay_jit: Any = _selfplay_jit
 
     def _get_fp4_slices(self, bs4: tuple[int, int, int, int]) -> dict[str, Any]:
         cached = self._fp4_slices_cache.get(bs4)
@@ -953,6 +1714,7 @@ class _BeliefRolloutRunner:
         k_opps = len(o_cfgs)
         t_exp = self.temp_explore
         t_frac = self.temp_explore_frac
+        collect_sl = self.collect_shortlist
 
         @functools.partial(jax.jit, static_argnames=("explore",))
         def _mixed_flat4_jit(
@@ -962,13 +1724,7 @@ class _BeliefRolloutRunner:
             rng_key: jax.Array,
             *,
             explore: bool,
-        ) -> tuple[
-            jax.Array,
-            jax.Array,
-            jax.Array,
-            tuple[jax.Array, ...],
-            jax.Array,
-        ]:
+        ) -> Any:
             b0, b1, b2, b3 = _unpack_flat_part4(
                 flat_u32, bs4, fp4_slices, wire_version=wire_version
             )
@@ -1016,6 +1772,9 @@ class _BeliefRolloutRunner:
                 _forward_opp_bucket_greedy(o_inf, o_cfg, o_ops, bk)
                 for o_inf, o_cfg, o_ops, bk in zip(opp_infs, o_cfgs, o_ops_tuple, opp_bks)
             )
+            if collect_sl:
+                top_sl = _select_top_discard_slots(out_h.action_logits, desc_h, lc_h)
+                return ch_h, b1_p, b2_p, opp_chs, next_key, top_sl
             return ch_h, b1_p, b2_p, opp_chs, next_key
 
         self._mixed_jit_cache[key] = _mixed_flat4_jit
@@ -1177,6 +1936,7 @@ class _BeliefRolloutRunner:
         self._cohort_episode_idx.setdefault((id(pool), c), 0)
         rot = self.cohort_opp_rotation(pool, c) if opp_rotation is None else int(opp_rotation)
         self._last_opp_rotation[(id(pool), c)] = rot
+        self.last_hero_top_slots = None
 
         actor_seat = np.asarray(view["actor_seat"], dtype=np.int32)
         n_o = len(self.opp_inf_list)
@@ -1191,7 +1951,7 @@ class _BeliefRolloutRunner:
 
         if (not self.has_opps) or self.n_mixed == 0:
             tok_d, ev_d, el_d, db_d, lc_d, tok_ext_d, cand_feat_d = self._put_full_view(view)
-            ch_d, b1_d, b2_d, rng_key = self._selfplay_jit(
+            sp_out = self._selfplay_jit(
                 self.hero_params,
                 tok_d,
                 ev_d,
@@ -1203,8 +1963,17 @@ class _BeliefRolloutRunner:
                 cand_feat_d,
                 explore=explore,
             )
-            ch_h, b1_h, b2_h = jax.device_get((ch_d, b1_d, b2_d))
-            hero_gids = np.flatnonzero(is_hero_collect).astype(np.int32)
+            if self.collect_shortlist and len(sp_out) == 5:
+                ch_d, b1_d, b2_d, rng_key, top_sl_d = sp_out
+                ch_h, b1_h, b2_h, top_sl_h = jax.device_get((ch_d, b1_d, b2_d, top_sl_d))
+                hero_gids = np.flatnonzero(is_hero_collect).astype(np.int32)
+                self.last_hero_top_slots = np.ascontiguousarray(
+                    np.asarray(top_sl_h, dtype=np.int32)[hero_gids]
+                )
+            else:
+                ch_d, b1_d, b2_d, rng_key = sp_out[:4]
+                ch_h, b1_h, b2_h = jax.device_get((ch_d, b1_d, b2_d))
+                hero_gids = np.flatnonzero(is_hero_collect).astype(np.int32)
             return (
                 np.asarray(ch_h, dtype=np.int32),
                 hero_gids,
@@ -1224,10 +1993,16 @@ class _BeliefRolloutRunner:
             o_cfgs0 = tuple(self.opp_cfgs[:k0])
             o_infs0 = tuple(self.opp_inf_list[:k0])
             mixed_fn = self._get_mixed_jit(o_cfgs0, self.bs4)
-            ch_h_d, b1_d, b2_d, opp_chs0_d, rng_key = mixed_fn(
-                self.hero_params, o_infs0, flat0_d, rng_key, explore=explore
-            )
-            ch_h, b1_h, b2_h, opp_chs0 = jax.device_get((ch_h_d, b1_d, b2_d, opp_chs0_d))
+            mx_out = mixed_fn(self.hero_params, o_infs0, flat0_d, rng_key, explore=explore)
+            top_sl_h_mx: np.ndarray | None = None
+            if self.collect_shortlist and len(mx_out) == 6:
+                ch_h_d, b1_d, b2_d, opp_chs0_d, rng_key, top_sl_d = mx_out
+                ch_h, b1_h, b2_h, opp_chs0, top_sl_h_mx = jax.device_get(
+                    (ch_h_d, b1_d, b2_d, opp_chs0_d, top_sl_d)
+                )
+            else:
+                ch_h_d, b1_d, b2_d, opp_chs0_d, rng_key = mx_out[:5]
+                ch_h, b1_h, b2_h, opp_chs0 = jax.device_get((ch_h_d, b1_d, b2_d, opp_chs0_d))
             chosen_local = np.zeros((self.bc,), dtype=np.int32)
             c0 = int(counts0[0])
             gids_h = np.asarray(g0[:c0], dtype=np.int32)
@@ -1306,6 +2081,10 @@ class _BeliefRolloutRunner:
 
             collect_mask = is_hero_collect[gids_h]
             hero_gids = np.ascontiguousarray(gids_h[collect_mask], dtype=np.int32)
+            if top_sl_h_mx is not None:
+                self.last_hero_top_slots = np.ascontiguousarray(
+                    np.asarray(top_sl_h_mx[:c0], dtype=np.int32)[collect_mask]
+                )
             return (
                 chosen_local,
                 hero_gids,
@@ -1315,7 +2094,7 @@ class _BeliefRolloutRunner:
             )
 
         tok_d, ev_d, el_d, db_d, lc_d, tok_ext_d, cand_feat_d = self._put_full_view(view)
-        ch_h_d, b1_d, b2_d, rng_key = self._selfplay_jit(
+        sp_out_ovf = self._selfplay_jit(
             self.hero_params,
             tok_d,
             ev_d,
@@ -1327,6 +2106,12 @@ class _BeliefRolloutRunner:
             cand_feat_d,
             explore=explore,
         )
+        top_sl_ovf: np.ndarray | None = None
+        if self.collect_shortlist and len(sp_out_ovf) == 5:
+            ch_h_d, b1_d, b2_d, rng_key, top_sl_d_ovf = sp_out_ovf
+            top_sl_ovf = np.asarray(jax.device_get(top_sl_d_ovf), dtype=np.int32)
+        else:
+            ch_h_d, b1_d, b2_d, rng_key = sp_out_ovf[:4]
         ch_full = np.array(jax.device_get(ch_h_d), dtype=np.int32, copy=True)
         b1_full = np.asarray(jax.device_get(b1_d), dtype=np.float32)
         b2_full = np.asarray(jax.device_get(b2_d), dtype=np.float32)
@@ -1351,6 +2136,8 @@ class _BeliefRolloutRunner:
                 )
                 ch_full[mask_o] = ch_o_all[mask_o]
         hero_gids = np.flatnonzero(is_hero_collect).astype(np.int32)
+        if top_sl_ovf is not None:
+            self.last_hero_top_slots = np.ascontiguousarray(top_sl_ovf[hero_gids])
         return (
             ch_full,
             hero_gids,
@@ -1371,6 +2158,7 @@ class InfoNCERingBuffer:
         *,
         use_physics_feats: bool = False,
         store_score_offset: bool = False,
+        store_shortlist_mask: bool = False,
     ) -> None:
         cap = max(1, int(capacity))
         self.capacity = cap
@@ -1378,6 +2166,7 @@ class InfoNCERingBuffer:
         self.k_all = int(k_all)
         self.use_physics_feats = bool(use_physics_feats)
         self.store_score_offset = bool(store_score_offset)
+        self.store_shortlist_mask = bool(store_shortlist_mask)
         self.size = 0
         self.write_ptr = 0
         self.encoded_hero_u16 = np.empty((cap, SEQ_LEN, self.actor_width), dtype=np.uint16)
@@ -1390,6 +2179,9 @@ class InfoNCERingBuffer:
         self.score_offset_f32: np.ndarray | None = (
             np.empty((cap, self.k_all), dtype=np.float32) if self.store_score_offset else None
         )
+        self.shortlist_mask_u32: np.ndarray | None = (
+            np.empty((cap, 2), dtype=np.uint32) if self.store_shortlist_mask else None
+        )
 
     def append_batch(
         self,
@@ -1399,6 +2191,7 @@ class InfoNCERingBuffer:
         tact_flags_u8: np.ndarray,
         world_phys_u32: np.ndarray | None = None,
         score_offset_f32: np.ndarray | None = None,
+        shortlist_mask_u32: np.ndarray | None = None,
     ) -> int:
         n = int(encoded_hero_u16.shape[0])
         if n == 0:
@@ -1410,6 +2203,10 @@ class InfoNCERingBuffer:
         if self.score_offset_f32 is not None and score_offset_f32 is None:
             raise ValueError(
                 "InfoNCERingBuffer with store_score_offset=True requires score_offset_f32"
+            )
+        if self.shortlist_mask_u32 is not None and shortlist_mask_u32 is None:
+            raise ValueError(
+                "InfoNCERingBuffer with store_shortlist_mask=True requires shortlist_mask_u32"
             )
         for i in range(n):
             idx = self.write_ptr
@@ -1423,6 +2220,9 @@ class InfoNCERingBuffer:
             if self.score_offset_f32 is not None:
                 assert score_offset_f32 is not None
                 self.score_offset_f32[idx] = score_offset_f32[i]
+            if self.shortlist_mask_u32 is not None:
+                assert shortlist_mask_u32 is not None
+                self.shortlist_mask_u32[idx] = shortlist_mask_u32[i]
             self.write_ptr = (idx + 1) % self.capacity
             if self.size < self.capacity:
                 self.size += 1
@@ -1446,6 +2246,11 @@ class InfoNCERingBuffer:
                 if self.score_offset_f32 is not None
                 else None
             ),
+            "shortlist_mask_u32": (
+                np.ascontiguousarray(self.shortlist_mask_u32[idx])
+                if self.shortlist_mask_u32 is not None
+                else None
+            ),
         }
 
 
@@ -1459,6 +2264,7 @@ class InfoNCEValDataset:
     tact_flags_u8: np.ndarray
     world_phys_u32: np.ndarray | None = None
     score_offset_f32: np.ndarray | None = None
+    shortlist_mask_u32: np.ndarray | None = None
 
 
 def _extract_world_physics_batch_np(
@@ -1515,17 +2321,29 @@ def _finalize_root_chunk(
     b2_logit_bias: float,
     seed: int,
     tok_ext_list: list[np.ndarray] | None = None,
+    shortlist_faces_list: list[np.ndarray] | None = None,
     use_physics_feats: bool = False,
     constructive_tenpai: bool = False,
     b2_is_nwm: bool = False,
     proposal_mode: str = "",
     lpl_calib: dict[str, Any] | None = None,
     joint_dfa_mode: str = "scarcity_imh",
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+    return_shortlist_mask: bool = False,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+]:
     """Extract `w_true`, propose `K_neg` valid negatives, and run frozen Actor encode."""
     g_n = len(sb_list)
     if g_n == 0:
         raise ValueError("Empty root chunk")
+    pmode = str(proposal_mode or "").strip().lower()
+    is_def_mis = pmode == "defensive_mis"
     tok_arr = np.stack(tok_list, axis=0)
     ev_arr = np.stack(ev_list, axis=0)
     el_arr = np.array(el_list, dtype=np.int32)
@@ -1537,6 +2355,13 @@ def _finalize_root_chunk(
         if len(tok_ext_list) != g_n:
             raise ValueError(f"tok_ext_list length mismatch: {len(tok_ext_list)} != {g_n}")
         tok_ext_arr = np.ascontiguousarray(np.stack(tok_ext_list, axis=0), dtype=np.uint16)
+    sl_faces_arr: np.ndarray | None = None
+    if shortlist_faces_list:
+        if len(shortlist_faces_list) != g_n:
+            raise ValueError(
+                f"shortlist_faces_list length mismatch: {len(shortlist_faces_list)} != {g_n}"
+            )
+        sl_faces_arr = np.ascontiguousarray(np.stack(shortlist_faces_list, axis=0), dtype=np.int32)
 
     tw = mext.extract_true_worlds_batch(sb_list)
     w_true = np.ascontiguousarray(tw["worlds_4x37"], dtype=np.uint8)  # [G, 1, 4, 37]
@@ -1544,7 +2369,7 @@ def _finalize_root_chunk(
 
     gb_arr = extract_genbutsu_np(tok_arr)
     def_cnt = resolve_defensive_count(k_neg, defensive_frac)
-    w_neg, wv_neg = sample_worlds_batch_b1b2(
+    w_neg, wv_neg, mis_info = sample_worlds_batch_b1b2_with_info(
         mext,
         sp,
         sb_list,
@@ -1561,6 +2386,7 @@ def _finalize_root_chunk(
         proposal_mode=proposal_mode,
         lpl_calib=lpl_calib,
         joint_dfa_mode=joint_dfa_mode,
+        shortlist_tile_faces=(sl_faces_arr if is_def_mis else None),
     )
 
     worlds_all = np.concatenate([w_true, w_neg], axis=1)  # [G, 1 + K_neg, 4, 37]
@@ -1577,15 +2403,69 @@ def _finalize_root_chunk(
             np.zeros((0, 1 + k_neg), dtype=np.uint8),
             np.zeros((0,), dtype=np.uint8),
             np.zeros((0, 1 + k_neg, 3, 4), dtype=np.uint32) if use_physics_feats else None,
+            np.zeros((0, 1 + k_neg), dtype=np.float32) if is_def_mis else None,
+            np.zeros((0, 2), dtype=np.uint32) if return_shortlist_mask else None,
         )
 
     keep_idx = np.flatnonzero(keep)
     worlds_keep = np.ascontiguousarray(worlds_all[keep_idx], dtype=np.uint8)
     wv_keep = np.ascontiguousarray(world_valid[keep_idx], dtype=np.uint8)
+    states_keep = [sb_list[int(i)] for i in keep_idx.tolist()]
     phys_keep: np.ndarray | None = None
     if use_physics_feats:
-        states_keep = [sb_list[int(i)] for i in keep_idx.tolist()]
         phys_keep = _extract_world_physics_batch_np(mext, sp, states_keep, worlds_keep, wv_keep)
+
+    offset_keep: np.ndarray | None = None
+    if is_def_mis:
+        sw_keep = _slice_mis_info_dict(mis_info, keep_idx, g_n)
+        sl_keep = sl_faces_arr[keep_idx] if sl_faces_arr is not None else None
+        if phys_keep is not None:
+            phys_true_k: np.ndarray | None = phys_keep[:, 0:1]
+            phys_neg_k: np.ndarray | None = phys_keep[:, 1:]
+        elif hasattr(mext, "compute_world_physics_batch"):
+            need_neg_phys = (
+                _first_present_key(sw_keep, ("in_e", "in_e_u8")) is None
+                and _first_present_key(sw_keep, ("lam_f64", "lam", "k_eff_i32", "k_eff")) is None
+                and _first_present_key(
+                    sw_keep,
+                    (
+                        "ratio_rmix_over_r0_f64",
+                        "ratio_f64",
+                        "ratio_rmix_over_r0",
+                        "log_w_base_f64",
+                        "log_w_base",
+                    ),
+                )
+                is not None
+            )
+            if need_neg_phys:
+                p_all = _extract_world_physics_batch_np(mext, sp, states_keep, worlds_keep, wv_keep)
+                phys_true_k = p_all[:, 0:1]
+                phys_neg_k = p_all[:, 1:]
+            else:
+                phys_true_k = _extract_world_physics_batch_np(
+                    mext, sp, states_keep, worlds_keep[:, 0:1], wv_keep[:, 0:1]
+                )
+                phys_neg_k = None
+        else:
+            phys_true_k = None
+            phys_neg_k = None
+        offset_keep = compute_defensive_mis_symmetric_log_offset(
+            sw_keep,
+            wv_true=wv_keep[:, 0:1],
+            wv_neg=wv_keep[:, 1:],
+            phys_true_u32=phys_true_k,
+            phys_neg_u32=phys_neg_k,
+            genbutsu_3x34=gb_arr[keep_idx],
+            shortlist_tile_faces_i32=sl_keep,
+            b2_wait_probs=b2_arr[keep_idx],
+            tok_pub_128=tok_arr[keep_idx],
+        )
+
+    sl_mask_keep: np.ndarray | None = None
+    if return_shortlist_mask:
+        sl_keep_m = sl_faces_arr[keep_idx] if sl_faces_arr is not None else None
+        sl_mask_keep = shortlist_faces_to_ron_mask_u32(sl_keep_m, int(keep_idx.size))
 
     tok_k = tok_arr[keep_idx]
     ev_k = ev_arr[keep_idx]
@@ -1633,6 +2513,8 @@ def _finalize_root_chunk(
         wv_keep,
         np.ascontiguousarray(tf_arr[keep_idx], dtype=np.uint8),
         phys_keep,
+        offset_keep,
+        sl_mask_keep,
     )
 
 
@@ -1668,9 +2550,14 @@ def collect_infonce_roots(
     lpl_calib: dict[str, Any] | None = None,
     joint_dfa_mode: str = "scarcity_imh",
     episode_idx: int | None = None,
+    return_shortlist_mask: bool = False,
+    out_aux: dict[str, np.ndarray | None] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None, jax.Array, int]:
     """Synchronously collect `target_roots` mid-kyoku roots with tactical oversampling."""
     is_v73 = int(wire_version) >= WIRE_VERSION_V73
+    pmode = str(proposal_mode or "").strip().lower()
+    is_def_mis = pmode == "defensive_mis"
+    need_shortlist = is_def_mis or bool(return_shortlist_mask)
     tok_buf: list[np.ndarray] = []
     tok_ext_buf: list[np.ndarray] = []
     ev_buf: list[np.ndarray] = []
@@ -1679,12 +2566,15 @@ def collect_infonce_roots(
     b1_buf: list[np.ndarray] = []
     b2_buf: list[np.ndarray] = []
     tf_buf: list[int] = []
+    sl_faces_buf: list[np.ndarray] = []
 
     enc_out: list[np.ndarray] = []
     w_out: list[np.ndarray] = []
     wv_out: list[np.ndarray] = []
     tf_out: list[np.ndarray] = []
     phys_out: list[np.ndarray] = []
+    off_out: list[np.ndarray] = []
+    sl_mask_out: list[np.ndarray] = []
     collected = 0
     ticks = 0
     ar_bc = np.arange(int(batch_per_cohort), dtype=np.int32)
@@ -1694,7 +2584,7 @@ def collect_infonce_roots(
         nonlocal collected
         if not sb_buf:
             return
-        e_c, w_c, wv_c, tf_c, phys_c = _finalize_root_chunk(
+        e_c, w_c, wv_c, tf_c, phys_c, off_c, sl_m_c = _finalize_root_chunk(
             mext=mext,
             sp=sp,
             encode_chunk_jit=encode_chunk_jit,
@@ -1714,12 +2604,14 @@ def collect_infonce_roots(
             b2_logit_bias=b2_logit_bias,
             seed=flush_seed,
             tok_ext_list=(tok_ext_buf if is_v73 else None),
+            shortlist_faces_list=(sl_faces_buf if need_shortlist else None),
             use_physics_feats=use_physics_feats,
             constructive_tenpai=constructive_tenpai,
             b2_is_nwm=b2_is_nwm,
             proposal_mode=proposal_mode,
             lpl_calib=lpl_calib,
             joint_dfa_mode=joint_dfa_mode,
+            return_shortlist_mask=return_shortlist_mask,
         )
         tok_buf.clear()
         tok_ext_buf.clear()
@@ -1729,6 +2621,7 @@ def collect_infonce_roots(
         b1_buf.clear()
         b2_buf.clear()
         tf_buf.clear()
+        sl_faces_buf.clear()
         if e_c.shape[0] > 0:
             enc_out.append(e_c)
             w_out.append(w_c)
@@ -1737,6 +2630,12 @@ def collect_infonce_roots(
             if use_physics_feats:
                 assert phys_c is not None
                 phys_out.append(phys_c)
+            if is_def_mis:
+                assert off_c is not None
+                off_out.append(off_c)
+            if return_shortlist_mask:
+                assert sl_m_c is not None
+                sl_mask_out.append(sl_m_c)
             collected += int(e_c.shape[0])
 
     while collected < int(target_roots) and ticks < int(max_ticks):
@@ -1760,6 +2659,8 @@ def collect_infonce_roots(
             opp_rotation=opp_rot,
         )
         lc_all = np.asarray(view["legal_counts"], dtype=np.int32)
+        desc_all = view.get("desc_bk")
+        top_slots_h = getattr(runner, "last_hero_top_slots", None)
         if hero_gids.size > 0:
             lc_ok = lc_all[hero_gids] >= 2
             if bool(np.any(lc_ok)):
@@ -1790,6 +2691,21 @@ def collect_infonce_roots(
                         b1_buf.append(np.array(b1_h[pos_h], dtype=np.float32, copy=True))
                         b2_buf.append(np.array(b2_h[pos_h], dtype=np.float32, copy=True))
                         tf_buf.append(int(t_flags[loc_i]))
+                        if need_shortlist:
+                            ranked_g = (
+                                top_slots_h[pos_h]
+                                if (top_slots_h is not None and len(top_slots_h) == len(hero_gids))
+                                else None
+                            )
+                            sl_faces_buf.append(
+                                extract_hero_shortlist_faces_one_np(
+                                    desc_all[g] if desc_all is not None else None,
+                                    int(lc_all[g]),
+                                    ranked_slots=ranked_g,
+                                    chosen_slot=int(chosen_local[g]),
+                                    max_m=_SHORTLIST_MAX_M,
+                                )
+                            )
 
         # Strictly synchronized step_and_encode (zero cross-thread pool overlap).
         acts = np.ascontiguousarray(view["cand_action_id_bk"][ar_bc, chosen_local], dtype=np.int32)
@@ -1817,6 +2733,15 @@ def collect_infonce_roots(
     phys_all: np.ndarray | None = (
         np.concatenate(phys_out, axis=0)[: int(target_roots)] if use_physics_feats else None
     )
+    if out_aux is not None:
+        out_aux["score_offset_f32"] = (
+            np.concatenate(off_out, axis=0)[: int(target_roots)] if is_def_mis else None
+        )
+        out_aux["shortlist_mask_u32"] = (
+            np.concatenate(sl_mask_out, axis=0)[: int(target_roots)]
+            if return_shortlist_mask
+            else None
+        )
     return enc_all, w_all, wv_all, tf_all, phys_all, rng_key, ticks
 
 
@@ -1842,6 +2767,12 @@ def evaluate_infonce_val(
         "val_dup_neg_frac": 0.0,
         "val_score_std": 0.0,
     }
+    has_grouped_metrics = False
+    grouped_sums = {
+        "val_loss_event": 0.0,
+        "val_loss_within": 0.0,
+        "val_grouped_loss": 0.0,
+    }
     n_chunks = 0
     for off in range(0, n_val, mb):
         end = min(n_val, off + mb)
@@ -1850,52 +2781,35 @@ def evaluate_infonce_val(
         if n_c < mb:
             # Zero-mask padded rows so they contribute 0.0 to active-row sums!
             wv_pad[n_c:, :] = 0
-        if val_data.score_offset_f32 is not None:
-            off_pad = _pad_chunk_np(val_data.score_offset_f32[off:end], mb)
-            if val_data.world_phys_u32 is not None:
-                enc_d, w_d, wv_d, phys_d, off_d = jax.device_put(
-                    (
-                        _pad_chunk_np(val_data.encoded_hero_u16[off:end], mb),
-                        _pad_chunk_np(val_data.worlds_all_u8[off:end], mb),
-                        wv_pad,
-                        _pad_chunk_np(val_data.world_phys_u32[off:end], mb),
-                        off_pad,
-                    ),
-                    sharding,
-                )
-                m_d = eval_jit(params, enc_d, w_d, wv_d, phys_d, off_d)
-            else:
-                enc_d, w_d, wv_d, off_d = jax.device_put(
-                    (
-                        _pad_chunk_np(val_data.encoded_hero_u16[off:end], mb),
-                        _pad_chunk_np(val_data.worlds_all_u8[off:end], mb),
-                        wv_pad,
-                        off_pad,
-                    ),
-                    sharding,
-                )
-                m_d = eval_jit(params, enc_d, w_d, wv_d, None, off_d)
-        elif val_data.world_phys_u32 is not None:
-            enc_d, w_d, wv_d, phys_d = jax.device_put(
-                (
-                    _pad_chunk_np(val_data.encoded_hero_u16[off:end], mb),
-                    _pad_chunk_np(val_data.worlds_all_u8[off:end], mb),
-                    wv_pad,
-                    _pad_chunk_np(val_data.world_phys_u32[off:end], mb),
-                ),
-                sharding,
-            )
-            m_d = eval_jit(params, enc_d, w_d, wv_d, phys_d)
+        enc_d, w_d, wv_d = jax.device_put(
+            (
+                _pad_chunk_np(val_data.encoded_hero_u16[off:end], mb),
+                _pad_chunk_np(val_data.worlds_all_u8[off:end], mb),
+                wv_pad,
+            ),
+            sharding,
+        )
+        phys_d = (
+            jax.device_put(_pad_chunk_np(val_data.world_phys_u32[off:end], mb), sharding)
+            if val_data.world_phys_u32 is not None
+            else None
+        )
+        off_d = (
+            jax.device_put(_pad_chunk_np(val_data.score_offset_f32[off:end], mb), sharding)
+            if val_data.score_offset_f32 is not None
+            else None
+        )
+        sl_mask_d = (
+            jax.device_put(_pad_chunk_np(val_data.shortlist_mask_u32[off:end], mb), sharding)
+            if val_data.shortlist_mask_u32 is not None
+            else None
+        )
+        if sl_mask_d is not None:
+            m_d = eval_jit(params, enc_d, w_d, wv_d, phys_d, off_d, sl_mask_d)
+        elif off_d is not None:
+            m_d = eval_jit(params, enc_d, w_d, wv_d, phys_d, off_d)
         else:
-            enc_d, w_d, wv_d = jax.device_put(
-                (
-                    _pad_chunk_np(val_data.encoded_hero_u16[off:end], mb),
-                    _pad_chunk_np(val_data.worlds_all_u8[off:end], mb),
-                    wv_pad,
-                ),
-                sharding,
-            )
-            m_d = eval_jit(params, enc_d, w_d, wv_d, None)
+            m_d = eval_jit(params, enc_d, w_d, wv_d, phys_d)
         m_h = {k: float(v) for k, v in jax.device_get(m_d).items()}
         act = m_h["active_rows"]
         if act > 0.0:
@@ -1907,12 +2821,18 @@ def evaluate_infonce_val(
             sums["val_mean_true_rank"] += m_h["mean_true_rank"] * act
             sums["val_ess_frac"] += m_h["ess_frac"] * act
             sums["val_dup_neg_frac"] += m_h["dup_neg_frac"] * act
+            if "loss_event" in m_h and "loss_within" in m_h:
+                has_grouped_metrics = True
+                grouped_sums["val_loss_event"] += m_h["loss_event"] * act
+                grouped_sums["val_loss_within"] += m_h["loss_within"] * act
+                if "grouped_loss" in m_h:
+                    grouped_sums["val_grouped_loss"] += m_h["grouped_loss"] * act
         sums["val_score_std"] += m_h["score_std"]
         n_chunks += 1
 
     inv_act = 1.0 / max(tot_active, 1.0)
     inv_ch = 1.0 / max(float(n_chunks), 1.0)
-    return {
+    out = {
         "val_nce_loss": sums["val_nce_loss"] * inv_act,
         "val_top1": sums["val_top1"] * inv_act,
         "val_top5": sums["val_top5"] * inv_act,
@@ -1923,6 +2843,11 @@ def evaluate_infonce_val(
         "val_score_std": sums["val_score_std"] * inv_ch,
         "val_active_roots": tot_active,
     }
+    if has_grouped_metrics:
+        out["val_loss_event"] = grouped_sums["val_loss_event"] * inv_act
+        out["val_loss_within"] = grouped_sums["val_loss_within"] * inv_act
+        out["val_grouped_loss"] = grouped_sums["val_grouped_loss"] * inv_act
+    return out
 
 
 def _init_clearml_task(args: argparse.Namespace, meta_cfg: dict[str, Any]) -> Any | None:
@@ -1964,10 +2889,13 @@ def _init_clearml_task(args: argparse.Namespace, meta_cfg: dict[str, Any]) -> An
         )
         ct_meta = bool(meta_cfg.get("constructive_tenpai", False))
         pmode_meta = str(meta_cfg.get("proposal_mode", "constructive" if ct_meta else "legacy"))
+        ev_w_meta = float(meta_cfg.get("event_loss_weight", 1.0))
+        wi_w_meta = float(meta_cfg.get("within_loss_weight", 1.0))
         task.set_comment(
             f"Path C1 InfoNCE World-Plausibility Rescorer ({meta_cfg['rescorer_params']:,} params, "
             f"wire_version={wv_meta}, max_events={max_ev_meta}, "
             f"use_physics_feats={use_phys_meta}, proposal_mode={pmode_meta}, "
+            f"event_loss_weight={ev_w_meta:.3f}, within_loss_weight={wi_w_meta:.3f}, "
             f"constructive_tenpai={ct_meta}, "
             f"dropout={args.dropout:.2f}, K_neg={args.k_neg}, val_K_prop={args.val_k_prop}, "
             f"b2_pos_weight={float(meta_cfg['b2_pos_weight']):.2f}, "
@@ -1983,6 +2911,8 @@ def _init_clearml_task(args: argparse.Namespace, meta_cfg: dict[str, Any]) -> An
             max_events=str(max_ev_meta),
             use_physics_feats=str(use_phys_meta),
             proposal_mode=pmode_meta,
+            event_loss_weight=f"{ev_w_meta:.6f}",
+            within_loss_weight=f"{wi_w_meta:.6f}",
             constructive_tenpai=str(ct_meta),
             rescorer_params=str(meta_cfg["rescorer_params"]),
             dropout=f"{float(args.dropout):.3f}",
@@ -2004,6 +2934,12 @@ def _log_clearml_scalars(task: Any | None, step: int, row: dict[str, Any]) -> No
     try:
         logger = task.get_logger()
         logger.report_scalar("InfoNCE/Loss_NCE", "train", float(row["nce_loss"]), step)
+        if "loss_event" in row:
+            logger.report_scalar("InfoNCE/Loss_Event", "train", float(row["loss_event"]), step)
+        if "loss_within" in row:
+            logger.report_scalar("InfoNCE/Loss_Within", "train", float(row["loss_within"]), step)
+        if "grouped_loss" in row:
+            logger.report_scalar("InfoNCE/Loss_Grouped", "train", float(row["grouped_loss"]), step)
         logger.report_scalar("InfoNCE/Top1_Acc", "train", float(row["top1"]), step)
         logger.report_scalar("InfoNCE/Top5_Acc", "train", float(row["top5"]), step)
         logger.report_scalar("InfoNCE/Mean_True_Rank", "train", float(row["mean_true_rank"]), step)
@@ -2014,6 +2950,18 @@ def _log_clearml_scalars(task: Any | None, step: int, row: dict[str, Any]) -> No
             logger.report_scalar(
                 "InfoNCE/Val_Loss_NCE_K192", "val", float(row["val_nce_loss"]), step
             )
+            if "val_loss_event" in row:
+                logger.report_scalar(
+                    "InfoNCE/Val_Loss_Event_K192", "val", float(row["val_loss_event"]), step
+                )
+            if "val_loss_within" in row:
+                logger.report_scalar(
+                    "InfoNCE/Val_Loss_Within_K192", "val", float(row["val_loss_within"]), step
+                )
+            if "val_grouped_loss" in row:
+                logger.report_scalar(
+                    "InfoNCE/Val_Loss_Grouped_K192", "val", float(row["val_grouped_loss"]), step
+                )
             logger.report_scalar("InfoNCE/Val_Top1_K192", "val", float(row["val_top1"]), step)
             logger.report_scalar("InfoNCE/Val_Top5_K192", "val", float(row["val_top5"]), step)
             logger.report_scalar("InfoNCE/Val_Top16_K192", "val", float(row["val_top16"]), step)
@@ -2120,12 +3068,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument(
         "--proposal-mode",
-        choices=("", "legacy", "constructive", "joint_dfa_lpl"),
+        choices=("", "legacy", "constructive", "joint_dfa_lpl", "defensive_mis"),
         default="",
         help=(
             "Proposal sampler mode (`''` falls back to 'constructive' when "
             "--constructive-tenpai is set else 'legacy'; 'joint_dfa_lpl' uses "
-            "L_PL-calibrated Scarcity 3-Seat Joint DFA proposals)."
+            "L_PL-calibrated Scarcity 3-Seat Joint DFA proposals; 'defensive_mis' uses "
+            "Report #6 3-branch Defensive MIS proposals with exact symmetric "
+            "-log(r_mix/r_0) score offset)."
         ),
     )
     ap.add_argument(
@@ -2134,7 +3084,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="",
         help=(
             "Optional L_PL calibration JSON path (flat schema or probe_joint_dfa_lpl.py "
-            "output) used when --proposal-mode=joint_dfa_lpl."
+            "output) used when --proposal-mode is joint_dfa_lpl or defensive_mis."
         ),
     )
     ap.add_argument(
@@ -2142,6 +3092,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=("scarcity_imh", "scarcity_seq"),
         default="scarcity_imh",
         help="Sampling mode for --proposal-mode=joint_dfa_lpl (default: scarcity_imh).",
+    )
+    ap.add_argument(
+        "--event-loss-weight",
+        type=float,
+        default=1.0,
+        help=(
+            "Telescoping grouped legal-Ron identity class loss weight (Report #6 §10.1, "
+            "Lean Theorem #110; default 1.0 with --within-loss-weight=1.0 preserves exact "
+            "ordinary InfoNCE)."
+        ),
+    )
+    ap.add_argument(
+        "--within-loss-weight",
+        type=float,
+        default=1.0,
+        help=(
+            "Telescoping within-legal-Ron-class world ranking loss weight (Report #6 §10.1, "
+            "Lean Theorem #110; default 1.0 with --event-loss-weight=1.0 preserves exact "
+            "ordinary InfoNCE)."
+        ),
     )
     ap.add_argument("--label-smoothing", type=float, default=0.0)
     ap.add_argument("--k-neg", type=int, default=63, help="Proposed negatives per training root.")
@@ -2285,30 +3255,51 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
     frozen_actor_dev = _pack_model_for_rollout(base_actor_host, actor_packer, sharding)
 
     use_physics_feats = bool(getattr(args, "use_physics_feats", False))
+    event_loss_weight = float(getattr(args, "event_loss_weight", 1.0))
+    within_loss_weight = float(getattr(args, "within_loss_weight", 1.0))
+    if (
+        (not math.isfinite(event_loss_weight))
+        or (not math.isfinite(within_loss_weight))
+        or event_loss_weight < 0.0
+        or within_loss_weight < 0.0
+        or (event_loss_weight + within_loss_weight) <= 0.0
+    ):
+        raise ValueError(
+            "event_loss_weight and within_loss_weight must be finite, >= 0, with positive sum; "
+            f"got ({event_loss_weight!r}, {within_loss_weight!r})"
+        )
+    use_telescoping = (event_loss_weight != 1.0) or (within_loss_weight != 1.0)
     raw_proposal_mode = str(getattr(args, "proposal_mode", "") or "").strip().lower()
     constructive_flag = bool(getattr(args, "constructive_tenpai", False))
     if not raw_proposal_mode:
         proposal_mode = "constructive" if constructive_flag else "legacy"
     else:
-        if raw_proposal_mode not in ("legacy", "constructive", "joint_dfa_lpl"):
+        if raw_proposal_mode not in ("legacy", "constructive", "joint_dfa_lpl", "defensive_mis"):
             raise ValueError(f"Unsupported proposal_mode={raw_proposal_mode!r}")
         proposal_mode = raw_proposal_mode
+    is_defensive_mis = proposal_mode == "defensive_mis"
+    if (is_defensive_mis or use_telescoping) and float(args.label_smoothing) > 0.0:
+        raise ValueError(
+            "defensive_mis proposal offset and telescoping grouped NCE require "
+            f"--label-smoothing == 0.0, got {float(args.label_smoothing)!r}"
+        )
     constructive_tenpai = proposal_mode == "constructive"
     joint_dfa_mode = (
         str(getattr(args, "joint_dfa_mode", "scarcity_imh") or "scarcity_imh").strip().lower()
     )
     if joint_dfa_mode not in ("scarcity_imh", "scarcity_seq"):
         raise ValueError(f"Unsupported joint_dfa_mode={joint_dfa_mode!r}")
+    uses_lpl = proposal_mode in ("joint_dfa_lpl", "defensive_mis")
     lpl_calib_json = str(getattr(args, "lpl_calib_json", "") or "").strip()
-    lpl_calib: dict[str, Any] | None = (
-        _load_lpl_calib_json(lpl_calib_json) if proposal_mode == "joint_dfa_lpl" else None
-    )
+    lpl_calib: dict[str, Any] | None = _load_lpl_calib_json(lpl_calib_json) if uses_lpl else None
     lpl_alpha_bag: float | None = float(lpl_calib["alpha_bag"]) if lpl_calib is not None else None
     lpl_alpha_tenpai: float | None = (
         float(lpl_calib["alpha_tenpai"]) if lpl_calib is not None else None
     )
     meta_joint_dfa_mode = joint_dfa_mode if proposal_mode == "joint_dfa_lpl" else ""
-    meta_lpl_calib_json = lpl_calib_json if proposal_mode == "joint_dfa_lpl" else ""
+    meta_lpl_calib_json = lpl_calib_json if uses_lpl else ""
+    need_world_phys = use_physics_feats or use_telescoping
+    collect_shortlist = is_defensive_mis or use_telescoping
 
     rescorer_cfg = InfoNCERescorerConfig(
         actor_width=actor_cfg.width,
@@ -2371,6 +3362,9 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         "lpl_calib_json": meta_lpl_calib_json,
         "lpl_alpha_bag": lpl_alpha_bag,
         "lpl_alpha_tenpai": lpl_alpha_tenpai,
+        "event_loss_weight": event_loss_weight,
+        "within_loss_weight": within_loss_weight,
+        "use_telescoping_loss": use_telescoping,
         "rescorer_params": rescorer_param_cnt,
         "b2_is_nwm": b2_is_nwm,
         "b2_pos_weight": b2_pos_weight,
@@ -2408,6 +3402,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         sharding=sharding,
         is_cpu=is_cpu,
         b2_is_nwm=b2_is_nwm,
+        collect_shortlist=collect_shortlist,
     )
 
     @jax.jit
@@ -2445,18 +3440,33 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         wv_u8: jax.Array,
         world_phys_u32: jax.Array | None = None,
         score_offset: jax.Array | None = None,
+        shortlist_mask_u32: jax.Array | None = None,
     ) -> dict[str, jax.Array]:
         enc_bf16 = lax.bitcast_convert_type(enc_u16, jnp.bfloat16)
+        phys_for_net = world_phys_u32 if rescorer_cfg.use_physics_feats else None
         sc = score_worlds(
             p_eval,
             rescorer_cfg,
             enc_bf16,
             worlds_u8,
-            world_phys_u32=world_phys_u32,
+            world_phys_u32=phys_for_net,
             dropout_rate=0.0,
             rng=None,
         )
         dup_neg = detect_duplicate_negatives(worlds_u8)
+        if use_telescoping:
+            assert world_phys_u32 is not None
+            _, metrics = telescoping_grouped_infonce_loss_and_metrics(
+                sc,
+                world_phys_u32,
+                shortlist_mask_u32=shortlist_mask_u32,
+                score_offset=score_offset,
+                world_valid=wv_u8 > 0,
+                dup_neg_mask=dup_neg,
+                event_loss_weight=event_loss_weight,
+                within_loss_weight=within_loss_weight,
+            )
+            return metrics
         _, metrics = infonce_loss_and_metrics(
             sc,
             score_offset=score_offset,
@@ -2479,8 +3489,29 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         drop_rng: jax.Array,
         world_phys_u32: jax.Array | None = None,
         score_offset: jax.Array | None = None,
+        shortlist_mask_u32: jax.Array | None = None,
     ) -> tuple[ParamsDict, InfoNCEOptState, dict[str, jax.Array]]:
         enc_bf16 = lax.bitcast_convert_type(enc_u16, jnp.bfloat16)
+        if use_telescoping:
+            assert world_phys_u32 is not None
+            return telescoping_infonce_train_step(
+                p,
+                opt,
+                rescorer_cfg,
+                enc_bf16,
+                worlds_u8,
+                world_phys_u32,
+                shortlist_mask_u32=shortlist_mask_u32,
+                score_offset=score_offset,
+                world_valid=wv_u8 > 0,
+                lr=lr_j,
+                rng=drop_rng,
+                dropout_rate=float(args.dropout),
+                event_loss_weight=event_loss_weight,
+                within_loss_weight=within_loss_weight,
+                wd=float(args.wd),
+                max_grad_norm=float(args.max_grad_norm),
+            )
         return infonce_train_step(
             p,
             opt,
@@ -2507,11 +3538,20 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             and lpl_alpha_bag is not None
             and lpl_alpha_tenpai is not None
         )
+        else (
+            f" lpl_alpha=({lpl_alpha_bag:.4f},{lpl_alpha_tenpai:.4f})"
+            if (is_defensive_mis and lpl_alpha_bag is not None and lpl_alpha_tenpai is not None)
+            else ""
+        )
+    )
+    tele_log = (
+        f" event_w={event_loss_weight:.3f} within_w={within_loss_weight:.3f}"
+        if use_telescoping
         else ""
     )
     print(
         f"[train_infonce] arch={actor_arch} wire_v={wire_version} max_ev={max_events} "
-        f"use_physics_feats={use_physics_feats} proposal_mode={proposal_mode}{lpl_log} "
+        f"use_physics_feats={use_physics_feats} proposal_mode={proposal_mode}{lpl_log}{tele_log} "
         f"constructive_tenpai={constructive_tenpai} "
         f"rescorer_params={rescorer_param_cnt:,} "
         f"cfg=(W={rescorer_cfg.width},D={rescorer_cfg.depth},H={rescorer_cfg.heads},"
@@ -2550,6 +3590,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         acts_w = np.ascontiguousarray(v_w["cand_action_id_bk"][ar_val, ch_w], dtype=np.int32)
         val_pool.step_and_encode(0, acts_w, encode_priv=False, auto_reset=True, skip_compact=True)
 
+    v_aux: dict[str, np.ndarray | None] = {}
     v_enc, v_w, v_wv, v_tf, v_phys, rng_key, _ = collect_infonce_roots(
         mext=mext,
         pool=val_pool,
@@ -2571,13 +3612,15 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         batch_per_cohort=bc,
         seed_salt=int(args.val_seed) ^ 0x56414C92,
         wire_version=wire_version,
-        use_physics_feats=use_physics_feats,
+        use_physics_feats=need_world_phys,
         min_live_wall=min_live_wall,
         constructive_tenpai=constructive_tenpai,
         b2_is_nwm=b2_is_nwm,
         proposal_mode=proposal_mode,
         lpl_calib=lpl_calib,
         joint_dfa_mode=joint_dfa_mode,
+        return_shortlist_mask=use_telescoping,
+        out_aux=v_aux,
     )
     val_data = InfoNCEValDataset(
         encoded_hero_u16=v_enc,
@@ -2585,6 +3628,8 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         world_valid_u8=v_wv,
         tact_flags_u8=v_tf,
         world_phys_u32=v_phys,
+        score_offset_f32=v_aux.get("score_offset_f32"),
+        shortlist_mask_u32=v_aux.get("shortlist_mask_u32"),
     )
     print(
         f"[train_infonce] held-out val ready: roots={v_enc.shape[0]:,} K_prop={args.val_k_prop} "
@@ -2603,9 +3648,14 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         val_mb=int(args.val_mb),
         sharding=sharding,
     )
+    before_tele = (
+        f" ev={val_before['val_loss_event']:.4f} wi={val_before['val_loss_within']:.4f}"
+        if "val_loss_event" in val_before
+        else ""
+    )
     print(
         f"[train_infonce] BEFORE (K_prop={args.val_k_prop}): "
-        f"val_nce={val_before['val_nce_loss']:.4f} top1={val_before['val_top1']:.4f} "
+        f"val_nce={val_before['val_nce_loss']:.4f}{before_tele} top1={val_before['val_top1']:.4f} "
         f"top5={val_before['val_top5']:.4f} top16={val_before['val_top16']:.4f} "
         f"mean_rank={val_before['val_mean_true_rank']:.2f} "
         f"ess_frac={val_before['val_ess_frac']:.4f}",
@@ -2633,7 +3683,9 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         int(args.ring_capacity),
         actor_cfg.width,
         k_all_train,
-        use_physics_feats=use_physics_feats,
+        use_physics_feats=need_world_phys,
+        store_score_offset=is_defensive_mis,
+        store_shortlist_mask=use_telescoping,
     )
     np_rng = np.random.default_rng(int(args.seed))
 
@@ -2651,6 +3703,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         int(args.ring_capacity), max(int(args.mb_roots) * 8, int(args.roots_per_gen) * 4)
     )
     t_prime = time.perf_counter()
+    p_aux: dict[str, np.ndarray | None] = {}
     p_enc, p_w, p_wv, p_tf, p_phys, rng_key, p_ticks = collect_infonce_roots(
         mext=mext,
         pool=train_pool,
@@ -2673,15 +3726,25 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         seed_salt=int(args.seed) ^ 0x5052494D,
         tick_offset=tick_total,
         wire_version=wire_version,
-        use_physics_feats=use_physics_feats,
+        use_physics_feats=need_world_phys,
         min_live_wall=min_live_wall,
         constructive_tenpai=constructive_tenpai,
         b2_is_nwm=b2_is_nwm,
         proposal_mode=proposal_mode,
         lpl_calib=lpl_calib,
         joint_dfa_mode=joint_dfa_mode,
+        return_shortlist_mask=use_telescoping,
+        out_aux=p_aux,
     )
-    ring.append_batch(p_enc, p_w, p_wv, p_tf, p_phys)
+    ring.append_batch(
+        p_enc,
+        p_w,
+        p_wv,
+        p_tf,
+        p_phys,
+        score_offset_f32=p_aux.get("score_offset_f32"),
+        shortlist_mask_u32=p_aux.get("shortlist_mask_u32"),
+    )
     tick_total += p_ticks
     roots_collected_total += int(p_enc.shape[0])
     print(
@@ -2709,6 +3772,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         t_gen = time.perf_counter()
 
         # Refresh ring buffer with fresh tactical roots + freshly sampled K_neg negatives.
+        g_aux: dict[str, np.ndarray | None] = {}
         g_enc, g_w, g_wv, g_tf, g_phys, rng_key, g_ticks = collect_infonce_roots(
             mext=mext,
             pool=train_pool,
@@ -2731,19 +3795,29 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             seed_salt=(int(args.seed) ^ (gen * 0xD1B54A32D192ED03)) & ((1 << 64) - 1),
             tick_offset=tick_total,
             wire_version=wire_version,
-            use_physics_feats=use_physics_feats,
+            use_physics_feats=need_world_phys,
             min_live_wall=min_live_wall,
             constructive_tenpai=constructive_tenpai,
             b2_is_nwm=b2_is_nwm,
             proposal_mode=proposal_mode,
             lpl_calib=lpl_calib,
             joint_dfa_mode=joint_dfa_mode,
+            return_shortlist_mask=use_telescoping,
+            out_aux=g_aux,
         )
-        ring.append_batch(g_enc, g_w, g_wv, g_tf, g_phys)
+        ring.append_batch(
+            g_enc,
+            g_w,
+            g_wv,
+            g_tf,
+            g_phys,
+            score_offset_f32=g_aux.get("score_offset_f32"),
+            shortlist_mask_u32=g_aux.get("shortlist_mask_u32"),
+        )
         tick_total += g_ticks
         roots_collected_total += int(g_enc.shape[0])
 
-        aux_acc = {
+        aux_acc: dict[str, float] = {
             "nce_loss": 0.0,
             "top1": 0.0,
             "top5": 0.0,
@@ -2754,6 +3828,10 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             "score_std": 0.0,
             "grad_norm": 0.0,
         }
+        if use_telescoping:
+            aux_acc["loss_event"] = 0.0
+            aux_acc["loss_within"] = 0.0
+            aux_acc["grouped_loss"] = 0.0
         nf_cnt = 0
         lr_val = float(args.lr)
         for _ in range(updates_per_gen):
@@ -2766,7 +3844,7 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
                 min_lr=float(args.min_lr),
             )
             mb_np = ring.sample_batch(np_rng, mb_roots)
-            if use_physics_feats:
+            if need_world_phys:
                 mb_phys = mb_np["world_phys_u32"]
                 if mb_phys is None:
                     raise RuntimeError("Missing world_phys_u32 in ring batch")
@@ -2793,9 +3871,11 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
                 phys_d = None
             mb_off = mb_np.get("score_offset_f32")
             off_d = jax.device_put(mb_off, sharding) if mb_off is not None else None
+            mb_sl_m = mb_np.get("shortlist_mask_u32")
+            sl_m_d = jax.device_put(mb_sl_m, sharding) if mb_sl_m is not None else None
             rng_key, drop_key = jax.random.split(rng_key)
             params, opt_state, aux_d = _train_step_jit(
-                params, opt_state, enc_d, w_d, wv_d, lr_d, drop_key, phys_d, off_d
+                params, opt_state, enc_d, w_d, wv_d, lr_d, drop_key, phys_d, off_d, sl_m_d
             )
             aux_h = {k: float(v) for k, v in jax.device_get(aux_d).items()}
             if aux_h["nonfinite"] > 0.5:
@@ -2848,16 +3928,27 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         _log_clearml_scalars(cml_task, gen, row)
 
         if gen in (1, int(args.gens)) or gen % 10 == 0 or do_val:
+            val_tele = (
+                f" ev={row['val_loss_event']:.4f} wi={row['val_loss_within']:.4f}"
+                if "val_loss_event" in row
+                else ""
+            )
             val_str = (
-                f" | val_nce={row['val_nce_loss']:.4f} top1={row['val_top1']:.3f} "
+                f" | val_nce={row['val_nce_loss']:.4f}{val_tele} top1={row['val_top1']:.3f} "
                 f"top5={row['val_top5']:.3f} top16={row['val_top16']:.3f} "
                 f"rank={row['val_mean_true_rank']:.1f} ess={row['val_ess_frac']:.3f}"
                 if "val_nce_loss" in row
                 else ""
             )
+            tr_tele = (
+                f" ev={aux_acc['loss_event']:.4f} wi={aux_acc['loss_within']:.4f}"
+                if use_telescoping
+                else ""
+            )
             print(
                 f"[train_infonce] gen={gen:3d}/{args.gens} roots={roots_collected_total:,} "
-                f"lr={lr_val:.2e} nce={aux_acc['nce_loss']:.4f} top1={aux_acc['top1']:.3f} "
+                f"lr={lr_val:.2e} nce={aux_acc['nce_loss']:.4f}{tr_tele} "
+                f"top1={aux_acc['top1']:.3f} "
                 f"rank={aux_acc['mean_true_rank']:.1f} ess={aux_acc['ess_frac']:.3f} "
                 f"dup={aux_acc['dup_neg_frac']:.3f} gn={aux_acc['grad_norm']:.3f} "
                 f"nf={nf_cnt} ({gen_wall:.1f}s){val_str}",
@@ -2898,6 +3989,8 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
             "lpl_calib_json": meta_lpl_calib_json,
             "lpl_alpha_bag": (f"{lpl_alpha_bag:.6f}" if lpl_alpha_bag is not None else ""),
             "lpl_alpha_tenpai": (f"{lpl_alpha_tenpai:.6f}" if lpl_alpha_tenpai is not None else ""),
+            "event_loss_weight": f"{event_loss_weight:.6f}",
+            "within_loss_weight": f"{within_loss_weight:.6f}",
             "defensive_frac": f"{float(args.defensive_frac):.6f}",
             "defensive_temp": f"{float(args.defensive_temp):.6f}",
             "k_neg": str(args.k_neg),
@@ -2933,6 +4026,8 @@ def run_infonce_training(args: argparse.Namespace) -> dict[str, Any]:
         "lpl_calib_json": meta_lpl_calib_json,
         "lpl_alpha_bag": lpl_alpha_bag,
         "lpl_alpha_tenpai": lpl_alpha_tenpai,
+        "event_loss_weight": event_loss_weight,
+        "within_loss_weight": within_loss_weight,
         "rescorer_params": rescorer_param_cnt,
         "b2_is_nwm": b2_is_nwm,
         "b2_pos_weight": b2_pos_weight,

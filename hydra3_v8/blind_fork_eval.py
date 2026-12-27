@@ -32,6 +32,7 @@ from hydra3_v8.joint_dfa_proposal import (
     load_lpl_calibration_cached,
     resolve_proposal_mode,
     resolve_resampler,
+    sample_defensive_mis_worlds,
     sample_joint_dfa_lpl_worlds,
 )
 
@@ -2374,10 +2375,11 @@ def _sample_worlds_semi_oracle_chunk(
     k_w = int(cfg.k_worlds)
     prop_mode = resolve_proposal_mode(cfg.proposal_mode, cfg.constructive_tenpai)
     resamp_mode = resolve_resampler(cfg.resampler, cfg.cube_compress)
-    if prop_mode == "joint_dfa_lpl" and float(cfg.safebayes_eta) > 0.0:
-        raise ValueError("joint_dfa_lpl requires --safebayes-eta 0.0 (ADR-V8-KILL-SAFEBAYES)")
+    if prop_mode in ("joint_dfa_lpl", "defensive_mis") and float(cfg.safebayes_eta) > 0.0:
+        raise ValueError(f"{prop_mode} requires --safebayes-eta 0.0 (ADR-V8-KILL-SAFEBAYES)")
     use_ic = mod.infonce_jit is not None and mod.infonce_params is not None and enc_c is not None
-    use_cube = resamp_mode == "box_split_cube"
+    use_cube = resamp_mode in ("box_split_cube", "rank_cube")
+    use_rank_cube = resamp_mode == "rank_cube"
     use_sqmc_s0 = (not use_ic) and bool(cfg.sqmc_stage0)
     k_sample = (
         max(int(cfg.k_prop), k_w)
@@ -2388,7 +2390,29 @@ def _sample_worlds_semi_oracle_chunk(
     b1_in = None if b1_c is None else np.ascontiguousarray(b1_c, dtype=np.float32)
     b2_in = None if b2_c is None else np.ascontiguousarray(b2_c, dtype=np.float32)
     seq_lw: np.ndarray | None = None
-    if prop_mode == "joint_dfa_lpl":
+    if prop_mode == "defensive_mis":
+        sl_for_mis = shortlist_tile_faces
+        if sl_for_mis is None:
+            sl_for_mis = rt._tile_mask_to_shortlist_faces_np(ctm, max_m=4)
+        sw = sample_defensive_mis_worlds(
+            mext,
+            sp,
+            sb_c,
+            b1_in,
+            b2_in,
+            sl_for_mis,
+            k_sample=k_sample,
+            seed=seed_c,
+            genbutsu_3x34=rt.extract_genbutsu_np(tok_c),
+            b2_logit_bias=0.0 if eff_b2_nwm else b2_bias,
+            b2_is_nwm=eff_b2_nwm,
+            lpl=load_lpl_calibration_cached(cfg.lpl_calib_json),
+            use_a2_mixture=True,
+            scarcity_delta=0.25,
+            non_riichi_genbutsu=True,
+        )
+        seq_lw = np.asarray(sw["log_w_mis_f64"], dtype=np.float64)
+    elif prop_mode == "joint_dfa_lpl":
         jdfa_mode = str(cfg.joint_dfa_mode).strip().lower()
         sw = sample_joint_dfa_lpl_worlds(
             mext,
@@ -2454,7 +2478,7 @@ def _sample_worlds_semi_oracle_chunk(
         )
         base_lw = np.asarray(sc_ic, dtype=np.float64) / max(float(cfg.infonce_temp), 1.0e-6)
         if seq_lw is not None:
-            base_lw = base_lw + seq_lw
+            base_lw = np.where(wv_raw > 0, base_lw + seq_lw, -np.inf)
         if sb_res is not None and bool(np.any(sb_res[1])):
             base_lw = rt.safebayes_temper_weights_np(
                 base_lw,
@@ -2465,6 +2489,9 @@ def _sample_worlds_semi_oracle_chunk(
                 float(cfg.safebayes_ess_floor),
                 target_k_worlds=k_w,
             )[0]
+    elif prop_mode == "defensive_mis":
+        assert seq_lw is not None
+        base_lw = seq_lw
     elif prop_mode == "joint_dfa_lpl":
         base_lw = (
             seq_lw if seq_lw is not None else np.zeros((len(sb_c), k_sample), dtype=np.float64)
@@ -2517,6 +2544,8 @@ def _sample_worlds_semi_oracle_chunk(
             temp=1.0,
             shortlist_tile_faces=shortlist_tile_faces,
             cand_tile_mask=ctm,
+            rank_cap_mode=use_rank_cube,
+            use_action_diff_features=use_rank_cube,
         )
         return w_o, wv_o, wt_o, c_stats
     threat_keys = rt.compute_world_threat_keys_np(
@@ -2646,7 +2675,19 @@ def _eval_config_on_bank(
             sb_sn = bank["snaps_bytes"][sl] if cfg.safebayes_eta > 0.0 else None
             sb_mk = bank["snap_mask"][sl] if cfg.safebayes_eta > 0.0 else None
             ctm = rt.extract_top2_cand_tile_mask_np(db[sl], cands_c)
-            sl_faces = rt.extract_shortlist_tile_faces_np(db[sl], cands_c)
+            sl_faces = rt.extract_shortlist_tile_faces_np(
+                db[sl], cands_c, max_m=max(4, int(cfg.shortlist_m))
+            )
+            resamp_mode_cfg = resolve_resampler(cfg.resampler, cfg.cube_compress)
+            want_s2_ctx = (
+                resamp_mode_cfg == "rank_cube"
+                and bool(cfg.seq_halving)
+                and (not cfg.adaptive_k)
+                and seb_lam <= 0.0
+                and semi_oracle_mode is None
+                and (not cfg.oracle_belief)
+            )
+            s2_ctx: dict[str, Any] | None = {} if want_s2_ctx else None
             if semi_oracle_mode is not None and not cfg.oracle_belief:
                 sl_mask = _extract_shortlist_tile_mask_np(db[sl], cands_c)
                 worlds, wv, weights, c_st = _sample_worlds_semi_oracle_chunk(
@@ -2673,6 +2714,9 @@ def _eval_config_on_bank(
                 )
                 so_stats_l.append(c_st)
             else:
+                shw_kw: dict[str, Any] = {"shortlist_tile_faces": sl_faces}
+                if want_s2_ctx:
+                    shw_kw["rank_cube_stage2_ctx"] = s2_ctx
                 worlds, wv, weights = engine._sample_hard_worlds(
                     sb_c,
                     tok[sl],
@@ -2683,12 +2727,12 @@ def _eval_config_on_bank(
                     ctm,
                     sb_sn,
                     sb_mk,
-                    shortlist_tile_faces=sl_faces,
+                    **shw_kw,
                 )
-            phys_p = np.asarray(
-                mext.compute_world_physics_batch(sp, sb_c, worlds, wv, True), np.uint32
-            )
             if seb_lam > 0.0:
+                phys_p = np.asarray(
+                    mext.compute_world_physics_batch(sp, sb_c, worlds, wv, True), np.uint32
+                )
                 if b2d_c is None:
                     raise ValueError(
                         "SEB shortlist weighting (seb_lam > 0.0) requires calibrated "
@@ -2697,13 +2741,13 @@ def _eval_config_on_bank(
                 weights = _apply_seb_shortlist_weights(
                     phys_p, weights, b2d_c, db[sl], cands_c, seb_lam, seb_ef
                 )
-            pp_l.append(phys_p)
+                pp_l.append(phys_p)
+                w_l.append(weights)
             pt_l.append(bank["phys_true"][sl])
             rii_l.append(opp_rii_all[sl])
             wtv_l.append(
                 bank["w_true_valid"][sl] if "w_true_valid" in bank else np.ones(g_n, dtype=np.uint8)
             )
-            w_l.append(weights)
             db_l.append(db[sl])
             cs_all.extend(cands_c)
             if b2d_c is not None:
@@ -2757,6 +2801,33 @@ def _eval_config_on_bank(
                                 lps_c[g][surv[g]], q_acc[g][surv[g], :we], wc_u, cfg.tau
                             )
                             surv[g] = np.sort(surv[g][np.argsort(-ds.scores, kind="stable")[:keep]])
+                if (
+                    s2_ctx
+                    and (not cfg.adaptive_k)
+                    and (r_i + 1) < len(stages)
+                    and stages[r_i + 1] == (we, k_tot)
+                    and int(s2_ctx.get("k0", -1)) == we
+                    and int(s2_ctx.get("k1", -1)) == (k_tot - we)
+                ):
+                    g_pair = [g for g in range(g_n) if int(surv[g].size) == 2]
+                    if g_pair:
+                        rt.recompress_rank_cube_stage2_survivors_np(
+                            s2_ctx,
+                            worlds,
+                            wv,
+                            weights,
+                            global_roots=g_pair,
+                            local_roots=g_pair,
+                            surv=surv,
+                            h_cands=cands_c,
+                            desc_hard=db[sl],
+                        )
+            if seb_lam <= 0.0:
+                phys_p = np.asarray(
+                    mext.compute_world_physics_batch(sp, sb_c, worlds, wv, True), np.uint32
+                )
+                pp_l.append(phys_p)
+                w_l.append(weights)
             for g in range(g_n):
                 ku, wg = k_used[g], weights[g, : k_used[g]]
                 if ku > 0 and float(np.sum(wg)) > 0.0:
@@ -2820,9 +2891,15 @@ def _eval_config_on_bank(
         "danger": danger,
         "capacity_stages": cap_stages,
     }
-    if engine.telemetry.joint_dfa_roots > 0:
-        td_j = engine.telemetry.to_dict()
-        diag["joint_dfa"] = {k: v for k, v in td_j.items() if k.startswith("joint_dfa_")}
+    tel_obj = getattr(engine, "telemetry", None)
+    if tel_obj is not None:
+        td_j = tel_obj.to_dict()
+        if int(getattr(tel_obj, "joint_dfa_roots", 0)) > 0:
+            diag["joint_dfa"] = {k: v for k, v in td_j.items() if k.startswith("joint_dfa_")}
+        if int(getattr(tel_obj, "mis_roots", 0)) > 0:
+            diag["defensive_mis"] = {k: v for k, v in td_j.items() if k.startswith("mis_")}
+        if int(getattr(tel_obj, "cube_ess_roots", 0)) > 0:
+            diag["cube_ess"] = {k: v for k, v in td_j.items() if k.startswith("cube_ess_")}
     if so_stats_l:
         tot_r = sum(d["n_roots"] for d in so_stats_l)
         den_r = max(tot_r, 1.0)
@@ -3251,9 +3328,13 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
     sb_eta_arg = getattr(args, "safebayes_eta", None)
     if sb_eta_arg is not None and (not math.isfinite(float(sb_eta_arg)) or float(sb_eta_arg) < 0.0):
         raise ValueError(f"--safebayes-eta must be finite and >= 0.0, got {sb_eta_arg!r}")
-    if prop_mode == "joint_dfa_lpl" and sb_eta_arg is not None and float(sb_eta_arg) > 0.0:
-        raise ValueError("joint_dfa_lpl requires --safebayes-eta 0.0 (ADR-V8-KILL-SAFEBAYES)")
-    disable_sb = (prop_mode == "joint_dfa_lpl") or (
+    if (
+        prop_mode in ("joint_dfa_lpl", "defensive_mis")
+        and sb_eta_arg is not None
+        and float(sb_eta_arg) > 0.0
+    ):
+        raise ValueError(f"{prop_mode} requires --safebayes-eta 0.0 (ADR-V8-KILL-SAFEBAYES)")
+    disable_sb = (prop_mode in ("joint_dfa_lpl", "defensive_mis")) or (
         sb_eta_arg is not None and float(sb_eta_arg) == 0.0
     )
     mext, t0, bank = _tpu_ext(), time.monotonic(), _load_bank(args.bank)
@@ -3300,7 +3381,33 @@ def run_calibrate_sb(args: argparse.Namespace) -> dict[str, Any]:
         sb_c, seed_c = sb_rii[off:end], (seed ^ ((ch_i + 1) * 0x9E3779B97F4A7C15)) & ((1 << 64) - 1)
         b1_ch = np.ascontiguousarray(act["b1_probs"][off:end], np.float32)
         b2_ch = np.ascontiguousarray(act["b2_wait_probs"][off:end], np.float32)
-        if prop_mode == "joint_dfa_lpl":
+        if prop_mode == "defensive_mis":
+            db_pre = bank["desc_bk"][rii_idx[off:end]]
+            lc_pre = bank["legal_counts"][rii_idx[off:end]]
+            lg_pre = eff_lg_r[off:end]
+            cs_pre = [
+                sv8.build_shortlist(lg_pre[g_i], int(lc_pre[g_i]), 4, 0.01)[0]
+                for g_i in range(end - off)
+            ]
+            sl_faces_pre = rt.extract_shortlist_tile_faces_np(db_pre, cs_pre, max_m=4)
+            sw = sample_defensive_mis_worlds(
+                mext,
+                sp,
+                sb_c,
+                b1_ch,
+                b2_ch,
+                sl_faces_pre,
+                k_sample=k_prop - 1,
+                seed=seed_c,
+                genbutsu_3x34=rt.extract_genbutsu_np(tok_r[off:end]),
+                b2_logit_bias=0.0 if b2_is_nwm else b2_bias,
+                b2_is_nwm=b2_is_nwm,
+                lpl=load_lpl_calibration_cached(str(getattr(args, "lpl_calib_json", "") or "")),
+                use_a2_mixture=True,
+                scarcity_delta=0.25,
+                non_riichi_genbutsu=True,
+            )
+        elif prop_mode == "joint_dfa_lpl":
             sw = sample_joint_dfa_lpl_worlds(
                 mext,
                 sp,
@@ -3749,7 +3856,9 @@ def run_diagnose_gap(args: argparse.Namespace) -> dict[str, Any]:
             sb_sn = bank["snaps_bytes"][sl] if cfg.safebayes_eta > 0.0 else None
             sb_mk = bank["snap_mask"][sl] if cfg.safebayes_eta > 0.0 else None
             ctm = rt.extract_top2_cand_tile_mask_np(db[sl], cands_c)
-            sl_faces = rt.extract_shortlist_tile_faces_np(db[sl], cands_c)
+            sl_faces = rt.extract_shortlist_tile_faces_np(
+                db[sl], cands_c, max_m=max(4, int(cfg.shortlist_m))
+            )
             worlds, wv, weights = engine._sample_hard_worlds(
                 sb_c,
                 tok[sl],
