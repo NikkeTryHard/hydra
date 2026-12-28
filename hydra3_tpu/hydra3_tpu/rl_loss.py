@@ -2932,6 +2932,8 @@ def actor_minibatch_loss(
     ks_teacher_logp: jax.Array | None = None,  # optional [B, 32] f32 temp-scaled H711 log_softmax
     ks_beta: jax.Array | float | None = None,  # optional scalar f32 online kickstarting weight
     si_batch: SingleIntervActorBatch | None = None,  # optional Report #5 single-interv batch
+    sub_group_size: int
+    | None = None,  # optional fused-microbatch subgroup size for exact n_act norm
     kernel_ops: dict | None = None,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     """Exact single-tick Actor Coupled-Clipping DR/VRPO + Forward-KL EMAgnet + Aux loss."""
@@ -3115,6 +3117,24 @@ def actor_minibatch_loss(
         rl_cfg.dr_control_variate and rl_cfg.adaptive_dr_cstar and (cstar_cat is not None)
     )
     want_spread_mask = bool((rl_cfg.adv_spread_filter_q > 0.0) and (adv_spread_thr is not None))
+    use_opd = (opd_sigma_star is not None) and (float(rl_cfg.opd_lambda) > 0.0)
+    use_ks = (ks_teacher_logp is not None) and (ks_beta is not None)
+    static_zero_alpha_q = bool(
+        use_dense_bk
+        and pure_vhead_mode
+        and isinstance(alpha_q, (int, float))
+        and float(alpha_q) <= 0.0
+        and (not rl_cfg.dr_control_variate)
+        and (not use_vr_baseline)
+        and (not want_spread_mask)
+        and (not use_cstar_w)
+        and (not use_kl_cov)
+        and (q_beh_bk is None)
+        and (not use_opd)
+        and (not use_ks)
+        and (not want_qpub)
+        and (not rl_cfg.adaptive_dr_cstar)
+    )
     s_spread: jax.Array | None = None
     _cstar_dense: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None = None
     _cstar_ragged: tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array] | None = None
@@ -3125,6 +3145,9 @@ def actor_minibatch_loss(
     old_lp_bk: jax.Array | None = None
     ema_lp_bk: jax.Array | None = None
     p_old_bk: jax.Array | None = None
+    z_old: jax.Array | None = None
+    v_exp_old: jax.Array | None = None
+    phi_bk: jax.Array | None = None
     q_sg_bk: jax.Array | None = None
     a_q_bk: jax.Array | None = None
     w_q_bk: jax.Array | None = None
@@ -3153,7 +3176,7 @@ def actor_minibatch_loss(
             desc_bk is None
             or old_logp.ndim != 2
             or (ema_logp is not None and ema_logp.ndim != 2)
-            or q_priv.ndim != 2
+            or ((not static_zero_alpha_q) and q_priv.ndim != 2)
             or (q_beh_bk is not None and q_beh_bk.ndim != 2)
         ):
             assert desc_i8 is not None and cand_offsets is not None
@@ -3180,25 +3203,6 @@ def actor_minibatch_loss(
                 else lax.stop_gradient(ema_logp.astype(jnp.float32))[flat_src]
             )
         )
-        q_sg_bk = (
-            lax.stop_gradient(q_priv.astype(jnp.float32))
-            if q_priv.ndim == 2
-            else lax.stop_gradient(q_priv.astype(jnp.float32))[flat_src]
-        )
-
-        p_old_raw_bk = jnp.where(valid_bk, jnp.exp(old_lp_bk), 0.0)
-        z_old = jnp.sum(p_old_raw_bk, axis=-1)
-        p_old_bk = jnp.where(
-            valid_bk,
-            jnp.where(
-                z_old[:, None] > 1.0e-7,
-                p_old_raw_bk / jnp.maximum(z_old[:, None], 1.0e-30),
-                p_old_raw_bk,
-            ),
-            0.0,
-        )
-        v_exp_old = jnp.sum(p_old_bk * q_sg_bk, axis=-1)
-
         if desc_bk is not None:
             kind_bk = desc_bk[:, :, 1].astype(jnp.int32)
             face_bk = desc_bk[:, :, 3].astype(jnp.int32)
@@ -3226,87 +3230,6 @@ def actor_minibatch_loss(
                 one_sided=rd_one_sided,
             )
 
-        if use_vr_baseline:
-            pi_b_bk = lax.stop_gradient(pi_bk) if rl_cfg.live_vpi else p_old_bk
-            e1 = jnp.sum(jnp.where(valid_bk, pi_b_bk * q_sg_bk, 0.0), axis=-1)
-            if use_kuba:
-                pi_b2 = pi_b_bk * pi_b_bk
-                s2 = jnp.sum(jnp.where(valid_bk, pi_b2, 0.0), axis=-1)
-                e2 = jnp.sum(jnp.where(valid_bk, pi_b2 * q_sg_bk, 0.0), axis=-1)
-                one_m_s2 = 1.0 - s2
-                b_kuba = jnp.where(
-                    one_m_s2 > 1.0e-4,
-                    ((1.0 + s2) * e1 - 2.0 * e2) / jnp.maximum(one_m_s2, 1.0e-4),
-                    e1,
-                )
-                b_base = b_kuba if kuba_is_static else jnp.where(is_on_policy_ep0, b_kuba, e1)
-            else:
-                b_base = e1
-            b_base = lax.stop_gradient(b_base)
-            adv_unscaled = lax.stop_gradient(a_td + (v_exp_old - b_base))
-            adv_eff = lax.stop_gradient(adv_unscaled * inv_adv_scale)
-        else:
-            b_base = v_exp_old
-            adv_unscaled = a_td
-            adv_eff = lax.stop_gradient(a_td * inv_adv_scale)
-
-        if want_spread_mask:
-            dq_old_bk = jnp.where(valid_bk, q_sg_bk - v_exp_old[:, None], 0.0)
-            s_spread = lax.stop_gradient(
-                jnp.sqrt(jnp.maximum(jnp.sum(p_old_bk * dq_old_bk * dq_old_bk, axis=-1), 0.0))
-            )
-
-        # Restore w_q = min(alpha_q, c*) warmup/calib gating without alpha_q * c* double-shrinkage!
-        w_q_b: jax.Array = (
-            jnp.minimum(alpha_q, lax.stop_gradient(cstar_cat.astype(jnp.float32))[cat])
-            if use_cstar_w
-            else alpha_q
-        )
-        phi_bk = (
-            lax.stop_gradient(jnp.minimum(jnp.float32(1.0), p_old_bk / jnp.float32(dr_p_gate_p0)))
-            if dr_p_gate_p0 > 0.0
-            else jnp.ones_like(p_old_bk)
-        )
-        w_q_b_arr = lax.stop_gradient(jnp.asarray(w_q_b, dtype=jnp.float32))
-        w_q_bk = (w_q_b_arr[:, None] if w_q_b_arr.ndim == 1 else w_q_b_arr) * phi_bk
-
-        ratio_bk = jnp.exp(jnp.clip(logp_bk - old_lp_bk, -20.0, 20.0))
-        ratio_clip_bk = jnp.clip(ratio_bk, r_lo, r_hi)
-        a_q_raw_bk = jnp.clip(
-            (q_sg_bk - b_base[:, None]) * inv_adv_scale, -rl_cfg.adv_clip, rl_cfg.adv_clip
-        )
-        if use_cstar_w:
-            a_q_bk = jnp.where((w_q_b > 0.0)[:, None], a_q_raw_bk, 0.0)
-        else:
-            a_q_bk = jnp.where(alpha_q > 0.0, a_q_raw_bk, 0.0)
-        safe_lp_bk: jax.Array | None = None
-        safe_old_lp_bk: jax.Array | None = None
-        old_fin_bk: jax.Array | None = None
-        if use_hbspo:
-            h_q_bk = _eval_hbspo_surr(ratio_bk, a_q_bk, hbspo_eps_lo, hbspo_eps_hi, hbspo_r_max)
-        elif cispo_w > 0.0:
-            old_fin_bk = valid_bk & jnp.isfinite(old_lp_bk)
-            safe_lp_bk = jnp.where(old_fin_bk, logp_bk, jnp.float32(0.0))
-            safe_old_lp_bk = jnp.where(old_fin_bk, old_lp_bk, jnp.float32(0.0))
-            h_q_cispo_bk = jnp.where(
-                old_fin_bk,
-                lax.stop_gradient(jnp.clip(ratio_bk, cispo_r_lo, cispo_r_hi))
-                * (jnp.float32(1.0) + (safe_lp_bk - lax.stop_gradient(safe_old_lp_bk)))
-                * a_q_bk,
-                jnp.float32(0.0),
-            )
-            if cispo_w >= 1.0:
-                h_q_bk = h_q_cispo_bk
-            else:
-                h_q_ppo_bk, _ = _eval_ppo_surr(ratio_bk, ratio_clip_bk, a_q_bk, rl_cfg.dual_clip)
-                h_q_bk = (
-                    jnp.float32(1.0 - cispo_w) * h_q_ppo_bk + jnp.float32(cispo_w) * h_q_cispo_bk
-                )
-        else:
-            h_q_bk, _ = _eval_ppo_surr(ratio_bk, ratio_clip_bk, a_q_bk, rl_cfg.dual_clip)
-        sum_pold_hq = jnp.sum(jnp.where(valid_bk, p_old_bk * h_q_bk, 0.0), axis=-1)
-        sum_pold_w_hq = jnp.sum(jnp.where(valid_bk, p_old_bk * w_q_bk * h_q_bk, 0.0), axis=-1)
-
         if chosen_local is not None:
             ch_local = jnp.clip(chosen_local.astype(jnp.int32), 0, K_MAX - 1)
         else:
@@ -3314,31 +3237,151 @@ def actor_minibatch_loss(
             ch_local = jnp.clip(
                 chosen_flat.astype(jnp.int32) - cand_offsets.astype(jnp.int32), 0, K_MAX - 1
             )
-        # Vectorized masked-select reduction instead of `arr[b_ar, ch_local]`:
-        # 100% NaN-safe on padded invalid slots and eliminates 3 `stablehlo.scatter`
-        # VJP ops in `actor_mb_step_fn` (pure VPU `select` in backward).
         ch_mask = jnp.arange(K_MAX, dtype=jnp.int32)[None, :] == ch_local[:, None]
-        ch_ratio = jnp.sum(jnp.where(ch_mask, ratio_bk, 0.0), axis=-1)
-        ch_ratio_clip = jnp.sum(jnp.where(ch_mask, ratio_clip_bk, 0.0), axis=-1)
-        ch_w_hq = jnp.sum(jnp.where(ch_mask, w_q_bk * h_q_bk, 0.0), axis=-1)
-        if cispo_w > 0.0:
-            assert safe_lp_bk is not None and safe_old_lp_bk is not None and old_fin_bk is not None
-            ch_act_fin_bk = ch_mask & old_fin_bk & active_b[:, None]
-            ch_logp = jnp.sum(jnp.where(ch_act_fin_bk, safe_lp_bk, jnp.float32(0.0)), axis=-1)
-            ch_old_lp = jnp.sum(jnp.where(ch_act_fin_bk, safe_old_lp_bk, jnp.float32(0.0)), axis=-1)
-        if q_beh_bk is not None:
-            q_beh_f = (
-                lax.stop_gradient(q_beh_bk.astype(jnp.float32))
-                if q_beh_bk.ndim == 2
-                else lax.stop_gradient(q_beh_bk.astype(jnp.float32))[flat_src]
-            )
-            ch_p_old = jnp.sum(jnp.where(ch_mask, p_old_bk, 0.0), axis=-1)
-            ch_q_beh = jnp.sum(jnp.where(ch_mask, q_beh_f, 0.0), axis=-1)
-            rho_off_ch = lax.stop_gradient(
-                jnp.clip(ch_p_old / jnp.maximum(ch_q_beh, jnp.float32(1.0e-6)), 0.0, 2.0)
-            )
-        else:
+
+        if static_zero_alpha_q:
+            adv_unscaled = a_td
+            adv_eff = lax.stop_gradient(a_td * inv_adv_scale)
+            ch_lp_raw = jnp.sum(jnp.where(ch_mask, logp_bk, jnp.float32(0.0)), axis=-1)
+            ch_old_raw = jnp.sum(jnp.where(ch_mask, old_lp_bk, jnp.float32(0.0)), axis=-1)
+            ch_ratio = jnp.exp(jnp.clip(ch_lp_raw - ch_old_raw, -20.0, 20.0))
+            ch_ratio_clip = jnp.clip(ch_ratio, r_lo, r_hi)
+            if cispo_w > 0.0:
+                ch_fin_s = jnp.isfinite(ch_old_raw) & active_b
+                ch_logp = jnp.where(ch_fin_s, ch_lp_raw, jnp.float32(0.0))
+                ch_old_lp = jnp.where(ch_fin_s, ch_old_raw, jnp.float32(0.0))
             rho_off_ch = jnp.ones((B,), dtype=jnp.float32)
+            sum_pold_hq = jnp.zeros((B,), dtype=jnp.float32)
+            sum_pold_w_hq = jnp.zeros((B,), dtype=jnp.float32)
+            ch_w_hq = jnp.zeros((B,), dtype=jnp.float32)
+        else:
+            q_sg_bk = (
+                lax.stop_gradient(q_priv.astype(jnp.float32))
+                if q_priv.ndim == 2
+                else lax.stop_gradient(q_priv.astype(jnp.float32))[flat_src]
+            )
+            p_old_raw_bk = jnp.where(valid_bk, jnp.exp(old_lp_bk), 0.0)
+            z_old = jnp.sum(p_old_raw_bk, axis=-1)
+            p_old_bk = jnp.where(
+                valid_bk,
+                jnp.where(
+                    z_old[:, None] > 1.0e-7,
+                    p_old_raw_bk / jnp.maximum(z_old[:, None], 1.0e-30),
+                    p_old_raw_bk,
+                ),
+                0.0,
+            )
+            v_exp_old = jnp.sum(p_old_bk * q_sg_bk, axis=-1)
+
+            if use_vr_baseline:
+                pi_b_bk = lax.stop_gradient(pi_bk) if rl_cfg.live_vpi else p_old_bk
+                e1 = jnp.sum(jnp.where(valid_bk, pi_b_bk * q_sg_bk, 0.0), axis=-1)
+                if use_kuba:
+                    pi_b2 = pi_b_bk * pi_b_bk
+                    s2 = jnp.sum(jnp.where(valid_bk, pi_b2, 0.0), axis=-1)
+                    e2 = jnp.sum(jnp.where(valid_bk, pi_b2 * q_sg_bk, 0.0), axis=-1)
+                    one_m_s2 = 1.0 - s2
+                    b_kuba = jnp.where(
+                        one_m_s2 > 1.0e-4,
+                        ((1.0 + s2) * e1 - 2.0 * e2) / jnp.maximum(one_m_s2, 1.0e-4),
+                        e1,
+                    )
+                    b_base = b_kuba if kuba_is_static else jnp.where(is_on_policy_ep0, b_kuba, e1)
+                else:
+                    b_base = e1
+                b_base = lax.stop_gradient(b_base)
+                adv_unscaled = lax.stop_gradient(a_td + (v_exp_old - b_base))
+                adv_eff = lax.stop_gradient(adv_unscaled * inv_adv_scale)
+            else:
+                b_base = v_exp_old
+                adv_unscaled = a_td
+                adv_eff = lax.stop_gradient(a_td * inv_adv_scale)
+
+            if want_spread_mask:
+                dq_old_bk = jnp.where(valid_bk, q_sg_bk - v_exp_old[:, None], 0.0)
+                s_spread = lax.stop_gradient(
+                    jnp.sqrt(jnp.maximum(jnp.sum(p_old_bk * dq_old_bk * dq_old_bk, axis=-1), 0.0))
+                )
+
+            w_q_b: jax.Array = (
+                jnp.minimum(alpha_q, lax.stop_gradient(cstar_cat.astype(jnp.float32))[cat])
+                if use_cstar_w
+                else alpha_q
+            )
+            phi_bk = (
+                lax.stop_gradient(
+                    jnp.minimum(jnp.float32(1.0), p_old_bk / jnp.float32(dr_p_gate_p0))
+                )
+                if dr_p_gate_p0 > 0.0
+                else jnp.ones_like(p_old_bk)
+            )
+            w_q_b_arr = lax.stop_gradient(jnp.asarray(w_q_b, dtype=jnp.float32))
+            w_q_bk = (w_q_b_arr[:, None] if w_q_b_arr.ndim == 1 else w_q_b_arr) * phi_bk
+
+            ratio_bk = jnp.exp(jnp.clip(logp_bk - old_lp_bk, -20.0, 20.0))
+            ratio_clip_bk = jnp.clip(ratio_bk, r_lo, r_hi)
+            a_q_raw_bk = jnp.clip(
+                (q_sg_bk - b_base[:, None]) * inv_adv_scale, -rl_cfg.adv_clip, rl_cfg.adv_clip
+            )
+            if use_cstar_w:
+                a_q_bk = jnp.where((w_q_b > 0.0)[:, None], a_q_raw_bk, 0.0)
+            else:
+                a_q_bk = jnp.where(alpha_q > 0.0, a_q_raw_bk, 0.0)
+            safe_lp_bk: jax.Array | None = None
+            safe_old_lp_bk: jax.Array | None = None
+            old_fin_bk: jax.Array | None = None
+            if use_hbspo:
+                h_q_bk = _eval_hbspo_surr(ratio_bk, a_q_bk, hbspo_eps_lo, hbspo_eps_hi, hbspo_r_max)
+            elif cispo_w > 0.0:
+                old_fin_bk = valid_bk & jnp.isfinite(old_lp_bk)
+                safe_lp_bk = jnp.where(old_fin_bk, logp_bk, jnp.float32(0.0))
+                safe_old_lp_bk = jnp.where(old_fin_bk, old_lp_bk, jnp.float32(0.0))
+                h_q_cispo_bk = jnp.where(
+                    old_fin_bk,
+                    lax.stop_gradient(jnp.clip(ratio_bk, cispo_r_lo, cispo_r_hi))
+                    * (jnp.float32(1.0) + (safe_lp_bk - lax.stop_gradient(safe_old_lp_bk)))
+                    * a_q_bk,
+                    jnp.float32(0.0),
+                )
+                if cispo_w >= 1.0:
+                    h_q_bk = h_q_cispo_bk
+                else:
+                    h_q_ppo_bk, _ = _eval_ppo_surr(
+                        ratio_bk, ratio_clip_bk, a_q_bk, rl_cfg.dual_clip
+                    )
+                    h_q_bk = (
+                        jnp.float32(1.0 - cispo_w) * h_q_ppo_bk
+                        + jnp.float32(cispo_w) * h_q_cispo_bk
+                    )
+            else:
+                h_q_bk, _ = _eval_ppo_surr(ratio_bk, ratio_clip_bk, a_q_bk, rl_cfg.dual_clip)
+            sum_pold_hq = jnp.sum(jnp.where(valid_bk, p_old_bk * h_q_bk, 0.0), axis=-1)
+            sum_pold_w_hq = jnp.sum(jnp.where(valid_bk, p_old_bk * w_q_bk * h_q_bk, 0.0), axis=-1)
+            ch_ratio = jnp.sum(jnp.where(ch_mask, ratio_bk, 0.0), axis=-1)
+            ch_ratio_clip = jnp.sum(jnp.where(ch_mask, ratio_clip_bk, 0.0), axis=-1)
+            ch_w_hq = jnp.sum(jnp.where(ch_mask, w_q_bk * h_q_bk, 0.0), axis=-1)
+            if cispo_w > 0.0:
+                assert (
+                    safe_lp_bk is not None and safe_old_lp_bk is not None and old_fin_bk is not None
+                )
+                ch_act_fin_bk = ch_mask & old_fin_bk & active_b[:, None]
+                ch_logp = jnp.sum(jnp.where(ch_act_fin_bk, safe_lp_bk, jnp.float32(0.0)), axis=-1)
+                ch_old_lp = jnp.sum(
+                    jnp.where(ch_act_fin_bk, safe_old_lp_bk, jnp.float32(0.0)), axis=-1
+                )
+            if q_beh_bk is not None:
+                q_beh_f = (
+                    lax.stop_gradient(q_beh_bk.astype(jnp.float32))
+                    if q_beh_bk.ndim == 2
+                    else lax.stop_gradient(q_beh_bk.astype(jnp.float32))[flat_src]
+                )
+                ch_p_old = jnp.sum(jnp.where(ch_mask, p_old_bk, 0.0), axis=-1)
+                ch_q_beh = jnp.sum(jnp.where(ch_mask, q_beh_f, 0.0), axis=-1)
+                rho_off_ch = lax.stop_gradient(
+                    jnp.clip(ch_p_old / jnp.maximum(ch_q_beh, jnp.float32(1.0e-6)), 0.0, 2.0)
+                )
+            else:
+                rho_off_ch = jnp.ones((B,), dtype=jnp.float32)
 
         neg_ent_b = jnp.sum(jnp.where(valid_bk, pi_bk * logp_bk, 0.0), axis=-1)
         if use_fwd_unif:
@@ -3351,7 +3394,6 @@ def actor_minibatch_loss(
         if use_kl_ema:
             assert ema_lp_bk is not None
             if rl_cfg.kl_ema_forward:
-                # Forward-KL EMAgnet (arXiv:2606.23995): grad_z = pi - p_ema (bounded in [-1, 1], mass-covering!)
                 p_ema_raw_bk = jnp.where(valid_bk, jnp.exp(ema_lp_bk), 0.0)
                 z_ema = jnp.sum(p_ema_raw_bk, axis=-1, keepdims=True)
                 p_ema_bk = jnp.where(
@@ -3368,6 +3410,7 @@ def actor_minibatch_loss(
             kl_ema_b = jnp.zeros((B,), dtype=jnp.float32)
         kl_old_b = jnp.sum(jnp.where(valid_bk, pi_bk * (logp_bk - old_lp_bk), 0.0), axis=-1)
         if use_kl_cov:
+            assert p_old_bk is not None and z_old is not None
             log_z_old_bk = jnp.where(
                 z_old[:, None] > jnp.float32(1.0e-7),
                 jnp.log(jnp.maximum(z_old[:, None], jnp.float32(1.0e-30))),
@@ -3378,8 +3421,6 @@ def actor_minibatch_loss(
                 axis=-1,
             )
             if kl_cov_mode_cfg == "old":
-                # Exact legal-action Forward KL D_KL(pi_old || pi_new) per arXiv:2505.22617 Eq. 14:
-                # double-where guarded (zero NaN when old_lp == -inf) and zero extra softmax.
                 pos_old_bk = valid_bk & (p_old_bk > jnp.float32(0.0))
                 old_lp_kl_bk = jnp.where(pos_old_bk, old_lp_bk - log_z_old_bk, jnp.float32(0.0))
                 logp_kl_bk = jnp.where(pos_old_bk, logp_bk, jnp.float32(0.0))
@@ -3392,8 +3433,6 @@ def actor_minibatch_loss(
                     axis=-1,
                 )
             elif kl_cov_mode_cfg == "ema":
-                # Double-where-guarded D_KL(pi_ema || pi_new): nonzero grad (pi_new - pi_ema)
-                # even under strict 1-step on-policy ppo_epochs=1, num_minibatches=1.
                 assert ema_lp_bk is not None
                 p_ema_raw_cov = jnp.where(valid_bk, jnp.exp(ema_lp_bk), jnp.float32(0.0))
                 z_ema_cov = jnp.sum(p_ema_raw_cov, axis=-1, keepdims=True)
@@ -3418,12 +3457,19 @@ def actor_minibatch_loss(
                     ),
                     axis=-1,
                 )
-        a_q_onpol_bk = jnp.clip(
-            (q_sg_bk - v_exp_old[:, None]) * inv_adv_scale, -rl_cfg.adv_clip, rl_cfg.adv_clip
-        )
-        if dr_p_gate_p0 > 0.0:
-            a_q_onpol_bk = a_q_onpol_bk * phi_bk
-        _cstar_dense = (ch_mask, valid_bk, a_q_onpol_bk, p_old_bk)
+        if not static_zero_alpha_q:
+            assert (
+                q_sg_bk is not None
+                and p_old_bk is not None
+                and v_exp_old is not None
+                and phi_bk is not None
+            )
+            a_q_onpol_bk = jnp.clip(
+                (q_sg_bk - v_exp_old[:, None]) * inv_adv_scale, -rl_cfg.adv_clip, rl_cfg.adv_clip
+            )
+            if dr_p_gate_p0 > 0.0:
+                a_q_onpol_bk = a_q_onpol_bk * phi_bk
+            _cstar_dense = (ch_mask, valid_bk, a_q_onpol_bk, p_old_bk)
     else:
         assert desc_i8 is not None and cand_game_id is not None and chosen_flat is not None
         g = cand_game_id.astype(jnp.int32)
@@ -3717,7 +3763,11 @@ def actor_minibatch_loss(
     w_prefix_b: jax.Array | None = (
         lax.stop_gradient(si_batch.w_prefix.astype(jnp.float32)) if si_batch is not None else None
     )
-    if w_traj_b is not None and w_prefix_b is not None:
+    if static_zero_alpha_q:
+        pg_per_b = (
+            (-w_traj_b * h_pg) if (w_traj_b is not None and w_prefix_b is not None) else (-h_pg)
+        )
+    elif w_traj_b is not None and w_prefix_b is not None:
         if rl_cfg.dr_control_variate:
             pg_per_b = w_traj_b * (-h_pg + ch_w_hq) - w_prefix_b * sum_pold_w_hq
         else:
@@ -3769,8 +3819,19 @@ def actor_minibatch_loss(
     # l_reg / l_pg equilibrium ratio (kl_ema_beta tau_eff) invariant; keep n_hero when belief
     # heads are active so league hero_frac never inflates B1/B2 balance.
     pg_denom = n_act if skip_bh else n_hero
-    use_opd = (opd_sigma_star is not None) and (float(rl_cfg.opd_lambda) > 0.0)
-    use_ks = (ks_teacher_logp is not None) and (ks_beta is not None)
+    inv_sub_denom_b: jax.Array | None = None
+    if sub_group_size is not None and int(sub_group_size) > 0 and B > int(sub_group_size):
+        sg_sz = int(sub_group_size)
+        if (B % sg_sz) != 0:
+            raise ValueError(f"B={B} must be divisible by sub_group_size={sg_sz}")
+        if not skip_bh:
+            raise ValueError("sub_group_size fusion requires skip_bh=True (pg_denom == n_act)")
+        n_sg = B // sg_sz
+        n_act_sub = jnp.maximum(
+            jnp.sum(active_b.reshape(n_sg, sg_sz).astype(jnp.float32), axis=1),
+            jnp.float32(1.0),
+        )
+        inv_sub_denom_b = jnp.repeat(jnp.float32(1.0) / (jnp.float32(n_sg) * n_act_sub), sg_sz)
     opd_aux_extra: dict[str, jax.Array] = {}
     l_opd = jnp.float32(0.0)
     kl_ema_opd_scale: jax.Array | float = 1.0
@@ -4058,6 +4119,7 @@ def actor_minibatch_loss(
         w_cal_pri = jnp.minimum(
             p_pair_b / jnp.maximum(p_pri_b, jnp.float32(1.0e-4)), jnp.float32(10.0)
         )
+        assert v_exp_old is not None
         adv_cal_raw = (
             a_td + (v_exp_old - lax.stop_gradient(v_state.astype(jnp.float32)))
             if v_state is not None
@@ -4132,7 +4194,11 @@ def actor_minibatch_loss(
         )
     else:
         w_pg = None
-        l_pg = jnp.sum(jnp.where(active_b, pg_per_b, 0.0)) / pg_denom
+        l_pg = (
+            jnp.sum(jnp.where(active_b, pg_per_b * inv_sub_denom_b, 0.0))
+            if inv_sub_denom_b is not None
+            else (jnp.sum(jnp.where(active_b, pg_per_b, 0.0)) / pg_denom)
+        )
         adv_spread_keep_frac = jnp.float32(1.0)
 
     ks_aux_extra: dict[str, jax.Array] = {}
@@ -4269,7 +4335,11 @@ def actor_minibatch_loss(
         + (ke_b * kl_ema_opd_scale * kl_ema_b if use_kl_ema else 0.0)
         + (rl_cfg.kl_old_beta * kl_old_b if float(rl_cfg.kl_old_beta) > 0.0 else 0.0)
     )
-    l_reg = jnp.sum(jnp.where(active_b, reg_per_b, 0.0)) / pg_denom
+    l_reg = (
+        jnp.sum(jnp.where(active_b, reg_per_b * inv_sub_denom_b, 0.0))
+        if inv_sub_denom_b is not None
+        else (jnp.sum(jnp.where(active_b, reg_per_b, 0.0)) / pg_denom)
+    )
 
     # Opt-in KL-Cov ("ema" / "old") surgical entropy-collapse KL penalty (arXiv:2505.22617).
     if use_kl_cov and kl_cov_mode_cfg in ("ema", "old"):
@@ -4770,6 +4840,7 @@ def actor_minibatch_loss(
 
     if rl_cfg.adaptive_dr_cstar:
         if rl_cfg.dr_control_variate:
+            assert v_exp_old is not None
             # P1-09 FIX: evaluate cstar_num4/den4 strictly ON-POLICY at behavior policy p_old
             # (ratio = 1.0, unclipped, exact CUDA v72_rl_ops.cu:2819-2907 parity) so mb > 1
             # never introduces off-policy drift or clip-asymmetry bias into c*!

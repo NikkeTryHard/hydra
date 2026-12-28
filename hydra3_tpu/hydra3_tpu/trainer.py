@@ -10792,7 +10792,107 @@ class Hydra3TpuTrainer:
                     )
                 )
 
+            pure_vhead_trainer = (
+                (not rl_cfg.use_q_boost)
+                and (float(rl_cfg.alpha_q_start) <= 0.0)
+                and (float(rl_cfg.alpha_q_end) <= 0.0)
+            )
+            act_rk4_w_tr = (
+                float(rl_cfg.actor_rank4_weight)
+                if float(getattr(rl_cfg, "actor_rank4_weight", -1.0)) >= 0.0
+                else float(rl_cfg.rank4_weight)
+            )
+            act_hlg_w_tr = (
+                float(rl_cfg.actor_hlgauss_weight)
+                if float(getattr(rl_cfg, "actor_hlgauss_weight", -1.0)) >= 0.0
+                else float(rl_cfg.hlgauss_weight)
+            )
+            skip_vh_tr = bool(
+                rl_cfg.skip_actor_value_head or (act_rk4_w_tr <= 0.0 and act_hlg_w_tr <= 0.0)
+            )
+            fuse_env = os.environ.get("HYDRA3_ACTOR_FUSE_GROUPS", "").strip()
+            req_fuse = int(fuse_env) if fuse_env else (4 if B_micro == 2048 else 1)
+            can_fuse_actor = (
+                req_fuse > 1
+                and (n_grp_mb % req_fuse) == 0
+                and skip_vh_tr
+                and skip_belief_targets
+                and (not use_q_beh)
+                and (not self._use_reading_target)
+                and (opd_targets_all is None)
+                and (si_batch_all is None)
+                and (ks_teacher_logp_all is None)
+                and (priv_q_rank4_probs_all is None)
+                and (priv_v_rank4_probs_all is None)
+                and (priv_v_hlg_probs_all is None)
+                and (float(getattr(rl_cfg, "cand_target_weight", 0.0)) <= 0.0)
+                and (
+                    not (
+                        float(getattr(rl_cfg, "adv_spread_filter_q", 0.0)) > 0.0
+                        and adv_spread_thr is not None
+                    )
+                )
+                and (
+                    not (
+                        float(getattr(rl_cfg, "kl_cov_frac", 0.0)) > 0.0
+                        and float(getattr(rl_cfg, "kl_cov_coef", 0.0)) > 0.0
+                    )
+                )
+                and (
+                    not (
+                        rl_cfg.dr_control_variate
+                        and rl_cfg.adaptive_dr_cstar
+                        and cstar_cat is not None
+                    )
+                )
+                and (not (self._loop_kd_weight is not None and float(self._loop_kd_weight) > 0.0))
+            )
+            fuse_k = req_fuse if can_fuse_actor else 1
+            n_scan = n_grp_mb // fuse_k
+            inv_nscan = jnp.float32(1.0 / float(n_scan))
+
+            def _slice_fused(arr: jax.Array, idx: jax.Array) -> jax.Array:
+                if mb_start.ndim == 0:
+                    sl = lax.dynamic_slice_in_dim(arr, idx, fuse_k, axis=0)
+                    return sl.reshape((fuse_k * arr.shape[1], *arr.shape[2:]))
+                parts = [
+                    lax.dynamic_index_in_dim(arr, idx[j], axis=0, keepdims=False)
+                    for j in range(fuse_k)
+                ]
+                return jnp.concatenate(parts, axis=0)
+
             def _fetch_actor_grp(g_idx: jax.Array):
+                if fuse_k > 1:
+                    pkt_m = jax.tree.map(lambda x: _slice_fused(x, g_idx), pkts_all)
+                    ch_m = _slice_fused(ch_local_all, g_idx)
+                    old_m = _slice_fused(old_all, g_idx)
+                    ema_m = _slice_fused(ema_all, g_idx)
+                    q_m = _slice_fused(q_all, g_idx)
+                    hero_m = _slice_fused(hero_all, g_idx)
+                    adv_m = _slice_fused(adv_all, g_idx)
+                    rk4_m = _slice_fused(rk4_all, g_idx)
+                    hlg_m = _slice_fused(hlg_all, g_idx)
+                    hlgm_m = _slice_fused(hlgm_all, g_idx)
+                    v_st_m = _slice_fused(v_state_all, g_idx) if v_state_all is not None else None
+                    return (
+                        pkt_m,
+                        ch_m,
+                        old_m,
+                        ema_m,
+                        q_m,
+                        hero_m,
+                        adv_m,
+                        rk4_m,
+                        hlg_m,
+                        hlgm_m,
+                        v_st_m,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
                 pkt_m = jax.tree.map(
                     lambda x: lax.dynamic_index_in_dim(x, g_idx, axis=0, keepdims=False), pkts_all
                 )
@@ -10947,7 +11047,7 @@ class Hydra3TpuTrainer:
                     b1_target_u8=pkt_m.b1_cd1_u8,
                     b2_wait_u64=pkt_m.b2_wait_u32,
                     b2_danger_u64=pkt_m.b2_danger_u32,
-                    alpha_q=alpha_q,
+                    alpha_q=(0.0 if pure_vhead_trainer else alpha_q),
                     ent_scale=ent_scale,
                     kl_unif_beta=kl_unif,
                     kl_ema_beta=kl_ema_cur,
@@ -10971,9 +11071,20 @@ class Hydra3TpuTrainer:
                     ks_teacher_logp=ks_lp_m,
                     ks_beta=ks_beta,
                     si_batch=si_m,
+                    sub_group_size=(B_micro if fuse_k > 1 else None),
                     kernel_ops=kops,
                     **abc_kw,
                 )
+
+            scan_xs = (
+                (
+                    (mb_start + jnp.arange(n_scan, dtype=jnp.int32) * jnp.int32(fuse_k))
+                    if mb_start.ndim == 0
+                    else grp_indices.reshape(n_scan, fuse_k)
+                )
+                if fuse_k > 1
+                else grp_indices
+            )
 
             if can_hoist_actor_bb:
                 assert bb_vert_op is not None
@@ -10989,14 +11100,14 @@ class Hydra3TpuTrainer:
                     (_, aux), (g_sw, g_nbb) = jax.value_and_grad(
                         _loss_fn, argnums=(0, 1), has_aux=True
                     )(sw_a, nbb_a)
-                    g_sw_new = jax.tree.map(lambda a, g: a + g * inv_ngrp, g_acc[0], g_sw)
-                    g_nbb_new = jax.tree.map(lambda a, g: a + g * inv_ngrp, g_acc[1], g_nbb)
+                    g_sw_new = jax.tree.map(lambda a, g: a + g, g_acc[0], g_sw)
+                    g_nbb_new = jax.tree.map(lambda a, g: a + g, g_acc[1], g_nbb)
                     return (g_sw_new, g_nbb_new), aux
 
                 g_init_h = (jax.tree.map(jnp.zeros_like, sw_a), jax.tree.map(jnp.zeros_like, nbb_a))
-                (g_sw_acc, g_nbb_acc), aux_stack = lax.scan(
-                    _scan_body_hoisted, g_init_h, grp_indices
-                )
+                (g_sw_sum, g_nbb_sum), aux_stack = lax.scan(_scan_body_hoisted, g_init_h, scan_xs)
+                g_sw_acc = jax.tree.map(lambda g: g * inv_nscan, g_sw_sum)
+                g_nbb_acc = jax.tree.map(lambda g: g * inv_nscan, g_nbb_sum)
                 g_bb_a = _unstack_bb(g_sw_acc, actor_cfg)
                 if len(g_bb_a) != len(actor_bb_keys):
                     g_bb_a = {k: g_bb_a[k] for k in actor_bb_keys}
@@ -11008,11 +11119,12 @@ class Hydra3TpuTrainer:
                     (_, aux), grads = jax.value_and_grad(
                         lambda p: _eval_actor_loss(p, grp_t), has_aux=True
                     )(actor_params)
-                    g_new = jax.tree.map(lambda a, g: a + g * inv_ngrp, g_acc, grads)
+                    g_new = jax.tree.map(lambda a, g: a + g, g_acc, grads)
                     return g_new, aux
 
                 g_init = jax.tree.map(jnp.zeros_like, actor_params)
-                g_acc_flat, aux_stack = lax.scan(_scan_body_plain, g_init, grp_indices)
+                g_sum_flat, aux_stack = lax.scan(_scan_body_plain, g_init, scan_xs)
+                g_acc_flat = jax.tree.map(lambda g: g * inv_nscan, g_sum_flat)
 
             _opd_weighted_keys = (
                 "loss_opd",
@@ -14298,6 +14410,10 @@ class Hydra3TpuTrainer:
         has_tok_ext = self._has_tok_ext
         si_cfg = self._si_cfg
 
+        _, _, _, _, _, s_tail_r1 = _flat_raw_k_split_bounds(slices_frozen, Bc)
+        dbk_key_r1 = "desc_bk" if "desc_bk" in slices_frozen else "desc_bk_i8"
+        s_dbk_r1 = _flat_slice_start(slices_frozen, dbk_key_r1) - s_tail_r1
+
         def _eval_sp_raw1(
             actor_inf: RolloutInferParams,
             raw1_bf16: jax.Array,
@@ -14309,8 +14425,9 @@ class Hydra3TpuTrainer:
                 if has_tok_ext
                 else (None, None)
             )
+            desc_u32 = raw1_tail[s_dbk_r1 : s_dbk_r1 + (Bc * 32 * 4)].reshape(Bc, 32, 4)
             if is_packed:
-                tok_tile_u32, tok_meta_bf16, ev, el, desc_bk, lcs = (
+                tok_tile_u32, tok_meta_bf16, ev, el, _desc_unused, lcs = (
                     _unpack_flat_raw1_actor_packed_split_bf16(
                         raw1_bf16, raw1_tail, Bc, slices_frozen, wire_version=wire_v
                     )
@@ -14318,7 +14435,7 @@ class Hydra3TpuTrainer:
                 tok_p128: jax.Array | None = None
                 tok_pk: tuple[jax.Array, jax.Array] | None = (tok_tile_u32, tok_meta_bf16)
             else:
-                tok_p128, ev, el, desc_bk, lcs = _unpack_flat_raw1_actor_split_bf16(
+                tok_p128, ev, el, _desc_unused, lcs = _unpack_flat_raw1_actor_split_bf16(
                     raw1_bf16, raw1_tail, Bc, slices_frozen, wire_version=wire_v
                 )
                 tok_pk = None
@@ -14330,7 +14447,8 @@ class Hydra3TpuTrainer:
                 tokens_ext_bf16=tok_ext,
                 events_u32=ev,
                 event_lens=el,
-                desc_bk=desc_bk,
+                desc_bk=None,
+                desc_u32=desc_u32,
                 cand_feat_bf16=cand_feat,
                 legal_counts=lcs,
                 return_dense_bk=True,
@@ -14342,7 +14460,7 @@ class Hydra3TpuTrainer:
             inv_t = jnp.float32(1.0) / jnp.maximum(
                 temp_f32.astype(jnp.float32), jnp.float32(1.0e-6)
             )
-            return out.action_logits * inv_t, tok_p128, tok_pk, desc_bk, lcs
+            return out.action_logits * inv_t, tok_p128, tok_pk, desc_u32, lcs
 
         if use_si:
             assert si_cfg is not None
@@ -14359,9 +14477,10 @@ class Hydra3TpuTrainer:
                 heldout_mask: jax.Array,
             ) -> tuple[jax.Array, jax.Array, jax.Array, TableExplorationState, SingleIntervStepRec]:
                 next_key, (step_key,) = _split_rng_key_raw_compat(rng_key, 2)
-                lg, tok_p128, tok_pk, desc_bk, lcs = _eval_sp_raw1(
+                lg, tok_p128, tok_pk, desc_u32, lcs = _eval_sp_raw1(
                     actor_inf, raw1_bf16, raw1_tail, temp_f32
                 )
+                desc_bk = lax.bitcast_convert_type(desc_u32, jnp.int8).reshape(Bc, 32, 16)
                 next_st, ch_local, old_logp_bk, si_rec = _sample_single_interv_hero_step(
                     step_key,
                     lg,
@@ -14389,10 +14508,11 @@ class Hydra3TpuTrainer:
         ) -> tuple[jax.Array, jax.Array, jax.Array]:
             """Zero-bitcast raw-1 self-play rollout step: returns (next_key, ch_local, old_lp)."""
             next_key, (step_key,) = _split_rng_key_raw_compat(rng_key, 2)
-            lg, tok_p128, tok_pk, desc_bk, lcs = _eval_sp_raw1(
+            lg, tok_p128, tok_pk, desc_u32, lcs = _eval_sp_raw1(
                 actor_inf, raw1_bf16, raw1_tail, temp_f32
             )
             if self._use_q_beh:
+                desc_bk = lax.bitcast_convert_type(desc_u32, jnp.int8).reshape(Bc, 32, 16)
                 ch_local, old_logp_bk = sample_gumbel_with_commit_floor_dense_bk(
                     step_key,
                     lg,
@@ -15815,11 +15935,12 @@ class Hydra3TpuTrainer:
             cand_feat_bf: jax.Array | None,
             events_u32: jax.Array,
             event_lens: jax.Array,
-            desc_bk: jax.Array,
+            desc_bk: jax.Array | None,
             legal_counts: jax.Array,
             hero_m: jax.Array,
             *,
             tokens_packed: tuple[jax.Array, jax.Array] | None = None,
+            desc_u32: jax.Array | None = None,
         ) -> jax.Array:
             a_out = forward_model(
                 actor_ema,
@@ -15830,6 +15951,7 @@ class Hydra3TpuTrainer:
                 events_u32=events_u32,
                 event_lens=event_lens,
                 desc_bk=desc_bk,
+                desc_u32=desc_u32,
                 cand_feat_bf16=cand_feat_bf,
                 legal_counts=legal_counts,
                 return_dense_bk=True,
@@ -16005,9 +16127,7 @@ class Hydra3TpuTrainer:
                 el = lax.bitcast_convert_type(tail_stack[:, s_el : s_el + Bc], jnp.int32).reshape(
                     B_micro
                 )
-                desc_bk = lax.bitcast_convert_type(
-                    tail_stack[:, s_dbk : s_dbk + (Bc * 32 * 16) // 4], jnp.int8
-                ).reshape(B_micro, 32, 16)
+                desc_u32 = tail_stack[:, s_dbk : s_dbk + (Bc * 32 * 4)].reshape(B_micro, 32, 4)
                 lc = lax.bitcast_convert_type(tail_stack[:, s_lc : s_lc + Bc], jnp.int32).reshape(
                     B_micro
                 )
@@ -16029,10 +16149,11 @@ class Hydra3TpuTrainer:
                         cand_feat_bf,
                         ev,
                         el,
-                        desc_bk,
+                        None,
                         lc,
                         hero_m,
                         tokens_packed=(tok_tile_u32, tok_meta_bf),
+                        desc_u32=desc_u32,
                     )
                 if is_pad128:
                     tok_bf = jnp.stack(
@@ -16053,7 +16174,16 @@ class Hydra3TpuTrainer:
                         axis=0,
                     ).reshape(B_micro, 39, PUBLIC_WIRE_WIDTH)
                 return _eval_actor_ema_one(
-                    actor_ema, tok_bf, tok_ext_bf, cand_feat_bf, ev, el, desc_bk, lc, hero_m
+                    actor_ema,
+                    tok_bf,
+                    tok_ext_bf,
+                    cand_feat_bf,
+                    ev,
+                    el,
+                    None,
+                    lc,
+                    hero_m,
+                    desc_u32=desc_u32,
                 )
 
             fn = _pipe_actor_raw1_fn
