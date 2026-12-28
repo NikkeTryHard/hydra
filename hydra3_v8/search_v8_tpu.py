@@ -16,7 +16,9 @@ import math
 import os
 import re
 import sys
+import threading
 import time
+import weakref
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -90,10 +92,53 @@ _VALID_OPP_TYPES: tuple[str, ...] = ("mortal0308", "epsilon760", "hydra711", "v7
 _XPROF_START_TICK: int = 25
 _XPROF_STOP_TICK: int = 45
 _MASK64: int = (1 << 64) - 1
-_TAIL_COALESCE_MAX_ACT: int = 64
-_TAIL_COALESCE_MAX_PUB: int = 96
-_TAIL_COALESCE_MAX_SUM: int = 256
+_TAIL_COALESCE_MAX_ACT: int = 256
+_TAIL_COALESCE_MAX_PUB: int = 256
+_TAIL_COALESCE_MAX_SUM: int = 1024
 _TOK_HERO_SEAT_ROW: int = 34
+
+os.environ.setdefault("JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS", "1")
+
+
+def _default_fuse_portfolio_waves() -> bool:
+    raw = os.environ.get("HYDRA3_V8_FUSE_PORTFOLIO_WAVES", "1").strip().lower()
+    return raw not in ("0", "false", "no", "off")
+
+
+_FAST_STEP_POOL_LOCK = threading.Lock()
+_ACTIVE_FAST_STEP_POOLS: dict[int, tuple[tuple[tuple[int, ...], tuple[float, ...]], int]] = {}
+
+
+def _acquire_fast_step_pool(
+    sp_id: int, cfg_key: tuple[tuple[int, ...], tuple[float, ...]]
+) -> tuple[bool, bool]:
+    """Claim `(buckets, payoff)` on a shared `BeliefSearchPool` without clobbering live owners.
+
+    Returns `(allowed, need_configure)`. When another live `V8SearchEngine` already configured a
+    different `(buckets, payoff)` on the same `sp_id`, returns `(False, False)` so the caller falls
+    back cleanly to explicit `step_wave_and_pack_pub`.
+    """
+    with _FAST_STEP_POOL_LOCK:
+        entry = _ACTIVE_FAST_STEP_POOLS.get(sp_id)
+        if entry is None:
+            _ACTIVE_FAST_STEP_POOLS[sp_id] = (cfg_key, 1)
+            return True, True
+        existing_key, ref_cnt = entry
+        if existing_key != cfg_key:
+            return False, False
+        _ACTIVE_FAST_STEP_POOLS[sp_id] = (existing_key, ref_cnt + 1)
+        return True, False
+
+
+def _release_fast_step_pool(sp_id: int, cfg_key: tuple[tuple[int, ...], tuple[float, ...]]) -> None:
+    with _FAST_STEP_POOL_LOCK:
+        entry = _ACTIVE_FAST_STEP_POOLS.get(sp_id)
+        if entry is None or entry[0] != cfg_key:
+            return
+        if entry[1] <= 1:
+            _ACTIVE_FAST_STEP_POOLS.pop(sp_id, None)
+        else:
+            _ACTIVE_FAST_STEP_POOLS[sp_id] = (entry[0], entry[1] - 1)
 
 
 def _splitmix64(x: int) -> int:
@@ -329,6 +374,7 @@ class V8SearchConfig:
     num_threads: int = 18
     json_out: str = ""
     profile_xprof_dir: str = ""
+    fuse_portfolio_waves: bool = field(default_factory=_default_fuse_portfolio_waves)
 
     def __post_init__(self) -> None:
         if getattr(self, "cohort_batch", None) is None:
@@ -910,17 +956,26 @@ class V8SearchEngine:
     infonce_meta: Mapping[str, str] | None = None
     merge_s4w_within_wave_cap: bool | None = None
     batch_merged_cohort_prep: bool | None = None
+    portfolio_bound_jits: tuple[dict[int, Callable[[Any], Any]], ...] = ()
+    fused_portfolio_jits: Mapping[int, Callable[..., Any]] = field(default_factory=dict)
+    fuse_portfolio_waves: bool | None = None
     _cohort_call_seq: dict[int, int] = field(default_factory=dict)
     _h2d_exec: ThreadPoolExecutor | None = field(default=None, init=False)
     _phys_exec: ThreadPoolExecutor | None = field(default=None, init=False)
     _live_slots: int = field(default=0, init=False)
     _acts_bufs: list[np.ndarray] = field(default_factory=list, init=False)
     _has_fused_step_pack: bool = field(default=False, init=False)
+    _has_fast_step_pack: bool = field(default=False, init=False)
+    _fast_step_finalizer: Any = field(default=None, init=False)
+    _compact_pub_views: dict[tuple[int, int], np.ndarray] = field(default_factory=dict, init=False)
     _load_accepts_auto_forced: bool = field(default=True, init=False)
     _flat_layouts: dict[int, FlatPubLayout | None] = field(default_factory=dict, init=False)
     _enable_tail_coalesce: bool = field(default=True, init=False)
     _tail_coalesced_launches: int = field(default=0, init=False)
     _tail_coalesced_slots_saved: int = field(default=0, init=False)
+    _single_device_sharding: bool = field(default=True, init=False)
+    _fused_portfolio_launches: int = field(default=0, init=False)
+    _fused_portfolio_slots_saved: int = field(default=0, init=False)
 
     def _want_q_opps(self) -> bool:
         return (float(getattr(self.cfg, "mp_pikl_leak_weight", 0.0)) > 0.0) or (
@@ -940,6 +995,13 @@ class V8SearchEngine:
             self.merge_s4w_within_wave_cap = False
         if self.batch_merged_cohort_prep is None:
             self.batch_merged_cohort_prep = not bool(self.is_cpu)
+        if self.fuse_portfolio_waves is None:
+            self.fuse_portfolio_waves = bool(getattr(self.cfg, "fuse_portfolio_waves", True))
+        if self.sharding is None:
+            self._single_device_sharding = True
+        else:
+            dev_set = getattr(self.sharding, "device_set", None)
+            self._single_device_sharding = (dev_set is None) or (len(dev_set) <= 1)
         self.num_slots = detect_pool_num_slots(self.sp, self.num_slots)
         if self._want_q_opps() and hasattr(self.sp, "get_slot_views"):
             sv0 = self.sp.get_slot_views(0)
@@ -951,7 +1013,34 @@ class V8SearchEngine:
         buf_cap = max(1, int(self.wave_cap))
         self._acts_bufs = [np.zeros((buf_cap,), dtype=np.int32) for _ in range(self.num_slots)]
         self._has_fused_step_pack = hasattr(self.sp, "step_wave_and_pack_pub")
-        if (not self.is_cpu) and (self.sharding is not None):
+        can_fast_step = (
+            hasattr(self.sp, "configure_step_defaults")
+            and hasattr(self.sp, "step_wave_and_pack_pub_fast")
+            and bool(self.rollout_buckets)
+        )
+        if can_fast_step:
+            cfg_key = (
+                tuple(int(b) for b in self.rollout_buckets),
+                tuple(float(x) for x in self.u4_payoff.reshape(-1).tolist()),
+            )
+            sp_id = id(self.sp)
+            allowed, need_cfg = _acquire_fast_step_pool(sp_id, cfg_key)
+            if allowed:
+                if need_cfg:
+                    try:
+                        self.sp.configure_step_defaults(self.rollout_buckets, payoff=self.u4_payoff)
+                    except Exception:
+                        _release_fast_step_pool(sp_id, cfg_key)
+                        raise
+                self._fast_step_finalizer = weakref.finalize(
+                    self, _release_fast_step_pool, sp_id, cfg_key
+                )
+                self._has_fast_step_pack = True
+        # Direct closure-bound / fused JITs dispatch non-blocking C++ `PjitFunction::Call` +
+        # `copy_to_host_async()` on the main thread (zero ThreadPoolExecutor Future/GIL churn).
+        # Keep `_h2d_exec` only for legacy unbound callers without closure-bound JITs.
+        has_bound = bool(self.portfolio_bound_jits) or bool(self.fused_portfolio_jits)
+        if (not self.is_cpu) and (self.sharding is not None) and (not has_bound):
             self._h2d_exec = ThreadPoolExecutor(max_workers=2, thread_name_prefix="v8-h2d")
         use_cube = resolve_resampler(
             getattr(self.cfg, "resampler", ""), bool(getattr(self.cfg, "cube_compress", False))
@@ -965,6 +1054,10 @@ class V8SearchEngine:
             self._phys_exec = ThreadPoolExecutor(max_workers=1, thread_name_prefix="v8-phys")
 
     def close(self) -> None:
+        if self._fast_step_finalizer is not None:
+            self._fast_step_finalizer()
+            self._fast_step_finalizer = None
+        self._has_fast_step_pack = False
         if self._h2d_exec is not None:
             self._h2d_exec.shutdown(wait=True)
             self._h2d_exec = None
@@ -1045,6 +1138,20 @@ class V8SearchEngine:
     def _submit_flat(self, flat_np: np.ndarray, bucket: int, m_idx: int) -> Any:
         _, total_w = self.pub_splits[bucket]
         flat_u32 = flat_np[:total_w]
+        if flat_u32.dtype != np.uint32 or not flat_u32.flags.c_contiguous:
+            flat_u32 = np.ascontiguousarray(flat_u32, dtype=np.uint32)
+        if m_idx < len(self.portfolio_bound_jits):
+            bound_fn = self.portfolio_bound_jits[m_idx].get(bucket)
+            if bound_fn is not None:
+                if self.sharding is None or self._single_device_sharding:
+                    out_d = bound_fn(flat_u32)
+                else:
+                    import jax
+
+                    out_d = bound_fn(jax.device_put(flat_u32, self.sharding))
+                if self.sharding is not None:
+                    prefetch_d2h(out_d)
+                return out_d
         inf_p = self.portfolio_infer_params[m_idx]
         jit_fn = self.portfolio_rollout_jits[m_idx][bucket]
         use_async = self._h2d_exec is not None and (int(bucket) > 512 or self._live_slots >= 2)
@@ -1057,7 +1164,15 @@ class V8SearchEngine:
         import jax
 
         def _run() -> Any:
-            out_d = jit_fn(inf_p, jax.device_put(flat_u32, self.sharding))
+            arg_d = (
+                flat_u32
+                if (
+                    self._single_device_sharding
+                    and getattr(jit_fn, "_cache_size", None) is not None
+                )
+                else jax.device_put(flat_u32, self.sharding)
+            )
+            out_d = jit_fn(inf_p, arg_d)
             prefetch_d2h(out_d)
             return out_d
 
@@ -1066,21 +1181,24 @@ class V8SearchEngine:
             return self._h2d_exec.submit(_run)
         return _run()
 
-    def _enqueue_slot_ply(
-        self, sid: int, n_lanes: int, init_b: int, n_act: int, m_idx: int
-    ) -> tuple[np.ndarray | None, Any] | None:
-        if n_act <= 0:
-            return None
-        if pick_bucket(n_act, self.rollout_buckets) == init_b:
-            flat0 = np.asarray(self.sp.pack_slot_flat_pub_u32(sid, init_b))
-            return (None, self._submit_flat(flat0, init_b, m_idx))
-        sv_act = np.asarray(self.sp.get_slot_views(sid)["active"][:n_lanes]) > 0
-        act = np.flatnonzero(sv_act).astype(np.int32)
-        if act.size == 0:
-            return None
-        b_s = pick_bucket(int(act.size), self.rollout_buckets)
-        flat_i = np.asarray(self.sp.pack_slot_flat_pub_indexed_u32(sid, act, b_s))
-        return (act, self._submit_flat(flat_i, b_s, m_idx))
+    def _submit_fused_portfolio(self, flats_by_model: Sequence[np.ndarray], bucket: int) -> Any:
+        _, total_w = self.pub_splits[bucket]
+        args_u32: list[np.ndarray] = []
+        for flat_np in flats_by_model:
+            u = flat_np[:total_w]
+            if u.dtype != np.uint32 or not u.flags.c_contiguous:
+                u = np.ascontiguousarray(u, dtype=np.uint32)
+            args_u32.append(u)
+        fused_fn = self.fused_portfolio_jits[bucket]
+        if self.sharding is None or self._single_device_sharding:
+            out_d = fused_fn(*args_u32)
+        else:
+            import jax
+
+            out_d = fused_fn(*jax.device_put(tuple(args_u32), self.sharding))
+        if self.sharding is not None:
+            prefetch_d2h(out_d)
+        return out_d
 
     def _collect_ply_actions(
         self,
@@ -1131,6 +1249,14 @@ class V8SearchEngine:
         max_coal_sum = (
             min(_TAIL_COALESCE_MAX_SUM, int(self.rollout_buckets[-1])) if can_coalesce else 0
         )
+        p_cnt = len(self.portfolio_infer_params)
+        can_fuse_portfolio = (
+            bool(self.fuse_portfolio_waves)
+            and p_cnt >= 2
+            and bool(self.fused_portfolio_jits)
+            and n_sl >= p_cnt
+        )
+        all_models_set = set(range(p_cnt)) if can_fuse_portfolio else set()
 
         def _finish(sid: int, st: dict[str, Any]) -> None:
             n_l, k_w = int(st["n_lanes"]), int(st["k_w"])
@@ -1176,95 +1302,212 @@ class V8SearchEngine:
                 if more:
                     pending.extend(more)
 
-        def _load_next(sid: int) -> None:
-            while pending:
-                w = pending.popleft()
-                w_cols = w.world_cols
-                k_w = int(w_cols.size)
-                local_cols = w_cols - world_col_offset if world_col_offset != 0 else w_cols
-                g_w = int(w.root_ids.size)
-                src_kw = np.ascontiguousarray(np.broadcast_to(w_cols[None, :], (g_w, k_w)))
-                c_ids = w.root_ids if root_copy_ids is None else root_copy_ids[w.root_ids]
-                copy_i = np.ascontiguousarray(np.broadcast_to(c_ids[:, None], (g_w, k_w)))
-                sb_w = [sb_list[int(r)] for r in w.root_ids.tolist()]
-                w_arr = np.ascontiguousarray(worlds_all[w.root_ids][:, local_cols], dtype=np.uint8)
-                wv_arr = np.ascontiguousarray(wv_all[w.root_ids][:, local_cols], dtype=np.uint8)
-                n_act, self._load_accepts_auto_forced = load_wave_ragged_compat(
-                    self.sp,
-                    sid,
-                    sb_w,
-                    w_arr,
-                    w,
-                    wv_arr,
-                    src_kw,
-                    copy_i,
-                    wave_seed,
-                    self.u4_payoff,
-                    self._load_accepts_auto_forced,
-                )
-                n_l = int(w.pair_cand_act_id.size) * k_w
-                s_buf = self._acts_bufs[sid]
-                buf = s_buf[:n_l] if n_l <= s_buf.size else np.zeros((n_l,), dtype=np.int32)
-                st: dict[str, Any] = {
-                    "wave": w,
-                    "n_lanes": n_l,
-                    "k_w": k_w,
-                    "m_idx": int(w.model_idx),
-                    "ply": 0,
-                    "acts_buf": buf,
-                    "cur_bucket": int(w.init_bucket),
-                    "n_pub": n_l,
-                    "n_act": int(n_act),
-                }
-                if n_act <= 0:
-                    _finish(sid, st)
-                    continue
-                self._live_slots = len(in_flight) + 1
-                job = self._enqueue_slot_ply(sid, n_l, w.init_bucket, n_act, int(w.model_idx))
-                if job is None:
-                    _finish(sid, st)
-                    continue
-                sl0, fut0 = job
-                n_pub0 = int(sl0.size) if sl0 is not None else n_l
-                st["job"] = job
+        def _load_wave_to_slot(
+            sid: int, w: PlannedWave
+        ) -> tuple[int, np.ndarray | None, int, int, int, np.ndarray] | None:
+            w_cols = w.world_cols
+            k_w = int(w_cols.size)
+            local_cols = w_cols - world_col_offset if world_col_offset != 0 else w_cols
+            g_w = int(w.root_ids.size)
+            src_kw = np.ascontiguousarray(np.broadcast_to(w_cols[None, :], (g_w, k_w)))
+            c_ids = w.root_ids if root_copy_ids is None else root_copy_ids[w.root_ids]
+            copy_i = np.ascontiguousarray(np.broadcast_to(c_ids[:, None], (g_w, k_w)))
+            sb_w = [sb_list[int(r)] for r in w.root_ids.tolist()]
+            w_arr = np.ascontiguousarray(worlds_all[w.root_ids][:, local_cols], dtype=np.uint8)
+            wv_arr = np.ascontiguousarray(wv_all[w.root_ids][:, local_cols], dtype=np.uint8)
+            n_act, self._load_accepts_auto_forced = load_wave_ragged_compat(
+                self.sp,
+                sid,
+                sb_w,
+                w_arr,
+                w,
+                wv_arr,
+                src_kw,
+                copy_i,
+                wave_seed,
+                self.u4_payoff,
+                self._load_accepts_auto_forced,
+            )
+            n_l = int(w.pair_cand_act_id.size) * k_w
+            s_buf = self._acts_bufs[sid]
+            buf = s_buf[:n_l] if n_l <= s_buf.size else np.zeros((n_l,), dtype=np.int32)
+            st: dict[str, Any] = {
+                "wave": w,
+                "n_lanes": n_l,
+                "k_w": k_w,
+                "m_idx": int(w.model_idx),
+                "ply": 0,
+                "acts_buf": buf,
+                "cur_bucket": int(w.init_bucket),
+                "n_pub": n_l,
+                "n_act": int(n_act),
+                "cur_flat": None,
+            }
+            if n_act <= 0:
+                _finish(sid, st)
+                return None
+            if pick_bucket(int(n_act), self.rollout_buckets) == int(w.init_bucket):
+                flat0 = np.asarray(self.sp.pack_slot_flat_pub_u32(sid, int(w.init_bucket)))
+                st["cur_flat"] = flat0
                 slots[sid] = st
-                in_flight.append(
-                    {
-                        "m_idx": int(w.model_idx),
-                        "fut": fut0,
-                        "members": [(sid, sl0, 0, n_pub0)],
-                        "tail_eligible": (
-                            int(n_act) <= _TAIL_COALESCE_MAX_ACT
-                            and n_pub0 <= _TAIL_COALESCE_MAX_PUB
-                        ),
-                        "est_pub": n_pub0,
-                    }
-                )
-                return
+                return (sid, None, int(w.init_bucket), int(n_act), n_l, flat0)
+            sv_act = np.asarray(self.sp.get_slot_views(sid)["active"][:n_l]) > 0
+            act = np.flatnonzero(sv_act).astype(np.int32)
+            if act.size == 0:
+                _finish(sid, st)
+                return None
+            b_s = pick_bucket(int(act.size), self.rollout_buckets)
+            flat_i = np.asarray(self.sp.pack_slot_flat_pub_indexed_u32(sid, act, b_s))
+            slots[sid] = st
+            return (sid, act, b_s, int(act.size), int(act.size), flat_i)
+
+        use_fast_step = self._has_fast_step_pack
+        use_fused = self._has_fused_step_pack
+
+        def _lift_flat_to_bucket(
+            sid: int,
+            sl: np.ndarray | None,
+            b_src: int,
+            n_pub: int,
+            flat_src: np.ndarray,
+            b_dst: int,
+        ) -> np.ndarray | None:
+            if b_src == b_dst:
+                return flat_src
+            src_lay = self._get_flat_layout(b_src)
+            dst_lay = self._get_flat_layout(b_dst)
+            if src_lay is not None and dst_lay is not None:
+                return pack_coalesced_flat_pub_u32([(flat_src, src_lay, n_pub)], dst_lay)
+            if sl is not None and hasattr(self.sp, "pack_slot_flat_pub_indexed_u32"):
+                return np.asarray(self.sp.pack_slot_flat_pub_indexed_u32(sid, sl, b_dst))
+            if sl is None and (not use_fast_step) and hasattr(self.sp, "pack_slot_flat_pub_u32"):
+                try:
+                    return np.asarray(self.sp.pack_slot_flat_pub_u32(sid, b_dst))
+                except RuntimeError:
+                    return None
+            return None
+
+        def _submit_single_ready(
+            item: tuple[int, np.ndarray | None, int, int, int, np.ndarray], m_idx: int
+        ) -> None:
+            sid_r, sl_r, b_r, n_act_r, n_pub_r, flat_r = item
+            st_r = slots[sid_r]
+            assert st_r is not None
+            # True Enqueue-Before-Wait Ring: always enqueue the just-stepped slot onto TPU and
+            # kick off `copy_to_host_async()` BEFORE blocking on `np.asarray(in_flight[0])`.
+            self._live_slots = len(in_flight) + 1
+            fut_r = self._submit_flat(flat_r, b_r, m_idx)
+            st_r["job"] = (sl_r, fut_r)
+            in_flight.append(
+                {
+                    "m_idx": m_idx,
+                    "fused_p": False,
+                    "fut": fut_r,
+                    "members": [(sid_r, sl_r, 0, n_pub_r)],
+                    "tail_eligible": (
+                        n_act_r <= _TAIL_COALESCE_MAX_ACT and n_pub_r <= _TAIL_COALESCE_MAX_PUB
+                    ),
+                    "est_pub": n_pub_r,
+                }
+            )
+
+        def _try_submit_fused_group(
+            items_by_model: Sequence[tuple[int, np.ndarray | None, int, int, int, np.ndarray]],
+        ) -> bool:
+            b_sub = max(int(it[2]) for it in items_by_model)
+            if b_sub not in self.fused_portfolio_jits:
+                return False
+            pad_waste = sum(b_sub - int(it[2]) for it in items_by_model)
+            if pad_waste > max(256, b_sub // 2):
+                return False
+            lifted: list[np.ndarray] = []
+            for sid_m, sl_m, b_m, _, n_pub_m, flat_m in items_by_model:
+                fl = _lift_flat_to_bucket(sid_m, sl_m, int(b_m), int(n_pub_m), flat_m, b_sub)
+                if fl is None:
+                    return False
+                lifted.append(fl)
+            self._live_slots = len(in_flight) + 1
+            fut_p = self._submit_fused_portfolio(lifted, b_sub)
+            self._fused_portfolio_launches += 1
+            self._fused_portfolio_slots_saved += p_cnt - 1
+            members_p: list[tuple[int, np.ndarray | None, int, int]] = []
+            for m_i, (sid_m, sl_m, _, _, n_pub_m, _) in enumerate(items_by_model):
+                st_m = slots[sid_m]
+                assert st_m is not None
+                st_m["job"] = None
+                members_p.append((sid_m, sl_m, m_i, int(n_pub_m)))
+            in_flight.append(
+                {
+                    "m_idx": -1,
+                    "fused_p": True,
+                    "fut": fut_p,
+                    "members": members_p,
+                    "tail_eligible": False,
+                    "est_pub": sum(int(it[4]) for it in items_by_model),
+                }
+            )
+            return True
 
         def _fill_idle_slots() -> None:
-            for idle_sid in range(n_sl):
-                if slots[idle_sid] is None and pending:
-                    _load_next(idle_sid)
-
-        use_fused = self._has_fused_step_pack
-        pre_collected: tuple[int, np.ndarray] | None = None
+            while pending:
+                idle_sids = [s for s in range(n_sl) if slots[s] is None]
+                if not idle_sids:
+                    return
+                if (
+                    can_fuse_portfolio
+                    and len(idle_sids) >= p_cnt
+                    and len(pending) >= p_cnt
+                    and {int(pending[i].model_idx) for i in range(p_cnt)} == all_models_set
+                    and len({bool(pending[i].is_s4w) for i in range(p_cnt)}) == 1
+                ):
+                    loaded: list[
+                        tuple[int, tuple[int, np.ndarray | None, int, int, int, np.ndarray]]
+                    ] = []
+                    for i in range(p_cnt):
+                        w_i = pending.popleft()
+                        res_i = _load_wave_to_slot(idle_sids[i], w_i)
+                        if res_i is not None:
+                            loaded.append((int(w_i.model_idx), res_i))
+                    if len(loaded) == p_cnt:
+                        loaded.sort(key=lambda x: x[0])
+                        if not _try_submit_fused_group([it for _, it in loaded]):
+                            for m_i, it_i in loaded:
+                                _submit_single_ready(it_i, m_i)
+                    else:
+                        for m_i, it_i in loaded:
+                            _submit_single_ready(it_i, m_i)
+                    continue
+                w0 = pending.popleft()
+                res0 = _load_wave_to_slot(idle_sids[0], w0)
+                if res0 is not None:
+                    _submit_single_ready(res0, int(w0.model_idx))
 
         def _collect_unit(unit: dict[str, Any]) -> list[tuple[int, np.ndarray]]:
-            nonlocal pre_collected
             members: list[tuple[int, np.ndarray | None, int, int]] = unit["members"]
+            if unit.get("fused_p", False):
+                job_f = unit["fut"]
+                out = job_f.result() if isinstance(job_f, Future) else job_f
+                arr_p = np.asarray(out, dtype=np.int32)
+                out_pairs_p: list[tuple[int, np.ndarray]] = []
+                for m_sid, m_sl, m_row, m_rows in members:
+                    m_st = slots[m_sid]
+                    assert m_st is not None
+                    abuf = m_st["acts_buf"]
+                    sub = arr_p[m_row, :m_rows]
+                    if m_sl is None:
+                        abuf[:m_rows] = sub
+                        out_pairs_p.append((m_sid, abuf))
+                    else:
+                        abuf.fill(0)
+                        abuf[m_sl] = sub
+                        out_pairs_p.append((m_sid, abuf))
+                return out_pairs_p
             if len(members) == 1:
                 sid0 = members[0][0]
                 st0 = slots[sid0]
                 assert st0 is not None
-                if pre_collected is not None and pre_collected[0] == sid0:
-                    acts0 = pre_collected[1]
-                    pre_collected = None
-                else:
-                    acts0 = self._collect_ply_actions(
-                        st0["job"], int(st0["n_lanes"]), st0["acts_buf"]
-                    )
-                    st0["job"] = None
+                acts0 = self._collect_ply_actions(st0["job"], int(st0["n_lanes"]), st0["acts_buf"])
+                st0["job"] = None
                 return [(sid0, acts0)]
             job_f = unit["fut"]
             out = job_f.result() if isinstance(job_f, Future) else job_f
@@ -1290,6 +1533,40 @@ class V8SearchEngine:
             st = slots[sid]
             assert st is not None
             n_l = int(st["n_lanes"])
+            if use_fast_step:
+                acts_i32 = (
+                    acts
+                    if (acts.dtype == np.int32 and acts.ndim == 1 and acts.flags.c_contiguous)
+                    else np.ascontiguousarray(acts, dtype=np.int32).reshape(-1)
+                )
+                n_act_r, b_s_r = self.sp.step_wave_and_pack_pub_fast(
+                    sid,
+                    acts_i32,
+                    compact_mode=True,
+                    actions_are_cand_idx=True,
+                    auto_step_forced=True,
+                )
+                n_act = int(n_act_r)
+                st["ply"] = int(st["ply"]) + 1
+                st["n_act"] = n_act
+                if n_act > 0 and st["ply"] < max_ply:
+                    b_i = int(b_s_r)
+                    if b_i != int(st["cur_bucket"]):
+                        st["cur_bucket"] = b_i
+                        st["n_pub"] = n_act
+                        key = (sid, b_i)
+                        flat_v = self._compact_pub_views.get(key)
+                        if flat_v is None:
+                            flat_v = np.asarray(self.sp.pack_slot_flat_pub_u32(sid, b_i))
+                            self._compact_pub_views[key] = flat_v
+                        st["cur_flat"] = flat_v
+                    else:
+                        flat_v = st.get("cur_flat")
+                        if flat_v is None:
+                            flat_v = np.asarray(self.sp.pack_slot_flat_pub_u32(sid, b_i))
+                            st["cur_flat"] = flat_v
+                    return (sid, None, b_i, n_act, int(st["n_pub"]), flat_v)
+                return None
             if use_fused:
                 n_act, b_s, act_ids, flat_u32 = self.sp.step_wave_and_pack_pub(
                     sid,
@@ -1334,133 +1611,112 @@ class V8SearchEngine:
                 return (sid, act, b_i, int(act.size), int(act.size), flat_i)
             return None
 
-        def _submit_single_ready(
-            item: tuple[int, np.ndarray | None, int, int, int, np.ndarray], m_idx: int
-        ) -> None:
-            nonlocal pre_collected
-            sid_r, sl_r, b_r, n_act_r, n_pub_r, flat_r = item
-            st_r = slots[sid_r]
-            assert st_r is not None
-            if (
-                use_fused
-                and b_r <= 1024
-                and in_flight
-                and pre_collected is None
-                and self._h2d_exec is not None
-                and len(in_flight[0]["members"]) == 1
-            ):
-                n_sid = in_flight[0]["members"][0][0]
-                n_st = slots[n_sid]
-                assert n_st is not None
-                n_acts = self._collect_ply_actions(
-                    n_st["job"], int(n_st["n_lanes"]), n_st["acts_buf"]
-                )
-                n_st["job"] = None
-                pre_collected = (n_sid, n_acts)
-            self._live_slots = len(in_flight) + 1
-            fut_r = self._submit_flat(flat_r, b_r, m_idx)
-            st_r["job"] = (sl_r, fut_r)
-            in_flight.append(
-                {
-                    "m_idx": m_idx,
-                    "fut": fut_r,
-                    "members": [(sid_r, sl_r, 0, n_pub_r)],
-                    "tail_eligible": (
-                        n_act_r <= _TAIL_COALESCE_MAX_ACT and n_pub_r <= _TAIL_COALESCE_MAX_PUB
-                    ),
-                    "est_pub": n_pub_r,
-                }
-            )
-
         try:
-            for sid in range(n_sl):
-                _load_next(sid)
-            if pending:
-                _fill_idle_slots()
+            _fill_idle_slots()
             while in_flight:
                 unit = in_flight.popleft()
+                is_fused_p = bool(unit.get("fused_p", False))
                 m_idx = int(unit["m_idx"])
                 ready: list[tuple[int, np.ndarray | None, int, int, int, np.ndarray]] = []
+                ready_m: list[
+                    tuple[int, tuple[int, np.ndarray | None, int, int, int, np.ndarray]]
+                ] = []
                 finished_sids: list[int] = []
                 for s_sid, s_acts in _collect_unit(unit):
+                    s_st = slots[s_sid]
+                    assert s_st is not None
+                    s_m = int(s_st["m_idx"])
                     s_res = _step_slot(s_sid, s_acts)
                     if s_res is None:
                         finished_sids.append(s_sid)
+                    elif is_fused_p:
+                        ready_m.append((s_m, s_res))
                     else:
                         ready.append(s_res)
-                if (
-                    can_coalesce
-                    and ready
-                    and all(
-                        r[3] <= _TAIL_COALESCE_MAX_ACT and r[4] <= _TAIL_COALESCE_MAX_PUB
-                        for r in ready
-                    )
-                ):
-                    cur_sum = sum(r[4] for r in ready)
-                    while cur_sum < max_coal_sum:
-                        match_idx = -1
-                        for idx_u, u_cand in enumerate(in_flight):
-                            if (
-                                int(u_cand["m_idx"]) == m_idx
-                                and bool(u_cand["tail_eligible"])
-                                and (cur_sum + int(u_cand["est_pub"])) <= max_coal_sum
-                            ):
-                                match_idx = idx_u
-                                break
-                        if match_idx < 0:
-                            break
-                        u_pull = in_flight[match_idx]
-                        del in_flight[match_idx]
-                        for p_sid, p_acts in _collect_unit(u_pull):
-                            p_res = _step_slot(p_sid, p_acts)
-                            if p_res is None:
-                                finished_sids.append(p_sid)
-                            else:
-                                ready.append(p_res)
-                                cur_sum += p_res[4]
-                if len(ready) >= 2 and can_coalesce:
-                    tot_pub = sum(r[4] for r in ready)
-                    b_coal = pick_bucket(tot_pub, self.rollout_buckets)
-                    dst_lay = self._get_flat_layout(b_coal)
-                    src_lays = [self._get_flat_layout(r[2]) for r in ready]
-                    if dst_lay is not None and all(ls is not None for ls in src_lays):
-                        pack_items = [
-                            (r[5], ls, r[4]) for r, ls in zip(ready, src_lays) if ls is not None
-                        ]
-                        flat_coal = pack_coalesced_flat_pub_u32(pack_items, dst_lay)
-                        self._live_slots = len(in_flight) + 1
-                        fut_coal = self._submit_flat(flat_coal, b_coal, m_idx)
-                        self._tail_coalesced_launches += 1
-                        self._tail_coalesced_slots_saved += len(ready) - 1
-                        members_c: list[tuple[int, np.ndarray | None, int, int]] = []
-                        off_c = 0
-                        for r_sid, r_sl, _, _, r_pub, _ in ready:
-                            members_c.append((r_sid, r_sl, off_c, r_pub))
-                            off_c += r_pub
-                        in_flight.append(
-                            {
-                                "m_idx": m_idx,
-                                "fut": fut_coal,
-                                "members": members_c,
-                                "tail_eligible": all(
-                                    r[3] <= _TAIL_COALESCE_MAX_ACT
-                                    and r[4] <= _TAIL_COALESCE_MAX_PUB
-                                    for r in ready
-                                ),
-                                "est_pub": tot_pub,
-                            }
-                        )
+                if is_fused_p:
+                    if len(ready_m) == p_cnt:
+                        ready_m.sort(key=lambda x: x[0])
+                        if not _try_submit_fused_group([it for _, it in ready_m]):
+                            for r_m, r_it in ready_m:
+                                _submit_single_ready(r_it, r_m)
                     else:
-                        for item_r in ready:
-                            _submit_single_ready(item_r, m_idx)
-                elif len(ready) == 1:
-                    _submit_single_ready(ready[0], m_idx)
+                        for r_m, r_it in ready_m:
+                            _submit_single_ready(r_it, r_m)
+                else:
+                    if (
+                        can_coalesce
+                        and ready
+                        and all(
+                            r[3] <= _TAIL_COALESCE_MAX_ACT and r[4] <= _TAIL_COALESCE_MAX_PUB
+                            for r in ready
+                        )
+                    ):
+                        cur_sum = sum(r[4] for r in ready)
+                        while cur_sum < max_coal_sum:
+                            match_idx = -1
+                            for idx_u, u_cand in enumerate(in_flight):
+                                if (
+                                    (not bool(u_cand.get("fused_p", False)))
+                                    and int(u_cand["m_idx"]) == m_idx
+                                    and bool(u_cand["tail_eligible"])
+                                    and (cur_sum + int(u_cand["est_pub"])) <= max_coal_sum
+                                ):
+                                    match_idx = idx_u
+                                    break
+                            if match_idx < 0:
+                                break
+                            u_pull = in_flight[match_idx]
+                            del in_flight[match_idx]
+                            for p_sid, p_acts in _collect_unit(u_pull):
+                                p_res = _step_slot(p_sid, p_acts)
+                                if p_res is None:
+                                    finished_sids.append(p_sid)
+                                else:
+                                    ready.append(p_res)
+                                    cur_sum += p_res[4]
+                    if len(ready) >= 2 and can_coalesce:
+                        tot_pub = sum(r[4] for r in ready)
+                        b_coal = pick_bucket(tot_pub, self.rollout_buckets)
+                        dst_lay = self._get_flat_layout(b_coal)
+                        src_lays = [self._get_flat_layout(r[2]) for r in ready]
+                        if dst_lay is not None and all(ls is not None for ls in src_lays):
+                            pack_items = [
+                                (r[5], ls, r[4]) for r, ls in zip(ready, src_lays) if ls is not None
+                            ]
+                            flat_coal = pack_coalesced_flat_pub_u32(pack_items, dst_lay)
+                            self._live_slots = len(in_flight) + 1
+                            fut_coal = self._submit_flat(flat_coal, b_coal, m_idx)
+                            self._tail_coalesced_launches += 1
+                            self._tail_coalesced_slots_saved += len(ready) - 1
+                            members_c: list[tuple[int, np.ndarray | None, int, int]] = []
+                            off_c = 0
+                            for r_sid, r_sl, _, _, r_pub, _ in ready:
+                                members_c.append((r_sid, r_sl, off_c, r_pub))
+                                off_c += r_pub
+                            in_flight.append(
+                                {
+                                    "m_idx": m_idx,
+                                    "fused_p": False,
+                                    "fut": fut_coal,
+                                    "members": members_c,
+                                    "tail_eligible": all(
+                                        r[3] <= _TAIL_COALESCE_MAX_ACT
+                                        and r[4] <= _TAIL_COALESCE_MAX_PUB
+                                        for r in ready
+                                    ),
+                                    "est_pub": tot_pub,
+                                }
+                            )
+                        else:
+                            for item_r in ready:
+                                _submit_single_ready(item_r, m_idx)
+                    elif len(ready) == 1:
+                        _submit_single_ready(ready[0], m_idx)
                 for f_sid in finished_sids:
                     f_st = slots[f_sid]
                     assert f_st is not None
                     _finish(f_sid, f_st)
                     slots[f_sid] = None
-                    _load_next(f_sid)
                 if finished_sids and pending:
                     _fill_idle_slots()
         finally:
@@ -2511,6 +2767,9 @@ class V8SearchEngine:
                 (use_ic and self.infonce_use_physics) or has_dep_g or use_bep or use_cube or want_cv
             )
 
+            # Keep per-cohort proposal sampling strictly separate: C++ `sample_defensive_mis_worlds_batch`
+            # derives root RNG from one scalar `(seed, g)` and `WorkPool::parallel_for_dynamic` is
+            # non-reentrant, so per-cohort calls preserve 100% bit-exact CRN seed parity across cohorts.
             proposals = [
                 sample_raw_proposal_worlds(
                     cfg=self.cfg,
@@ -2773,6 +3032,9 @@ def evaluate_search_v8_tpu(
         sb_actor_fn=make_sb_actor_wrapper(models),
         infonce_indexed_fn=models.infonce_indexed_jit,
         infonce_meta=models.infonce_meta,
+        portfolio_bound_jits=models.portfolio_bound_jits,
+        fused_portfolio_jits=models.fused_portfolio_jits,
+        fuse_portfolio_waves=bool(cfg.fuse_portfolio_waves),
     )
 
     xprof_dir = cfg.profile_xprof_dir.strip()

@@ -59,13 +59,16 @@ from hydra3_v8._runtime import (  # noqa: E402
     TOK_SEAT_COL_RIICHI_V71,
     TOK_TILE_COL_IS_MIN_D_SH,
     TOK_TILE_COL_SEEN4,
+    _simplified_const_hoisting_enabled,
     _van_der_corput_phi2_np,
     apply_dep_phys_residual_np,
     apply_prior_kl_floor_np,
     apply_root_agari_and_twin_gate_np,
     asympcs_prune_survivors,
     b1_sinkhorn_probs_from_logits,
+    build_bound_rollout_bucket_jits,
     build_ext_eval_config,
+    build_fused_portfolio_rollout_jits,
     build_rollout_bucket_jits,
     build_v8_summary_dict,
     compute_world_threat_keys_np,
@@ -101,6 +104,9 @@ from hydra3_v8._runtime import (  # noqa: E402
     warmup_v8_tpu_buckets,
 )
 from hydra3_v8.search_v8_tpu import (  # noqa: E402
+    _TAIL_COALESCE_MAX_ACT,
+    _TAIL_COALESCE_MAX_PUB,
+    _TAIL_COALESCE_MAX_SUM,
     V8SearchConfig,
     V8SearchEngine,
     V8SearchTelemetry,
@@ -1293,14 +1299,17 @@ def test_fix2a_precollect_threaded_no_double_collect_and_parity() -> None:
             self.collected_futs: set[Future[Any]] = set()
             self.precollect_hits: int = 0
             self.direct_above_1024: int = 0
+            self.direct_le_1024: int = 0
 
         def _submit_flat(self, flat_np: np.ndarray, bucket: int, m_idx: int) -> Any:
             ev = self.sp.events
             if len(ev) >= 2 and ev[-2][0] == "step_pack" and ev[-1][0] == "collect":
-                assert int(bucket) <= 1024
                 self.precollect_hits += 1
-            elif ev and ev[-1][0] == "step_pack" and int(bucket) > 1024:
-                self.direct_above_1024 += 1
+            elif ev and ev[-1][0] == "step_pack":
+                if int(bucket) > 1024:
+                    self.direct_above_1024 += 1
+                else:
+                    self.direct_le_1024 += 1
             ev.append(("submit", m_idx, int(bucket)))
             fut = super()._submit_flat(flat_np, bucket, m_idx)
             if isinstance(fut, Future):
@@ -1388,8 +1397,11 @@ def test_fix2a_precollect_threaded_no_double_collect_and_parity() -> None:
     act_pre, td_pre, eng_pre = _run(use_exec=True)
     act_ref, td_ref, eng_ref = _run(use_exec=False)
 
-    assert eng_pre.precollect_hits > 0
+    # Wave-141B True Enqueue-Before-Wait Ring: NEVER block collecting in_flight[0] before
+    # submitting the just-stepped slot (on BOTH >1024 and <=1024 buckets).
+    assert eng_pre.precollect_hits == 0
     assert eng_pre.direct_above_1024 > 0
+    assert eng_pre.direct_le_1024 > 0
     assert eng_ref.precollect_hits == 0
     assert eng_pre.submitted_futs
     assert eng_pre.collected_futs == eng_pre.submitted_futs
@@ -5717,9 +5729,19 @@ def test_wave24_rank4_infonce_buckets_vectorized_threat_resample_and_concurrent_
 
 
 def test_wave24_rank5_ext_eval_pool_thread_cap() -> None:
-    """Verify build_ext_eval_config caps ExtEvalPool num_threads at min(8, max(1, cfg.num_threads))."""
+    """Verify build_ext_eval_config caps ExtEvalPool num_threads at min(24, max(1, cfg.num_threads))."""
     ensure_tpu_import_path()
-    for req_t, exp_t in ((18, 8), (16, 8), (8, 8), (6, 6), (4, 4), (2, 2), (1, 1)):
+    for req_t, exp_t in (
+        (32, 24),
+        (24, 24),
+        (18, 18),
+        (16, 16),
+        (8, 8),
+        (6, 6),
+        (4, 4),
+        (2, 2),
+        (1, 1),
+    ):
         cfg = V8SearchConfig(cand_ckpt="a.st", opp_ckpt="b.st", num_threads=req_t)
         ext_cfg = build_ext_eval_config(cfg, "5m_clean", None, is_cpu=True)
         assert ext_cfg.num_threads == exp_t, f"req={req_t} -> got {ext_cfg.num_threads} != {exp_t}"
@@ -11735,6 +11757,718 @@ def test_wave136d_3v1_anti_gridlock_mp_pikl_margin_gate_ggse() -> None:
         )
 
 
+def test_wave141b_fused_p3_single_jit_and_const_args_parity() -> None:
+    """Verify Wave-141B closure-bound const_args, P=3 single-JIT super-wave, and fast step parity."""
+    import os
+
+    os.environ.setdefault("JAX_PLATFORMS", "cpu")
+    os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+    ensure_tpu_import_path()
+    import jax
+    import jax.numpy as jnp
+    from hydra3_tpu.config import CAND_FEAT_COLS_V73, TOK_EXT_COLS_V73, V72ModelConfig
+    from hydra3_tpu.eval_tpu import pack_eval_infer_params
+    from hydra3_tpu.safetensors_io import init_model_params
+
+    # 1) Verify raised tail coalescing thresholds and env-var toggle for fuse_portfolio_waves.
+    assert (_TAIL_COALESCE_MAX_ACT, _TAIL_COALESCE_MAX_PUB, _TAIL_COALESCE_MAX_SUM) == (
+        256,
+        256,
+        1024,
+    )
+    with patch.dict(os.environ, {"HYDRA3_V8_FUSE_PORTFOLIO_WAVES": "0"}):
+        assert V8SearchConfig(cand_ckpt="a.st", opp_ckpt="b.st").fuse_portfolio_waves is False
+        assert (
+            V8SearchConfig(
+                cand_ckpt="a.st", opp_ckpt="b.st", fuse_portfolio_waves=True
+            ).fuse_portfolio_waves
+            is True
+        )
+    with patch.dict(os.environ, {"HYDRA3_V8_FUSE_PORTFOLIO_WAVES": "1"}):
+        assert V8SearchConfig(cand_ckpt="a.st", opp_ckpt="b.st").fuse_portfolio_waves is True
+
+    class _SlicesMext:
+        @staticmethod
+        def flat_part_slices(
+            b: int, b_min: int = 0, wire_version: int = 6
+        ) -> dict[str, tuple[int, int]]:
+            return _mock_soa_flat_part_slices(b, b_min, wire_version)
+
+    def _make_flat_buf(rng_l: np.random.Generator, b_sz: int, wv: int) -> np.ndarray:
+        bf16_dt = np.dtype(jnp.bfloat16)
+        sl = _mock_soa_flat_part_slices(b_sz, 0, wv)
+        tot_w = sl["total_words"][1]
+        buf = np.zeros((tot_w,), dtype=np.uint32)
+        s_mt = sl["maj_tok_u16"][0]
+        tok_f = rng_l.normal(0.0, 0.5, size=(b_sz, 39, 128)).astype(bf16_dt)
+        buf[s_mt : s_mt + (b_sz * 39 * 128) // 2] = tok_f.reshape(-1).view(np.uint32)
+        if wv in (7, 8):
+            s_ext = sl["maj_tok_ext_u16"][0]
+            ext_f = rng_l.normal(0.0, 0.5, size=(b_sz, 39, TOK_EXT_COLS_V73)).astype(bf16_dt)
+            buf[s_ext : s_ext + (b_sz * 39 * TOK_EXT_COLS_V73) // 2] = ext_f.reshape(-1).view(
+                np.uint32
+            )
+        if wv == 7:
+            s_cf = sl["maj_cand_feat_u16"][0]
+            cf_f = rng_l.normal(0.0, 0.5, size=(b_sz, 32, CAND_FEAT_COLS_V73)).astype(bf16_dt)
+            buf[s_cf : s_cf + (b_sz * 32 * CAND_FEAT_COLS_V73) // 2] = cf_f.reshape(-1).view(
+                np.uint32
+            )
+        max_ev = 96 if wv == 7 else 72
+        s_ev = sl["maj_ev_u32"][0]
+        buf[s_ev : s_ev + b_sz * max_ev] = rng_l.integers(
+            0, 64, size=(b_sz * max_ev,), dtype=np.uint32
+        )
+        s_db = sl["maj_desc_bk_i8"][0]
+        db_i8 = rng_l.integers(0, 34, size=(b_sz, 32, 16), dtype=np.int8)
+        buf[s_db : s_db + b_sz * 128] = db_i8.reshape(-1).view(np.uint32)
+        s_meta = sl["meta_i32"][0]
+        buf[s_meta : s_meta + b_sz] = rng_l.integers(1, 8, size=(b_sz,), dtype=np.uint32)
+        buf[s_meta + b_sz : s_meta + 2 * b_sz] = rng_l.integers(
+            2, 12, size=(b_sz,), dtype=np.uint32
+        )
+        return buf
+
+    # 2) Real JAX bit-exact parity: closure-bound const_args JIT + P=3 single-JIT super-wave
+    #    (homogeneous AND heterogeneous v8/v6 portfolio) invoked directly with raw np.ndarray!
+    rng = np.random.default_rng(1410141)
+    b_sz = 4
+    dev = jax.devices()[0]
+    sh = jax.sharding.SingleDeviceSharding(dev)
+
+    for wv in (6, 7, 8):
+        cfg_m = V72ModelConfig(
+            width=256,
+            depth=2,
+            heads=4,
+            ff_dim=512,
+            wire_version=wv,
+            enable_cand_direct=(wv == 7),
+        )
+        params = jax.device_put(init_model_params(cfg_m, seed=141 + wv), sh)
+        inf_p = pack_eval_infer_params(params, cfg_m, None)
+        leg_jits, splits_leg = build_rollout_bucket_jits(_SlicesMext(), cfg_m, {}, (b_sz,), wv)
+        bnd_jits, splits_bnd = build_bound_rollout_bucket_jits(
+            _SlicesMext(), cfg_m, {}, inf_p, (b_sz,), wv
+        )
+        assert splits_bnd == splits_leg
+        flat_np = _make_flat_buf(rng, b_sz, wv)
+        act_leg = np.asarray(leg_jits[b_sz](inf_p, jnp.asarray(flat_np)), dtype=np.int32)
+        # Direct raw np.ndarray into closure-bound const_args JIT (no jax.device_put wrapper!).
+        if _simplified_const_hoisting_enabled():
+            act_bnd = np.asarray(bnd_jits[b_sz](flat_np), dtype=np.int32)
+            np.testing.assert_array_equal(act_bnd, act_leg)
+            # Verify simplified-constants hoisting keeps weights in const_args (0 HLO literal bloat).
+            bnd_lower = bnd_jits[b_sz].lower(flat_np)
+            const_args_bnd = getattr(getattr(bnd_lower, "_lowering", None), "const_args", None)
+            assert const_args_bnd is not None and len(const_args_bnd) > 0, (
+                f"wv={wv}: expected hoisted const_args > 0"
+            )
+            assert len(bnd_lower.as_text()) < 500_000, "unexpected HLO literal bloat in bound JIT"
+        else:
+            assert bnd_jits == {}
+
+    # Verify fallback when _simplified_const_hoisting_enabled() is False: ZERO HLO literal bloat!
+    cfg_fb = V72ModelConfig(width=256, depth=2, heads=4, ff_dim=512, wire_version=8)
+    p_fb = tuple(
+        pack_eval_infer_params(
+            jax.device_put(init_model_params(cfg_fb, seed=500 + idx), sh), cfg_fb, None
+        )
+        for idx in range(3)
+    )
+    flat_fb = tuple(_make_flat_buf(rng, b_sz, 8) for _ in range(3))
+    with patch("hydra3_v8._runtime._simplified_const_hoisting_enabled", return_value=False):
+        bnd_off, _ = build_bound_rollout_bucket_jits(_SlicesMext(), cfg_fb, {}, p_fb[0], (b_sz,), 8)
+        assert bnd_off == {}, "bound JITs must be skipped when const hoisting is off"
+        fused_off = build_fused_portfolio_rollout_jits(
+            _SlicesMext(), (cfg_fb, cfg_fb, cfg_fb), ({}, {}, {}), p_fb, (b_sz,), 8
+        )
+        hlo_off = fused_off[b_sz].lower(*flat_fb).as_text()
+        # Explicit-param fused JIT passes weights as runtime %arg params (no multi-MB hex literals!).
+        assert len(hlo_off) < 1_000_000, f"HLO literal bloat when hoisting off: {len(hlo_off)} B"
+        out_off = np.asarray(fused_off[b_sz](*flat_fb), dtype=np.int32)
+        assert out_off.shape == (3, b_sz)
+        sep_fb = build_rollout_bucket_jits(_SlicesMext(), cfg_fb, {}, (b_sz,), 8)[0][b_sz]
+        for m_i in range(3):
+            np.testing.assert_array_equal(
+                out_off[m_i], np.asarray(sep_fb(p_fb[m_i], flat_fb[m_i]), dtype=np.int32)
+            )
+
+    # Homogeneous P=3 and heterogeneous (v8, v6, v8) P=3 single-JIT super-wave parity.
+    cfg_v8 = V72ModelConfig(width=256, depth=2, heads=4, ff_dim=512, wire_version=8)
+    cfg_v6 = V72ModelConfig(width=256, depth=2, heads=4, ff_dim=512, wire_version=6)
+    for label, p_cfgs in (
+        ("homo_v8", (cfg_v8, cfg_v8, cfg_v8)),
+        ("hetero_v8_v6_v8", (cfg_v8, cfg_v6, cfg_v8)),
+    ):
+        p_infs = tuple(
+            pack_eval_infer_params(
+                jax.device_put(init_model_params(c, seed=241 + idx), sh), c, None
+            )
+            for idx, c in enumerate(p_cfgs)
+        )
+        p_ops = ({}, {}, {})
+        sep_jits = [
+            build_rollout_bucket_jits(_SlicesMext(), c, {}, (b_sz,), 8)[0][b_sz] for c in p_cfgs
+        ]
+        fused_jits = build_fused_portfolio_rollout_jits(
+            _SlicesMext(), p_cfgs, p_ops, p_infs, (b_sz,), 8
+        )
+        flats_3 = tuple(_make_flat_buf(rng, b_sz, 8) for _ in range(3))
+        out_fused = np.asarray(fused_jits[b_sz](*flats_3), dtype=np.int32)
+        assert out_fused.shape == (3, b_sz), f"{label}: unexpected shape {out_fused.shape}"
+        if _simplified_const_hoisting_enabled():
+            fused_lower = fused_jits[b_sz].lower(*flats_3)
+            const_args_f = getattr(getattr(fused_lower, "_lowering", None), "const_args", None)
+            assert const_args_f is not None and len(const_args_f) > 0, (
+                f"{label}: expected hoisted fused const_args > 0"
+            )
+            assert len(fused_lower.as_text()) < 1_000_000, (
+                f"{label}: unexpected HLO literal bloat in fused JIT"
+            )
+        for m_i in range(3):
+            out_sep = np.asarray(sep_jits[m_i](p_infs[m_i], flats_3[m_i]), dtype=np.int32)
+            np.testing.assert_array_equal(
+                out_fused[m_i], out_sep, err_msg=f"{label} model {m_i} diverged"
+            )
+
+    # Verify warmup_v8_tpu_buckets warms bound + fused JITs with raw np.ndarray on single-device
+    # and skips redundant unbound jits_by_cfg compiles.
+    wu_bound_types: list[tuple[int, type[Any]]] = []
+    wu_fused_types: list[tuple[int, tuple[type[Any], ...]]] = []
+    wu_unbound_hits = [0]
+
+    def _mk_wu_bnd(m_i: int) -> dict[int, Any]:
+        return {
+            4: lambda arr: (
+                wu_bound_types.append((m_i, type(arr))),
+                jnp.zeros((4,), dtype=jnp.int32),
+            )[1]
+        }
+
+    warmup_v8_tpu_buckets(
+        root_jit=lambda *_a: jnp.zeros((1,), dtype=jnp.float32),
+        hero_fwd_p={},
+        hero_buckets=(2,),
+        wire_v=8,
+        jits_by_cfg={
+            cfg_v8: {
+                4: lambda *_a: (
+                    wu_unbound_hits.__setitem__(0, wu_unbound_hits[0] + 1),
+                    jnp.zeros((4,)),
+                )[1]
+            }
+        },
+        portfolio_cfgs=(cfg_v8, cfg_v8, cfg_v8),
+        portfolio_infs=({}, {}, {}),
+        rollout_buckets=(4,),
+        pub_splits={4: (8, 16)},
+        infonce_jit=None,
+        infonce_params=None,
+        infonce_use_physics=False,
+        hero_width=256,
+        k_prop=8,
+        sh=sh,
+        portfolio_bound_jits=(_mk_wu_bnd(0), _mk_wu_bnd(1), _mk_wu_bnd(2)),
+        fused_portfolio_jits={
+            4: lambda *arrs: (
+                wu_fused_types.append((len(arrs), tuple(type(a) for a in arrs))),
+                jnp.zeros((3, 4), dtype=jnp.int32),
+            )[1]
+        },
+    )
+    assert wu_unbound_hits[0] == 0
+    assert wu_bound_types == [(0, np.ndarray), (1, np.ndarray), (2, np.ndarray)]
+    assert wu_fused_types == [(3, (np.ndarray, np.ndarray, np.ndarray))]
+
+    # 3) End-to-end V8SearchEngine parity: fused P=3 single-JIT + const_args bound JITs vs
+    #    separate P=3 across compact_mode=True (bucket drops, staggered b0!=b1!=b2, early slice
+    #    finish) + Wave-141C step_wave_and_pack_pub_fast zero-alloc path, for BOTH seq_halving!
+    buckets = (24, 48, 96, 128, 256, 512)
+    wv_e2e = 8
+    layouts = {b: resolve_flat_pub_layout(_SlicesMext(), b, wv_e2e) for b in buckets}
+    pub_splits = {b: (layouts[b].s_ev, layouts[b].tot_w) for b in buckets if layouts[b] is not None}
+
+    class _ExtPool:
+        def get_hero_state_bytes_and_actions(
+            self, _c: int, slots: np.ndarray
+        ) -> tuple[list[bytes], np.ndarray]:
+            n = int(slots.size)
+            return [f"FP3_{i:03d}".encode() for i in range(n)], np.tile(
+                np.arange(32, dtype=np.int32)[None, :], (n, 1)
+            )
+
+    class _Mext(_SlicesMext):
+        def sample_conserved_worlds_b1_b2_batch(
+            self, _sp: Any, sb_list: list[bytes], *_a: Any, K: int, **_kw: Any
+        ) -> dict[str, Any]:
+            g = len(sb_list)
+            worlds = np.zeros((g, K, 4, 37), dtype=np.uint8)
+            for r in range(g):
+                for k in range(K):
+                    worlds[r, k, 0, 0] = (r * 31 + k * 13 + 7) % 251
+            return {
+                "worlds_4x37": worlds,
+                "world_valid": np.ones((g, K), dtype=np.uint8),
+                "log_lik_delta": np.zeros((g, K), dtype=np.float32),
+                "raw_riichi_invalid": 0,
+            }
+
+    class _CompactP3Pool:
+        """C++-faithful 6-slot compact-mode pool with separate flat_pub vs bucket_pub_cache."""
+
+        def __init__(self, *, expose_fast: bool) -> None:
+            self.num_slots = 6
+            self.slots: list[dict[str, Any]] = [{} for _ in range(6)]
+            self._flat_pub: list[dict[int, np.ndarray]] = [{} for _ in range(6)]
+            self._bucket_cache: list[dict[int, np.ndarray]] = [{} for _ in range(6)]
+            self._cfg_buckets: tuple[int, ...] = ()
+            self._expose_fast = expose_fast
+            self.fast_calls = 0
+
+        def _get_buf(self, sid: int, b: int, *, compact: bool) -> np.ndarray:
+            lay = layouts[b]
+            assert lay is not None
+            store = self._bucket_cache[sid] if compact else self._flat_pub[sid]
+            buf = store.get(b)
+            if buf is None:
+                buf = np.zeros((lay.tot_w,), dtype=np.uint32)
+                store[b] = buf
+            return buf
+
+        def _write_rows(self, sid: int, st: dict[str, Any], b: int, *, compact: bool) -> np.ndarray:
+            lay = layouts[b]
+            assert lay is not None
+            buf = self._get_buf(sid, b, compact=compact)
+            buf.fill(0)
+            orig_ids = st["orig_map"][: int(st["n_comp"])]
+            n = int(orig_ids.size)
+            for i in range(n):
+                o = int(orig_ids[i])
+                sig = (
+                    int(st["lane_kw"][o]) * 29
+                    + int(st["lane_root"][o]) * 13
+                    + int(st["lane_cand"][o]) * 5
+                    + int(st["ply"]) * 7
+                    + 1
+                )
+                buf[lay.s_tok + i * 2496] = np.uint32(sig & 0xFFFF)
+                if lay.s_ext >= 0:
+                    buf[lay.s_ext + i * 312] = np.uint32((sig * 3) & 0xFFFF)
+                buf[lay.s_ev + i * lay.w_ev] = np.uint32(sig)
+                buf[lay.s_db + i * 128] = np.uint32((sig ^ 0xA5A5) & 0xFFFFFFFF)
+                buf[lay.s_meta + i] = np.uint32((sig % 17) + 1)
+                buf[lay.s_meta + b + i] = np.uint32((sig % 5) + 2)
+            if n < b:
+                buf[lay.s_meta + b + n : lay.s_meta + 2 * b] = np.uint32(1)
+            st["cur_buf"] = buf
+            return buf
+
+        def load_stage2_wave_ragged(
+            self,
+            sid: int,
+            _sb: list[bytes],
+            w_arr: np.ndarray,
+            pair_root_local: np.ndarray,
+            pair_cand_act_id: np.ndarray,
+            **kw: Any,
+        ) -> int:
+            src_kw = np.asarray(kw["src_kw"], dtype=np.int32)
+            copy_idx = np.asarray(kw["copy_idx"], dtype=np.int32)
+            k_w = int(w_arr.shape[1])
+            n_p = int(pair_cand_act_id.size)
+            n_l = n_p * k_w
+            lane_sig = np.empty((n_l,), dtype=np.int32)
+            lane_kw = np.empty((n_l,), dtype=np.int32)
+            lane_root = np.empty((n_l,), dtype=np.int32)
+            lane_cand = np.empty((n_l,), dtype=np.int32)
+            for p_i in range(n_p):
+                rl = int(pair_root_local[p_i])
+                sl = slice(p_i * k_w, (p_i + 1) * k_w)
+                lane_sig[sl] = w_arr[rl, :, 0, 0].astype(np.int32)
+                lane_kw[sl] = src_kw[rl]
+                lane_root[sl] = (copy_idx[rl] >> 18) & 0xFFF
+                lane_cand[sl] = int(pair_cand_act_id[p_i])
+            # Deliberately stagger latch depths across models (m=0 finishes earliest, m=2 latest)
+            # to exercise bucket drops, b0 != b1 != b2 lifting, and early slice termination!
+            m_tag = int(lane_kw[0] % 3) if n_l > 0 else 0
+            r_mod = (lane_kw * 5 + lane_root * 3 + lane_cand) % 10
+            latch_at = np.where(
+                r_mod < 4,
+                1 + m_tag,
+                np.where(r_mod < 7, 3 + m_tag, np.where(r_mod < 9, 5 + m_tag, 12)),
+            ).astype(np.int32)
+            init_b = int(kw["active_bucket"])
+            st: dict[str, Any] = {
+                "active": np.ones((n_l,), dtype=np.uint8),
+                "latched": np.zeros((n_l,), dtype=np.uint8),
+                "leaf_util": np.zeros((n_l,), dtype=np.float32),
+                "acc": np.zeros((n_l,), dtype=np.float64),
+                "lane_sig": lane_sig,
+                "lane_kw": lane_kw,
+                "lane_root": lane_root,
+                "lane_cand": lane_cand,
+                "latch_at": latch_at,
+                "cur_bucket": init_b,
+                "compact_mode": False,
+                "orig_map": np.arange(n_l, dtype=np.int32),
+                "n_comp": n_l,
+                "ply": 0,
+                "cur_buf": None,
+            }
+            self.slots[sid] = st
+            self._write_rows(sid, st, init_b, compact=False)
+            return n_l
+
+        def pack_slot_flat_pub_u32(self, sid: int, bucket: int) -> np.ndarray:
+            st = self.slots[sid]
+            assert int(bucket) == int(st["cur_bucket"])
+            return st["cur_buf"]
+
+        def _step_core(
+            self, sid: int, acts: np.ndarray, b_list: tuple[int, ...]
+        ) -> tuple[int, int]:
+            st = self.slots[sid]
+            n_comp = int(st["n_comp"])
+            assert int(acts.shape[0]) >= n_comp
+            st["ply"] += 1
+            ply = int(st["ply"])
+            for pub_i in range(n_comp):
+                o = int(st["orig_map"][pub_i])
+                if st["active"][o] == 0:
+                    continue
+                c_bonus = (
+                    0.42 if st["lane_cand"][o] == 2 else (0.19 if st["lane_cand"][o] == 1 else 0.0)
+                )
+                st["acc"][o] += (
+                    c_bonus + 0.001 * float(st["lane_sig"][o]) + 0.01 * float(acts[pub_i])
+                )
+                if int(st["latch_at"][o]) <= ply:
+                    st["active"][o] = 0
+                    st["latched"][o] = 1
+                    st["leaf_util"][o] = np.float32(st["acc"][o])
+            n_act = int(np.sum(st["active"] > 0))
+            if n_act <= 0:
+                return (0, 0)
+            b_s = pick_bucket(n_act, b_list)
+            if b_s != int(st["cur_bucket"]):
+                surv_orig = np.array(
+                    [
+                        int(st["orig_map"][i])
+                        for i in range(int(st["n_comp"]))
+                        if st["active"][int(st["orig_map"][i])] > 0
+                    ],
+                    dtype=np.int32,
+                )
+                st["orig_map"] = surv_orig
+                st["n_comp"] = int(surv_orig.size)
+                st["cur_bucket"] = b_s
+                st["compact_mode"] = True
+            self._write_rows(sid, st, b_s, compact=bool(st["compact_mode"]))
+            return (n_act, b_s)
+
+        def step_wave_and_pack_pub(
+            self,
+            sid: int,
+            acts: np.ndarray,
+            *,
+            actions_are_cand_idx: bool = True,
+            buckets: tuple[int, ...] = (),
+            payoff: Any = None,
+            auto_step_forced: bool = False,
+        ) -> tuple[int, int, np.ndarray | None, np.ndarray | None]:
+            del actions_are_cand_idx, payoff, auto_step_forced
+            n_act, b_s = self._step_core(sid, acts, tuple(buckets))
+            if n_act <= 0:
+                return (0, 0, None, None)
+            return (n_act, b_s, None, self.slots[sid]["cur_buf"])
+
+        def eval_open_leaves_vgrp(self, sid: int, payoff: Any = None) -> int:
+            del payoff
+            st = self.slots[sid]
+            op = st["active"] > 0
+            st["leaf_util"][op] = st["acc"][op].astype(np.float32)
+            return int(np.sum(op))
+
+        def get_slot_views(self, sid: int) -> dict[str, Any]:
+            return self.slots[sid]
+
+    class _CompactP3FastPool(_CompactP3Pool):
+        def configure_step_defaults(self, buckets_in: tuple[int, ...], payoff: Any = None) -> None:
+            del payoff
+            self._cfg_buckets = tuple(int(b) for b in buckets_in)
+
+        def step_wave_and_pack_pub_fast(
+            self,
+            sid: int,
+            acts: np.ndarray,
+            *,
+            compact_mode: bool = True,
+            actions_are_cand_idx: bool = True,
+            auto_step_forced: bool = True,
+        ) -> tuple[int, int]:
+            del compact_mode, actions_are_cand_idx, auto_step_forced
+            assert self._cfg_buckets
+            assert acts.dtype == np.int32 and acts.ndim == 1 and acts.flags.c_contiguous
+            self.fast_calls += 1
+            return self._step_core(sid, acts, self._cfg_buckets)
+
+    def _eval_soa_slice(m_id: int, flat_u32: np.ndarray, b_i: int) -> np.ndarray:
+        lay = layouts[b_i]
+        assert lay is not None
+        tok0 = flat_u32[lay.s_tok : lay.s_tok + b_i * 2496 : 2496].astype(np.int64)
+        ext0 = (
+            flat_u32[lay.s_ext : lay.s_ext + b_i * 312 : 312].astype(np.int64)
+            if lay.s_ext >= 0
+            else np.zeros((b_i,), dtype=np.int64)
+        )
+        ev0 = flat_u32[lay.s_ev : lay.s_ev + b_i * lay.w_ev : lay.w_ev].astype(np.int64)
+        db0 = flat_u32[lay.s_db : lay.s_db + b_i * 128 : 128].astype(np.int64)
+        el = flat_u32[lay.s_meta : lay.s_meta + b_i].astype(np.int64)
+        lc = flat_u32[lay.s_meta + b_i : lay.s_meta + 2 * b_i].astype(np.int64)
+        h = (tok0 * 3 + ext0 * 5 + ev0 * 7 + (db0 & 0xFF) + el * 11 + m_id * 17) % np.maximum(lc, 1)
+        return h.astype(np.int32)
+
+    bf1 = np.uint16(0x3F80)
+    n_roots = 10
+    tok_e2e = np.zeros((n_roots, 39, 128), dtype=np.uint16)
+    # Mix E1 and S4W roots so 6-slot pool runs TWO P=3 super-waves concurrently (slots 0..2 + 3..5)!
+    tok_e2e[[1, 4, 7], TOK_MATCH_ROW, TOK_MATCH_COL_IS_SOUTH4_PLUS] = bf1
+    lg_e2e = np.full((n_roots, 32), -9.0, dtype=np.float32)
+    lg_e2e[:, :4] = np.array([1.2, 1.0, 0.9, 0.7], dtype=np.float32)
+    prep_e2e = {
+        "n_hero": n_roots,
+        "hero_tok_pad128_u16": tok_e2e,
+        "hero_events_u32": np.zeros((n_roots, 72), dtype=np.uint32),
+        "hero_event_lens": np.zeros((n_roots,), dtype=np.int32),
+        "hero_desc_bk": np.zeros((n_roots, 32, 16), dtype=np.int8),
+        "hero_legal_counts": np.full((n_roots,), 4, dtype=np.int32),
+    }
+
+    def _run_p3(
+        *, seq_h: bool, fuse_p: bool, use_fast_pool: bool
+    ) -> tuple[np.ndarray, list[np.ndarray], dict[str, Any], int, int, int, int]:
+        launch_cnt = [0]
+        captured_q: list[np.ndarray] = []
+
+        def _mk_leg(m_id: int) -> dict[int, Any]:
+            return {
+                b: (
+                    lambda _p, fl, _m=m_id, _b=b: (
+                        launch_cnt.__setitem__(0, launch_cnt[0] + 1),
+                        _eval_soa_slice(_m, fl, _b),
+                    )[1]
+                )
+                for b in buckets
+            }
+
+        def _mk_bnd(m_id: int) -> dict[int, Any]:
+            return {
+                b: (
+                    lambda fl, _m=m_id, _b=b: (
+                        launch_cnt.__setitem__(0, launch_cnt[0] + 1),
+                        _eval_soa_slice(_m, fl, _b),
+                    )[1]
+                )
+                for b in buckets
+            }
+
+        fused_map: dict[int, Any] = {
+            b: (
+                lambda u0, u1, u2, _b=b: (
+                    launch_cnt.__setitem__(0, launch_cnt[0] + 1),
+                    np.stack(
+                        [
+                            _eval_soa_slice(0, u0, _b),
+                            _eval_soa_slice(1, u1, _b),
+                            _eval_soa_slice(2, u2, _b),
+                        ],
+                        axis=0,
+                    ),
+                )[1]
+            )
+            for b in buckets
+        }
+
+        cfg = V8SearchConfig(
+            cand_ckpt="a.st",
+            opp_ckpt="b.st",
+            rollout_ckpts="m0.st,m1.st,m2.st",
+            wire_version=wv_e2e,
+            k_worlds=32,
+            shortlist_m=4,
+            tau=0.025,
+            margin_thr=2.0,
+            max_rollout_ply=9,
+            seq_halving=seq_h,
+            fuse_portfolio_waves=fuse_p,
+        )
+        pool: Any = (
+            _CompactP3FastPool(expose_fast=True)
+            if use_fast_pool
+            else _CompactP3Pool(expose_fast=False)
+        )
+        eng = V8SearchEngine(
+            cfg=cfg,
+            mext=_Mext(),
+            eval_pool=_ExtPool(),
+            sp=pool,
+            root_actor_fn=lambda *_a: {
+                "action_logits": lg_e2e,
+                "b1_probs": np.full((n_roots, 4, 37), 0.25, dtype=np.float32),
+                "b2_wait_probs": np.full((n_roots, 3, 34), 0.1, dtype=np.float32),
+            },
+            portfolio_infer_params=("p0", "p1", "p2"),
+            portfolio_rollout_jits=(_mk_leg(0), _mk_leg(1), _mk_leg(2)),
+            portfolio_bound_jits=(_mk_bnd(0), _mk_bnd(1), _mk_bnd(2)) if fuse_p else (),
+            fused_portfolio_jits=fused_map if fuse_p else {},
+            pub_splits=pub_splits,
+            rollout_buckets=buckets,
+            wave_cap=512,
+            u4_payoff=np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32),
+            sharding=sh if fuse_p else None,
+            b2_logit_bias=0.0,
+            is_cpu=not fuse_p,
+        )
+        if fuse_p:
+            # Direct bound/fused path must NOT spawn ThreadPoolExecutor even when is_cpu=False!
+            assert eng._h2d_exec is None
+        orig_sched = eng._run_wave_scheduler
+
+        def _spy_sched(*a: Any, **kw: Any) -> None:
+            orig_sched(*a, **kw)
+            q_arg = a[6] if len(a) > 6 else kw["q_acc"]
+            captured_q.clear()
+            captured_q.extend(arr.copy() for arr in q_arg)
+
+        eng._run_wave_scheduler = _spy_sched  # type: ignore[method-assign]
+        try:
+            act = eng.select_cohort_actions(0, prep_e2e)
+            return (
+                act,
+                captured_q,
+                eng.telemetry.to_dict(),
+                launch_cnt[0],
+                eng._fused_portfolio_launches,
+                eng._fused_portfolio_slots_saved,
+                int(getattr(pool, "fast_calls", 0)),
+            )
+        finally:
+            eng.close()
+
+    for seq_h in (True, False):
+        act_sep, q_sep, td_sep, l_sep, f_sep, _, _ = _run_p3(
+            seq_h=seq_h, fuse_p=False, use_fast_pool=False
+        )
+        assert f_sep == 0
+        for use_fast in (False, True):
+            act_f, q_f, td_f, l_f, f_cnt, f_saved, fast_c = _run_p3(
+                seq_h=seq_h, fuse_p=True, use_fast_pool=use_fast
+            )
+            assert f_cnt > 0 and f_saved == 2 * f_cnt
+            assert l_f < l_sep, f"seq_h={seq_h}, fast={use_fast}: {l_f} !< {l_sep}"
+            if use_fast:
+                assert fast_c > 0
+            np.testing.assert_array_equal(act_f, act_sep)
+            assert len(q_f) == len(q_sep) == n_roots
+            for qa, qb in zip(q_f, q_sep):
+                np.testing.assert_array_equal(qa, qb)
+            for k_int in (
+                "search_overrides",
+                "latched_lanes",
+                "total_lanes",
+                "open_leaf_vgrp_evals",
+                "rollout_waves",
+            ):
+                assert td_f[k_int] == td_sep[k_int], f"{k_int}: {td_f[k_int]} != {td_sep[k_int]}"
+            for k_flt in ("mean_rollout_plies", "crn_se", "jensen_gap", "ess_ratio", "latch_frac"):
+                assert td_f[k_flt] == td_sep[k_flt], f"{k_flt}: {td_f[k_flt]} != {td_sep[k_flt]}"
+
+    # 4) Verify shared-pool configure_step_defaults safety: two live engines sharing one pool
+    #    with different (buckets, payoff) must NOT clobber each other; after close(), re-claim works!
+    shared_pool = _CompactP3FastPool(expose_fast=True)
+    cfg_sh = V8SearchConfig(cand_ckpt="a.st", opp_ckpt="b.st", wire_version=wv_e2e)
+    eng_a = V8SearchEngine(
+        cfg=cfg_sh,
+        mext=_Mext(),
+        eval_pool=_ExtPool(),
+        sp=shared_pool,
+        root_actor_fn=lambda *_a: {},
+        portfolio_infer_params=("p0",),
+        portfolio_rollout_jits=({},),
+        pub_splits=pub_splits,
+        rollout_buckets=(24, 48, 96),
+        wave_cap=96,
+        u4_payoff=np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32),
+        sharding=None,
+        b2_logit_bias=0.0,
+        is_cpu=True,
+    )
+    eng_b_same = V8SearchEngine(
+        cfg=cfg_sh,
+        mext=_Mext(),
+        eval_pool=_ExtPool(),
+        sp=shared_pool,
+        root_actor_fn=lambda *_a: {},
+        portfolio_infer_params=("p0",),
+        portfolio_rollout_jits=({},),
+        pub_splits=pub_splits,
+        rollout_buckets=(24, 48, 96),
+        wave_cap=96,
+        u4_payoff=np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32),
+        sharding=None,
+        b2_logit_bias=0.0,
+        is_cpu=True,
+    )
+    eng_c_diff = V8SearchEngine(
+        cfg=cfg_sh,
+        mext=_Mext(),
+        eval_pool=_ExtPool(),
+        sp=shared_pool,
+        root_actor_fn=lambda *_a: {},
+        portfolio_infer_params=("p0",),
+        portfolio_rollout_jits=({},),
+        pub_splits=pub_splits,
+        rollout_buckets=(24, 48, 128),
+        wave_cap=128,
+        u4_payoff=np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32),
+        sharding=None,
+        b2_logit_bias=0.0,
+        is_cpu=True,
+    )
+    try:
+        assert eng_a._has_fast_step_pack is True
+        assert eng_b_same._has_fast_step_pack is True
+        assert eng_c_diff._has_fast_step_pack is False
+        assert shared_pool._cfg_buckets == (24, 48, 96)
+    finally:
+        eng_c_diff.close()
+        eng_b_same.close()
+        eng_a.close()
+    # Once all previous owners close, a new engine can cleanly claim new defaults on the same pool!
+    eng_d = V8SearchEngine(
+        cfg=cfg_sh,
+        mext=_Mext(),
+        eval_pool=_ExtPool(),
+        sp=shared_pool,
+        root_actor_fn=lambda *_a: {},
+        portfolio_infer_params=("p0",),
+        portfolio_rollout_jits=({},),
+        pub_splits=pub_splits,
+        rollout_buckets=(24, 48, 128),
+        wave_cap=128,
+        u4_payoff=np.array([1.0, 0.5, 0.0, -1.5], dtype=np.float32),
+        sharding=None,
+        b2_logit_bias=0.0,
+        is_cpu=True,
+    )
+    try:
+        assert eng_d._has_fast_step_pack is True
+        assert shared_pool._cfg_buckets == (24, 48, 128)
+    finally:
+        eng_d.close()
+
+
 def main() -> int:
     tests = (
         test_god_equation_arithmetic_kl_anchor_crn_and_strategy_fusion,
@@ -11793,6 +12527,7 @@ def main() -> int:
         test_wave120a_hard_gate_threat_only_and_b2_thr,
         test_wave120a_win3c_single_buffer_u32_rollout_jit_0ulp_parity,
         test_wave136d_3v1_anti_gridlock_mp_pikl_margin_gate_ggse,
+        test_wave141b_fused_p3_single_jit_and_const_args_parity,
     )
     for fn in tests:
         fn()

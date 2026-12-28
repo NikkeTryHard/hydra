@@ -9,17 +9,20 @@ from __future__ import annotations
 
 import importlib
 import math
+import os
 import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as cf_wait
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, NamedTuple, overload
 
 import numpy as np
+
+os.environ.setdefault("JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS", "1")
 
 from hydra3_v8.joint_dfa_proposal import (
     VALID_JOINT_DFA_MODES,
@@ -2937,24 +2940,26 @@ def pack_coalesced_flat_pub_u32(
     return out
 
 
-def build_rollout_bucket_jits(
+def _resolve_rollout_bucket_specs(
     mext: Any,
     model_cfg: Any,
-    kernel_ops: dict[str, Any],
     buckets: tuple[int, ...],
     wire_v: int,
-) -> tuple[dict[int, Callable[..., Any]], dict[int, tuple[int, int]]]:
-    """Build single-buffer contiguous `uint32` greedy rollout JITs and `(s_tail, total_words)`."""
-    import jax
-    import jax.numpy as jnp
+) -> tuple[
+    dict[int, tuple[int, ...]],
+    dict[int, tuple[int, int]],
+    bool,
+    bool,
+    int,
+    int,
+    int,
+]:
+    """Validate wire compatibility and resolve per-bucket SoA `uint32` slice offsets."""
     from hydra3_tpu.eval_tpu import (
         _call_slices_fn,
         _flat_slice_span,
         _flat_slice_start,
-        eval_infer_params_to_dict,
     )
-    from hydra3_tpu.model import forward_model
-    from jax import lax
 
     from hydra3_tpu import config as tpu_cfg
 
@@ -2980,9 +2985,8 @@ def build_rollout_bucket_jits(
             f"Rollout model wire_version={cfg_wv} requires cand_feat, "
             f"but search pool wire_version={wv_i} lacks maj_cand_feat_u16."
         )
-    jits: dict[int, Callable[..., Any]] = {}
+    offsets_by_b: dict[int, tuple[int, ...]] = {}
     splits: dict[int, tuple[int, int]] = {}
-
     for b in buckets:
         sl = _call_slices_fn(mext.flat_part_slices, b, 0, wire_version=wv_i)
         n_ext = (b * 39 * tok_ext_cols) // 2
@@ -2997,72 +3001,316 @@ def build_rollout_bucket_jits(
         s_meta = _flat_slice_start(sl, "meta_i32")
         s_tail = min(s_me, s_md, s_meta)
         splits[b] = (s_tail, int(sl["total_words"][1]))
-        offsets = (
-            b,
-            s_mt,
-            s_ext,
-            n_ext,
-            s_cf,
-            n_cf,
-            s_me,
-            s_md,
-            s_meta,
-        )
+        offsets_by_b[b] = (b, s_mt, s_ext, n_ext, s_cf, n_cf, s_me, s_md, s_meta)
+    return offsets_by_b, splits, cfg_has_ext, cfg_has_cf, max_ev, tok_ext_cols, cand_feat_cols
+
+
+def _rollout_flat_u32_forward_jax(
+    inf_p: Any,
+    model_cfg: Any,
+    kernel_ops: dict[str, Any],
+    flat_u32: Any,
+    off: tuple[int, ...],
+    *,
+    cfg_has_ext: bool,
+    cfg_has_cf: bool,
+    max_ev: int,
+    tok_ext_cols: int,
+    cand_feat_cols: int,
+) -> Any:
+    """Unpack one SoA `flat_u32` buffer and return greedy `[b0]` `int32` actions."""
+    import jax.numpy as jnp
+    from hydra3_tpu.eval_tpu import eval_infer_params_to_dict
+    from hydra3_tpu.model import forward_model
+    from jax import lax
+
+    b0, mt, ext, ne, cf, ncf, me, md, meta = off
+    n_mt = (b0 * 39 * 128) // 2
+    tok = lax.bitcast_convert_type(
+        flat_u32[mt : mt + n_mt].reshape(b0, 39, 64), jnp.bfloat16
+    ).reshape(b0, 39, 128)
+    t_ext = (
+        lax.bitcast_convert_type(
+            flat_u32[ext : ext + ne].reshape(b0, 39, tok_ext_cols // 2),
+            jnp.bfloat16,
+        ).reshape(b0, 39, tok_ext_cols)
+        if (ext >= 0 and cfg_has_ext)
+        else None
+    )
+    c_f = (
+        lax.bitcast_convert_type(
+            flat_u32[cf : cf + ncf].reshape(b0, 32, cand_feat_cols // 2),
+            jnp.bfloat16,
+        ).reshape(b0, 32, cand_feat_cols)
+        if (cf >= 0 and cfg_has_cf)
+        else None
+    )
+    ev_u = flat_u32[me : me + b0 * max_ev].reshape(b0, max_ev)
+    db_u = flat_u32[md : md + b0 * 128].reshape(b0, 32, 4)
+    meta_i = lax.bitcast_convert_type(flat_u32[meta : meta + 2 * b0], jnp.int32)
+    lc = jnp.maximum(meta_i[b0 : 2 * b0], jnp.int32(1))
+    out = forward_model(
+        eval_infer_params_to_dict(inf_p),
+        model_cfg,
+        tok,
+        tokens_ext_bf16=(t_ext if cfg_has_ext else None),
+        events_u32=ev_u,
+        event_lens=meta_i[:b0],
+        desc_bk=None,
+        desc_u32=db_u,
+        cand_feat_bf16=(c_f if cfg_has_cf else None),
+        legal_counts=lc,
+        return_dense_bk=True,
+        skip_value_head=True,
+        skip_belief_heads=True,
+        kernel_ops=kernel_ops,
+    )
+    assert out.action_logits is not None
+    valid = jnp.arange(32, dtype=jnp.int32)[None, :] < lc[:, None]
+    lg = jnp.where(valid, out.action_logits.astype(jnp.float32), jnp.float32(-1e30))
+    return jnp.argmax(lg, axis=-1).astype(jnp.int32)
+
+
+def build_rollout_bucket_jits(
+    mext: Any,
+    model_cfg: Any,
+    kernel_ops: dict[str, Any],
+    buckets: tuple[int, ...],
+    wire_v: int,
+) -> tuple[dict[int, Callable[..., Any]], dict[int, tuple[int, int]]]:
+    """Build single-buffer contiguous `uint32` greedy rollout JITs and `(s_tail, total_words)`."""
+    import jax
+
+    offsets_by_b, splits, cfg_has_ext, cfg_has_cf, max_ev, tok_ext_cols, cand_feat_cols = (
+        _resolve_rollout_bucket_specs(mext, model_cfg, buckets, wire_v)
+    )
+    jits: dict[int, Callable[..., Any]] = {}
+    for b in buckets:
+        offsets = offsets_by_b[b]
 
         def _make_step(off: tuple[int, ...] = offsets) -> Callable[..., Any]:
-            b0, mt, ext, ne, cf, ncf, me, md, meta = off
-            n_mt = (b0 * 39 * 128) // 2
-
             @jax.jit
             def _step(inf_p: Any, flat_u32: jax.Array) -> jax.Array:
-                tok = lax.bitcast_convert_type(
-                    flat_u32[mt : mt + n_mt].reshape(b0, 39, 64), jnp.bfloat16
-                ).reshape(b0, 39, 128)
-                t_ext = (
-                    lax.bitcast_convert_type(
-                        flat_u32[ext : ext + ne].reshape(b0, 39, tok_ext_cols // 2),
-                        jnp.bfloat16,
-                    ).reshape(b0, 39, tok_ext_cols)
-                    if (ext >= 0 and cfg_has_ext)
-                    else None
-                )
-                c_f = (
-                    lax.bitcast_convert_type(
-                        flat_u32[cf : cf + ncf].reshape(b0, 32, cand_feat_cols // 2),
-                        jnp.bfloat16,
-                    ).reshape(b0, 32, cand_feat_cols)
-                    if (cf >= 0 and cfg_has_cf)
-                    else None
-                )
-                ev_u = flat_u32[me : me + b0 * max_ev].reshape(b0, max_ev)
-                db_u = flat_u32[md : md + b0 * 128].reshape(b0, 32, 4)
-                meta_i = lax.bitcast_convert_type(flat_u32[meta : meta + 2 * b0], jnp.int32)
-                lc = jnp.maximum(meta_i[b0 : 2 * b0], jnp.int32(1))
-                out = forward_model(
-                    eval_infer_params_to_dict(inf_p),
+                return _rollout_flat_u32_forward_jax(
+                    inf_p,
                     model_cfg,
-                    tok,
-                    tokens_ext_bf16=(t_ext if cfg_has_ext else None),
-                    events_u32=ev_u,
-                    event_lens=meta_i[:b0],
-                    desc_bk=None,
-                    desc_u32=db_u,
-                    cand_feat_bf16=(c_f if cfg_has_cf else None),
-                    legal_counts=lc,
-                    return_dense_bk=True,
-                    skip_value_head=True,
-                    skip_belief_heads=True,
-                    kernel_ops=kernel_ops,
+                    kernel_ops,
+                    flat_u32,
+                    off,
+                    cfg_has_ext=cfg_has_ext,
+                    cfg_has_cf=cfg_has_cf,
+                    max_ev=max_ev,
+                    tok_ext_cols=tok_ext_cols,
+                    cand_feat_cols=cand_feat_cols,
                 )
-                assert out.action_logits is not None
-                valid = jnp.arange(32, dtype=jnp.int32)[None, :] < lc[:, None]
-                lg = jnp.where(valid, out.action_logits.astype(jnp.float32), jnp.float32(-1e30))
-                return jnp.argmax(lg, axis=-1).astype(jnp.int32)
 
             return _step
 
         jits[b] = _make_step()
     return jits, splits
+
+
+def _simplified_const_hoisting_enabled() -> bool:
+    """Return True iff JAX hoists closed-over device arrays into `const_args` (0 HLO bloat)."""
+    import jax
+
+    if not bool(getattr(jax.config, "jax_use_simplified_jaxpr_constants", False)):
+        return False
+    try:
+        from jax._src.interpreters import mlir as _jax_mlir
+
+        return bool(getattr(_jax_mlir.LoweringParameters(), "hoist_constants_as_args", False))
+    except (ImportError, AttributeError, TypeError):
+        return True
+
+
+class _ExplicitFusedPortfolioStep:
+    """Zero-HLO-bloat fused `P`-model wrapper passing `portfolio_infs` explicitly."""
+
+    def __init__(self, jit_fn: Callable[..., Any], p_infs: tuple[Any, ...]) -> None:
+        self._jit_fn = jit_fn
+        self._p_infs = p_infs
+
+    def __call__(self, *flat_u32s: Any) -> Any:
+        return self._jit_fn(self._p_infs, *flat_u32s)
+
+    def lower(self, *flat_u32s: Any) -> Any:
+        return self._jit_fn.lower(self._p_infs, *flat_u32s)
+
+
+def build_bound_rollout_bucket_jits(
+    mext: Any,
+    model_cfg: Any,
+    kernel_ops: dict[str, Any],
+    inf_p: Any,
+    buckets: tuple[int, ...],
+    wire_v: int,
+) -> tuple[dict[int, Callable[[Any], Any]], dict[int, tuple[int, int]]]:
+    """Build closure-bound `const_args` rollout JITs taking only raw `flat_u32` (35 -> 1 leaves).
+
+    Returns `({}, splits)` when JAX simplified-constants hoisting is disabled so closed-over
+    device weights can never be serialized into StableHLO hex literals.
+    """
+    import jax
+
+    offsets_by_b, splits, cfg_has_ext, cfg_has_cf, max_ev, tok_ext_cols, cand_feat_cols = (
+        _resolve_rollout_bucket_specs(mext, model_cfg, buckets, wire_v)
+    )
+    if not _simplified_const_hoisting_enabled():
+        return {}, splits
+    jits: dict[int, Callable[[Any], Any]] = {}
+    for b in buckets:
+        offsets = offsets_by_b[b]
+
+        def _make_bound(off: tuple[int, ...] = offsets) -> Callable[[Any], Any]:
+            @jax.jit
+            def _step_bound(flat_u32: jax.Array) -> jax.Array:
+                return _rollout_flat_u32_forward_jax(
+                    inf_p,
+                    model_cfg,
+                    kernel_ops,
+                    flat_u32,
+                    off,
+                    cfg_has_ext=cfg_has_ext,
+                    cfg_has_cf=cfg_has_cf,
+                    max_ev=max_ev,
+                    tok_ext_cols=tok_ext_cols,
+                    cand_feat_cols=cand_feat_cols,
+                )
+
+            return _step_bound
+
+        jits[b] = _make_bound()
+    return jits, splits
+
+
+def build_fused_portfolio_rollout_jits(
+    mext: Any,
+    portfolio_cfgs: Sequence[Any],
+    portfolio_ops: Sequence[dict[str, Any]],
+    portfolio_infs: Sequence[Any],
+    buckets: tuple[int, ...],
+    wire_v: int,
+) -> dict[int, Callable[..., Any]]:
+    """Build 100% bit-exact single-JIT `P`-model super-wave callables `(u0, ..., u_{P-1}) -> [P, B]`.
+
+    When JAX simplified-constants hoisting is active, closes over all `P` device-resident
+    `EvalInferParams` as `const_args` (`0` HLO literal bloat, `0` dynamic weight leaves). When
+    hoisting is unavailable (e.g., `jax` imported prior to setting
+    `JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS=1` or older JAX 0.5-0.8), passes `portfolio_infs` as an
+    explicit runtime argument so `P=3` super-waves keep 3x fewer PJRT launches with 0 HLO bloat.
+    """
+    p_cnt = len(portfolio_cfgs)
+    if p_cnt < 2:
+        return {}
+    if len(portfolio_ops) != p_cnt or len(portfolio_infs) != p_cnt:
+        raise ValueError(
+            f"Portfolio length mismatch: cfgs={p_cnt}, ops={len(portfolio_ops)}, "
+            f"infs={len(portfolio_infs)}"
+        )
+
+    import jax
+    import jax.numpy as jnp
+
+    hoist_consts = _simplified_const_hoisting_enabled()
+    p_infs_tuple = tuple(portfolio_infs)
+    per_m_specs = [
+        _resolve_rollout_bucket_specs(mext, pc, buckets, wire_v) for pc in portfolio_cfgs
+    ]
+    fused_jits: dict[int, Callable[..., Any]] = {}
+    for b in buckets:
+        slice_specs = tuple(
+            (
+                portfolio_infs[m],
+                portfolio_cfgs[m],
+                portfolio_ops[m],
+                per_m_specs[m][0][b],
+                per_m_specs[m][2],
+                per_m_specs[m][3],
+                per_m_specs[m][4],
+                per_m_specs[m][5],
+                per_m_specs[m][6],
+            )
+            for m in range(p_cnt)
+        )
+
+        if hoist_consts:
+
+            def _make_fused_const(
+                specs: tuple[tuple[Any, ...], ...] = slice_specs,
+            ) -> Callable[..., Any]:
+                @jax.jit
+                def _step_fused(*flat_u32s: jax.Array) -> jax.Array:
+                    acts = [
+                        _rollout_flat_u32_forward_jax(
+                            inf_m,
+                            cfg_m,
+                            ops_m,
+                            flat_u32s[m_i],
+                            off_m,
+                            cfg_has_ext=has_ext_m,
+                            cfg_has_cf=has_cf_m,
+                            max_ev=max_ev_m,
+                            tok_ext_cols=te_cols_m,
+                            cand_feat_cols=cf_cols_m,
+                        )
+                        for m_i, (
+                            inf_m,
+                            cfg_m,
+                            ops_m,
+                            off_m,
+                            has_ext_m,
+                            has_cf_m,
+                            max_ev_m,
+                            te_cols_m,
+                            cf_cols_m,
+                        ) in enumerate(specs)
+                    ]
+                    return jnp.stack(acts, axis=0)
+
+                return _step_fused
+
+            fused_jits[b] = _make_fused_const()
+        else:
+
+            def _make_fused_explicit(
+                specs: tuple[tuple[Any, ...], ...] = slice_specs,
+            ) -> Callable[..., Any]:
+                @jax.jit
+                def _step_fused_explicit(
+                    infs_arg: tuple[Any, ...], *flat_u32s: jax.Array
+                ) -> jax.Array:
+                    acts = [
+                        _rollout_flat_u32_forward_jax(
+                            infs_arg[m_i],
+                            cfg_m,
+                            ops_m,
+                            flat_u32s[m_i],
+                            off_m,
+                            cfg_has_ext=has_ext_m,
+                            cfg_has_cf=has_cf_m,
+                            max_ev=max_ev_m,
+                            tok_ext_cols=te_cols_m,
+                            cand_feat_cols=cf_cols_m,
+                        )
+                        for m_i, (
+                            _inf_m,
+                            cfg_m,
+                            ops_m,
+                            off_m,
+                            has_ext_m,
+                            has_cf_m,
+                            max_ev_m,
+                            te_cols_m,
+                            cf_cols_m,
+                        ) in enumerate(specs)
+                    ]
+                    return jnp.stack(acts, axis=0)
+
+                return _ExplicitFusedPortfolioStep(_step_fused_explicit, p_infs_tuple)
+
+            fused_jits[b] = _make_fused_explicit()
+    return fused_jits
 
 
 def build_root_actor_jit(
@@ -3245,6 +3493,8 @@ def warmup_v8_tpu_buckets(
     sb_actor_jit: Callable[..., Any] | None = None,
     infonce_indexed_jit: Callable[..., Any] | None = None,
     sb_buckets: Sequence[int] | None = None,
+    portfolio_bound_jits: Sequence[Mapping[int, Callable[[Any], Any]]] | None = None,
+    fused_portfolio_jits: Mapping[int, Callable[..., Any]] | None = None,
 ) -> None:
     """Pre-compile every static root, rollout, SafeBayes, and InfoNCE bucket before tick 1."""
     import jax
@@ -3294,22 +3544,46 @@ def warmup_v8_tpu_buckets(
                 continue
             d_raw = _make_root_dummy(int(bi))
             jax.block_until_ready(sb_actor_jit(hero_fwd_p, *d_raw))
-    for pc, j_map in jits_by_cfg.items():
-        infs_pc = [inf for c_i, inf in zip(portfolio_cfgs, portfolio_infs) if c_i == pc]
-        ref_inf = infs_pc[0]
-        can_precompile = all(_same_infer_pytree_sig(ref_inf, inf) for inf in infs_pc[1:])
+    dev_set = getattr(sh, "device_set", None)
+    single_dev = (sh is None) or (dev_set is None) or (len(dev_set) <= 1)
+    if portfolio_bound_jits:
+        # Warm closure-bound `const_args` JITs with raw C-contiguous `np.ndarray` on single-device
+        # TPU/CPU so JAX caches the NumPy `CallSignature` for zero-wrapper C++ `DevicePutWithDevice`.
         for b_sz in rollout_buckets:
             _, tot_w = pub_splits[b_sz]
             zf = np.zeros((tot_w,), dtype=np.uint32)
-            d_flat = jax.device_put(zf, sh)
-            fn = j_map[b_sz]
-            lower_fn = getattr(fn, "lower", None)
-            if can_precompile and lower_fn is not None:
-                compiled_fn = lower_fn(ref_inf, d_flat).compile()
-                jax.block_until_ready(compiled_fn(ref_inf, d_flat))
-                j_map[b_sz] = compiled_fn
-            else:
-                jax.block_until_ready(fn(ref_inf, d_flat))
+            arg_b = zf if single_dev else jax.device_put(zf, sh)
+            for bound_map in portfolio_bound_jits:
+                bfn = bound_map.get(b_sz)
+                if bfn is not None:
+                    jax.block_until_ready(bfn(arg_b))
+    else:
+        for pc, j_map in jits_by_cfg.items():
+            infs_pc = [inf for c_i, inf in zip(portfolio_cfgs, portfolio_infs) if c_i == pc]
+            ref_inf = infs_pc[0]
+            can_precompile = all(_same_infer_pytree_sig(ref_inf, inf) for inf in infs_pc[1:])
+            for b_sz in rollout_buckets:
+                _, tot_w = pub_splits[b_sz]
+                zf = np.zeros((tot_w,), dtype=np.uint32)
+                d_flat = jax.device_put(zf, sh)
+                fn = j_map[b_sz]
+                lower_fn = getattr(fn, "lower", None)
+                if can_precompile and lower_fn is not None:
+                    compiled_fn = lower_fn(ref_inf, d_flat).compile()
+                    jax.block_until_ready(compiled_fn(ref_inf, d_flat))
+                    j_map[b_sz] = compiled_fn
+                else:
+                    jax.block_until_ready(fn(ref_inf, d_flat))
+    if fused_portfolio_jits and len(portfolio_cfgs) >= 2:
+        p_cnt = len(portfolio_cfgs)
+        for b_sz in rollout_buckets:
+            ffn = fused_portfolio_jits.get(b_sz)
+            if ffn is None:
+                continue
+            _, tot_w = pub_splits[b_sz]
+            zf = np.zeros((tot_w,), dtype=np.uint32)
+            args_f = (zf,) * p_cnt if single_dev else jax.device_put((zf,) * p_cnt, sh)
+            jax.block_until_ready(ffn(*args_f))
     if infonce_indexed_jit is not None and infonce_params is not None and hero_buckets:
         ed_by_b = {
             int(bi): jax.device_put(np.zeros((int(bi), 39, hero_width), dtype=bf16_dt), sh)
@@ -3386,6 +3660,8 @@ class LoadedTpuSearchModels:
     b2_is_nwm: bool = False
     sb_actor_jit: Callable[..., Any] | None = None
     infonce_indexed_jit: Callable[..., Any] | None = None
+    portfolio_bound_jits: tuple[dict[int, Callable[[Any], Any]], ...] = ()
+    fused_portfolio_jits: Mapping[int, Callable[..., Any]] = field(default_factory=dict)
 
 
 def load_tpu_search_models(
@@ -3479,6 +3755,25 @@ def load_tpu_search_models(
             jits_by_cfg[pc], pub_splits = build_rollout_bucket_jits(
                 mext, pc, ops_p, buckets, wire_v
             )
+    p_ops = tuple(_get_ops(pc.directed_graph_bias) for pc in p_cfgs)
+    if _simplified_const_hoisting_enabled():
+        portfolio_bound_jits: tuple[dict[int, Callable[[Any], Any]], ...] = tuple(
+            build_bound_rollout_bucket_jits(mext, pc, ops_m, pinf, buckets, wire_v)[0]
+            for pc, ops_m, pinf in zip(p_cfgs, p_ops, p_infs)
+        )
+    else:
+        print(
+            "[search-v8] NOTE: JAX simplified const hoisting is off; using explicit-param "
+            "rollout JITs (0 HLO literal bloat). Set JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS=1 "
+            "before `import jax` to unlock closure-bound const_args dispatch.",
+            flush=True,
+        )
+        portfolio_bound_jits = ()
+    fused_portfolio_jits = (
+        build_fused_portfolio_rollout_jits(mext, p_cfgs, p_ops, p_infs, buckets, wire_v)
+        if len(p_cfgs) >= 2
+        else {}
+    )
 
     b2_is_nwm = is_nwm_b2_meta(hero_meta)
     b2_danger_bias = resolve_b2_danger_logit_bias(hero_meta=hero_meta, infonce_meta=ic_meta)
@@ -3523,6 +3818,8 @@ def load_tpu_search_models(
         b2_is_nwm=b2_is_nwm,
         sb_actor_jit=sb_actor_jit,
         infonce_indexed_jit=ic_idx_jit,
+        portfolio_bound_jits=portfolio_bound_jits,
+        fused_portfolio_jits=fused_portfolio_jits,
     )
 
 
@@ -4753,7 +5050,7 @@ def build_ext_eval_config(cfg: Any, hero_preset: str, opp_v72: Any, is_cpu: bool
         games=cfg.games,
         cohort_batch=cfg.cohort_batch,
         seed=cfg.seed,
-        num_threads=min(8, max(1, int(cfg.num_threads))),
+        num_threads=min(24, max(1, int(cfg.num_threads))),
         cand_wire_version=wire_v,
         opp_wire_version=int(opp_v72.wire_version) if opp_v72 is not None else wire_v,
         kernel_backend="xla" if is_cpu else "tier2",
@@ -4917,6 +5214,9 @@ def warmup_loaded_tpu_models(models: LoadedTpuSearchModels, ext_cfg: Any, cfg: A
     use_sb_jit = float(getattr(cfg, "safebayes_eta", 0.0)) > 0.0 and not bool(
         getattr(cfg, "oracle_belief", False)
     )
+    use_fused_p = bool(getattr(cfg, "fuse_portfolio_waves", True)) and bool(
+        models.fused_portfolio_jits
+    )
     warmup_v8_tpu_buckets(
         root_jit=models.root_jit,
         hero_fwd_p=models.hero_fwd_p,
@@ -4935,6 +5235,8 @@ def warmup_loaded_tpu_models(models: LoadedTpuSearchModels, ext_cfg: Any, cfg: A
         sh=models.sharding,
         sb_actor_jit=models.sb_actor_jit if use_sb_jit else None,
         infonce_indexed_jit=models.infonce_indexed_jit,
+        portfolio_bound_jits=models.portfolio_bound_jits or None,
+        fused_portfolio_jits=models.fused_portfolio_jits if use_fused_p else None,
     )
 
 
