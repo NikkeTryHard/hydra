@@ -363,18 +363,39 @@ def tpu_tok_bf16_format(device: jax.Device | jax.sharding.Sharding) -> Format:
     return Format(Layout(major_to_minor=(0, 1, 2, 3), tiling=((8, 128), (2, 1))), sh)
 
 
+def tpu_u32_3d_format(device: jax.Device | jax.sharding.Sharding) -> Format:
+    """Row-major `{2,1,0:T(8,128)}` Format for 3D `[G, B, D]` u32 slabs (0-copy axis-0 slice)."""
+    sh = (
+        device
+        if isinstance(device, jax.sharding.Sharding)
+        else jax.sharding.SingleDeviceSharding(device)
+    )
+    return Format(Layout(major_to_minor=(0, 1, 2), tiling=((8, 128),)), sh)
+
+
+def tpu_desc_bk_i8_format(device: jax.Device | jax.sharding.Sharding) -> Format:
+    """Zero-pad `{1,2,3,0:T(8,128)(4,1)}` Format for 4D `[G, B, 32, 16]` i8 `desc_bk` slabs."""
+    sh = (
+        device
+        if isinstance(device, jax.sharding.Sharding)
+        else jax.sharding.SingleDeviceSharding(device)
+    )
+    return Format(Layout(major_to_minor=(0, 3, 2, 1), tiling=((8, 128), (4, 1))), sh)
+
+
 def crit_slab_out_shardings(
     device: jax.Device | jax.sharding.Sharding,
     *,
     has_v73_ext: bool = False,
     packed_tok_pub: bool = False,
 ) -> CriticReplayGroup:
-    """Output layout spec pinning 4D BF16 token slabs to `{3,2,1,0:T(8,128)(2,1)}`."""
+    """Output layout spec pinning 4D BF16 & 3D u32 slabs to zero-copy axis-0 TPU v6e layouts."""
     tok_fmt = tpu_tok_bf16_format(device)
+    u32_3d_fmt = tpu_u32_3d_format(device)
     return CriticReplayGroup(
         tok_pub_bf16=None if packed_tok_pub else tok_fmt,  # type: ignore[arg-type]
         priv_extra_bf16=tok_fmt,  # type: ignore[arg-type]
-        events_u32=None,  # type: ignore[arg-type]
+        events_u32=u32_3d_fmt,  # type: ignore[arg-type]
         event_lens=None,  # type: ignore[arg-type]
         chosen_desc_i8=None,  # type: ignore[arg-type]
         returns=None,  # type: ignore[arg-type]
@@ -384,7 +405,7 @@ def crit_slab_out_shardings(
         tok_ext_bf16=tok_fmt if has_v73_ext else None,  # type: ignore[arg-type]
         chosen_cand_feat_bf16=None,  # type: ignore[arg-type]
         u4_act=None,  # type: ignore[arg-type]
-        tok_tile_u32=None,  # type: ignore[arg-type]
+        tok_tile_u32=u32_3d_fmt if packed_tok_pub else None,  # type: ignore[arg-type]
         tok_meta_bf16=tok_fmt if packed_tok_pub else None,  # type: ignore[arg-type]
     )
 
@@ -912,9 +933,17 @@ class TerminalVerifiedRing:
         self._dev_cache: tuple[jax.Array, ...] | None = None
         self._dev_cache_ver: int = -1
         self._dev_cache_device: jax.Device | None = None
+        self._block_size: int = 64 if (self.cap >= 64 and (self.cap % 64) == 0) else 0
+        self._n_v_blocks: int = (self.cap // 64) if self._block_size == 64 else 0
+        self._slot_rng: np.random.Generator = np.random.default_rng(int(seed) ^ 0x517CC1B7)
+        self._v_blk_order: np.ndarray = np.arange(self._n_v_blocks, dtype=np.int32)
+        self._v_blk_cursor: int = 0
+        self._v_blk_off: int = 0
+        self._v_blk_is_shuffled: bool = False
+        self._v_dirty_blocks: set[int] = set()
         self._v_dirty_start: int = 0
         self._v_dirty_count: int = 0
-        self._sync_chunk: int = min(512, self.cap)
+        self._sync_chunk: int = 64 if self._block_size == 64 else min(512, self.cap)
         self._sync_full_count: int = 0
         self._sync_delta_chunks: int = 0
         self._heldout_masks: list[np.ndarray] = [
@@ -940,6 +969,7 @@ class TerminalVerifiedRing:
         # Preallocated C-contiguous scratch buffers for zero-alloc commit_terminals
         self._commit_buf_cap: int = max(64, self.Bc)
         self._commit_tr_slots: np.ndarray = np.empty((self._commit_buf_cap,), dtype=np.int32)
+        self._commit_tr_dst: np.ndarray = np.empty((self._commit_buf_cap,), dtype=np.int32)
         self._commit_tr_rk4: np.ndarray = np.empty((self._commit_buf_cap, 4), dtype=np.int8)
         self._commit_ho_slots: np.ndarray = np.empty((self._commit_buf_cap,), dtype=np.int32)
         self._commit_ho_rk4: np.ndarray = np.empty((self._commit_buf_cap, 4), dtype=np.int8)
@@ -978,9 +1008,49 @@ class TerminalVerifiedRing:
         new_cap = max(int(need), self._commit_buf_cap * 2)
         self._commit_buf_cap = new_cap
         self._commit_tr_slots = np.empty((new_cap,), dtype=np.int32)
+        self._commit_tr_dst = np.empty((new_cap,), dtype=np.int32)
         self._commit_tr_rk4 = np.empty((new_cap, 4), dtype=np.int8)
         self._commit_ho_slots = np.empty((new_cap,), dtype=np.int32)
         self._commit_ho_rk4 = np.empty((new_cap, 4), dtype=np.int8)
+
+    def _alloc_v_dst_slots(self, n_all: int) -> np.ndarray:
+        """Allocate `n_all` destination row slots across 64-row blocks, shuffling on full-ring wrap."""
+        if n_all > self._commit_buf_cap:
+            self._ensure_commit_buf_cap(n_all)
+        n_blk = self._n_v_blocks
+        ptr_mod = self.v_ptr % self.cap
+        exp_ptr = (int(self._v_blk_order[self._v_blk_cursor]) * 64 + self._v_blk_off) % self.cap
+        if self.v_fill == 0 or (
+            self.v_fill < self.cap and (self._v_blk_is_shuffled or exp_ptr != ptr_mod)
+        ):
+            self._v_blk_order = np.arange(n_blk, dtype=np.int32)
+            self._v_blk_is_shuffled = False
+            self._v_blk_cursor = (ptr_mod // 64) % n_blk
+            self._v_blk_off = ptr_mod % 64
+        out = self._commit_tr_dst[:n_all]
+        pos = 0
+        rem = n_all
+        cur_filled = self.v_fill
+        while rem > 0:
+            blk_id = int(self._v_blk_order[self._v_blk_cursor])
+            avail = 64 - self._v_blk_off
+            take = min(rem, avail)
+            base = blk_id * 64 + self._v_blk_off
+            out[pos : pos + take] = np.arange(base, base + take, dtype=np.int32)
+            self._v_dirty_blocks.add(blk_id)
+            pos += take
+            rem -= take
+            cur_filled = min(cur_filled + take, self.cap)
+            self._v_blk_off += take
+            if self._v_blk_off >= 64:
+                self._v_blk_off = 0
+                self._v_blk_cursor += 1
+                if self._v_blk_cursor >= n_blk:
+                    self._v_blk_cursor = 0
+                    if cur_filled >= self.cap:
+                        self._v_blk_order = self._slot_rng.permutation(n_blk).astype(np.int32)
+                        self._v_blk_is_shuffled = True
+        return out
 
     def unbind(self) -> None:
         """Release C++ TvHostRingBridge array references cleanly (prevents nanobind leak warnings)."""
@@ -1228,6 +1298,7 @@ class TerminalVerifiedRing:
             copy=True,
         )
         self._dev_cache = None
+        self._v_dirty_blocks.clear()
         self._v_dirty_count = self.v_fill
         self._v_dirty_start = 0
         self._bind_cpp_bridge_pool()
@@ -1855,6 +1926,7 @@ class TerminalVerifiedRing:
         dst_tok_ext: np.ndarray | None = None,
         dst_ch_cf: np.ndarray | None = None,
         dst_u4_act: np.ndarray | None = None,
+        dst_slots: np.ndarray | None = None,
     ) -> tuple[int, int, int]:
         n_all = int(pool_slots.size)
         if n_all == 0:
@@ -1898,14 +1970,81 @@ class TerminalVerifiedRing:
                 )
                 else np.ascontiguousarray(ranks_per_entry, dtype=np.int8)
             )
-            bridge.commit_slots_direct(
-                src_i32,
-                None,
-                n_all,
-                is_u_ring,
-                rk4_arg,
-                cur_ptr,
-            )
+            if dst_slots is not None:
+                dst_i32 = (
+                    dst_slots
+                    if (dst_slots.dtype == _DTYPE_I32 and dst_slots.flags.c_contiguous)
+                    else np.ascontiguousarray(dst_slots, dtype=np.int32)
+                )
+                bridge.commit_slots_direct(
+                    src_i32,
+                    dst_i32,
+                    n_all,
+                    is_u_ring,
+                    rk4_arg,
+                    -1,
+                )
+            else:
+                bridge.commit_slots_direct(
+                    src_i32,
+                    None,
+                    n_all,
+                    is_u_ring,
+                    rk4_arg,
+                    cur_ptr,
+                )
+            new_ptr = (cur_ptr + n_all) % ring_cap
+            new_fill = min(cur_fill + n_all, ring_cap)
+            return new_ptr, new_fill, n_all
+        if dst_slots is not None:
+            step_n = self._block_size if self._block_size > 0 else ring_cap
+            for chunk_off in range(0, n_all, step_n):
+                chunk_end = min(chunk_off + step_n, n_all)
+                c_slots = pool_slots[chunk_off:chunk_end]
+                c_ranks = ranks_per_entry[chunk_off:chunk_end]
+                c_dst = dst_slots[chunk_off:chunk_end]
+                n_c = int(c_slots.size)
+                seats = (self._pool_seat[c_slots].astype(np.int32)) & 3
+                abs_p = (seats[:, None] + self._rel4[None, :]) & 3
+                rel_r = np.take_along_axis(c_ranks, abs_p, axis=1)
+                rel_oh = self._eye4[rel_r]
+                u4_eff: np.ndarray | None = None
+                if (
+                    self.has_multi_utility
+                    and (self._pool_u4_act is not None)
+                    and (dst_u4_act is not None)
+                ):
+                    u4_eff = self._pool_u4_act[c_slots]
+                    ret = u4_eff[np.arange(n_c, dtype=np.int32), rel_r[:, 0]].astype(
+                        np.float32, copy=False
+                    )
+                else:
+                    ret = self.u4[rel_r[:, 0]]
+                if self.packed_tok_pub:
+                    assert (
+                        isinstance(dst_tok, tuple)
+                        and self._pool_tok_tile is not None
+                        and self._pool_tok_meta is not None
+                    )
+                    dst_tok[0][c_dst] = self._pool_tok_tile[c_slots]
+                    dst_tok[1][c_dst] = self._pool_tok_meta[c_slots]
+                else:
+                    assert isinstance(dst_tok, np.ndarray)
+                    dst_tok[c_dst] = self._pool_tok_pub[c_slots]
+                dst_priv[c_dst] = self._pool_priv_ex[c_slots]
+                dst_ev[c_dst] = self._pool_events[c_slots]
+                dst_evl[c_dst] = self._pool_ev_lens[c_slots]
+                dst_desc[c_dst] = self._pool_ch_desc[c_slots]
+                dst_ret[c_dst] = ret
+                dst_rk4[c_dst] = rel_oh
+                if self.has_tok_ext:
+                    assert dst_tok_ext is not None and self._pool_tok_ext is not None
+                    dst_tok_ext[c_dst] = self._pool_tok_ext[c_slots]
+                if self.has_cand_feat:
+                    assert dst_ch_cf is not None and self._pool_ch_cf is not None
+                    dst_ch_cf[c_dst] = self._pool_ch_cf[c_slots]
+                if u4_eff is not None and dst_u4_act is not None:
+                    dst_u4_act[c_dst] = u4_eff
             new_ptr = (cur_ptr + n_all) % ring_cap
             new_fill = min(cur_fill + n_all, ring_cap)
             return new_ptr, new_fill, n_all
@@ -2140,6 +2279,9 @@ class TerminalVerifiedRing:
                 if self.packed_tok_pub
                 else self.v_tok_pub
             )
+            v_dst_slots: np.ndarray | None = (
+                self._alloc_v_dst_slots(tr_off) if self._block_size == 64 else None
+            )
             self.v_ptr, self.v_fill, n_v = self._write_ring_batch(
                 tr_slots_buf[:tr_off],
                 tr_rk4_buf[:tr_off],
@@ -2156,10 +2298,16 @@ class TerminalVerifiedRing:
                 self.v_tok_ext,
                 self.v_ch_cf,
                 self.v_u4_act,
+                dst_slots=v_dst_slots,
             )
-            if self._v_dirty_count == 0:
-                self._v_dirty_start = wp_before
-            self._v_dirty_count = min(self._v_dirty_count + n_v, self.cap)
+            if self._block_size == 64:
+                self.v_ptr = (
+                    int(self._v_blk_order[self._v_blk_cursor]) * 64 + self._v_blk_off
+                ) % self.cap
+            else:
+                if self._v_dirty_count == 0:
+                    self._v_dirty_start = wp_before
+                self._v_dirty_count = min(self._v_dirty_count + n_v, self.cap)
             self.v_committed_total += n_v
             committed += n_v
 
@@ -2232,6 +2380,11 @@ class TerminalVerifiedRing:
                     assert self.v_u4_act is not None and self.u_u4_act is not None
                     save_kw["v_u4_act"] = self.v_u4_act[:vf]
                     save_kw["u_u4_act"] = self.u_u4_act[:uf]
+                if self._block_size == 64:
+                    save_kw["v_blk_order"] = self._v_blk_order
+                    save_kw["v_blk_state"] = np.array(
+                        [self._v_blk_cursor, self._v_blk_off], dtype=np.int64
+                    )
                 np.savez_compressed(fh, **save_kw)
                 fh.flush()
                 os.fsync(fh.fileno())
@@ -2251,6 +2404,22 @@ class TerminalVerifiedRing:
                 except OSError:
                     pass
             raise
+
+    def _reset_rings_on_load_fail(self) -> None:
+        """Reset host/device ring state and block-shuffle metadata cleanly on incompatible load."""
+        self.v_fill = 0
+        self.v_ptr = 0
+        self.u_fill = 0
+        self.u_ptr = 0
+        self._dev_cache = None
+        self._v_dirty_count = 0
+        self._v_dirty_start = 0
+        self._v_dirty_blocks.clear()
+        if self._block_size == 64:
+            self._v_blk_order = np.arange(self._n_v_blocks, dtype=np.int32)
+            self._v_blk_cursor = 0
+            self._v_blk_off = 0
+            self._v_blk_is_shuffled = False
 
     def load_state_npz(self, path: str | Any) -> bool:
         """Restore verified `train_ring (v_*)` & `calib_ring (u_*)` after preemption.
@@ -2273,13 +2442,7 @@ class TerminalVerifiedRing:
                     "resetting TV rings cleanly.",
                     flush=True,
                 )
-                self.v_fill = 0
-                self.v_ptr = 0
-                self.u_fill = 0
-                self.u_ptr = 0
-                self._dev_cache = None
-                self._v_dirty_count = 0
-                self._v_dirty_start = 0
+                self._reset_rings_on_load_fail()
                 return False
             vf = min(int(meta[0]), self.cap, int(z["v_ret"].shape[0]))
             uf = min(int(meta[3]), self.unif_cap, int(z["u_ret"].shape[0]))
@@ -2346,13 +2509,7 @@ class TerminalVerifiedRing:
                         f"for wire_version={self.wire_version}); resetting TV rings cleanly.",
                         flush=True,
                     )
-                    self.v_fill = 0
-                    self.v_ptr = 0
-                    self.u_fill = 0
-                    self.u_ptr = 0
-                    self._dev_cache = None
-                    self._v_dirty_count = 0
-                    self._v_dirty_start = 0
+                    self._reset_rings_on_load_fail()
                     return False
                 got_tail = tuple(int(d) for d in z[key_name].shape[1:])
                 if got_tail != exp_tail:
@@ -2362,13 +2519,7 @@ class TerminalVerifiedRing:
                         "resetting TV rings cleanly.",
                         flush=True,
                     )
-                    self.v_fill = 0
-                    self.v_ptr = 0
-                    self.u_fill = 0
-                    self.u_ptr = 0
-                    self._dev_cache = None
-                    self._v_dirty_count = 0
-                    self._v_dirty_start = 0
+                    self._reset_rings_on_load_fail()
                     return False
             if (has_saved_v_u4 or has_saved_u_u4) and (not self.has_multi_utility):
                 self._enable_multi_utility()
@@ -2472,6 +2623,67 @@ class TerminalVerifiedRing:
             self.u_ptr = int(meta[4]) % self.unif_cap
             self.u_committed_total = int(meta[5])
             self.verified_total = int(meta[6])
+            if self._block_size == 64:
+                self._v_dirty_blocks.clear()
+                if (
+                    "v_blk_order" in z.files
+                    and z["v_blk_order"].shape == (self._n_v_blocks,)
+                    and "v_blk_state" in z.files
+                    and z["v_blk_state"].size >= 2
+                ):
+                    self._v_blk_order = np.asarray(z["v_blk_order"], dtype=np.int32).copy()
+                    self._v_blk_cursor = int(z["v_blk_state"][0]) % self._n_v_blocks
+                    self._v_blk_off = int(z["v_blk_state"][1]) % 64
+                    self._v_blk_is_shuffled = not bool(
+                        np.array_equal(
+                            self._v_blk_order, np.arange(self._n_v_blocks, dtype=np.int32)
+                        )
+                    )
+                else:
+                    self._v_blk_order = np.arange(self._n_v_blocks, dtype=np.int32)
+                    self._v_blk_cursor = (self.v_ptr // 64) % self._n_v_blocks
+                    self._v_blk_off = self.v_ptr % 64
+                    self._v_blk_is_shuffled = False
+                    n_full_blks = vf // 64
+                    if n_full_blks >= 2:
+                        perm_b = self._slot_rng.permutation(n_full_blks)
+                        n_shuf = n_full_blks * 64
+
+                        def _shuf_v_arr(arr: np.ndarray) -> None:
+                            tail = arr.shape[1:]
+                            arr[:n_shuf] = (
+                                arr[:n_shuf]
+                                .reshape((n_full_blks, 64) + tail)[perm_b]
+                                .reshape((n_shuf,) + tail)
+                            )
+
+                        if self.packed_tok_pub:
+                            assert self.v_tok_tile is not None and self.v_tok_meta is not None
+                            _shuf_v_arr(self.v_tok_tile)
+                            _shuf_v_arr(self.v_tok_meta)
+                        else:
+                            _shuf_v_arr(self.v_tok_pub)
+                        for v_arr in (
+                            self.v_priv_ex,
+                            self.v_events,
+                            self.v_ev_lens,
+                            self.v_ch_desc,
+                            self.v_ret,
+                            self.v_rk4,
+                        ):
+                            _shuf_v_arr(v_arr)
+                        if self.has_tok_ext and self.v_tok_ext is not None:
+                            _shuf_v_arr(self.v_tok_ext)
+                        if self.has_cand_feat and self.v_ch_cf is not None:
+                            _shuf_v_arr(self.v_ch_cf)
+                        if self.has_multi_utility and self.v_u4_act is not None:
+                            _shuf_v_arr(self.v_u4_act)
+                        if vf >= self.cap:
+                            self._v_blk_order = self._slot_rng.permutation(self._n_v_blocks).astype(
+                                np.int32
+                            )
+                            self._v_blk_cursor = 0
+                            self._v_blk_off = 0
             self._dev_cache = None
             self._v_dirty_count = vf
             self._v_dirty_start = 0
@@ -2597,11 +2809,25 @@ class TerminalVerifiedRing:
         def _put_safe(vals: tuple[Any, ...]) -> tuple[jax.Array, ...]:
             return fast_put_tuple(vals, device, is_cpu=is_cpu)
 
-        if (
+        if (self._block_size == 64) and (self._v_dirty_count > 0) and (not self._v_dirty_blocks):
+            start_d = int(self._v_dirty_start) % self.cap
+            cnt_d = min(int(self._v_dirty_count), self.cap)
+            spans_compat: tuple[tuple[int, int], ...] = (
+                ((start_d, start_d + cnt_d),)
+                if (start_d + cnt_d <= self.cap)
+                else ((start_d, self.cap), (0, (start_d + cnt_d) - self.cap))
+            )
+            for s_lo, s_hi in spans_compat:
+                for b_id in range(s_lo // 64, (s_hi + 63) // 64):
+                    self._v_dirty_blocks.add(b_id)
+
+        need_full = (
             self._dev_cache is None
             or self._dev_cache_device != device
             or self._v_dirty_count >= self.cap
-        ):
+            or (self._block_size == 64 and len(self._v_dirty_blocks) >= self._n_v_blocks)
+        )
+        if need_full:
             if self.packed_tok_pub:
                 assert self.v_tok_tile is not None and self.v_tok_meta is not None
                 full_vals: tuple[Any, ...] = (
@@ -2637,28 +2863,25 @@ class TerminalVerifiedRing:
             self._dev_cache = tuple(d)
             self._dev_cache_ver = self.v_committed_total
             self._dev_cache_device = device
+            self._v_dirty_blocks.clear()
             self._v_dirty_count = 0
             self._v_dirty_start = self.v_ptr
             self._sync_full_count += 1
             return self._dev_cache
 
-        if self._v_dirty_count == 0 and self._dev_cache_ver == self.v_committed_total:
-            return self._dev_cache
+        if (
+            (not self._v_dirty_blocks)
+            and self._v_dirty_count == 0
+            and self._dev_cache_ver == self.v_committed_total
+        ):
+            cur_dev = self._dev_cache
+            assert cur_dev is not None
+            return cur_dev
 
-        # Delta sync ONLY newly committed training entries in fixed `chunk`-sized slices (0 recompiles!)
+        # Delta sync ONLY newly committed training blocks in fixed `chunk`-sized slices (0 recompiles!)
         chunk = self._sync_chunk
-        start = self._v_dirty_start
-        cnt = self._v_dirty_count
-        spans: list[tuple[int, int]] = []
-        if start + cnt <= self.cap:
-            spans.append((start, start + cnt))
-        else:
-            spans.append((start, self.cap))
-            rem = (start + cnt) - self.cap
-            if rem > 0:
-                spans.append((0, rem))
-
         ring = self._dev_cache
+        assert ring is not None
         base_fields = 8 if self.packed_tok_pub else 7
         n_fields = (
             base_fields
@@ -2669,46 +2892,66 @@ class TerminalVerifiedRing:
         upd_jit = (
             _tv_ring_update_chunk_packed_jit if self.packed_tok_pub else _tv_ring_update_chunk_jit
         )
-        for s_lo, s_hi in spans:
-            cur = s_lo
-            while cur < s_hi:
-                p = min(cur, self.cap - chunk)
-                sl = slice(p, p + chunk)
-                if self.packed_tok_pub:
-                    assert self.v_tok_tile is not None and self.v_tok_meta is not None
-                    chunk_vals: tuple[Any, ...] = (
-                        self.v_tok_tile[sl],
-                        self.v_tok_meta[sl],
-                        self.v_priv_ex[sl],
-                        self.v_events[sl],
-                        self.v_ev_lens[sl],
-                        self.v_ch_desc[sl],
-                        self.v_ret[sl],
-                        self.v_rk4[sl],
-                    )
-                else:
-                    chunk_vals = (
-                        self.v_tok_pub[sl],
-                        self.v_priv_ex[sl],
-                        self.v_events[sl],
-                        self.v_ev_lens[sl],
-                        self.v_ch_desc[sl],
-                        self.v_ret[sl],
-                        self.v_rk4[sl],
-                    )
-                if self.has_tok_ext:
-                    assert self.v_tok_ext is not None
-                    chunk_vals = chunk_vals + (self.v_tok_ext[sl],)
-                if self.has_cand_feat:
-                    assert self.v_ch_cf is not None
-                    chunk_vals = chunk_vals + (self.v_ch_cf[sl],)
-                if self.has_multi_utility:
-                    assert self.v_u4_act is not None
-                    chunk_vals = chunk_vals + (self.v_u4_act[sl],)
-                c_raw_p = _put_safe(chunk_vals + (np.int32(p),))
-                ring = upd_jit(ring, c_raw_p[:n_fields], c_raw_p[n_fields])
-                self._sync_delta_chunks += 1
-                cur = p + chunk
+
+        def _push_chunk_at(p: int) -> None:
+            nonlocal ring
+            sl = slice(p, p + chunk)
+            if self.packed_tok_pub:
+                assert self.v_tok_tile is not None and self.v_tok_meta is not None
+                chunk_vals: tuple[Any, ...] = (
+                    self.v_tok_tile[sl],
+                    self.v_tok_meta[sl],
+                    self.v_priv_ex[sl],
+                    self.v_events[sl],
+                    self.v_ev_lens[sl],
+                    self.v_ch_desc[sl],
+                    self.v_ret[sl],
+                    self.v_rk4[sl],
+                )
+            else:
+                chunk_vals = (
+                    self.v_tok_pub[sl],
+                    self.v_priv_ex[sl],
+                    self.v_events[sl],
+                    self.v_ev_lens[sl],
+                    self.v_ch_desc[sl],
+                    self.v_ret[sl],
+                    self.v_rk4[sl],
+                )
+            if self.has_tok_ext:
+                assert self.v_tok_ext is not None
+                chunk_vals = chunk_vals + (self.v_tok_ext[sl],)
+            if self.has_cand_feat:
+                assert self.v_ch_cf is not None
+                chunk_vals = chunk_vals + (self.v_ch_cf[sl],)
+            if self.has_multi_utility:
+                assert self.v_u4_act is not None
+                chunk_vals = chunk_vals + (self.v_u4_act[sl],)
+            c_raw_p = _put_safe(chunk_vals + (np.int32(p),))
+            ring = upd_jit(ring, c_raw_p[:n_fields], c_raw_p[n_fields])
+            self._sync_delta_chunks += 1
+
+        if self._block_size == 64:
+            for b_id in sorted(self._v_dirty_blocks):
+                _push_chunk_at(b_id * 64)
+            self._v_dirty_blocks.clear()
+        else:
+            start = self._v_dirty_start
+            cnt = self._v_dirty_count
+            spans: list[tuple[int, int]] = []
+            if start + cnt <= self.cap:
+                spans.append((start, start + cnt))
+            else:
+                spans.append((start, self.cap))
+                rem = (start + cnt) - self.cap
+                if rem > 0:
+                    spans.append((0, rem))
+            for s_lo, s_hi in spans:
+                cur = s_lo
+                while cur < s_hi:
+                    p = min(cur, self.cap - chunk)
+                    _push_chunk_at(p)
+                    cur = p + chunk
 
         self._dev_cache = ring
         self._dev_cache_ver = self.v_committed_total

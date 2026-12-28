@@ -1640,6 +1640,9 @@ def test_packed_cpp_tv_host_ring_bridge_parity() -> None:
         assert tr_p8._last_gen_used_cpp_tv_uniform_into is True
         assert tr_u8._last_gen_used_cpp_tv_uniform_into is True
         assert tr_p8._last_gen_used_pipelined_sweep is True
+        assert tr_p8._last_gen_used_donated_raw1_ring is True
+        assert tr_u8._last_gen_used_donated_raw1_ring is True
+        assert tr_p8._use_contig_tv is True
         assert tr_p8._last_gen_used_lean_raw1 is True
 
         max_a1 = max(float(jnp.max(jnp.abs(st_u8.actor[k] - st_p8.actor[k]))) for k in st_u8.actor)
