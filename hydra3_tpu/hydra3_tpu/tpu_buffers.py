@@ -1486,6 +1486,37 @@ class TerminalVerifiedRing:
         )
         return n_sel
 
+    def submit_capture_uniform_cpp_into(
+        self,
+        worker: _FastSerialWorker | Any,
+        pool: Any,
+        cohort: int,
+        ch_local: np.ndarray,
+        hero_mask: np.ndarray | None = None,
+        *,
+        step_seed: int | None = None,
+        u4_seat_prof_c: np.ndarray | None = None,
+        mu_u4_table: np.ndarray | None = None,
+    ) -> Any:
+        """Submit `capture_uniform_cpp_into` onto a single-thread FIFO TV worker.
+
+        Caller MUST join the returned future before mutating `pool.buffers(cohort)`
+        (e.g. before `pool.step_and_encode(cohort, ...)`) or `u4_seat_prof_c`.
+        Uses the zero-kwargs positional path on the common non-multi-utility hot loop.
+        """
+        if step_seed is None and u4_seat_prof_c is None and mu_u4_table is None:
+            return worker.submit(self.capture_uniform_cpp_into, pool, cohort, ch_local, hero_mask)
+        return worker.submit(
+            self.capture_uniform_cpp_into,
+            pool,
+            cohort,
+            ch_local,
+            hero_mask,
+            step_seed=step_seed,
+            u4_seat_prof_c=u4_seat_prof_c,
+            mu_u4_table=mu_u4_table,
+        )
+
     def capture_step(
         self,
         cohort: int,
