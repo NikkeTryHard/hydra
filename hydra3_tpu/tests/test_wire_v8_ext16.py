@@ -590,9 +590,9 @@ def test_5_offline_tpu_v6e_mlir_export_v8() -> None:
 
     assert len(mlir_tr) > 1000
     assert "stablehlo.custom_call @tpu_custom_call" in mlir_tr
-    for stg in range(3):
-        assert f"hydra_bvt_noar_d6_s{stg}_fwd" in mlir_tr
-        assert f"hydra_bvt_noar_d6_s{stg}_bwd" in mlir_tr
+    assert "hydra_bvt_noar_d6_1x6_fwd" in mlir_tr
+    for stg in range(2):
+        assert f"hydra_bvt_noar_d6_2x3_s{stg}_dual512_bwd" in mlir_tr
     assert len(mlir_ro) > 1000
     assert "stablehlo.custom_call @tpu_custom_call" in mlir_ro
     # W=256 D=6 AR=False uses the single fused 1x6L rollout kernel (`hydra_rollout_noar_d6_1x6`).

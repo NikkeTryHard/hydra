@@ -27,6 +27,7 @@ Pinned-Prelude `LoopRes(ns <= 4)`, and zero-copy `tap_stage` for RLTT self-disti
 
 from __future__ import annotations
 
+import os
 from functools import partial
 from typing import Any, NamedTuple
 
@@ -4060,7 +4061,7 @@ def make_backbone_vert_train_op(
     return _backbone_vert_fn
 
 
-_CACHED_BVT_OPS: dict[tuple[bytes, bool, bool | None], Any] = {}
+_CACHED_BVT_OPS: dict[tuple[bytes, bool, bool | None, str, str, str], Any] = {}
 
 
 def _get_cached_bvt_op(
@@ -4074,7 +4075,14 @@ def _get_cached_bvt_op(
         if edge_type_39 is None
         else np.asarray(edge_type_39, dtype=np.int32)
     )
-    key = (et.tobytes(), bool(interpret), lp_scheduler)
+    key = (
+        et.tobytes(),
+        bool(interpret),
+        lp_scheduler,
+        os.environ.get("HYDRA3_MINI_NOAR_DUAL512_BWD", ""),
+        os.environ.get("HYDRA3_MINI_NOAR_FWD_STAGE_DEPTH", ""),
+        os.environ.get("HYDRA3_MINI_NOAR_BWD_STAGE_DEPTH", ""),
+    )
     op = _CACHED_BVT_OPS.get(key)
     if op is None:
         op = make_backbone_vert_train_op(et, interpret=interpret, lp_scheduler=lp_scheduler)
