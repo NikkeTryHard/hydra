@@ -31,7 +31,7 @@ import math
 import os
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -4191,6 +4191,216 @@ def evaluate_ext_tpu(
         t0 = time.perf_counter()
         eval_wall_s = 0.0
         ticks = 0
+        _accum_step_fn: Any = (
+            getattr(hero_action_selector, "step_or_accumulate_merged", None)
+            if hero_action_selector is not None
+            else None
+        )
+        _accum_flush_fn: Any = (
+            getattr(hero_action_selector, "flush_pending_hard_actions", None)
+            if hero_action_selector is not None
+            else None
+        )
+        _pool_unpause_fn: Any = getattr(eval_pool, "unpause_lanes_with_actions", None)
+        use_hard_accum = (
+            (pass_replay_logger is None)
+            and (replay_search_meta_fn is None)
+            and (hero_action_selector is not None)
+            and (_pool_unpause_fn is not None)
+            and (_accum_step_fn is not None)
+            and (_accum_flush_fn is not None)
+            and bool(getattr(hero_action_selector, "hard_root_accum_enabled", False))
+        )
+
+        def _launch_unmerged_opp(prep: dict[str, Any]) -> Any:
+            if int(prep.get("n_opp", 0)) <= 0:
+                return None
+            if hasattr(opp_adapter, "put_and_launch"):
+                if not has_async_opp_stage:
+                    raw_strag = prep.get("opp_batch_strag")
+                    n_strag = int(prep.get("n_opp_strag", 0))
+                    if raw_strag is not None and n_strag > 0:
+                        n_main = int(prep.get("n_opp_main", prep.get("n_opp", 0)))
+                        act0 = opp_adapter.put_and_launch(prep, is_cpu)
+                        act1 = opp_adapter.put_and_launch(
+                            {"n_opp": n_strag, "opp_batch": raw_strag}, is_cpu
+                        )
+                        return ("split", act0, n_main, act1, n_strag)
+                return opp_adapter.put_and_launch(prep, is_cpu)
+            return opp_adapter.launch_staged(opp_adapter.stage_to_device(prep, is_cpu))
+
+        def _d2h_opp_single(o_d: Any, n_o: int) -> np.ndarray | None:
+            if o_d is None or n_o <= 0:
+                return None
+            if isinstance(o_d, tuple) and len(o_d) == 5 and o_d[0] == "split":
+                _, act0_d, n0_s, act1_d, n1_s = o_d
+                a0_raw, a1_raw = jax.device_get((act0_d, act1_d))
+                out_s = np.concatenate(
+                    (
+                        np.asarray(a0_raw, dtype=np.int32)[: int(n0_s)],
+                        np.asarray(a1_raw, dtype=np.int32)[: int(n1_s)],
+                    ),
+                    axis=0,
+                )
+                return np.ascontiguousarray(out_s[:n_o], dtype=np.int32)
+            return np.ascontiguousarray(
+                np.asarray(jax.device_get(o_d), dtype=np.int32)[:n_o], dtype=np.int32
+            )
+
+        def _d2h_unmerged_opp_pair(
+            o_d_0: Any,
+            n_o0: int,
+            o_d_1: Any,
+            n_o1: int,
+        ) -> tuple[np.ndarray | None, np.ndarray | None]:
+            is_split_0 = isinstance(o_d_0, tuple) and len(o_d_0) == 5 and o_d_0[0] == "split"
+            is_split_1 = isinstance(o_d_1, tuple) and len(o_d_1) == 5 and o_d_1[0] == "split"
+            if (
+                (o_d_0 is not None)
+                and (o_d_1 is not None)
+                and n_o0 > 0
+                and n_o1 > 0
+                and (not is_split_0)
+                and (not is_split_1)
+            ):
+                r0_raw, r1_raw = jax.device_get((o_d_0, o_d_1))
+                return (
+                    np.ascontiguousarray(np.asarray(r0_raw, dtype=np.int32)[:n_o0], dtype=np.int32),
+                    np.ascontiguousarray(np.asarray(r1_raw, dtype=np.int32)[:n_o1], dtype=np.int32),
+                )
+            return _d2h_opp_single(o_d_0, n_o0), _d2h_opp_single(o_d_1, n_o1)
+
+        def _apply_unpause_map(unpause_map: Mapping[int, tuple[Any, Any]] | None) -> None:
+            if not unpause_map:
+                return
+            for u_c_raw, (u_lanes_raw, u_acts_raw) in unpause_map.items():
+                u_lanes = np.ascontiguousarray(u_lanes_raw, dtype=np.int32)
+                if u_lanes.size <= 0:
+                    continue
+                _pool_unpause_fn(
+                    int(u_c_raw),
+                    u_lanes,
+                    np.ascontiguousarray(u_acts_raw, dtype=np.int32),
+                )
+
+        def _flush_pending_hard_into_cohorts(
+            cohort_preps: list[dict[str, Any] | None],
+            cohort_n_alive_ref: list[int] | None,
+        ) -> None:
+            """Deadlock guard #2: flush paused hard roots and step each cohort to `n_paused==0`."""
+            nonlocal ticks, xprof_active
+            if (not use_hard_accum) or (_accum_flush_fn is None):
+                return
+            unpause_exit = _accum_flush_fn()
+            if not unpause_exit:
+                return
+            for c_idx_raw, (lanes_raw, acts_raw) in unpause_exit.items():
+                c_idx = int(c_idx_raw)
+                lanes_arr = np.ascontiguousarray(lanes_raw, dtype=np.int32)
+                if lanes_arr.size <= 0:
+                    continue
+                if c_idx < 0 or c_idx >= len(cohort_done) or cohort_done[c_idx]:
+                    continue
+                prep_c = cohort_preps[c_idx]
+                h_fl: np.ndarray | None = None
+                o_fl: np.ndarray | None = None
+                p2_fl: np.ndarray | None = None
+                if prep_c is not None:
+                    n_h_fl = int(prep_c.get("n_hero", 0))
+                    n_o_fl = int(prep_c.get("n_opp", 0))
+                    o_d_fl = _launch_unmerged_opp(prep_c) if n_o_fl > 0 else None
+                    if n_h_fl > 0:
+                        assert hero_action_selector is not None
+                        h_fl = np.ascontiguousarray(
+                            hero_action_selector(c_idx, prep_c), dtype=np.int32
+                        )
+                    if o_d_fl is not None:
+                        o_fl = _d2h_opp_single(o_d_fl, n_o_fl)
+                    if opp_type == "mortal0308" and o_fl is not None:
+                        p2_dict_fl = eval_pool.check_mortal_pass2(c_idx, o_fl, p2_buckets)
+                        n_p2_fl = int(p2_dict_fl.get("n_pass2", 0))
+                        if n_p2_fl > 0:
+                            p2_fl = np.ascontiguousarray(
+                                opp_adapter.launch_mortal_p2(p2_dict_fl, is_cpu)[:n_p2_fl],
+                                dtype=np.int32,
+                            )
+                _pool_unpause_fn(c_idx, lanes_arr, np.ascontiguousarray(acts_raw, dtype=np.int32))
+                next_prep = _submit_step(c_idx, h_fl, o_fl, p2_fl)
+                cohort_preps[c_idx] = next_prep
+                cohort_done[c_idx] = bool(next_prep.get("cohort_done", False))
+                if cohort_n_alive_ref is not None:
+                    cohort_n_alive_ref[c_idx] = (
+                        0 if cohort_done[c_idx] else int(next_prep.get("n_alive", cohort_b + 1))
+                    )
+                ticks += 1
+                if xprof_active and ticks >= xprof_end:
+                    jax.profiler.stop_trace()
+                    xprof_active = False
+
+        def _run_single_cohort_accum_loop(
+            live_c: int,
+            init_prep: dict[str, Any],
+            cohort_n_alive_ref: list[int] | None,
+        ) -> dict[str, Any] | None:
+            """Drain one active cohort with Hard-Root Accumulation + mandatory exit flush."""
+            nonlocal ticks, xprof_active
+            prep_c: dict[str, Any] | None = init_prep
+            while (not cohort_done[live_c]) and ticks < eff_max_ticks and prep_c is not None:
+                if xprof_dir and (not xprof_active) and ticks == xprof_start:
+                    Path(xprof_dir).mkdir(parents=True, exist_ok=True)
+                    jax.profiler.start_trace(xprof_dir)
+                    xprof_active = True
+
+                n_o_c = int(prep_c.get("n_opp", 0))
+                o_d_c = _launch_unmerged_opp(prep_c) if n_o_c > 0 else None
+
+                n_h_c = int(prep_c.get("n_hero", 0))
+                n_p_c = int(prep_c.get("n_paused", 0))
+                all_paused_1c = (n_h_c == 0) and (n_o_c == 0) and (n_p_c > 0)
+                force_flush_1c = (ticks + 1 >= eff_max_ticks) or all_paused_1c
+                h_np_c: np.ndarray | None = None
+                unpause_1c: Mapping[int, tuple[Any, Any]] | None = None
+                if n_h_c > 0 or force_flush_1c:
+                    res_h_1c, unpause_1c = _accum_step_fn(
+                        [(live_c, prep_c)],
+                        force_flush=force_flush_1c,
+                        allow_pause=(not force_flush_1c),
+                    )
+                    if n_h_c > 0:
+                        h_np_c = np.ascontiguousarray(res_h_1c[0], dtype=np.int32)
+
+                o_np_c = _d2h_opp_single(o_d_c, n_o_c) if o_d_c is not None else None
+                p2_np_c: np.ndarray | None = None
+                if opp_type == "mortal0308" and o_np_c is not None:
+                    p2_c = eval_pool.check_mortal_pass2(live_c, o_np_c, p2_buckets)
+                    n_p2_c = int(p2_c.get("n_pass2", 0))
+                    if n_p2_c > 0:
+                        p2_np_c = np.ascontiguousarray(
+                            opp_adapter.launch_mortal_p2(p2_c, is_cpu)[:n_p2_c],
+                            dtype=np.int32,
+                        )
+
+                _apply_unpause_map(unpause_1c)
+                prep_c = _submit_step(live_c, h_np_c, o_np_c, p2_np_c, allow_pause_neg1=True)
+                cohort_done[live_c] = bool(prep_c.get("cohort_done", False))
+                if cohort_n_alive_ref is not None:
+                    cohort_n_alive_ref[live_c] = (
+                        0 if cohort_done[live_c] else int(prep_c.get("n_alive", cohort_b + 1))
+                    )
+                ticks += 1
+                if xprof_active and ticks >= xprof_end:
+                    jax.profiler.stop_trace()
+                    xprof_active = False
+
+            if not cohort_done[live_c]:
+                tail_preps: list[dict[str, Any] | None] = [None] * n_cohorts
+                tail_preps[live_c] = prep_c
+                _flush_pending_hard_into_cohorts(tail_preps, cohort_n_alive_ref)
+                prep_c = tail_preps[live_c]
+            elif _accum_flush_fn is not None:
+                _accum_flush_fn()
+            return None if cohort_done[live_c] else prep_c
+
         try:
             if n_cohorts == 2:
                 tpu_pending: list[tuple[Any, Any] | None] = [None, None]
@@ -4223,72 +4433,6 @@ def evaluate_ext_tpu(
                         (opp_type in ("mortal0308", "v71", "v72")) or eps_unmerged_opp_lockstep
                     ) and (replay_search_meta_fn is None)
                     tail_merge_disabled = False
-
-                    def _launch_unmerged_opp(prep: dict[str, Any]) -> Any:
-                        if int(prep.get("n_opp", 0)) <= 0:
-                            return None
-                        if hasattr(opp_adapter, "put_and_launch"):
-                            if not has_async_opp_stage:
-                                raw_strag = prep.get("opp_batch_strag")
-                                n_strag = int(prep.get("n_opp_strag", 0))
-                                if raw_strag is not None and n_strag > 0:
-                                    n_main = int(prep.get("n_opp_main", prep.get("n_opp", 0)))
-                                    act0 = opp_adapter.put_and_launch(prep, is_cpu)
-                                    act1 = opp_adapter.put_and_launch(
-                                        {"n_opp": n_strag, "opp_batch": raw_strag}, is_cpu
-                                    )
-                                    return ("split", act0, n_main, act1, n_strag)
-                            return opp_adapter.put_and_launch(prep, is_cpu)
-                        return opp_adapter.launch_staged(opp_adapter.stage_to_device(prep, is_cpu))
-
-                    def _d2h_opp_single(o_d: Any, n_o: int) -> np.ndarray | None:
-                        if o_d is None or n_o <= 0:
-                            return None
-                        if isinstance(o_d, tuple) and len(o_d) == 5 and o_d[0] == "split":
-                            _, act0_d, n0_s, act1_d, n1_s = o_d
-                            a0_raw, a1_raw = jax.device_get((act0_d, act1_d))
-                            out_s = np.concatenate(
-                                (
-                                    np.asarray(a0_raw, dtype=np.int32)[: int(n0_s)],
-                                    np.asarray(a1_raw, dtype=np.int32)[: int(n1_s)],
-                                ),
-                                axis=0,
-                            )
-                            return np.ascontiguousarray(out_s[:n_o], dtype=np.int32)
-                        return np.ascontiguousarray(
-                            np.asarray(jax.device_get(o_d), dtype=np.int32)[:n_o], dtype=np.int32
-                        )
-
-                    def _d2h_unmerged_opp_pair(
-                        o_d_0: Any,
-                        n_o0: int,
-                        o_d_1: Any,
-                        n_o1: int,
-                    ) -> tuple[np.ndarray | None, np.ndarray | None]:
-                        is_split_0 = (
-                            isinstance(o_d_0, tuple) and len(o_d_0) == 5 and o_d_0[0] == "split"
-                        )
-                        is_split_1 = (
-                            isinstance(o_d_1, tuple) and len(o_d_1) == 5 and o_d_1[0] == "split"
-                        )
-                        if (
-                            (o_d_0 is not None)
-                            and (o_d_1 is not None)
-                            and n_o0 > 0
-                            and n_o1 > 0
-                            and (not is_split_0)
-                            and (not is_split_1)
-                        ):
-                            r0_raw, r1_raw = jax.device_get((o_d_0, o_d_1))
-                            return (
-                                np.ascontiguousarray(
-                                    np.asarray(r0_raw, dtype=np.int32)[:n_o0], dtype=np.int32
-                                ),
-                                np.ascontiguousarray(
-                                    np.asarray(r1_raw, dtype=np.int32)[:n_o1], dtype=np.int32
-                                ),
-                            )
-                        return _d2h_opp_single(o_d_0, n_o0), _d2h_opp_single(o_d_1, n_o1)
 
                     def _can_enter_tail_merge() -> bool:
                         return (
@@ -4594,8 +4738,38 @@ def evaluate_ext_tpu(
                                     o_np_m: np.ndarray | None = None
                                     o_np_0: np.ndarray | None = None
                                     o_np_1: np.ndarray | None = None
+                                    unpause_m: Mapping[int, tuple[Any, Any]] | None = None
                                     if hero_action_selector is not None:
-                                        if n_h0 > 0 or n_h1 > 0:
+                                        if use_hard_accum:
+                                            n_p0 = int(prep0.get("n_paused", 0))
+                                            n_p1 = int(prep1.get("n_paused", 0))
+                                            all_paused_m = (
+                                                (n_h0 == 0)
+                                                and (n_h1 == 0)
+                                                and (n_o0 == 0)
+                                                and (n_o1 == 0)
+                                                and ((n_p0 > 0) or (n_p1 > 0))
+                                            )
+                                            force_flush_m = (
+                                                ticks + 1 >= eff_max_ticks
+                                            ) or all_paused_m
+                                            if n_h0 > 0 or n_h1 > 0 or force_flush_m:
+                                                res_h_m, unpause_m = _accum_step_fn(
+                                                    [(0, prep0), (1, prep1)],
+                                                    force_flush=force_flush_m,
+                                                    allow_pause=(not force_flush_m),
+                                                )
+                                                h_np_0 = (
+                                                    np.ascontiguousarray(res_h_m[0], dtype=np.int32)
+                                                    if n_h0 > 0
+                                                    else None
+                                                )
+                                                h_np_1 = (
+                                                    np.ascontiguousarray(res_h_m[1], dtype=np.int32)
+                                                    if n_h1 > 0
+                                                    else None
+                                                )
+                                        elif n_h0 > 0 or n_h1 > 0:
                                             if merged_hero_selector is not None:
                                                 res_h_m = merged_hero_selector(
                                                     [(0, prep0), (1, prep1)]
@@ -4803,6 +4977,9 @@ def evaluate_ext_tpu(
                                                     dtype=np.int32,
                                                 )
 
+                                    if use_hard_accum:
+                                        _apply_unpause_map(unpause_m)
+
                                     # Keep cohort 0 and cohort 1 stepping strictly sequential here:
                                     # C++ `ExtEvalPool::step_and_prepare_{mortal,indexed}` locks a
                                     # single pool-wide `exec_mu_` (sharing the non-reentrant
@@ -4810,7 +4987,13 @@ def evaluate_ext_tpu(
                                     # plus pool-wide scratch buffers). Overlapping them on
                                     # `host_exec` yields zero C++ concurrency and introduces
                                     # non-deterministic refill queue ordering.
-                                    prep0 = _submit_step(0, h_np_0, o_np_0, p2_np_0)
+                                    prep0 = _submit_step(
+                                        0,
+                                        h_np_0,
+                                        o_np_0,
+                                        p2_np_0,
+                                        allow_pause_neg1=use_hard_accum,
+                                    )
                                     cohort_done[0] = bool(prep0.get("cohort_done", False))
                                     cohort_n_alive[0] = (
                                         0
@@ -4822,7 +5005,13 @@ def evaluate_ext_tpu(
                                             0, eval_pool, None if cohort_done[0] else prep0
                                         )
 
-                                    prep1 = _submit_step(1, h_np_1, o_np_1, p2_np_1)
+                                    prep1 = _submit_step(
+                                        1,
+                                        h_np_1,
+                                        o_np_1,
+                                        p2_np_1,
+                                        allow_pause_neg1=use_hard_accum,
+                                    )
                                     cohort_done[1] = bool(prep1.get("cohort_done", False))
                                     cohort_n_alive[1] = (
                                         0
@@ -4838,6 +5027,14 @@ def evaluate_ext_tpu(
                                     if xprof_active and ticks >= xprof_end:
                                         jax.profiler.stop_trace()
                                         xprof_active = False
+
+                                if use_hard_accum:
+                                    exit_preps: list[dict[str, Any] | None] = [prep0, prep1]
+                                    _flush_pending_hard_into_cohorts(exit_preps, cohort_n_alive)
+                                    if exit_preps[0] is not None:
+                                        prep0 = exit_preps[0]
+                                    if exit_preps[1] is not None:
+                                        prep1 = exit_preps[1]
 
                                 if not cohort_done[0]:
                                     ready[0] = _stage_prep_pass(
@@ -4884,6 +5081,78 @@ def evaluate_ext_tpu(
                                 cur = 0
                             elif (not cohort_done[1]) and cohort_done[0]:
                                 cur = 1
+
+                        if use_hard_accum and (cohort_done[0] != cohort_done[1]):
+                            for c_i in (0, 1):
+                                h_dr = staged_handle[c_i]
+                                if h_dr is not None:
+                                    staged_handle[c_i] = None
+                                    h_dr.hero_ev.wait()
+                                    if h_dr.step_fut is not None:
+                                        h_dr.step_fut.result()
+                                    if h_dr.opp_fut is not None:
+                                        h_dr.opp_fut.result()
+                                    cohort_done[c_i] = h_dr.cohort_done
+                                    cohort_n_alive[c_i] = 0 if cohort_done[c_i] else h_dr.n_alive
+                                    ready[c_i] = (
+                                        None
+                                        if cohort_done[c_i]
+                                        else _StagedCohort(
+                                            cohort_done=False,
+                                            hero_args=h_dr.hero_args,
+                                            opp_raw_prep=h_dr.opp_prep,
+                                            cohort_idx=c_i,
+                                            n_alive=h_dr.n_alive,
+                                            raw_prep=h_dr.raw_prep,
+                                        )
+                                    )
+                                fut_dr = host_future[c_i]
+                                if fut_dr is not None:
+                                    res_dr = fut_dr.result()
+                                    host_future[c_i] = None
+                                    cohort_done[c_i] = res_dr.cohort_done
+                                    cohort_n_alive[c_i] = 0 if cohort_done[c_i] else res_dr.n_alive
+                                    ready[c_i] = None if cohort_done[c_i] else res_dr
+                            for c_i in (0, 1):
+                                pend_dr = tpu_pending[c_i]
+                                if pend_dr is not None:
+                                    tpu_pending[c_i] = None
+                                    h_dr_np, o_dr_np, p2_dr_np = _d2h_and_resolve_p2_pass(
+                                        c_i, pend_dr
+                                    )
+                                    prep_dr = _submit_step(c_i, h_dr_np, o_dr_np, p2_dr_np)
+                                    done_dr = bool(prep_dr.get("cohort_done", False))
+                                    cohort_done[c_i] = done_dr
+                                    cohort_n_alive[c_i] = (
+                                        0 if done_dr else int(prep_dr.get("n_alive", cohort_b + 1))
+                                    )
+                                    ready[c_i] = (
+                                        None
+                                        if done_dr
+                                        else _StagedCohort(
+                                            cohort_done=False,
+                                            cohort_idx=c_i,
+                                            n_alive=cohort_n_alive[c_i],
+                                            raw_prep=prep_dr,
+                                        )
+                                    )
+                            if cohort_done[0] != cohort_done[1]:
+                                live_c = 0 if (not cohort_done[0]) else 1
+                                r_live = ready[live_c]
+                                if r_live is not None and r_live.raw_prep is not None:
+                                    ready[live_c] = None
+                                    rem_prep = _run_single_cohort_accum_loop(
+                                        live_c, r_live.raw_prep, cohort_n_alive
+                                    )
+                                    if (not cohort_done[live_c]) and rem_prep is not None:
+                                        ready[live_c] = _stage_prep_pass(
+                                            rem_prep,
+                                            defer_opp_stage=defer_mortal_opp_h2d,
+                                            cohort_idx=live_c,
+                                        )
+                                    continue
+                            elif cohort_done[0] and cohort_done[1]:
+                                continue
 
                         if xprof_dir and (not xprof_active) and ticks == xprof_start:
                             Path(xprof_dir).mkdir(parents=True, exist_ok=True)
@@ -5235,26 +5504,41 @@ def evaluate_ext_tpu(
 
                         cur = other
             else:
-                while (not cohort_done[0]) and ticks < eff_max_ticks:
-                    if xprof_dir and (not xprof_active) and ticks == xprof_start:
-                        Path(xprof_dir).mkdir(parents=True, exist_ok=True)
-                        jax.profiler.start_trace(xprof_dir)
-                        xprof_active = True
-                    staged0 = ready[0]
-                    assert staged0 is not None
-                    pend0 = _launch_staged_pass(staged0)
-                    h_np, o_np, p2_np = _d2h_and_resolve_p2_pass(0, pend0)
-                    nxt = _step_and_stage_pass(0, h_np, o_np, p2_np)
-                    cohort_done[0] = nxt.cohort_done
-                    ready[0] = None if cohort_done[0] else nxt
-                    if pass_replay_logger is not None:
-                        pass_replay_logger.on_cohort_prepared(
-                            0, eval_pool, None if cohort_done[0] else nxt.replay_prep
+                if (
+                    use_hard_accum
+                    and (not cohort_done[0])
+                    and ready[0] is not None
+                    and ready[0].raw_prep is not None
+                ):
+                    r0_init = ready[0]
+                    assert r0_init is not None and r0_init.raw_prep is not None
+                    ready[0] = None
+                    rem0 = _run_single_cohort_accum_loop(0, r0_init.raw_prep, None)
+                    if (not cohort_done[0]) and rem0 is not None:
+                        ready[0] = _stage_prep_pass(
+                            rem0, defer_opp_stage=defer_mortal_opp_h2d, cohort_idx=0
                         )
-                    ticks += 1
-                    if xprof_active and ticks >= xprof_end:
-                        jax.profiler.stop_trace()
-                        xprof_active = False
+                else:
+                    while (not cohort_done[0]) and ticks < eff_max_ticks:
+                        if xprof_dir and (not xprof_active) and ticks == xprof_start:
+                            Path(xprof_dir).mkdir(parents=True, exist_ok=True)
+                            jax.profiler.start_trace(xprof_dir)
+                            xprof_active = True
+                        staged0 = ready[0]
+                        assert staged0 is not None
+                        pend0 = _launch_staged_pass(staged0)
+                        h_np, o_np, p2_np = _d2h_and_resolve_p2_pass(0, pend0)
+                        nxt = _step_and_stage_pass(0, h_np, o_np, p2_np)
+                        cohort_done[0] = nxt.cohort_done
+                        ready[0] = None if cohort_done[0] else nxt
+                        if pass_replay_logger is not None:
+                            pass_replay_logger.on_cohort_prepared(
+                                0, eval_pool, None if cohort_done[0] else nxt.replay_prep
+                            )
+                        ticks += 1
+                        if xprof_active and ticks >= xprof_end:
+                            jax.profiler.stop_trace()
+                            xprof_active = False
             eval_wall_s = time.perf_counter() - t0
         except BaseException:
             if (
@@ -5402,17 +5686,29 @@ def evaluate_ext_tpu(
     )
 
     if opp_type == "mortal0308":
-        _pool_step_mortal = eval_pool.step_and_prepare_mortal
+        _pool_step_mortal: Any = eval_pool.step_and_prepare_mortal
 
         def _submit_step(
             cohort: int,
             hero_idx: np.ndarray | None,
             opp_act: np.ndarray | None,
             opp_p2: np.ndarray | None,
+            *,
+            allow_pause_neg1: bool = False,
         ) -> dict[str, Any]:
+            if allow_pause_neg1:
+                return _pool_step_mortal(
+                    cohort,
+                    hero_idx,
+                    opp_act,
+                    opp_p2,
+                    buckets,
+                    buckets,
+                    allow_pause_neg1=True,
+                )
             return _pool_step_mortal(cohort, hero_idx, opp_act, opp_p2, buckets, buckets)
     else:
-        _pool_step_idx = (
+        _pool_step_idx: Any = (
             eval_pool.step_and_prepare_epsilon
             if opp_type == "epsilon760"
             else (
@@ -5427,8 +5723,19 @@ def evaluate_ext_tpu(
             hero_idx: np.ndarray | None,
             opp_act: np.ndarray | None,
             opp_p2: np.ndarray | None,
+            *,
+            allow_pause_neg1: bool = False,
         ) -> dict[str, Any]:
             del opp_p2
+            if allow_pause_neg1:
+                return _pool_step_idx(
+                    cohort,
+                    hero_idx,
+                    opp_act,
+                    buckets,
+                    pool_opp_buckets,
+                    allow_pause_neg1=True,
+                )
             return _pool_step_idx(cohort, hero_idx, opp_act, buckets, pool_opp_buckets)
 
     defer_mortal_opp_h2d = False

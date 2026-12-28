@@ -1761,6 +1761,9 @@ struct OptionalInt32Arg {
         }
         len = static_cast<int>(hold.shape(0));
         const auto dt = hold.dtype();
+        if (dt.lanes != 1U) {
+            throw std::invalid_argument(std::string(name) + " must have scalar dtype");
+        }
         if (dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int) && dt.bits == 32U) {
             ptr = static_cast<const std::int32_t*>(hold.data());
             return;
@@ -1793,6 +1796,11 @@ void parse_int32_1d_or_seq(const nb::object& obj, const char* name, OptionalInt3
         out.owned.clear();
         try {
             for (nb::handle item : obj) {
+                if (PyBool_Check(item.ptr())) {
+                    throw std::invalid_argument(
+                        std::string(name) + " must not contain bool values"
+                    );
+                }
                 out.owned.push_back(nb::cast<std::int32_t>(item));
             }
         } catch (const nb::cast_error&) {
@@ -1953,7 +1961,12 @@ nb::dict ext_cohort_prep_to_dict(const ExtEvalPool& pool, int cohort_idx) {
     d["b_hero"] = nb::int_(coh.b_hero);
     d["b_opp"] = nb::int_(coh.b_opp);
     d["n_alive"] = nb::int_(coh.n_alive);
+    d["n_paused"] = nb::int_(coh.n_paused);
     d["n_quick_bypass"] = nb::int_(coh.n_quick_bypass);
+    const std::size_t nh_lanes = static_cast<std::size_t>(
+        std::min<int>(std::max(0, coh.n_hero), static_cast<int>(coh.hero_nn_lanes.size()))
+    );
+    d["hero_nn_lanes"] = copy_ptr_nd(coh.hero_nn_lanes.data(), nh_lanes, {nh_lanes});
 
     if (coh.n_hero > 0 && coh.b_hero > 0) {
         const auto bh = static_cast<std::size_t>(coh.b_hero);
@@ -4944,6 +4957,8 @@ struct DefensiveMisWorldsBatchWorker {
     const float* b2_ptr = nullptr;
     const std::uint8_t* gb_ptr = nullptr;
     const std::uint64_t* req_masks_ptr = nullptr;
+    const std::uint64_t* root_seeds_ptr = nullptr;
+    const int* root_order_ptr = nullptr;
     const std::uint8_t* w_true_ptr = nullptr;
     std::size_t w_true_width = 0U;
     std::size_t w_true_stride = 0U;
@@ -5342,7 +5357,8 @@ struct DefensiveMisWorldsBatchWorker {
 
         DefensiveMisBatchSummary summary{};
         auto try_sample = [&]() -> bool {
-            std::uint64_t rng = derive_joint_root_seed(seed, g);
+            std::uint64_t rng =
+                (root_seeds_ptr != nullptr) ? root_seeds_ptr[gu] : derive_joint_root_seed(seed, g);
             return hydra3::v8_joint_dfa::sample_3seat_defensive_mis_batch(
                        fast_dfa,
                        marked_aut,
@@ -5500,7 +5516,8 @@ struct DefensiveMisWorldsBatchWorker {
         std::int64_t loc_dead_ends = 0;
         std::int64_t loc_fallback = 0;
         std::int64_t loc_raw_riichi_invalid = 0;
-        for (int g = lo; g < hi; ++g) {
+        for (int wi = lo; wi < hi; ++wi) {
+            const int g = (root_order_ptr != nullptr) ? root_order_ptr[wi] : wi;
             run_root(
                 g,
                 tls,
@@ -5516,6 +5533,30 @@ struct DefensiveMisWorldsBatchWorker {
         raw_riichi_invalid_total->fetch_add(loc_raw_riichi_invalid, std::memory_order_relaxed);
     }
 };
+
+inline const std::uint64_t* parse_opt_root_seeds_u64(
+    const nb::object& obj,
+    std::size_t gu,
+    const char* fn_name,
+    nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>& hold
+) {
+    if (obj.is_none()) {
+        return nullptr;
+    }
+    hold = nb::cast<nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>>(obj);
+    if (hold.ndim() != 1U || hold.shape(0) != gu) {
+        throw std::invalid_argument(std::string(fn_name) + ": root_seeds_u64 must have shape (G,)");
+    }
+    const auto dt = hold.dtype();
+    const bool ok_u64 = (dt.lanes == 1U) && (dt.bits == 64U) &&
+        (dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::UInt));
+    if (!ok_u64) {
+        throw std::invalid_argument(
+            std::string(fn_name) + ": root_seeds_u64 must have scalar uint64 dtype"
+        );
+    }
+    return (gu > 0U) ? static_cast<const std::uint64_t*>(hold.data()) : nullptr;
+}
 
 nb::dict sample_defensive_mis_worlds_batch_py(
     BeliefSearchPool& sp,
@@ -5537,7 +5578,8 @@ nb::dict sample_defensive_mis_worlds_batch_py(
     bool use_a2_mixture,
     double scarcity_delta,
     bool non_riichi_genbutsu,
-    const nb::object& w_true_u8
+    const nb::object& w_true_u8,
+    const nb::object& root_seeds_u64
 ) {
     const std::vector<mahcu::State> roots =
         parse_state_bytes_list(state_bytes_list, "sample_defensive_mis_worlds_batch");
@@ -5574,10 +5616,12 @@ nb::dict sample_defensive_mis_worlds_batch_py(
         );
     }
 
-    nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> h_b1, h_b2, h_gb, h_w_true;
+    nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> h_b1, h_b2, h_gb, h_w_true, h_rseeds;
     const float* p_b1 = parse_opt_f32_flat(b1_probs, gu * 148U, "b1_probs", h_b1);
     const float* p_b2 = parse_opt_f32_flat(b2_probs, gu * 102U, "b2_probs", h_b2);
     const std::uint8_t* p_gb = parse_opt_u8_flat(genbutsu_3x34, gu * 102U, "genbutsu_3x34", h_gb);
+    const std::uint64_t* p_root_seeds =
+        parse_opt_root_seeds_u64(root_seeds_u64, gu, "sample_defensive_mis_worlds_batch", h_rseeds);
     const ParsedWTrueU8 parsed_w_true =
         parse_opt_w_true_u8(w_true_u8, G, "sample_defensive_mis_worlds_batch", h_w_true);
     if (parsed_w_true.present && parsed_w_true.width == 34U && k_marked_hv > 0) {
@@ -5626,6 +5670,33 @@ nb::dict sample_defensive_mis_worlds_batch_py(
     std::atomic<std::int64_t> raw_riichi_invalid_total{0};
 
     if (G > 0) {
+        std::vector<int> lpt_order;
+        std::vector<std::uint8_t> lpt_key;
+        if (G > 1 && sp.num_threads() > 1) {
+            lpt_order.resize(gu);
+            lpt_key.resize(gu);
+            for (int g = 0; g < G; ++g) {
+                const auto g_idx = static_cast<std::size_t>(g);
+                lpt_order[g_idx] = g;
+                const mahcu::State& st = roots[g_idx];
+                const int hero = static_cast<int>(st.current_player) & 3;
+                int n_rii = 0;
+                for (int s = 0; s < kJointDfaOpps; ++s) {
+                    const int op = (hero + 1 + s) & 3;
+                    if (st.players.riichi[op] || st.players.riichi_declared[op]) {
+                        ++n_rii;
+                    }
+                }
+                const int has_req = ((req_masks[g_idx] & kJointDfaMask34) != 0ULL) ? 1 : 0;
+                lpt_key[g_idx] = static_cast<std::uint8_t>((n_rii << 1) | has_req);
+            }
+            std::sort(lpt_order.begin(), lpt_order.end(), [&](int a, int b) noexcept {
+                const std::uint8_t ka = lpt_key[static_cast<std::size_t>(a)];
+                const std::uint8_t kb = lpt_key[static_cast<std::size_t>(b)];
+                return (ka != kb) ? (ka > kb) : (a < b);
+            });
+        }
+
         DefensiveMisWorldsBatchWorker worker{};
         worker.roots = roots.data();
         worker.rules = &sp.rules();
@@ -5633,6 +5704,8 @@ nb::dict sample_defensive_mis_worlds_batch_py(
         worker.b2_ptr = p_b2;
         worker.gb_ptr = p_gb;
         worker.req_masks_ptr = req_masks.data();
+        worker.root_seeds_ptr = p_root_seeds;
+        worker.root_order_ptr = lpt_order.empty() ? nullptr : lpt_order.data();
         if (parsed_w_true.present) {
             worker.w_true_ptr = parsed_w_true.ptr;
             worker.w_true_width = parsed_w_true.width;
@@ -6093,7 +6166,8 @@ nb::dict rank_cube_compress_batch_py(
     std::int32_t prefix_k,
     double tol,
     std::uint64_t seed,
-    std::int32_t num_threads
+    std::int32_t num_threads,
+    const nb::object& root_seeds_u64
 ) {
     static_assert(std::same_as<int, std::int32_t>, "int must match int32_t");
     constexpr auto kMaxInt = static_cast<std::size_t>(std::numeric_limits<int>::max());
@@ -6131,6 +6205,9 @@ nb::dict rank_cube_compress_batch_py(
 
     const std::uint8_t* valid_ptr = parse_rank_cube_mask(valid_mask_opt, gu, ku, "valid_mask");
     const std::uint8_t* rare_ptr = parse_rank_cube_mask(rare_mask_opt, gu, ku, "rare_mask");
+    nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> h_rseeds;
+    const std::uint64_t* root_seeds_ptr =
+        parse_opt_root_seeds_u64(root_seeds_u64, gu, "rank_cube_compress_batch", h_rseeds);
 
     const std::int32_t G = static_cast<std::int32_t>(gu);
     const std::int32_t K = static_cast<std::int32_t>(ku);
@@ -6160,6 +6237,7 @@ nb::dict rank_cube_compress_batch_py(
         view.out_effective_rank = out_rank_buf.get();
         view.out_w = out_w_buf.get();
         view.out_max_moment_err = out_err_buf.get();
+        view.root_seeds = root_seeds_ptr;
 
         const unsigned hw_raw = std::thread::hardware_concurrency();
         const int hw_cap = (hw_raw > 0U)
@@ -8124,7 +8202,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                const nb::object& opp_act46_p1,
                const nb::object& opp_act46_p2,
                const nb::object& b_hero_buckets,
-               const nb::object& b_opp_buckets) {
+               const nb::object& b_opp_buckets,
+               bool allow_pause_neg1) {
                 OptionalInt32Arg h_arg;
                 h_arg.parse(hero_cand_idx, "hero_cand_idx");
                 OptionalMortalArg p1_arg;
@@ -8146,7 +8225,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                         p2_arg.q_ptr,
                         p2_arg.len,
                         hb,
-                        ob
+                        ob,
+                        allow_pause_neg1
                     );
                 }
                 return ext_cohort_prep_to_dict(self, cohort);
@@ -8156,14 +8236,16 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("opp_act46_p1") = nb::none(),
             nb::arg("opp_act46_p2") = nb::none(),
             nb::arg("b_hero_buckets") = nb::list(),
-            nb::arg("b_opp_buckets") = nb::list()
+            nb::arg("b_opp_buckets") = nb::list(),
+            nb::arg("allow_pause_neg1") = false
         )
         .def(
             "step_mortal_phase1_nonp2",
             [](ExtEvalPool& self,
                int cohort,
                const nb::object& hero_cand_idx,
-               const nb::object& opp_act46_p1) {
+               const nb::object& opp_act46_p1,
+               bool allow_pause_neg1) {
                 OptionalInt32Arg h_arg;
                 h_arg.parse(hero_cand_idx, "hero_cand_idx");
                 OptionalMortalArg p1_arg;
@@ -8175,12 +8257,14 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                     h_arg.len,
                     p1_arg.act_ptr,
                     p1_arg.q_ptr,
-                    p1_arg.len
+                    p1_arg.len,
+                    allow_pause_neg1
                 );
             },
             nb::arg("cohort"),
             nb::arg("hero_cand_idx") = nb::none(),
-            nb::arg("opp_act46_p1") = nb::none()
+            nb::arg("opp_act46_p1") = nb::none(),
+            nb::arg("allow_pause_neg1") = false
         )
         .def(
             "step_mortal_phase2_finish",
@@ -8218,7 +8302,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                const nb::object& hero_cand_idx,
                const nb::object& opp_cand_idx,
                const nb::object& b_hero_buckets,
-               const nb::object& b_opp_buckets) {
+               const nb::object& b_opp_buckets,
+               bool allow_pause_neg1) {
                 OptionalInt32Arg h_arg;
                 h_arg.parse(hero_cand_idx, "hero_cand_idx");
                 OptionalInt32Arg o_arg;
@@ -8235,7 +8320,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                         o_arg.ptr,
                         o_arg.len,
                         hb,
-                        ob
+                        ob,
+                        allow_pause_neg1
                     );
                 }
                 return ext_cohort_prep_to_dict(self, cohort);
@@ -8244,7 +8330,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("hero_cand_idx") = nb::none(),
             nb::arg("opp_cand_idx") = nb::none(),
             nb::arg("b_hero_buckets") = nb::list(),
-            nb::arg("b_opp_buckets") = nb::list()
+            nb::arg("b_opp_buckets") = nb::list(),
+            nb::arg("allow_pause_neg1") = false
         )
         .def(
             "step_and_prepare_v71",
@@ -8253,7 +8340,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                const nb::object& hero_cand_idx,
                const nb::object& opp_cand_idx,
                const nb::object& b_hero_buckets,
-               const nb::object& b_opp_buckets) {
+               const nb::object& b_opp_buckets,
+               bool allow_pause_neg1) {
                 OptionalInt32Arg h_arg;
                 h_arg.parse(hero_cand_idx, "hero_cand_idx");
                 OptionalInt32Arg o_arg;
@@ -8270,7 +8358,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                         o_arg.ptr,
                         o_arg.len,
                         hb,
-                        ob
+                        ob,
+                        allow_pause_neg1
                     );
                 }
                 return ext_cohort_prep_to_dict(self, cohort);
@@ -8279,7 +8368,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("hero_cand_idx") = nb::none(),
             nb::arg("opp_cand_idx") = nb::none(),
             nb::arg("b_hero_buckets") = nb::list(),
-            nb::arg("b_opp_buckets") = nb::list()
+            nb::arg("b_opp_buckets") = nb::list(),
+            nb::arg("allow_pause_neg1") = false
         )
         .def(
             "step_and_prepare_v72",
@@ -8288,7 +8378,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                const nb::object& hero_cand_idx,
                const nb::object& opp_cand_idx,
                const nb::object& b_hero_buckets,
-               const nb::object& b_opp_buckets) {
+               const nb::object& b_opp_buckets,
+               bool allow_pause_neg1) {
                 OptionalInt32Arg h_arg;
                 h_arg.parse(hero_cand_idx, "hero_cand_idx");
                 OptionalInt32Arg o_arg;
@@ -8305,7 +8396,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                         o_arg.ptr,
                         o_arg.len,
                         hb,
-                        ob
+                        ob,
+                        allow_pause_neg1
                     );
                 }
                 return ext_cohort_prep_to_dict(self, cohort);
@@ -8314,7 +8406,54 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("hero_cand_idx") = nb::none(),
             nb::arg("opp_cand_idx") = nb::none(),
             nb::arg("b_hero_buckets") = nb::list(),
-            nb::arg("b_opp_buckets") = nb::list()
+            nb::arg("b_opp_buckets") = nb::list(),
+            nb::arg("allow_pause_neg1") = false
+        )
+        .def(
+            "unpause_lanes_with_actions",
+            [](ExtEvalPool& self,
+               int cohort_idx,
+               const nb::object& lanes,
+               const nb::object& mahcu_actions) {
+                if (lanes.is_none() || mahcu_actions.is_none()) {
+                    throw std::invalid_argument(
+                        "unpause_lanes_with_actions: lanes and mahcu_actions must not be None"
+                    );
+                }
+                OptionalInt32Arg l_arg;
+                parse_int32_1d_or_seq(lanes, "lanes", l_arg);
+                OptionalInt32Arg a_arg;
+                parse_int32_1d_or_seq(mahcu_actions, "mahcu_actions", a_arg);
+                if (l_arg.len != a_arg.len) {
+                    throw std::invalid_argument(
+                        "unpause_lanes_with_actions: lanes and mahcu_actions must have same length"
+                    );
+                }
+                nb::gil_scoped_release release;
+                self.unpause_lanes_with_actions(cohort_idx, l_arg.ptr, a_arg.ptr, l_arg.len);
+            },
+            nb::arg("cohort_idx"),
+            nb::arg("lanes"),
+            nb::arg("mahcu_actions")
+        )
+        .def(
+            "get_hero_root_uids",
+            [](const ExtEvalPool& self, int cohort_idx, const nb::object& hero_slots) {
+                if (hero_slots.is_none()) {
+                    throw std::invalid_argument("get_hero_root_uids: hero_slots must not be None");
+                }
+                OptionalInt32Arg hs_arg;
+                parse_int32_1d_or_seq(hero_slots, "hero_slots", hs_arg);
+                const auto nu = static_cast<std::size_t>(std::max(0, hs_arg.len));
+                auto out_buf = std::make_unique<std::uint64_t[]>(std::max<std::size_t>(1U, nu));
+                {
+                    nb::gil_scoped_release release;
+                    self.get_hero_root_uids(cohort_idx, hs_arg.ptr, hs_arg.len, out_buf.get());
+                }
+                return wrap_owned_nd(out_buf, {nu});
+            },
+            nb::arg("cohort_idx"),
+            nb::arg("hero_slots")
         )
         .def(
             "get_finished_quad_aivat_and_combat",
@@ -8334,6 +8473,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                 nb::dict d;
                 d["cohort_done"] = nb::bool_(coh.cohort_done);
                 d["n_alive"] = nb::int_(coh.n_alive);
+                d["n_paused"] = nb::int_(coh.n_paused);
                 d["n_quick_bypass"] = nb::int_(coh.n_quick_bypass);
                 d["n_hero"] = nb::int_(coh.n_hero);
                 d["n_opp"] = nb::int_(coh.n_opp);
@@ -9369,7 +9509,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                nb::ndarray<nb::ro, nb::shape<-1>, nb::c_contig, nb::device::cpu> act_arr,
                bool compact_mode,
                bool actions_are_cand_idx,
-               bool auto_step_forced) {
+               bool auto_step_forced,
+               bool return_done_roots) {
                 if (self.cached_step_buckets().empty()) {
                     throw nb::value_error(
                         "step_wave_and_pack_pub_fast: call configure_step_defaults() first"
@@ -9414,16 +9555,32 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                         auto_step_forced
                     );
                 }
-                if (res.n_active <= 0 || res.flat_buf == nullptr) {
-                    return nb::make_tuple(nb::int_(0), nb::int_(0));
+                const int out_act =
+                    (res.n_active <= 0 || res.flat_buf == nullptr) ? 0 : res.n_active;
+                const int out_bkt = (res.n_active <= 0 || res.flat_buf == nullptr) ? 0 : res.bucket;
+                if (return_done_roots) {
+                    return nb::make_tuple(
+                        nb::int_(out_act),
+                        nb::int_(out_bkt),
+                        nb::int_(res.n_newly_done_roots)
+                    );
                 }
-                return nb::make_tuple(nb::int_(res.n_active), nb::int_(res.bucket));
+                return nb::make_tuple(nb::int_(out_act), nb::int_(out_bkt));
             },
             nb::arg("slot_id"),
             nb::arg("act_arr"),
             nb::arg("compact_mode") = true,
             nb::arg("actions_are_cand_idx") = true,
-            nb::arg("auto_step_forced") = true
+            nb::arg("auto_step_forced") = true,
+            nb::arg("return_done_roots") = false
+        )
+        .def(
+            "pop_finished_roots",
+            [](BeliefSearchPool& self, int slot) {
+                std::vector<std::int32_t> done = self.pop_finished_roots(slot);
+                return copy_ptr_nd(done.data(), done.size(), {done.size()});
+            },
+            nb::arg("slot")
         )
         .def("count_nonhero_active", &BeliefSearchPool::count_nonhero_active, nb::arg("slot"))
         .def("count_steppable_active", &BeliefSearchPool::count_steppable_active, nb::arg("slot"))
@@ -10394,6 +10551,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("scarcity_delta") = 0.25,
         nb::arg("non_riichi_genbutsu") = true,
         nb::arg("w_true_u8") = nb::none(),
+        nb::arg("root_seeds_u64") = nb::none(),
         "Sample Deep Report #6 Primitives A2+A3+A4+A5 3-seat Defensive MIS worlds [G, K, 4, 37] "
         "with exact balance-heuristic log-weights, calibrated A2 bag+tenpai mixtures, forced-wait "
         "Ron & high-dora (dora>=3) branches, and zero-retry dead-end semantics."
@@ -10446,6 +10604,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("tol") = 1.0e-12,
         nb::arg("seed") = 0ULL,
         nb::arg("num_threads") = 0,
+        nb::arg("root_seeds_u64") = nb::none(),
         "Compress [G, K] world distributions to [G, k_target] using C++23 AVX-512 batched "
         "Rank-Cap Box-Split Tille Cube compression (Deep Report #6 s14.2, Lean #113 & #169) "
         "with GIL released."

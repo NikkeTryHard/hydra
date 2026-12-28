@@ -4615,6 +4615,7 @@ struct FlatBootBuffer {
 struct SearchSlotBank {
     int capacity = 512, active_pub_bucket = 512, n_lanes = 0, n_active = 0, priv_dirty_lanes = 0;
     int n_compacted = 0;
+    int n_roots = 0;
     bool compact_mode = false;
     int wire_version = kWireVersionV72;
     int max_events = kMaxEventsV72;
@@ -4622,6 +4623,9 @@ struct SearchSlotBank {
     std::vector<u64> seeds;
     std::vector<u32> deals;
     std::vector<int> work_gids;
+    std::vector<i32> root_active_cnt;
+    std::vector<u8> root_done_emitted;
+    std::vector<i32> newly_done_roots;
     FlatPartBuffer flat_pub;
     FlatPartBuffer* cur_pub_buf = nullptr;
     std::vector<std::unique_ptr<FlatPartBuffer>> bucket_pub_cache;
@@ -4630,7 +4634,7 @@ struct SearchSlotBank {
     AlignedSlab<u32> events_u32;
     AlignedSlab<i8> desc_bk;
     AlignedSlab<i32> event_lens, legal_counts, cand_action_id_bk, root_seat, actor_seat;
-    AlignedSlab<i32> max_ply, ply_done, scratch_act_ids, active_orig_idx;
+    AlignedSlab<i32> max_ply, ply_done, scratch_act_ids, active_orig_idx, lane_root_local;
     AlignedSlab<u8> active, latched, latched_term;
     AlignedSlab<float> leaf_util, leaf_util4, leaf_rank4;
 
@@ -4715,6 +4719,7 @@ struct SearchSlotBank {
         n_lanes = 0;
         n_active = 0;
         n_compacted = 0;
+        n_roots = 0;
         compact_mode = false;
         priv_dirty_lanes = 0;
         const auto cu = static_cast<std::size_t>(cap);
@@ -4722,6 +4727,9 @@ struct SearchSlotBank {
         seeds.assign(cu, 0ULL);
         deals.assign(cu, 0U);
         work_gids.resize(cu);
+        root_active_cnt.clear();
+        root_done_emitted.clear();
+        newly_done_roots.clear();
         flat_pub.init(cap, 0, wire_version);
         bucket_pub_cache.clear();
         bucket_boot_cache.clear();
@@ -4734,6 +4742,8 @@ struct SearchSlotBank {
         ply_done.allocate(cu);
         scratch_act_ids.allocate(cu);
         active_orig_idx.allocate(cu);
+        lane_root_local.allocate(cu);
+        std::fill_n(lane_root_local.ptr, cu, -1);
         active.allocate(cu);
         latched.allocate(cu);
         latched_term.allocate(cu);
@@ -4812,10 +4822,13 @@ struct StepAndPackResult {
     bool is_indexed = false;
     FlatPartBuffer* flat_buf = nullptr;
     const i32* act_ids = nullptr;  // valid for [0..n_active) when is_indexed == true
+    int n_newly_done_roots = 0;
 };
 
 class BeliefSearchPool {
 public:
+    static constexpr int kMaxSlots = 12;
+
     BeliefSearchPool(
         const std::string& tables_dir,
         int batch_size = 512,
@@ -4829,8 +4842,8 @@ public:
           wire_version_(validate_wire_version(wire_version)),
           max_events_(max_events_for_wire(wire_version_)),
           pool_(num_threads > 0 ? num_threads : belief_detail::default_search_threads()) {
-        if (num_slots < 1 || num_slots > 8) {
-            throw std::invalid_argument("BeliefSearchPool: num_slots must be in [1, 8]");
+        if (num_slots < 1 || num_slots > kMaxSlots) {
+            throw std::invalid_argument("BeliefSearchPool: num_slots must be in [1, 12]");
         }
         std::string err;
         if (!load_tables(tables_dir, table_set_, err)) {
@@ -4899,6 +4912,13 @@ public:
         return compute_step_chunk(n_work);
     }
 
+    std::vector<i32> pop_finished_roots(int slot) {
+        auto& bk = slot_bank(slot);
+        std::vector<i32> out;
+        out.swap(bk.newly_done_roots);
+        return out;
+    }
+
     void load_vgrp(const std::string& path) {
         vgrp_.load_file(path);
     }
@@ -4932,6 +4952,10 @@ public:
         const float* pf = in.payoff ? in.payoff : kDefaultPayoffPl120;
         bk.n_lanes = total;
         bk.n_compacted = total;
+        bk.n_roots = in.G;
+        bk.root_active_cnt.assign(static_cast<std::size_t>(in.G), 0);
+        bk.root_done_emitted.assign(static_cast<std::size_t>(in.G), 0U);
+        bk.newly_done_roots.clear();
         for (int i = 0; i < total; ++i) {
             bk.active_orig_idx.ptr[i] = i;
         }
@@ -4953,6 +4977,7 @@ public:
                 if (lane >= total) {
                     bk.active.ptr[lane] = 0U;
                     bk.root_seat.ptr[lane] = 0;
+                    bk.lane_root_local.ptr[lane] = -1;
                     clear_lane_pub(bk, lane);
                     continue;
                 }
@@ -4960,6 +4985,7 @@ public:
                 const int gk = g * in.K + k, hero = in.root_states[g].current_player & 3;
                 const i32 act = in.cand_actions_g_m[g * in.m + ai];
                 bk.root_seat.ptr[lane] = hero;
+                bk.lane_root_local.ptr[lane] = g;
                 if ((in.world_valid_g_k && in.world_valid_g_k[gk] == 0U) || act < 0) {
                     bk.active.ptr[lane] = 0U;
                     clear_lane_pub(bk, lane);
@@ -4988,9 +5014,11 @@ public:
                     clear_lane_pub(bk, lane);
                     continue;
                 }
-                loc += step_and_check_latch(bk, lane, act, hero, pf, false, false, auto_step_forced)
-                    ? 1
-                    : 0;
+                if (step_and_check_latch(bk, lane, act, hero, pf, false, false, auto_step_forced)) {
+                    ++loc;
+                    std::atomic_ref<i32>(bk.root_active_cnt[static_cast<std::size_t>(g)])
+                        .fetch_add(1, std::memory_order_relaxed);
+                }
             }
             if (loc != 0) {
                 act_cnt.fetch_add(loc, std::memory_order_relaxed);
@@ -5009,8 +5037,10 @@ public:
             std::memset(bk.actor_seat.ptr + eb, 0, rem * sizeof(i32));
             std::memset(bk.max_ply.ptr + eb, 0, rem * sizeof(i32));
             std::memset(bk.ply_done.ptr + eb, 0, rem * sizeof(i32));
+            std::fill_n(bk.lane_root_local.ptr + eb, rem, -1);
             std::fill_n(bk.cand_action_id_bk.ptr + eb * 32U, rem * 32U, -1);
         }
+        (void)collect_newly_done_roots(bk);
         bk.n_active = act_cnt.load(std::memory_order_relaxed);
         return bk.n_active;
     }
@@ -5048,6 +5078,10 @@ public:
         const float* pf = in.payoff ? in.payoff : kDefaultPayoffPl120;
         bk.n_lanes = total;
         bk.n_compacted = total;
+        bk.n_roots = in.G;
+        bk.root_active_cnt.assign(static_cast<std::size_t>(in.G), 0);
+        bk.root_done_emitted.assign(static_cast<std::size_t>(in.G), 0U);
+        bk.newly_done_roots.clear();
         for (int i = 0; i < total; ++i) {
             bk.active_orig_idx.ptr[i] = i;
         }
@@ -5069,6 +5103,7 @@ public:
                 if (lane >= total) {
                     bk.active.ptr[lane] = 0U;
                     bk.root_seat.ptr[lane] = 0;
+                    bk.lane_root_local.ptr[lane] = -1;
                     clear_lane_pub(bk, lane);
                     continue;
                 }
@@ -5081,6 +5116,7 @@ public:
                 const i32 mp =
                     (in.pair_max_ply != nullptr && in.pair_max_ply[p] > 0) ? in.pair_max_ply[p] : 0;
                 bk.root_seat.ptr[lane] = hero;
+                bk.lane_root_local.ptr[lane] = g;
                 bk.max_ply.ptr[lane] = mp;
                 if ((in.world_valid_g_k && in.world_valid_g_k[gk] == 0U) || act < 0) {
                     bk.active.ptr[lane] = 0U;
@@ -5110,9 +5146,11 @@ public:
                     clear_lane_pub(bk, lane);
                     continue;
                 }
-                loc += step_and_check_latch(bk, lane, act, hero, pf, false, false, auto_step_forced)
-                    ? 1
-                    : 0;
+                if (step_and_check_latch(bk, lane, act, hero, pf, false, false, auto_step_forced)) {
+                    ++loc;
+                    std::atomic_ref<i32>(bk.root_active_cnt[static_cast<std::size_t>(g)])
+                        .fetch_add(1, std::memory_order_relaxed);
+                }
             }
             if (loc != 0) {
                 act_cnt.fetch_add(loc, std::memory_order_relaxed);
@@ -5131,8 +5169,10 @@ public:
             std::memset(bk.actor_seat.ptr + eb, 0, rem * sizeof(i32));
             std::memset(bk.max_ply.ptr + eb, 0, rem * sizeof(i32));
             std::memset(bk.ply_done.ptr + eb, 0, rem * sizeof(i32));
+            std::fill_n(bk.lane_root_local.ptr + eb, rem, -1);
             std::fill_n(bk.cand_action_id_bk.ptr + eb * 32U, rem * 32U, -1);
         }
+        (void)collect_newly_done_roots(bk);
         bk.n_active = act_cnt.load(std::memory_order_relaxed);
         return bk.n_active;
     }
@@ -5216,7 +5256,8 @@ public:
                     final_leaf_ply,
                     skip_hero_turn,
                     auto_step_forced,
-                    false
+                    false,
+                    true
                 );
                 bk.ply_done.ptr[lane] = next_ply;
                 loc += still_active ? 1 : 0;
@@ -5231,6 +5272,7 @@ public:
             const int step_chunk = compute_step_chunk(n_work);
             pool_.parallel_for_dynamic(n_work, step_chunk, run_range);
         }
+        (void)collect_newly_done_roots(bk);
         bk.n_active = n_kept + act_cnt.load(std::memory_order_relaxed);
         return bk.n_active;
     }
@@ -5617,7 +5659,8 @@ public:
                         final_leaf_ply,
                         false,
                         auto_step_forced,
-                        false
+                        false,
+                        true
                     );
                     bk.ply_done.ptr[orig] = next_ply;
                     loc += still_active ? 1 : 0;
@@ -5635,8 +5678,9 @@ public:
         }
         const int n_act = n_kept + act_cnt.load(std::memory_order_relaxed);
         bk.n_active = n_act;
+        const int n_done_roots = collect_newly_done_roots(bk);
         if (n_act <= 0) {
-            return StepAndPackResult{0, 0, false, nullptr, nullptr};
+            return StepAndPackResult{0, 0, false, nullptr, nullptr, n_done_roots};
         }
         int b_s = -1;
         int max_b = 0;
@@ -5653,7 +5697,7 @@ public:
             b_s = max_b;
         }
         if (b_s == bk.active_pub_bucket) {
-            return StepAndPackResult{n_act, b_s, false, cur_fb, nullptr};
+            return StepAndPackResult{n_act, b_s, false, cur_fb, nullptr, n_done_roots};
         }
         if (b_s <= 0 || b_s > bk.capacity || n_act > b_s) {
             throw std::out_of_range(
@@ -5753,7 +5797,7 @@ public:
         bk.active_pub_bucket = b_s;
         bk.n_compacted = w;
         bk.compact_mode = true;
-        return StepAndPackResult{w, b_s, false, &dst, nullptr};
+        return StepAndPackResult{w, b_s, false, &dst, nullptr, n_done_roots};
     }
 
     StepAndPackResult step_wave_and_pack_pub_fast(
@@ -6523,6 +6567,19 @@ private:
         return only_act;
     }
 
+    static int collect_newly_done_roots(SearchSlotBank& bk) {
+        const int n_r =
+            std::min<int>(std::max(0, bk.n_roots), static_cast<int>(bk.root_active_cnt.size()));
+        for (int r = 0; r < n_r; ++r) {
+            const auto ru = static_cast<std::size_t>(r);
+            if (bk.root_active_cnt[ru] == 0 && bk.root_done_emitted[ru] == 0U) {
+                bk.newly_done_roots.push_back(r);
+                bk.root_done_emitted[ru] = 1U;
+            }
+        }
+        return static_cast<int>(bk.newly_done_roots.size());
+    }
+
     bool step_and_check_latch_into(
         SearchSlotBank& bk,
         int orig_lane,
@@ -6534,8 +6591,10 @@ private:
         bool final_leaf_ply = false,
         bool skip_hero_cleanup = false,
         bool auto_step_forced = false,
-        bool zero_latch_payload = true
+        bool zero_latch_payload = true,
+        bool track_root_latch = false
     ) noexcept {
+        static_assert(alignof(i32) >= std::atomic_ref<i32>::required_alignment);
         const auto lu = static_cast<std::size_t>(orig_lane);
         const int hero_idx = hero & 3;
         State& s = bk.states[lu];
@@ -6546,6 +6605,13 @@ private:
             bk.leaf_util.ptr[lu] = u4_rel[0];
             std::memcpy(bk.leaf_util4.ptr + lu * 4U, u4_rel, 4U * sizeof(float));
             std::memcpy(bk.leaf_rank4.ptr + lu * 4U, r4_val, 4U * sizeof(float));
+            if (track_root_latch) {
+                const i32 rl = bk.lane_root_local.ptr[lu];
+                if (rl >= 0 && rl < bk.n_roots) {
+                    std::atomic_ref<i32>(bk.root_active_cnt[static_cast<std::size_t>(rl)])
+                        .fetch_sub(1, std::memory_order_relaxed);
+                }
+            }
             clear_lane_pub_into(bk, orig_lane, pub, pub_slot, zero_latch_payload);
         };
         auto finish_latch_ev = [&](const GrpEvalResult& ev) noexcept {
@@ -6635,7 +6701,8 @@ private:
         bool final_leaf_ply = false,
         bool skip_hero_cleanup = false,
         bool auto_step_forced = false,
-        bool zero_latch_payload = true
+        bool zero_latch_payload = true,
+        bool track_root_latch = false
     ) noexcept {
         return step_and_check_latch_into(
             bk,
@@ -6648,7 +6715,8 @@ private:
             final_leaf_ply,
             skip_hero_cleanup,
             auto_step_forced,
-            zero_latch_payload
+            zero_latch_payload,
+            track_root_latch
         );
     }
 

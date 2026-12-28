@@ -33,6 +33,7 @@ struct RankCubeBatchView {
     std::uint64_t seed = 0ULL;
     std::int32_t *out_idx = nullptr, *out_effective_rank = nullptr;
     double *out_w = nullptr, *out_max_moment_err = nullptr;
+    const std::uint64_t* root_seeds = nullptr;
 };
 
 namespace detail {
@@ -50,14 +51,20 @@ inline std::uint64_t splitmix64(std::uint64_t& x) noexcept {
 struct Xoshiro256PP {
     std::uint64_t s[4]{};
 
-    Xoshiro256PP(std::uint64_t seed, std::int32_t g) noexcept {
-        const auto gu = static_cast<std::uint64_t>(static_cast<std::uint32_t>(g));
-        std::uint64_t x = seed ^ (gu * std::uint64_t{0x9E3779B97F4A7C15ULL});
+    explicit Xoshiro256PP(std::uint64_t root_seed) noexcept {
+        std::uint64_t x = root_seed;
         x = splitmix64(x);
         for (std::uint64_t& si : s) {
             si = splitmix64(x);
         }
     }
+
+    Xoshiro256PP(std::uint64_t seed, std::int32_t g) noexcept
+        : Xoshiro256PP(
+              seed ^
+              (static_cast<std::uint64_t>(static_cast<std::uint32_t>(g)) *
+               std::uint64_t{0x9E3779B97F4A7C15ULL})
+          ) {}
 
     inline double next_u01() noexcept {
         const std::uint64_t sm = s[0] + s[3], res = ((sm << 23U) | (sm >> 41U)) + s[0];
@@ -614,7 +621,8 @@ inline void compress_root(const RankCubeBatchView& v, std::int32_t g, RootWorksp
             ws.surv_w[ns++] = ws.p_act[i];
         }
     } else {
-        Xoshiro256PP rng(v.seed, g);
+        Xoshiro256PP rng =
+            (v.root_seeds != nullptr) ? Xoshiro256PP(v.root_seeds[gu]) : Xoshiro256PP(v.seed, g);
         ws.ones_cnt = 0;
         int n_f = 0;
         double sc = inv_k;
@@ -740,7 +748,8 @@ inline void compress_rank_cube_batch(
     std::int32_t* out_idx,
     double* out_w,
     double* out_max_moment_err = nullptr,
-    std::int32_t* out_effective_rank = nullptr
+    std::int32_t* out_effective_rank = nullptr,
+    const std::uint64_t* root_seeds = nullptr
 ) {
     if (G <= 0 || !out_idx || !out_w || k_target < 1 || k_target > kMaxRankCubeTarget) {
         return;
@@ -761,7 +770,8 @@ inline void compress_rank_cube_batch(
         out_idx,
         out_effective_rank,
         out_w,
-        out_max_moment_err
+        out_max_moment_err,
+        root_seeds
     };
     const unsigned hw_raw = std::thread::hardware_concurrency();
     const int hw_cap = std::max(1, std::min<int>(hw_raw > 0U ? static_cast<int>(hw_raw) : 1, 32));

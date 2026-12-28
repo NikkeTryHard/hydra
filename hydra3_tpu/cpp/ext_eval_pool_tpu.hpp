@@ -1870,6 +1870,7 @@ struct ExtCohort {
 
     std::vector<int> lane_action;
     std::vector<std::uint8_t> lane_alive;
+    std::vector<std::uint8_t> lane_paused;
     std::vector<std::uint8_t> newly_done;
     std::vector<std::uint8_t> done_rank;
     std::vector<std::int32_t> done_score;
@@ -1889,6 +1890,7 @@ struct ExtCohort {
     std::vector<int> p2_opp_slot;
 
     int n_alive = 0;
+    int n_paused = 0;
     int n_quick_bypass = 0;
     int n_hero = 0;
     int b_hero = 0;
@@ -2032,6 +2034,8 @@ struct ExtCohort {
 
         lane_action.assign(bu, -1);
         lane_alive.assign(bu, 0U);
+        lane_paused.assign(bu, 0U);
+        n_paused = 0;
         newly_done.assign(bu, 0U);
         done_rank.assign(bu, 0U);
         done_score.assign(bu, 25000);
@@ -2680,6 +2684,8 @@ public:
         coh.p2_lanes.clear();
         coh.p2_is_kan.clear();
         coh.p2_opp_slot.clear();
+        coh.lane_paused.assign(static_cast<std::size_t>(batch_), 0U);
+        coh.n_paused = 0;
         coh.clear_all_riichi_snaps();
 
         for (int g = 0; g < count; ++g) {
@@ -2993,6 +2999,106 @@ public:
         }
     }
 
+    void get_hero_root_uids(
+        int cohort_idx,
+        const std::int32_t* hero_slots,
+        int n,
+        std::uint64_t* out
+    ) const {
+        check_cohort(cohort_idx);
+        if (n < 0) {
+            throw std::invalid_argument("get_hero_root_uids: n must be >= 0");
+        }
+        if (n == 0) {
+            return;
+        }
+        if (hero_slots == nullptr || out == nullptr) {
+            throw std::invalid_argument("get_hero_root_uids: null buffer pointer");
+        }
+        const std::lock_guard<std::mutex> coh_lock(
+            cohort_mu_[static_cast<std::size_t>(cohort_idx)]
+        );
+        const ExtCohort& coh = cohorts_[static_cast<std::size_t>(cohort_idx)];
+        const int n_hero =
+            std::min<int>(std::max(0, coh.n_hero), static_cast<int>(coh.hero_nn_lanes.size()));
+        for (int i = 0; i < n; ++i) {
+            const int hs = static_cast<int>(hero_slots[i]);
+            if (hs < 0 || hs >= n_hero) {
+                throw std::out_of_range("get_hero_root_uids: hero_slot out of range");
+            }
+            const int g = coh.hero_nn_lanes[static_cast<std::size_t>(hs)];
+            if (g < 0 || g >= coh.batch) {
+                throw std::out_of_range("get_hero_root_uids: lane out of range");
+            }
+            const auto gu = static_cast<std::size_t>(g);
+            const std::uint64_t q = static_cast<std::uint64_t>(std::max(0, coh.lane_quad[gu]));
+            const std::uint64_t d = static_cast<std::uint64_t>(coh.lane_dir[gu] & 1);
+            const std::uint64_t s = static_cast<std::uint64_t>(coh.lane_seat[gu] & 3);
+            const std::uint64_t sc =
+                static_cast<std::uint64_t>(std::max<std::int32_t>(0, coh.lane_step_count[gu])) &
+                0xFFFFFULL;
+            out[static_cast<std::size_t>(i)] = (q << 24U) | (d << 23U) | (s << 20U) | sc;
+        }
+    }
+
+    void unpause_lanes_with_actions(
+        int cohort_idx,
+        const std::int32_t* lanes,
+        const std::int32_t* mahcu_actions,
+        int n
+    ) {
+        check_cohort(cohort_idx);
+        if (n < 0) {
+            throw std::invalid_argument("unpause_lanes_with_actions: n must be >= 0");
+        }
+        const std::lock_guard<std::mutex> coh_lock(
+            cohort_mu_[static_cast<std::size_t>(cohort_idx)]
+        );
+        const std::lock_guard<std::mutex> exec_lock(exec_mu_);
+        ExtCohort& coh = cohorts_[static_cast<std::size_t>(cohort_idx)];
+        if (coh.mortal_p1_split_active) {
+            throw std::logic_error(
+                "unpause_lanes_with_actions called while Mortal Phase-1 split is active"
+            );
+        }
+        if (n == 0) {
+            return;
+        }
+        if (lanes == nullptr || mahcu_actions == nullptr) {
+            throw std::invalid_argument("unpause_lanes_with_actions: null buffer pointer");
+        }
+        std::vector<std::uint8_t> seen(static_cast<std::size_t>(coh.batch), 0U);
+        for (int i = 0; i < n; ++i) {
+            const int g = static_cast<int>(lanes[i]);
+            if (g < 0 || g >= coh.batch) {
+                throw std::out_of_range("unpause_lanes_with_actions: lane out of range");
+            }
+            const auto gu = static_cast<std::size_t>(g);
+            if (seen[gu] != 0U) {
+                throw std::invalid_argument("unpause_lanes_with_actions: duplicate lane");
+            }
+            if (coh.lane_paused[gu] == 0U) {
+                throw std::invalid_argument("unpause_lanes_with_actions: lane is not paused");
+            }
+            const int act = static_cast<int>(mahcu_actions[i]);
+            if (act < 0 || !(act < mahcu::kMaxActions || mahcu::is_fused_riichi_action(act))) {
+                throw std::invalid_argument(
+                    "unpause_lanes_with_actions: invalid non-negative MahCu action required"
+                );
+            }
+            seen[gu] = 1U;
+        }
+        for (int i = 0; i < n; ++i) {
+            const auto gu = static_cast<std::size_t>(lanes[i]);
+            coh.lane_paused[gu] = 0U;
+            coh.lane_alive[gu] = 1U;
+            coh.lane_action[gu] = static_cast<int>(mahcu_actions[i]);
+            if (coh.n_paused > 0) {
+                --coh.n_paused;
+            }
+        }
+    }
+
     void reset_ext_eval(
         std::uint64_t seed,
         int total_games,
@@ -3088,6 +3194,8 @@ public:
             coh.ensure_opp_slabs(new_kind, batch_, pm_en, eps_ra_en);
             coh.n_alive = 0;
             coh.n_quick_bypass = 0;
+            coh.n_paused = 0;
+            coh.lane_paused.assign(static_cast<std::size_t>(batch_), 0U);
             coh.n_hero = 0;
             coh.b_hero = 0;
             coh.n_opp = 0;
@@ -3366,7 +3474,8 @@ public:
         const float* opp_q46_p2,
         int p2_len,
         const std::vector<int>& b_hero_buckets,
-        const std::vector<int>& b_opp_buckets
+        const std::vector<int>& b_opp_buckets,
+        bool allow_pause_neg1 = false
     ) {
         check_cohort(cohort_idx);
         const std::lock_guard<std::mutex> coh_lock(
@@ -3390,7 +3499,7 @@ public:
             return;
         }
 
-        apply_hero_cand_actions(coh, hero_cand_idx, hero_len);
+        apply_hero_cand_actions(coh, hero_cand_idx, hero_len, allow_pause_neg1);
 
         const bool agari_guard = enable_agari_guard_.load(std::memory_order_acquire);
         if (coh.n_opp > 0) {
@@ -3483,7 +3592,8 @@ public:
         int hero_len,
         const std::int32_t* opp_act46_p1,
         const float* opp_q46_p1,
-        int p1_len
+        int p1_len,
+        bool allow_pause_neg1 = false
     ) {
         (void)opp_act46_p1;
         (void)opp_q46_p1;
@@ -3509,7 +3619,7 @@ public:
             );
         }
 
-        apply_hero_cand_actions(coh, hero_cand_idx, hero_len);
+        apply_hero_cand_actions(coh, hero_cand_idx, hero_len, allow_pause_neg1);
 
         if (coh.n_opp > 0) {
             for (int slot = 0; slot < coh.n_opp; ++slot) {
@@ -3544,6 +3654,10 @@ public:
                 coh.p1_opp_slot_of_lane[gu] = -1;
                 coh.p1_next_quick_action[gu] = -1;
                 coh.p1_lane_cls[gu] = 0U;
+                if (coh.lane_paused[gu] != 0U) {
+                    coh.newly_done[gu] = 0U;
+                    continue;
+                }
                 if (coh.p1_is_p2_lane[gu] != 0U) {
                     coh.newly_done[gu] = 0U;
                     continue;
@@ -3774,6 +3888,7 @@ public:
         }
         coh.opp_active_lanes.clear();
         coh.n_alive = 0;
+        coh.n_paused = 0;
         coh.n_quick_bypass = 0;
         coh.n_hero = 0;
         coh.b_hero = 0;
@@ -3797,6 +3912,12 @@ public:
             const mahcu::State& st = coh.states[gu];
             if (coh.lane_quad[gu] < 0 || coh.latched_done[gu] != 0U || st.terminated) {
                 coh.lane_alive[gu] = 0U;
+                continue;
+            }
+            if (coh.lane_paused[gu] != 0U) {
+                coh.lane_alive[gu] = 1U;
+                ++coh.n_alive;
+                ++coh.n_paused;
                 continue;
             }
             coh.lane_alive[gu] = 1U;
@@ -3858,8 +3979,10 @@ public:
 
         const int n_hero = static_cast<int>(coh.hero_nn_lanes.size());
         if (n_hero == 0 && n_nn == 0) {
-            step_commit_refill_locked(coh);
-            prepare_cohort_loop_locked(coh, b_hero_buckets, b_opp_buckets);
+            if (coh.n_quick_bypass > 0) {
+                step_commit_refill_locked(coh);
+                prepare_cohort_loop_locked(coh, b_hero_buckets, b_opp_buckets);
+            }
             return;
         }
 
@@ -3953,7 +4076,8 @@ public:
         const std::int32_t* opp_cand_idx,
         int opp_len,
         const std::vector<int>& b_hero_buckets,
-        const std::vector<int>& b_opp_buckets
+        const std::vector<int>& b_opp_buckets,
+        bool allow_pause_neg1 = false
     ) {
         check_cohort(cohort_idx);
         const std::lock_guard<std::mutex> coh_lock(
@@ -3972,7 +4096,7 @@ public:
             return;
         }
 
-        apply_hero_cand_actions(coh, hero_cand_idx, hero_len);
+        apply_hero_cand_actions(coh, hero_cand_idx, hero_len, allow_pause_neg1);
 
         if (coh.n_opp > 0) {
             if (opp_cand_idx == nullptr || opp_len < coh.n_opp) {
@@ -4184,7 +4308,8 @@ private:
     static void apply_hero_cand_actions(
         ExtCohort& coh,
         const std::int32_t* hero_cand_idx,
-        int hero_len
+        int hero_len,
+        bool allow_pause_neg1 = false
     ) {
         if (coh.n_hero <= 0) {
             return;
@@ -4197,6 +4322,12 @@ private:
         for (int slot = 0; slot < coh.n_hero; ++slot) {
             const auto su = static_cast<std::size_t>(slot);
             const int g = coh.hero_nn_lanes[su];
+            const auto gu = static_cast<std::size_t>(g);
+            if (allow_pause_neg1 && hero_cand_idx[slot] == -1) {
+                coh.lane_paused[gu] = 1U;
+                coh.lane_action[gu] = -1;
+                continue;
+            }
             const int nl = static_cast<int>(coh.hero_legal_counts.ptr[su]);
             int act = -1;
             if (nl > 0) {
@@ -4205,7 +4336,7 @@ private:
                           [su * static_cast<std::size_t>(kExtV72MaxCands) +
                            static_cast<std::size_t>(idx)];
             }
-            coh.lane_action[static_cast<std::size_t>(g)] = act;
+            coh.lane_action[gu] = act;
         }
     }
 
@@ -4216,6 +4347,9 @@ private:
     ) noexcept {
         const auto gu = static_cast<std::size_t>(g);
         coh.newly_done[gu] = 0U;
+        if (coh.lane_paused[gu] != 0U) {
+            return;
+        }
         if (coh.lane_alive[gu] == 0U || coh.lane_quad[gu] < 0 || coh.latched_done[gu] != 0U) {
             return;
         }
@@ -4478,6 +4612,7 @@ private:
                 }
 
                 coh.clear_riichi_snaps_lane(gu);
+                coh.lane_paused[gu] = 0U;
                 if (disable_refill_) {
                     coh.latched_done[gu] = 1U;
                     coh.lane_alive[gu] = 0U;
@@ -5113,7 +5248,7 @@ private:
         constexpr int kMaxQuickIters = 512;
         for (int iter = 0; iter < kMaxQuickIters; ++iter) {
             prepare_cohort_once_locked(coh, b_hero_buckets, b_opp_buckets);
-            if (coh.cohort_done || coh.n_hero > 0 || coh.n_opp > 0) {
+            if (coh.cohort_done || coh.n_hero > 0 || coh.n_opp > 0 || coh.n_quick_bypass == 0) {
                 return;
             }
             step_commit_refill_locked(coh);
@@ -5130,6 +5265,7 @@ private:
         coh.hero_slot_policy.clear();
         coh.opp_active_lanes.clear();
         coh.n_alive = 0;
+        coh.n_paused = 0;
         coh.n_quick_bypass = 0;
         coh.n_hero = 0;
         coh.b_hero = 0;
@@ -5160,6 +5296,11 @@ private:
                     if (coh.lane_quad[gu] < 0 || coh.latched_done[gu] != 0U || st.terminated) {
                         coh.lane_alive[gu] = 0U;
                         lane_cls_scratch_[gu] = 0U;
+                        continue;
+                    }
+                    if (coh.lane_paused[gu] != 0U) {
+                        coh.lane_alive[gu] = 1U;
+                        lane_cls_scratch_[gu] = 5U;
                         continue;
                     }
                     coh.lane_alive[gu] = 1U;
@@ -5219,7 +5360,9 @@ private:
                     continue;
                 }
                 ++coh.n_alive;
-                if (cls == 1U || cls == 4U) {
+                if (cls == 5U) {
+                    ++coh.n_paused;
+                } else if (cls == 1U || cls == 4U) {
                     coh.hero_nn_lanes.push_back(g);
                     if (mixed_mode_) {
                         coh.hero_slot_policy.push_back((cls == 4U) ? 2U : 1U);
@@ -5237,6 +5380,12 @@ private:
                 const mahcu::State& st = coh.states[gu];
                 if (coh.lane_quad[gu] < 0 || coh.latched_done[gu] != 0U || st.terminated) {
                     coh.lane_alive[gu] = 0U;
+                    continue;
+                }
+                if (coh.lane_paused[gu] != 0U) {
+                    coh.lane_alive[gu] = 1U;
+                    ++coh.n_alive;
+                    ++coh.n_paused;
                     continue;
                 }
                 coh.lane_alive[gu] = 1U;
