@@ -1428,6 +1428,7 @@ class V72RlConfig:
 
     # Stage S4 Zero-Init v7.3 wire & new-layer LR warmup knobs (0 overhead when wire_version == 6)
     wire_version: int = 6
+    packed_tok_pub: bool = False  # Opt-in Wave-145 bit-packed tok_pub wire (wire_version in (6, 8))
     v73_new_layer_lr_mult: float = 1.0
     v73_new_layer_warmup_gens: int = 320
 
@@ -1450,6 +1451,24 @@ class V72RlConfig:
             raise ValueError(
                 f"Unsupported wire_version={self.wire_version!r}; "
                 "expected 6 (v7.2), 7 (v7.3), or 8 (v6_ext16)"
+            )
+        if self.packed_tok_pub and int(self.wire_version) not in (
+            WIRE_VERSION_V72,
+            WIRE_VERSION_V8,
+        ):
+            raise ValueError(
+                f"packed_tok_pub=True requires wire_version in (6, 8), got {self.wire_version!r}"
+            )
+        if self.packed_tok_pub and (
+            float(self.frozen_league_frac) > 0.0
+            or (
+                self.league_table_mix is not None
+                and sum(max(float(x), 0.0) for x in self.league_table_mix[1:4]) > 0.0
+            )
+        ):
+            raise ValueError(
+                "packed_tok_pub=True does not support frozen league "
+                "(set frozen_league_frac=0.0 and league_table_mix=None)"
             )
         if self.enable_hyperball and int(self.wire_version) >= WIRE_VERSION_V73:
             raise ValueError(

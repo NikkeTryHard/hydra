@@ -84,6 +84,8 @@ _WORKER_STOP = object()
 VR3_MAX_RIDGE_DIM: int = 64
 VR3_AIVAT_V28_CHANNELS: int = 28
 VR3_OTB_STATE_DIM: int = 11
+TOK_TILE_U32_COLS: int = 384
+TOK_META_ROWS: int = 5
 
 
 def _close_all_tv_rings_atexit() -> None:
@@ -360,11 +362,12 @@ def crit_slab_out_shardings(
     device: jax.Device | jax.sharding.Sharding,
     *,
     has_v73_ext: bool = False,
+    packed_tok_pub: bool = False,
 ) -> CriticReplayGroup:
     """Output layout spec pinning 4D BF16 token slabs to `{3,2,1,0:T(8,128)(2,1)}`."""
     tok_fmt = tpu_tok_bf16_format(device)
     return CriticReplayGroup(
-        tok_pub_bf16=tok_fmt,  # type: ignore[arg-type]
+        tok_pub_bf16=None if packed_tok_pub else tok_fmt,  # type: ignore[arg-type]
         priv_extra_bf16=tok_fmt,  # type: ignore[arg-type]
         events_u32=None,  # type: ignore[arg-type]
         event_lens=None,  # type: ignore[arg-type]
@@ -376,6 +379,8 @@ def crit_slab_out_shardings(
         tok_ext_bf16=tok_fmt if has_v73_ext else None,  # type: ignore[arg-type]
         chosen_cand_feat_bf16=None,  # type: ignore[arg-type]
         u4_act=None,  # type: ignore[arg-type]
+        tok_tile_u32=None,  # type: ignore[arg-type]
+        tok_meta_bf16=tok_fmt if packed_tok_pub else None,  # type: ignore[arg-type]
     )
 
 
@@ -384,13 +389,14 @@ def get_slab_update_slot_jit(
     *,
     has_v73_ext: bool = False,
     has_u4_act: bool = False,
+    packed_tok_pub: bool = False,
 ) -> Any:
-    """Return layout-preserving donated `_slab_update_slot_jit` cached per (device, has_v73_ext, has_u4_act)."""
-    key = (device, bool(has_v73_ext), bool(has_u4_act))
+    """Return layout-preserving donated `_slab_update_slot_jit` cached per (device, has_v73_ext, has_u4_act, packed_tok_pub)."""
+    key = (device, bool(has_v73_ext), bool(has_u4_act), bool(packed_tok_pub))
     fn = _SLAB_UPDATE_JIT_CACHE.get(key)
     if fn is not None:
         return fn
-    out_s = crit_slab_out_shardings(device, has_v73_ext=has_v73_ext)
+    out_s = crit_slab_out_shardings(device, has_v73_ext=has_v73_ext, packed_tok_pub=packed_tok_pub)
 
     @jax.jit(donate_argnums=(0,), out_shardings=out_s)
     def _slab_update_slot_jit(
@@ -447,10 +453,35 @@ def _tv_ring_update_chunk_jit(
     )
 
 
+@jax.jit(donate_argnums=(0,))
+def _tv_ring_update_chunk_packed_jit(
+    ring: tuple[jax.Array, ...],
+    chunk_raw: tuple[jax.Array, ...],
+    start_idx: jax.Array,
+) -> tuple[jax.Array, ...]:
+    """In-place donated HBM delta update for bit-packed `(tok_tile_u32, tok_meta_u16, ...)` TV ring."""
+    c_items: tuple[jax.Array, ...] = (
+        chunk_raw[0],
+        lax.bitcast_convert_type(chunk_raw[1], jnp.bfloat16),
+        lax.bitcast_convert_type(chunk_raw[2], jnp.bfloat16),
+        chunk_raw[3],
+        chunk_raw[4],
+        chunk_raw[5],
+        chunk_raw[6],
+        chunk_raw[7],
+    ) + tuple(
+        lax.bitcast_convert_type(c, jnp.bfloat16) if c.dtype == jnp.uint16 else c
+        for c in chunk_raw[8:]
+    )
+    return tuple(
+        lax.dynamic_update_slice_in_dim(r, c, start_idx, axis=0) for r, c in zip(ring, c_items)
+    )
+
+
 class CriticReplayGroup(NamedTuple):
     """Compact critic-only microbatch group kept resident in TPU HBM."""
 
-    tok_pub_bf16: jax.Array  # [B_micro, 39, 128] bf16
+    tok_pub_bf16: jax.Array | None  # [B_micro, 39, 128] bf16 (None when packed_tok_pub=True)
     priv_extra_bf16: jax.Array  # [B_micro, 39, 16] bf16
     events_u32: jax.Array  # [B_micro, max_events] u32 (72 for v6, 96 for v7)
     event_lens: jax.Array  # [B_micro] i32
@@ -462,6 +493,8 @@ class CriticReplayGroup(NamedTuple):
     tok_ext_bf16: jax.Array | None = None  # [B_micro, 39, 16] bf16 (v7.3 only)
     chosen_cand_feat_bf16: jax.Array | None = None  # [B_micro, 16] bf16 (v7.3 only)
     u4_act: jax.Array | None = None  # [B_micro, 4] f32 (multi-utility only)
+    tok_tile_u32: jax.Array | None = None  # [B_micro, 384] u32 (packed_tok_pub=True)
+    tok_meta_bf16: jax.Array | None = None  # [B_micro, 5, 128] bf16 (packed_tok_pub=True)
 
 
 class CriticReplayRing:
@@ -552,8 +585,10 @@ class ContiguousCriticReplayRing:
         if self.max_gens <= 0:
             return 0
         G = self.groups_per_gen
-        assert int(gen_slab.tok_pub_bf16.shape[0]) == G, (
-            f"Expected {G} groups in gen_slab, got {gen_slab.tok_pub_bf16.shape[0]}"
+        is_packed = (gen_slab.tok_tile_u32 is not None) and (gen_slab.tok_meta_bf16 is not None)
+        ref_arr = gen_slab.tok_tile_u32 if is_packed else gen_slab.tok_pub_bf16
+        assert ref_arr is not None and int(ref_arr.shape[0]) == G, (
+            f"Expected {G} groups in gen_slab, got {None if ref_arr is None else ref_arr.shape[0]}"
         )
         if self._slab is None or self._device != device:
             total = self.max_gens * G
@@ -569,7 +604,9 @@ class ContiguousCriticReplayRing:
                 )
             leaf_specs = jax.tree.map(lambda x: ((total,) + x.shape[1:], x.dtype), gen_slab)
             has_v73_ext = gen_slab.tok_ext_bf16 is not None
-            out_s = crit_slab_out_shardings(device, has_v73_ext=has_v73_ext)
+            out_s = crit_slab_out_shardings(
+                device, has_v73_ext=has_v73_ext, packed_tok_pub=is_packed
+            )
 
             @jax.jit(out_shardings=out_s)
             def _alloc_slab_jit() -> CriticReplayGroup:
@@ -597,6 +634,7 @@ class ContiguousCriticReplayRing:
             device,
             has_v73_ext=(gen_slab.tok_ext_bf16 is not None),
             has_u4_act=(gen_slab.u4_act is not None),
+            packed_tok_pub=is_packed,
         )
         self._slab = upd_fn(self._slab, gen_slab, start_g)
         self._last_written_slot = slot
@@ -653,6 +691,7 @@ class TerminalVerifiedRing:
         multi_utility: bool = False,
         uniform_train: bool = False,
         use_cpp_bridge: bool = True,
+        packed_tok_pub: bool = False,
     ) -> None:
         self.C = int(num_cohorts)
         self.Bc = int(batch_per_cohort)
@@ -666,6 +705,7 @@ class TerminalVerifiedRing:
         self.c_tv = float(max(c_tv, 0.0))
         self.crn_group = int(crn_group)
         self.wire_version = int(wire_version)
+        self.packed_tok_pub: bool = bool(packed_tok_pub)
         self.has_tok_ext = wire_has_tok_ext(self.wire_version)
         self.has_cand_feat = wire_has_cand_feat(self.wire_version)
         self.has_v73_wire = self.has_cand_feat
@@ -676,7 +716,18 @@ class TerminalVerifiedRing:
         # Dynamic growable flat pending slab pool (zero per-lane cap truncation, zero overflow!)
         init_pool = max(8 * self.L, 512)
         self._pool_cap = init_pool
-        self._pool_tok_pub = np.zeros((init_pool, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16)
+        if self.packed_tok_pub:
+            self._pool_tok_pub = np.empty((0, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16)
+            self._pool_tok_tile: np.ndarray | None = np.zeros(
+                (init_pool, TOK_TILE_U32_COLS), dtype=np.uint32
+            )
+            self._pool_tok_meta: np.ndarray | None = np.zeros(
+                (init_pool, TOK_META_ROWS, PUBLIC_WIRE_WIDTH), dtype=np.uint16
+            )
+        else:
+            self._pool_tok_pub = np.zeros((init_pool, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16)
+            self._pool_tok_tile = None
+            self._pool_tok_meta = None
         self._pool_priv_ex = np.zeros((init_pool, SEQ_LEN, PRIV_EXTRA_COLS), dtype=np.uint16)
         self._pool_events = np.zeros((init_pool, self.max_events), dtype=np.uint32)
         self._pool_ev_lens = np.zeros((init_pool,), dtype=np.int32)
@@ -708,7 +759,18 @@ class TerminalVerifiedRing:
         self.pend_overflow_count: int = 0
 
         # Verified training ring (`train_ring`, v_* ONLY; strictly non-heldout lanes!)
-        self.v_tok_pub = np.zeros((self.cap, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16)
+        if self.packed_tok_pub:
+            self.v_tok_pub = np.empty((0, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16)
+            self.v_tok_tile: np.ndarray | None = np.zeros(
+                (self.cap, TOK_TILE_U32_COLS), dtype=np.uint32
+            )
+            self.v_tok_meta: np.ndarray | None = np.zeros(
+                (self.cap, TOK_META_ROWS, PUBLIC_WIRE_WIDTH), dtype=np.uint16
+            )
+        else:
+            self.v_tok_pub = np.zeros((self.cap, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16)
+            self.v_tok_tile = None
+            self.v_tok_meta = None
         self.v_priv_ex = np.zeros((self.cap, SEQ_LEN, PRIV_EXTRA_COLS), dtype=np.uint16)
         self.v_events = np.zeros((self.cap, self.max_events), dtype=np.uint32)
         self.v_ev_lens = np.zeros((self.cap,), dtype=np.int32)
@@ -742,7 +804,18 @@ class TerminalVerifiedRing:
         self.verified_total = 0
 
         # Dedicated strictly held-out uniform calibration ring (`calib_ring`, u_* ONLY; 0.00% leakage!)
-        self.u_tok_pub = np.zeros((self.unif_cap, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16)
+        if self.packed_tok_pub:
+            self.u_tok_pub = np.empty((0, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16)
+            self.u_tok_tile: np.ndarray | None = np.zeros(
+                (self.unif_cap, TOK_TILE_U32_COLS), dtype=np.uint32
+            )
+            self.u_tok_meta: np.ndarray | None = np.zeros(
+                (self.unif_cap, TOK_META_ROWS, PUBLIC_WIRE_WIDTH), dtype=np.uint16
+            )
+        else:
+            self.u_tok_pub = np.zeros((self.unif_cap, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16)
+            self.u_tok_tile = None
+            self.u_tok_meta = None
         self.u_priv_ex = np.zeros((self.unif_cap, SEQ_LEN, PRIV_EXTRA_COLS), dtype=np.uint16)
         self.u_events = np.zeros((self.unif_cap, self.max_events), dtype=np.uint32)
         self.u_ev_lens = np.zeros((self.unif_cap,), dtype=np.int32)
@@ -775,20 +848,17 @@ class TerminalVerifiedRing:
         self._eye4 = np.eye(4, dtype=np.float32)
 
         prefault_arrs: list[np.ndarray] = [
-            self._pool_tok_pub,
             self._pool_priv_ex,
             self._pool_events,
             self._pool_ev_lens,
             self._pool_ch_desc,
             self._pool_seat,
-            self.v_tok_pub,
             self.v_priv_ex,
             self.v_events,
             self.v_ev_lens,
             self.v_ch_desc,
             self.v_ret,
             self.v_rk4,
-            self.u_tok_pub,
             self.u_priv_ex,
             self.u_events,
             self.u_ev_lens,
@@ -796,6 +866,27 @@ class TerminalVerifiedRing:
             self.u_ret,
             self.u_rk4,
         ]
+        if self.packed_tok_pub:
+            assert (
+                self._pool_tok_tile is not None
+                and self._pool_tok_meta is not None
+                and self.v_tok_tile is not None
+                and self.v_tok_meta is not None
+                and self.u_tok_tile is not None
+                and self.u_tok_meta is not None
+            )
+            prefault_arrs.extend(
+                [
+                    self._pool_tok_tile,
+                    self._pool_tok_meta,
+                    self.v_tok_tile,
+                    self.v_tok_meta,
+                    self.u_tok_tile,
+                    self.u_tok_meta,
+                ]
+            )
+        else:
+            prefault_arrs.extend([self._pool_tok_pub, self.v_tok_pub, self.u_tok_pub])
         if self.has_tok_ext:
             assert (
                 self._pool_tok_ext is not None
@@ -862,7 +953,7 @@ class TerminalVerifiedRing:
         self._self_wref: weakref.ReferenceType[TerminalVerifiedRing] | None = None
         self._cpp_bridge: Any = (
             _TvHostRingBridge(self.u4)
-            if (use_cpp_bridge and _TvHostRingBridge is not None)
+            if (use_cpp_bridge and (not self.packed_tok_pub) and _TvHostRingBridge is not None)
             else None
         )
         if self._cpp_bridge is not None:
@@ -1046,7 +1137,12 @@ class TerminalVerifiedRing:
             ext = np.zeros((pad,) + a.shape[1:], dtype=a.dtype)
             return np.concatenate([a, ext], axis=0)
 
-        self._pool_tok_pub = _extend(self._pool_tok_pub)
+        if self.packed_tok_pub:
+            assert self._pool_tok_tile is not None and self._pool_tok_meta is not None
+            self._pool_tok_tile = _extend(self._pool_tok_tile)
+            self._pool_tok_meta = _extend(self._pool_tok_meta)
+        else:
+            self._pool_tok_pub = _extend(self._pool_tok_pub)
         self._pool_priv_ex = _extend(self._pool_priv_ex)
         self._pool_events = _extend(self._pool_events)
         self._pool_ev_lens = _extend(self._pool_ev_lens)
@@ -1241,7 +1337,10 @@ class TerminalVerifiedRing:
         self,
         cohort: int,
         idx: np.ndarray,  # [n_take] i32
-        tok_sub: np.ndarray,  # [n_take, 39, 128] u16
+        tok_sub: np.ndarray
+        | tuple[
+            np.ndarray, np.ndarray
+        ],  # [n_take, 39, 128] u16 OR (tile [N,384] u32, meta [N,5,128] u16)
         priv_sub: np.ndarray,  # [n_take, 39, 16] u16
         ev_sub: np.ndarray,  # [n_take, max_events] u32
         el_sub: np.ndarray,  # [n_take] i32
@@ -1268,7 +1367,18 @@ class TerminalVerifiedRing:
         for g_i, sl_i in zip(idx.tolist(), slots.tolist()):
             pend[base + g_i].append(sl_i)
 
-        self._pool_tok_pub[slots] = tok_sub
+        if self.packed_tok_pub:
+            assert (
+                isinstance(tok_sub, tuple)
+                and len(tok_sub) == 2
+                and self._pool_tok_tile is not None
+                and self._pool_tok_meta is not None
+            )
+            self._pool_tok_tile[slots] = tok_sub[0]
+            self._pool_tok_meta[slots] = tok_sub[1]
+        else:
+            assert isinstance(tok_sub, np.ndarray)
+            self._pool_tok_pub[slots] = tok_sub
         self._pool_priv_ex[slots] = priv_sub
         self._pool_events[slots] = ev_sub
         self._pool_ev_lens[slots] = el_sub
@@ -1328,6 +1438,11 @@ class TerminalVerifiedRing:
         (0 intermediate scratch arrays, 0 NumPy scatters) on native `MahCuTpuPool`, with an
         atomic `-1` free-slot exhaustion grow+rebind retry and automatic legacy fallback for mocks.
         """
+        if self.packed_tok_pub:
+            raise ValueError(
+                "TerminalVerifiedRing(packed_tok_pub=True) does not support capture_uniform_cpp_into "
+                "(use select_capture_indices + store_captured_rows with (tok_tile_u32, tok_meta_u16))"
+            )
         ch_arg = (
             ch_local
             if (ch_local.dtype == _DTYPE_I32 and ch_local.flags.c_contiguous)
@@ -1520,7 +1635,7 @@ class TerminalVerifiedRing:
     def capture_step(
         self,
         cohort: int,
-        tok_pub_u16: np.ndarray,  # [Bc, 39, 128]
+        tok_pub_u16: np.ndarray | tuple[np.ndarray, np.ndarray],  # [Bc, 39, 128] or (tile, meta)
         priv_extra_u16: np.ndarray,  # [Bc, 39, 16]
         events_u32: np.ndarray,  # [Bc, max_events]
         event_lens: np.ndarray,  # [Bc]
@@ -1536,15 +1651,31 @@ class TerminalVerifiedRing:
         u4_act: np.ndarray | None = None,  # optional [Bc, 4] f32 (multi-utility)
     ) -> None:
         """Horizon-independent stratified Bernoulli capture into zero-cap flat pending pool."""
+        if self.packed_tok_pub:
+            if not (isinstance(tok_pub_u16, tuple) and len(tok_pub_u16) == 2):
+                raise ValueError(
+                    "TerminalVerifiedRing(packed_tok_pub=True).capture_step expects "
+                    "tok_pub_u16=(tok_tile_u32, tok_meta_u16)"
+                )
+        elif not isinstance(tok_pub_u16, np.ndarray):
+            raise ValueError(
+                "TerminalVerifiedRing(packed_tok_pub=False).capture_step expects "
+                "an unpacked tok_pub_u16 ndarray"
+            )
         idx = self.select_capture_indices(
             cohort, legal_counts, call_opp, riichi_opp, hero_mask=hero_mask
         )
         if idx.size == 0:
             return
+        tok_sub: np.ndarray | tuple[np.ndarray, np.ndarray] = (
+            (tok_pub_u16[0][idx], tok_pub_u16[1][idx])
+            if isinstance(tok_pub_u16, tuple)
+            else tok_pub_u16[idx]
+        )
         self.store_captured_rows(
             cohort,
             idx,
-            tok_pub_u16[idx],
+            tok_sub,
             priv_extra_u16[idx],
             events_u32[idx],
             event_lens[idx],
@@ -1559,7 +1690,7 @@ class TerminalVerifiedRing:
         self,
         pool_slots: np.ndarray,
         ranks_per_entry: np.ndarray,
-        dst_tok: np.ndarray,
+        dst_tok: np.ndarray | tuple[np.ndarray, np.ndarray],
         dst_priv: np.ndarray,
         dst_ev: np.ndarray,
         dst_evl: np.ndarray,
@@ -1577,8 +1708,8 @@ class TerminalVerifiedRing:
         if n_all == 0:
             return cur_ptr, cur_fill, 0
         bridge = self._cpp_bridge
-        is_v_ring = dst_tok is self.v_tok_pub
-        is_u_ring = dst_tok is self.u_tok_pub
+        is_v_ring = (not self.packed_tok_pub) and (dst_tok is self.v_tok_pub)
+        is_u_ring = (not self.packed_tok_pub) and (dst_tok is self.u_tok_pub)
         if (
             bridge is not None
             and (is_v_ring or is_u_ring)
@@ -1638,7 +1769,17 @@ class TerminalVerifiedRing:
 
         if wp_eff + n_eff <= ring_cap:
             sl = slice(wp_eff, wp_eff + n_eff)
-            dst_tok[sl] = self._pool_tok_pub[eff_slots]
+            if self.packed_tok_pub:
+                assert (
+                    isinstance(dst_tok, tuple)
+                    and self._pool_tok_tile is not None
+                    and self._pool_tok_meta is not None
+                )
+                dst_tok[0][sl] = self._pool_tok_tile[eff_slots]
+                dst_tok[1][sl] = self._pool_tok_meta[eff_slots]
+            else:
+                assert isinstance(dst_tok, np.ndarray)
+                dst_tok[sl] = self._pool_tok_pub[eff_slots]
             dst_priv[sl] = self._pool_priv_ex[eff_slots]
             dst_ev[sl] = self._pool_events[eff_slots]
             dst_evl[sl] = self._pool_ev_lens[eff_slots]
@@ -1658,7 +1799,20 @@ class TerminalVerifiedRing:
             n2 = n_eff - n1
             f1, f2 = eff_slots[:n1], eff_slots[n1:]
             s1, s2 = slice(wp_eff, ring_cap), slice(0, n2)
-            dst_tok[s1] = self._pool_tok_pub[f1]
+            if self.packed_tok_pub:
+                assert (
+                    isinstance(dst_tok, tuple)
+                    and self._pool_tok_tile is not None
+                    and self._pool_tok_meta is not None
+                )
+                dst_tok[0][s1] = self._pool_tok_tile[f1]
+                dst_tok[1][s1] = self._pool_tok_meta[f1]
+                dst_tok[0][s2] = self._pool_tok_tile[f2]
+                dst_tok[1][s2] = self._pool_tok_meta[f2]
+            else:
+                assert isinstance(dst_tok, np.ndarray)
+                dst_tok[s1] = self._pool_tok_pub[f1]
+                dst_tok[s2] = self._pool_tok_pub[f2]
             dst_priv[s1] = self._pool_priv_ex[f1]
             dst_ev[s1] = self._pool_events[f1]
             dst_evl[s1] = self._pool_ev_lens[f1]
@@ -1666,7 +1820,6 @@ class TerminalVerifiedRing:
             dst_ret[s1] = ret[:n1]
             dst_rk4[s1] = rel_oh[:n1]
 
-            dst_tok[s2] = self._pool_tok_pub[f2]
             dst_priv[s2] = self._pool_priv_ex[f2]
             dst_ev[s2] = self._pool_events[f2]
             dst_evl[s2] = self._pool_ev_lens[f2]
@@ -1789,10 +1942,15 @@ class TerminalVerifiedRing:
 
         committed = 0
         if ho_off > 0:
+            u_dst_tok: np.ndarray | tuple[np.ndarray, np.ndarray] = (
+                (self.u_tok_tile, self.u_tok_meta)  # type: ignore[assignment]
+                if self.packed_tok_pub
+                else self.u_tok_pub
+            )
             self.u_ptr, self.u_fill, n_u = self._write_ring_batch(
                 ho_slots_buf[:ho_off],
                 ho_rk4_buf[:ho_off],
-                self.u_tok_pub,
+                u_dst_tok,
                 self.u_priv_ex,
                 self.u_events,
                 self.u_ev_lens,
@@ -1811,10 +1969,15 @@ class TerminalVerifiedRing:
 
         if tr_off > 0:
             wp_before = self.v_ptr
+            v_dst_tok: np.ndarray | tuple[np.ndarray, np.ndarray] = (
+                (self.v_tok_tile, self.v_tok_meta)  # type: ignore[assignment]
+                if self.packed_tok_pub
+                else self.v_tok_pub
+            )
             self.v_ptr, self.v_fill, n_v = self._write_ring_batch(
                 tr_slots_buf[:tr_off],
                 tr_rk4_buf[:tr_off],
-                self.v_tok_pub,
+                v_dst_tok,
                 self.v_priv_ex,
                 self.v_events,
                 self.v_ev_lens,
@@ -1850,14 +2013,12 @@ class TerminalVerifiedRing:
         try:
             with tmp.open("wb") as fh:
                 save_kw: dict[str, np.ndarray] = {
-                    "v_tok_pub": self.v_tok_pub[:vf],
                     "v_priv_ex": self.v_priv_ex[:vf],
                     "v_events": self.v_events[:vf],
                     "v_ev_lens": self.v_ev_lens[:vf],
                     "v_ch_desc": self.v_ch_desc[:vf],
                     "v_ret": self.v_ret[:vf],
                     "v_rk4": self.v_rk4[:vf],
-                    "u_tok_pub": self.u_tok_pub[:uf],
                     "u_priv_ex": self.u_priv_ex[:uf],
                     "u_events": self.u_events[:uf],
                     "u_ev_lens": self.u_ev_lens[:uf],
@@ -1874,10 +2035,25 @@ class TerminalVerifiedRing:
                             self.u_committed_total,
                             self.verified_total,
                             self.wire_version,
+                            int(self.packed_tok_pub),
                         ],
                         dtype=np.int64,
                     ),
                 }
+                if self.packed_tok_pub:
+                    assert (
+                        self.v_tok_tile is not None
+                        and self.v_tok_meta is not None
+                        and self.u_tok_tile is not None
+                        and self.u_tok_meta is not None
+                    )
+                    save_kw["v_tok_tile"] = self.v_tok_tile[:vf]
+                    save_kw["v_tok_meta"] = self.v_tok_meta[:vf]
+                    save_kw["u_tok_tile"] = self.u_tok_tile[:uf]
+                    save_kw["u_tok_meta"] = self.u_tok_meta[:uf]
+                else:
+                    save_kw["v_tok_pub"] = self.v_tok_pub[:vf]
+                    save_kw["u_tok_pub"] = self.u_tok_pub[:uf]
                 if self.has_tok_ext:
                     assert self.v_tok_ext is not None and self.u_tok_ext is not None
                     save_kw["v_tok_ext"] = self.v_tok_ext[:vf]
@@ -1919,20 +2095,60 @@ class TerminalVerifiedRing:
         """
         with np.load(str(path), allow_pickle=False) as z:
             meta = z["meta"]
+            saved_packed = (
+                bool(int(meta[8]))
+                if len(meta) >= 9
+                else (("v_tok_tile" in z.files) or ("u_tok_tile" in z.files))
+            )
+            if saved_packed != self.packed_tok_pub:
+                print(
+                    f"[TV-RING WARN] Skipping incompatible {path} "
+                    f"(saved packed_tok_pub={saved_packed} != expected {self.packed_tok_pub}); "
+                    "resetting TV rings cleanly.",
+                    flush=True,
+                )
+                self.v_fill = 0
+                self.v_ptr = 0
+                self.u_fill = 0
+                self.u_ptr = 0
+                self._dev_cache = None
+                self._v_dirty_count = 0
+                self._v_dirty_start = 0
+                return False
             vf = min(int(meta[0]), self.cap, int(z["v_ret"].shape[0]))
             uf = min(int(meta[3]), self.unif_cap, int(z["u_ret"].shape[0]))
             exp_checks: list[tuple[str, tuple[int, ...], bool]] = [
-                ("v_tok_pub", self.v_tok_pub.shape[1:], vf > 0),
                 ("v_priv_ex", self.v_priv_ex.shape[1:], vf > 0),
                 ("v_events", self.v_events.shape[1:], vf > 0),
                 ("v_ch_desc", self.v_ch_desc.shape[1:], vf > 0),
                 ("v_rk4", self.v_rk4.shape[1:], vf > 0),
-                ("u_tok_pub", self.u_tok_pub.shape[1:], uf > 0),
                 ("u_priv_ex", self.u_priv_ex.shape[1:], uf > 0),
                 ("u_events", self.u_events.shape[1:], uf > 0),
                 ("u_ch_desc", self.u_ch_desc.shape[1:], uf > 0),
                 ("u_rk4", self.u_rk4.shape[1:], uf > 0),
             ]
+            if self.packed_tok_pub:
+                assert (
+                    self.v_tok_tile is not None
+                    and self.v_tok_meta is not None
+                    and self.u_tok_tile is not None
+                    and self.u_tok_meta is not None
+                )
+                exp_checks.extend(
+                    [
+                        ("v_tok_tile", self.v_tok_tile.shape[1:], vf > 0),
+                        ("v_tok_meta", self.v_tok_meta.shape[1:], vf > 0),
+                        ("u_tok_tile", self.u_tok_tile.shape[1:], uf > 0),
+                        ("u_tok_meta", self.u_tok_meta.shape[1:], uf > 0),
+                    ]
+                )
+            else:
+                exp_checks.extend(
+                    [
+                        ("v_tok_pub", self.v_tok_pub.shape[1:], vf > 0),
+                        ("u_tok_pub", self.u_tok_pub.shape[1:], uf > 0),
+                    ]
+                )
             if self.has_tok_ext:
                 assert self.v_tok_ext is not None and self.u_tok_ext is not None
                 exp_checks.extend(
@@ -1994,7 +2210,12 @@ class TerminalVerifiedRing:
             repriced_v = 0
             repriced_u = 0
             if vf > 0:
-                self.v_tok_pub[:vf] = z["v_tok_pub"][:vf]
+                if self.packed_tok_pub:
+                    assert self.v_tok_tile is not None and self.v_tok_meta is not None
+                    self.v_tok_tile[:vf] = z["v_tok_tile"][:vf]
+                    self.v_tok_meta[:vf] = z["v_tok_meta"][:vf]
+                else:
+                    self.v_tok_pub[:vf] = z["v_tok_pub"][:vf]
                 self.v_priv_ex[:vf] = z["v_priv_ex"][:vf]
                 self.v_events[:vf] = z["v_events"][:vf]
                 self.v_ev_lens[:vf] = z["v_ev_lens"][:vf]
@@ -2031,7 +2252,12 @@ class TerminalVerifiedRing:
                             np.float32, copy=False
                         )
             if uf > 0:
-                self.u_tok_pub[:uf] = z["u_tok_pub"][:uf]
+                if self.packed_tok_pub:
+                    assert self.u_tok_tile is not None and self.u_tok_meta is not None
+                    self.u_tok_tile[:uf] = z["u_tok_tile"][:uf]
+                    self.u_tok_meta[:uf] = z["u_tok_meta"][:uf]
+                else:
+                    self.u_tok_pub[:uf] = z["u_tok_pub"][:uf]
                 self.u_priv_ex[:uf] = z["u_priv_ex"][:uf]
                 self.u_events[:uf] = z["u_events"][:uf]
                 self.u_ev_lens[:uf] = z["u_ev_lens"][:uf]
@@ -2100,6 +2326,11 @@ class TerminalVerifiedRing:
         ch_cf_arr: np.ndarray | None = None,
         u4_act_arr: np.ndarray | None = None,
     ) -> tuple[jax.Array, ...]:
+        if self.packed_tok_pub:
+            raise ValueError(
+                "TerminalVerifiedRing(packed_tok_pub=True) requires split-stem helpers "
+                "(sample_train_batch_split / sample_uniform_eval_batch_split / sync_verified_to_device)"
+            )
         items: tuple[np.ndarray, ...] = (
             tok_pub_arr[idx],
             priv_ex_arr[idx],
@@ -2144,7 +2375,7 @@ class TerminalVerifiedRing:
     def _put_indices_split(
         self,
         idx: np.ndarray,
-        tok_pub_arr: np.ndarray,
+        tok_pub_arr: np.ndarray | tuple[np.ndarray, np.ndarray],
         priv_ex_arr: np.ndarray,
         ev_arr: np.ndarray,
         evl_arr: np.ndarray,
@@ -2156,16 +2387,30 @@ class TerminalVerifiedRing:
         ch_cf_arr: np.ndarray | None = None,
         u4_act_arr: np.ndarray | None = None,
     ) -> tuple[jax.Array, ...]:
-        """Transfer split-stem (tok_pub_bf16, priv_ex_bf16, ...) directly as bf16 (zero bitcast launches!)."""
-        items: tuple[np.ndarray, ...] = (
-            tok_pub_arr[idx].view(_BF16_NP_DTYPE),
-            priv_ex_arr[idx].view(_BF16_NP_DTYPE),
-            ev_arr[idx],
-            evl_arr[idx],
-            desc_arr[idx],
-            ret_arr[idx],
-            rk4_arr[idx],
-        )
+        """Transfer split-stem (tok_pub_bf16 | (tok_tile_u32, tok_meta_bf16), priv_ex_bf16, ...) directly."""
+        if self.packed_tok_pub:
+            assert isinstance(tok_pub_arr, tuple) and len(tok_pub_arr) == 2
+            items: tuple[np.ndarray, ...] = (
+                tok_pub_arr[0][idx],
+                tok_pub_arr[1][idx].view(_BF16_NP_DTYPE),
+                priv_ex_arr[idx].view(_BF16_NP_DTYPE),
+                ev_arr[idx],
+                evl_arr[idx],
+                desc_arr[idx],
+                ret_arr[idx],
+                rk4_arr[idx],
+            )
+        else:
+            assert isinstance(tok_pub_arr, np.ndarray)
+            items = (
+                tok_pub_arr[idx].view(_BF16_NP_DTYPE),
+                priv_ex_arr[idx].view(_BF16_NP_DTYPE),
+                ev_arr[idx],
+                evl_arr[idx],
+                desc_arr[idx],
+                ret_arr[idx],
+                rk4_arr[idx],
+            )
         if self.has_tok_ext and tok_ext_arr is not None:
             items = items + (tok_ext_arr[idx].view(_BF16_NP_DTYPE),)
         if self.has_cand_feat and ch_cf_arr is not None:
@@ -2191,15 +2436,28 @@ class TerminalVerifiedRing:
             or self._dev_cache_device != device
             or self._v_dirty_count >= self.cap
         ):
-            full_vals: tuple[Any, ...] = (
-                self.v_tok_pub.view(_BF16_NP_DTYPE),
-                self.v_priv_ex.view(_BF16_NP_DTYPE),
-                self.v_events,
-                self.v_ev_lens,
-                self.v_ch_desc,
-                self.v_ret,
-                self.v_rk4,
-            )
+            if self.packed_tok_pub:
+                assert self.v_tok_tile is not None and self.v_tok_meta is not None
+                full_vals: tuple[Any, ...] = (
+                    self.v_tok_tile,
+                    self.v_tok_meta.view(_BF16_NP_DTYPE),
+                    self.v_priv_ex.view(_BF16_NP_DTYPE),
+                    self.v_events,
+                    self.v_ev_lens,
+                    self.v_ch_desc,
+                    self.v_ret,
+                    self.v_rk4,
+                )
+            else:
+                full_vals = (
+                    self.v_tok_pub.view(_BF16_NP_DTYPE),
+                    self.v_priv_ex.view(_BF16_NP_DTYPE),
+                    self.v_events,
+                    self.v_ev_lens,
+                    self.v_ch_desc,
+                    self.v_ret,
+                    self.v_rk4,
+                )
             if self.has_tok_ext:
                 assert self.v_tok_ext is not None
                 full_vals = full_vals + (self.v_tok_ext.view(_BF16_NP_DTYPE),)
@@ -2235,21 +2493,43 @@ class TerminalVerifiedRing:
                 spans.append((0, rem))
 
         ring = self._dev_cache
-        n_fields = 7 + int(self.has_tok_ext) + int(self.has_cand_feat) + int(self.has_multi_utility)
+        base_fields = 8 if self.packed_tok_pub else 7
+        n_fields = (
+            base_fields
+            + int(self.has_tok_ext)
+            + int(self.has_cand_feat)
+            + int(self.has_multi_utility)
+        )
+        upd_jit = (
+            _tv_ring_update_chunk_packed_jit if self.packed_tok_pub else _tv_ring_update_chunk_jit
+        )
         for s_lo, s_hi in spans:
             cur = s_lo
             while cur < s_hi:
                 p = min(cur, self.cap - chunk)
                 sl = slice(p, p + chunk)
-                chunk_vals: tuple[Any, ...] = (
-                    self.v_tok_pub[sl],
-                    self.v_priv_ex[sl],
-                    self.v_events[sl],
-                    self.v_ev_lens[sl],
-                    self.v_ch_desc[sl],
-                    self.v_ret[sl],
-                    self.v_rk4[sl],
-                )
+                if self.packed_tok_pub:
+                    assert self.v_tok_tile is not None and self.v_tok_meta is not None
+                    chunk_vals: tuple[Any, ...] = (
+                        self.v_tok_tile[sl],
+                        self.v_tok_meta[sl],
+                        self.v_priv_ex[sl],
+                        self.v_events[sl],
+                        self.v_ev_lens[sl],
+                        self.v_ch_desc[sl],
+                        self.v_ret[sl],
+                        self.v_rk4[sl],
+                    )
+                else:
+                    chunk_vals = (
+                        self.v_tok_pub[sl],
+                        self.v_priv_ex[sl],
+                        self.v_events[sl],
+                        self.v_ev_lens[sl],
+                        self.v_ch_desc[sl],
+                        self.v_ret[sl],
+                        self.v_rk4[sl],
+                    )
                 if self.has_tok_ext:
                     assert self.v_tok_ext is not None
                     chunk_vals = chunk_vals + (self.v_tok_ext[sl],)
@@ -2260,7 +2540,7 @@ class TerminalVerifiedRing:
                     assert self.v_u4_act is not None
                     chunk_vals = chunk_vals + (self.v_u4_act[sl],)
                 c_raw_p = _put_safe(chunk_vals + (np.int32(p),))
-                ring = _tv_ring_update_chunk_jit(ring, c_raw_p[:n_fields], c_raw_p[n_fields])
+                ring = upd_jit(ring, c_raw_p[:n_fields], c_raw_p[n_fields])
                 self._sync_delta_chunks += 1
                 cur = p + chunk
 
@@ -2288,11 +2568,16 @@ class TerminalVerifiedRing:
         )
 
     def sample_train_batch_split(self, batch_size: int, device: jax.Device):
-        """Sample split-stem (tok_pub_bf16, priv_ex_bf16, ...) training batch with zero concat."""
+        """Sample split-stem (tok_pub_bf16 | (tok_tile_u32, tok_meta_bf16), priv_ex_bf16, ...) training batch."""
         idx = self.rng.integers(0, self.v_fill, size=batch_size)
+        v_tok: np.ndarray | tuple[np.ndarray, np.ndarray] = (
+            (self.v_tok_tile, self.v_tok_meta)  # type: ignore[assignment]
+            if self.packed_tok_pub
+            else self.v_tok_pub
+        )
         return self._put_indices_split(
             idx,
-            self.v_tok_pub,
+            v_tok,
             self.v_priv_ex,
             self.v_events,
             self.v_ev_lens,
@@ -2327,9 +2612,14 @@ class TerminalVerifiedRing:
         """Sample split-stem uniform held-out EMA eval batch with zero concat."""
         replace = self.u_fill < batch_size
         idx = self.rng.choice(self.u_fill, size=batch_size, replace=replace)
+        u_tok: np.ndarray | tuple[np.ndarray, np.ndarray] = (
+            (self.u_tok_tile, self.u_tok_meta)  # type: ignore[assignment]
+            if self.packed_tok_pub
+            else self.u_tok_pub
+        )
         return self._put_indices_split(
             idx,
-            self.u_tok_pub,
+            u_tok,
             self.u_priv_ex,
             self.u_events,
             self.u_ev_lens,

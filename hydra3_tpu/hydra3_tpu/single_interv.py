@@ -258,14 +258,25 @@ def _gate_eligible_logp(
     return ok
 
 
+def _extract_packed_col112_f32(tok_tile_u32: jax.Array) -> jax.Array:
+    """Extract dense `col112` (`dama_yaku_live_frac`) `[..., 34]` f32 from `S2[104..120]`."""
+    u32 = jnp.uint32
+    lead = tok_tile_u32.shape[:-1]
+    pairs = tok_tile_u32[..., 360:377].astype(u32)
+    lo = lax.bitcast_convert_type(pairs << u32(16), jnp.float32)
+    hi = lax.bitcast_convert_type(pairs & u32(0xFFFF0000), jnp.float32)
+    return jnp.stack([lo, hi], axis=-1).reshape((*lead, 34))
+
+
 def detect_semantic_gates_dense_bk(
     pi0_bk: jax.Array,
     legal_bk: jax.Array,
     desc_bk: jax.Array,
-    tok_pub: jax.Array,
+    tok_pub: jax.Array | None,
     cfg: SingleIntervConfig,
     *,
     logp_bk: jax.Array | None = None,
+    tokens_packed: tuple[jax.Array, jax.Array] | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Detect priority-ordered 4-category disjoint semantic gates on `[B, 32]` candidates.
 
@@ -274,19 +285,39 @@ def detect_semantic_gates_dense_bk(
     9..10 RON/TSUMO), 3=face, 4=red, 5=from_draw, 6=declare_riichi; `tok_pub` tiles 0..33
     cols 22=best_shanten, 28/34/40=opp genbutsu, 112=dama_yaku; seats 35..37 cols 26=riichi,
     33=open_melds/4; match row 38 cols 1/2/9/10=South/West/Oorasu.
+    When `tokens_packed=(tok_tile_u32, tok_meta_bf16)` is supplied, reads rows `35..38` from
+    `tok_meta_bf16[:, 1:5, :]`, `col112` from `S2[104..120]`, `col22` from `w0` bit 16, and
+    `cols 28/34/40` from `w1` bits 11/14/17 with 0-ULP parity and zero `[B, 39, 128]` unpack.
     Returns `(gate_g01_u8 [B, 32] u8, cat_id_i8 [B] i8, elig_mask [B] bool)`.
     """
-    if cfg.require_dama_yaku and tok_pub.shape[-1] <= 112:
-        raise ValueError(f"require_dama_yaku=True needs tok_pub width > 112, got {tok_pub.shape}")
-
     f32, h5 = jnp.float32, jnp.float32(0.5)
     b_sz, k_sz = int(desc_bk.shape[0]), int(desc_bk.shape[1])
     legal = legal_bk.astype(jnp.bool_)
-    tok_f = (
-        lax.bitcast_convert_type(tok_pub, jnp.bfloat16).astype(f32)
-        if tok_pub.dtype == jnp.uint16
-        else tok_pub.astype(f32)
-    )
+    if tokens_packed is not None:
+        tok_tile_u32, tok_meta = tokens_packed
+        if tok_tile_u32.ndim < 2 or tok_tile_u32.shape[-1] != 384:
+            raise ValueError(f"Expected tok_tile_u32 shape [B, 384], got {tok_tile_u32.shape}")
+        if tok_meta.ndim < 3 or tok_meta.shape[-2] != 5 or tok_meta.shape[-1] < 34:
+            raise ValueError(f"Expected tok_meta shape [B, 5, >=34], got {tok_meta.shape}")
+        tok_f: jax.Array | None = None
+        meta_f: jax.Array | None = (
+            lax.bitcast_convert_type(tok_meta, jnp.bfloat16).astype(f32)
+            if tok_meta.dtype == jnp.uint16
+            else tok_meta.astype(f32)
+        )
+    else:
+        if tok_pub is None:
+            raise ValueError("Either tok_pub or tokens_packed must be provided")
+        if cfg.require_dama_yaku and tok_pub.shape[-1] <= 112:
+            raise ValueError(
+                f"require_dama_yaku=True needs tok_pub width > 112, got {tok_pub.shape}"
+            )
+        tok_f = (
+            lax.bitcast_convert_type(tok_pub, jnp.bfloat16).astype(f32)
+            if tok_pub.dtype == jnp.uint16
+            else tok_pub.astype(f32)
+        )
+        meta_f = None
     kind, face = desc_bk[:, :, 1].astype(jnp.int32), desc_bk[:, :, 3].astype(jnp.int32)
     red, from_draw = desc_bk[:, :, 4].astype(jnp.int32), desc_bk[:, :, 5].astype(jnp.int32)
     decl_rii = desc_bk[:, :, 6].astype(jnp.int32)
@@ -304,7 +335,15 @@ def detect_semantic_gates_dense_bk(
 
     # Cat 0: Riichi vs matched Dama (exact 3-key match, flat argmax over [B, K*K]).
     non_rii = legal & ((kind == 1) | (kind == 2)) & (decl_rii == 0) & valid_face
-    dama_ok = (tok_f[b_idx, safe_face, 112] >= h5) if cfg.require_dama_yaku else valid_face
+    if cfg.require_dama_yaku:
+        if tokens_packed is not None:
+            c112_34 = _extract_packed_col112_f32(tokens_packed[0])
+            dama_ok = c112_34[b_idx, safe_face] >= h5
+        else:
+            assert tok_f is not None
+            dama_ok = tok_f[b_idx, safe_face, 112] >= h5
+    else:
+        dama_ok = valid_face
     c_dama, c_rii = (
         non_rii & dama_ok & pos,
         legal & (kind == 3) & (decl_rii == 1) & valid_face & pos,
@@ -337,16 +376,39 @@ def detect_semantic_gates_dense_bk(
     g1_1, g0_1 = legal & ((kind == 4) | (kind == 5) | (kind == 6)), legal & (kind == 0)
 
     # Cat 2: Push vs Retreat under active opponent threats.
-    opp_t = (tok_f[:, 35:38, 26] >= h5) | (tok_f[:, 35:38, 33] >= h5)
-    threat = jnp.any(opp_t, axis=-1)
-    if cfg.push_require_south_or_oorasu:
-        m38 = tok_f[:, 38, :]
-        threat = threat & (
-            (m38[:, 1] >= h5) | (m38[:, 2] >= h5) | (m38[:, 9] >= h5) | (m38[:, 10] >= h5)
+    if tokens_packed is not None:
+        assert meta_f is not None
+        u32 = jnp.uint32
+        tile_u = tokens_packed[0].astype(u32)
+        opp_t = (meta_f[:, 1:4, 26] >= h5) | (meta_f[:, 1:4, 33] >= h5)
+        threat = jnp.any(opp_t, axis=-1)
+        if cfg.push_require_south_or_oorasu:
+            m38 = meta_f[:, 4, :]
+            threat = threat & (
+                (m38[:, 1] >= h5) | (m38[:, 2] >= h5) | (m38[:, 9] >= h5) | (m38[:, 10] >= h5)
+            )
+        w0_34 = jnp.concatenate([tile_u[:, 0:32], tile_u[:, 256:258]], axis=-1)
+        w1_34 = jnp.concatenate([tile_u[:, 32:64], tile_u[:, 258:260]], axis=-1)
+        genb_3 = jnp.stack(
+            [
+                (((w1_34 >> u32(bit_i)) & u32(1)) != u32(0))[b_idx, safe_face]
+                for bit_i in (11, 14, 17)
+            ],
+            axis=-1,
         )
-    genb_3 = jnp.stack([tok_f[b_idx, safe_face, c] for c in (28, 34, 40)], axis=-1) >= h5
+        best_sh = ((((w0_34 >> u32(16)) & u32(1)) != u32(0))[b_idx, safe_face]) & valid_face
+    else:
+        assert tok_f is not None
+        opp_t = (tok_f[:, 35:38, 26] >= h5) | (tok_f[:, 35:38, 33] >= h5)
+        threat = jnp.any(opp_t, axis=-1)
+        if cfg.push_require_south_or_oorasu:
+            m38 = tok_f[:, 38, :]
+            threat = threat & (
+                (m38[:, 1] >= h5) | (m38[:, 2] >= h5) | (m38[:, 9] >= h5) | (m38[:, 10] >= h5)
+            )
+        genb_3 = jnp.stack([tok_f[b_idx, safe_face, c] for c in (28, 34, 40)], axis=-1) >= h5
+        best_sh = (tok_f[b_idx, safe_face, 22] >= h5) & valid_face
     genb_all = jnp.all((~opp_t[:, None, :]) | genb_3, axis=-1)
-    best_sh = (tok_f[b_idx, safe_face, 22] >= h5) & valid_face
     is_disc = legal & ((kind == 1) | (kind == 2) | (kind == 3)) & valid_face
     g0_2 = threat[:, None] & non_rii & genb_all
     g1_2 = threat[:, None] & is_disc & (~genb_all) & (best_sh | (decl_rii == 1))
@@ -386,12 +448,13 @@ def sample_single_intervention_dense_bk(
     old_logp_bk: jax.Array,
     legal_bk: jax.Array,
     desc_bk: jax.Array,
-    tok_pub: jax.Array,
+    tok_pub: jax.Array | None,
     state: TableExplorationState,
     cfg: SingleIntervConfig,
     *,
     active_mask: jax.Array | None = None,
     heldout_mask: jax.Array | None = None,
+    tokens_packed: tuple[jax.Array, jax.Array] | None = None,
 ) -> SingleIntervSampleResult:
     """FP32-exact conditional-hazard sampler and Theorem 82-83 physical-table update."""
     f32, z0, ninf = jnp.float32, jnp.float32(0.0), jnp.float32(-jnp.inf)
@@ -407,7 +470,7 @@ def sample_single_intervention_dense_bk(
     has_legal = jnp.any(lp_ok, axis=-1)
 
     raw_g01, raw_cat, raw_elig = detect_semantic_gates_dense_bk(
-        pi0_bk, legal, desc_bk, tok_pub, cfg, logp_bk=lp_norm
+        pi0_bk, legal, desc_bk, tok_pub, cfg, logp_bk=lp_norm, tokens_packed=tokens_packed
     )
     elig = raw_elig & active & (~heldout) & has_legal
     cat_id_i8 = jnp.where(elig, raw_cat, jnp.int8(CAT_NONE))

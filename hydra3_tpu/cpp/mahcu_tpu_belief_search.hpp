@@ -4563,24 +4563,37 @@ struct FlatBootLayout {
     int bsz = 0;
     int wire_version = kWireVersionV72;
     int max_events = kMaxEventsV72;
+    bool packed_tok_pub = false;
     SliceU32 tok_pub_u16;
+    SliceU32 tok_meta_u16;
     SliceU32 priv_extra_u16;
     SliceU32 tok_ext_u16;
+    SliceU32 tok_tile_u32;
     SliceU32 ev_u32;
     SliceU32 meta_i32;  // [0..bsz): event_lens, [bsz..2*bsz): rel_hero
     std::size_t total_words = 0;
+
+    [[nodiscard]] std::size_t split_tail_u32() const noexcept {
+        return packed_tok_pub ? tok_tile_u32.start : ev_u32.start;
+    }
 };
 
-inline FlatBootLayout compute_flat_boot_layout(int bsz, int wire_version = kWireVersionV72) {
+inline FlatBootLayout compute_flat_boot_layout(
+    int bsz,
+    int wire_version = kWireVersionV72,
+    bool packed_tok_pub = false
+) {
     if (bsz <= 0) {
         throw std::invalid_argument("flat_boot_slices: bsz must be positive");
     }
     const int wv = validate_wire_version(wire_version);
+    validate_packed_tok_pub(wv, packed_tok_pub);
     const int max_ev = max_events_for_wire(wv);
     FlatBootLayout L{};
     L.bsz = bsz;
     L.wire_version = wv;
     L.max_events = max_ev;
+    L.packed_tok_pub = packed_tok_pub;
     const std::size_t bu = static_cast<std::size_t>(bsz);
     std::size_t cur = 0U;
     auto take = [&](std::size_t raw_words) -> SliceU32 {
@@ -4589,12 +4602,23 @@ inline FlatBootLayout compute_flat_boot_layout(int bsz, int wire_version = kWire
         cur = e;
         return SliceU32{s, e};
     };
-    L.tok_pub_u16 = take(bu * 39U * 64U);
+    if (packed_tok_pub) {
+        L.tok_pub_u16 = SliceU32{0U, 0U};
+        L.tok_meta_u16 = take(bu * static_cast<std::size_t>(kTokMetaU32Words));
+    } else {
+        L.tok_pub_u16 = take(bu * 39U * 64U);
+        L.tok_meta_u16 = SliceU32{0U, 0U};
+    }
     L.priv_extra_u16 = take(bu * 39U * 8U);
     if (wire_has_tok_ext(wv)) {
         L.tok_ext_u16 = take(bu * 39U * static_cast<std::size_t>(kTpuTokExtColsV73 / 2));
     } else {
         L.tok_ext_u16 = SliceU32{cur, cur};
+    }
+    if (packed_tok_pub) {
+        L.tok_tile_u32 = take(bu * static_cast<std::size_t>(kTokTileU32Words));
+    } else {
+        L.tok_tile_u32 = SliceU32{cur, cur};
     }
     L.ev_u32 = take(bu * static_cast<std::size_t>(max_ev));
     L.meta_i32 = take(2U * bu);
@@ -4606,8 +4630,8 @@ struct FlatBootBuffer {
     FlatBootLayout layout{};
     AlignedSlab<u32> flat_u32;
 
-    void init(int bsz, int wire_version = kWireVersionV72) {
-        layout = compute_flat_boot_layout(bsz, wire_version);
+    void init(int bsz, int wire_version = kWireVersionV72, bool packed_tok_pub = false) {
+        layout = compute_flat_boot_layout(bsz, wire_version, packed_tok_pub);
         flat_u32.allocate(layout.total_words);
     }
 };
@@ -4617,6 +4641,7 @@ struct SearchSlotBank {
     int n_compacted = 0;
     int n_roots = 0;
     bool compact_mode = false;
+    bool packed_tok_pub = false;
     int wire_version = kWireVersionV72;
     int max_events = kMaxEventsV72;
     std::vector<State> states;
@@ -4630,8 +4655,8 @@ struct SearchSlotBank {
     FlatPartBuffer* cur_pub_buf = nullptr;
     std::vector<std::unique_ptr<FlatPartBuffer>> bucket_pub_cache;
     std::vector<std::unique_ptr<FlatBootBuffer>> bucket_boot_cache;
-    AlignedSlab<u16> tok_pub_u16, priv_extra_u16, tok_ext_u16, cand_feat_u16;
-    AlignedSlab<u32> events_u32;
+    AlignedSlab<u16> tok_pub_u16, tok_meta_u16, priv_extra_u16, tok_ext_u16, cand_feat_u16;
+    AlignedSlab<u32> tok_tile_u32, events_u32;
     AlignedSlab<i8> desc_bk;
     AlignedSlab<i32> event_lens, legal_counts, cand_action_id_bk, root_seat, actor_seat;
     AlignedSlab<i32> max_ply, ply_done, scratch_act_ids, active_orig_idx, lane_root_local;
@@ -4645,16 +4670,32 @@ struct SearchSlotBank {
         active_pub_bucket = eff_bucket;
         cur_pub_buf = &flat_pub;
         compact_mode = false;
-        flat_pub.layout = compute_flat_part_layout(eff_bucket, 0, wire_version);
+        flat_pub.layout = compute_flat_part_layout(eff_bucket, 0, wire_version, packed_tok_pub);
         const auto& L = flat_pub.layout;
         const auto bu = static_cast<std::size_t>(eff_bucket);
         const auto evu = static_cast<std::size_t>(max_events);
         u32* base = flat_pub.flat_u32.ptr;
-        tok_pub_u16.alias(
-            flat_pub.flat_u32.owner,
-            reinterpret_cast<u16*>(base + L.maj_tok_u16.start),
-            bu * 39U * 128U
-        );
+        if (packed_tok_pub) {
+            tok_pub_u16.reset();
+            tok_meta_u16.alias(
+                flat_pub.flat_u32.owner,
+                reinterpret_cast<u16*>(base + L.maj_tok_meta_u16.start),
+                bu * static_cast<std::size_t>(kTokMetaU16Elems)
+            );
+            tok_tile_u32.alias(
+                flat_pub.flat_u32.owner,
+                base + L.maj_tok_tile_u32.start,
+                bu * static_cast<std::size_t>(kTokTileU32Words)
+            );
+        } else {
+            tok_meta_u16.reset();
+            tok_tile_u32.reset();
+            tok_pub_u16.alias(
+                flat_pub.flat_u32.owner,
+                reinterpret_cast<u16*>(base + L.maj_tok_u16.start),
+                bu * 39U * 128U
+            );
+        }
         const bool has_ext = wire_has_tok_ext(wire_version);
         const bool has_cf = wire_has_cand_feat(wire_version);
         if (has_ext) {
@@ -4697,7 +4738,12 @@ struct SearchSlotBank {
                 );
             }
         };
-        zero_pad(L.maj_tok_u16, bu * 39U * 64U);
+        if (packed_tok_pub) {
+            zero_pad(L.maj_tok_meta_u16, bu * static_cast<std::size_t>(kTokMetaU32Words));
+            zero_pad(L.maj_tok_tile_u32, bu * static_cast<std::size_t>(kTokTileU32Words));
+        } else {
+            zero_pad(L.maj_tok_u16, bu * 39U * 64U);
+        }
         if (has_ext) {
             zero_pad(L.maj_tok_ext_u16, bu * 39U * static_cast<std::size_t>(kTpuTokExtColsV73 / 2));
         }
@@ -4712,8 +4758,10 @@ struct SearchSlotBank {
         zero_pad(L.meta_i32, 2U * bu);
     }
 
-    void init(int cap, int wv = kWireVersionV72) {
+    void init(int cap, int wv = kWireVersionV72, bool packed = false) {
         wire_version = validate_wire_version(wv);
+        validate_packed_tok_pub(wire_version, packed);
+        packed_tok_pub = packed;
         max_events = max_events_for_wire(wire_version);
         capacity = cap;
         n_lanes = 0;
@@ -4730,7 +4778,7 @@ struct SearchSlotBank {
         root_active_cnt.clear();
         root_done_emitted.clear();
         newly_done_roots.clear();
-        flat_pub.init(cap, 0, wire_version);
+        flat_pub.init(cap, 0, wire_version, packed_tok_pub);
         bucket_pub_cache.clear();
         bucket_boot_cache.clear();
         bind_pub_layout(cap);
@@ -4755,12 +4803,13 @@ struct SearchSlotBank {
     FlatPartBuffer& get_bucket_pub_buf(int bucket) {
         for (auto& entry : bucket_pub_cache) {
             if (entry->layout.b_maj == bucket && entry->layout.b_min == 0 &&
-                entry->layout.wire_version == wire_version) {
+                entry->layout.wire_version == wire_version &&
+                entry->layout.packed_tok_pub == packed_tok_pub) {
                 return *entry;
             }
         }
         auto buf = std::make_unique<FlatPartBuffer>();
-        buf->init(bucket, 0, wire_version);
+        buf->init(bucket, 0, wire_version, packed_tok_pub);
         // flat_u32 is zero-initialized by AlignedSlab::allocate; seed legal_counts[0..bucket) = 1
         // so all padded tail lanes [dirty_maj..bucket) already hold valid all-zero payloads with
         // legal_counts == 1 on first pack and after every shrinking dirty_maj repack.
@@ -4776,12 +4825,13 @@ struct SearchSlotBank {
 
     FlatBootBuffer& get_bucket_boot_buf(int bucket) {
         for (auto& entry : bucket_boot_cache) {
-            if (entry->layout.bsz == bucket && entry->layout.wire_version == wire_version) {
+            if (entry->layout.bsz == bucket && entry->layout.wire_version == wire_version &&
+                entry->layout.packed_tok_pub == packed_tok_pub) {
                 return *entry;
             }
         }
         auto buf = std::make_unique<FlatBootBuffer>();
-        buf->init(bucket, wire_version);
+        buf->init(bucket, wire_version, packed_tok_pub);
         FlatBootBuffer& ref = *buf;
         bucket_boot_cache.push_back(std::move(buf));
         return ref;
@@ -4835,13 +4885,16 @@ public:
         int num_threads = 0,
         const RuleConfig& rules = RuleConfig::tenhou_houou(),
         int wire_version = kWireVersionV72,
-        int num_slots = 2
+        int num_slots = 2,
+        bool packed_tok_pub = false
     )
         : rules_(rules),
           batch_size_(batch_size > 0 ? batch_size : 512),
           wire_version_(validate_wire_version(wire_version)),
           max_events_(max_events_for_wire(wire_version_)),
+          packed_tok_pub_(packed_tok_pub),
           pool_(num_threads > 0 ? num_threads : belief_detail::default_search_threads()) {
+        validate_packed_tok_pub(wire_version_, packed_tok_pub_);
         if (num_slots < 1 || num_slots > kMaxSlots) {
             throw std::invalid_argument("BeliefSearchPool: num_slots must be in [1, 12]");
         }
@@ -4859,7 +4912,7 @@ public:
             agari_cert_rules_from_rule_config(rules_, ecfg_.round_limit, kTargetScore * 100);
         for (int s = 0; s < num_slots; ++s) {
             slots_.emplace_back();
-            slots_.back().init(batch_size_, wire_version_);
+            slots_.back().init(batch_size_, wire_version_, packed_tok_pub_);
         }
     }
 
@@ -5368,7 +5421,11 @@ public:
         const auto evu = static_cast<std::size_t>(L.max_events);
         const bool has_ext = wire_has_tok_ext(L.wire_version);
         const bool has_cf = wire_has_cand_feat(L.wire_version);
-        auto* tok_d = reinterpret_cast<u16*>(base + L.maj_tok_u16.start);
+        const bool is_packed = L.packed_tok_pub;
+        auto* tok_d = is_packed ? nullptr : reinterpret_cast<u16*>(base + L.maj_tok_u16.start);
+        auto* tok_meta_d =
+            is_packed ? reinterpret_cast<u16*>(base + L.maj_tok_meta_u16.start) : nullptr;
+        u32* tok_tile_d = is_packed ? (base + L.maj_tok_tile_u32.start) : nullptr;
         auto* ext_d = has_ext ? reinterpret_cast<u16*>(base + L.maj_tok_ext_u16.start) : nullptr;
         auto* cf_d = has_cf ? reinterpret_cast<u16*>(base + L.maj_cand_feat_u16.start) : nullptr;
         u32* ev_d = base + L.maj_ev_u32.start;
@@ -5381,11 +5438,24 @@ public:
             if (lo < copy_hi) {
                 const auto lo_u = static_cast<std::size_t>(lo);
                 const auto cnt = static_cast<std::size_t>(copy_hi - lo);
-                std::memcpy(
-                    tok_d + lo_u * 39U * 128U,
-                    bk.tok_pub_u16.ptr + lo_u * 39U * 128U,
-                    cnt * 39U * 128U * sizeof(u16)
-                );
+                if (is_packed) {
+                    std::memcpy(
+                        tok_meta_d + lo_u * static_cast<std::size_t>(kTokMetaU16Elems),
+                        bk.tok_meta_u16.ptr + lo_u * static_cast<std::size_t>(kTokMetaU16Elems),
+                        cnt * static_cast<std::size_t>(kTokMetaU16Elems) * sizeof(u16)
+                    );
+                    std::memcpy(
+                        tok_tile_d + lo_u * static_cast<std::size_t>(kTokTileU32Words),
+                        bk.tok_tile_u32.ptr + lo_u * static_cast<std::size_t>(kTokTileU32Words),
+                        cnt * static_cast<std::size_t>(kTokTileU32Words) * sizeof(u32)
+                    );
+                } else {
+                    std::memcpy(
+                        tok_d + lo_u * 39U * 128U,
+                        bk.tok_pub_u16.ptr + lo_u * 39U * 128U,
+                        cnt * 39U * 128U * sizeof(u16)
+                    );
+                }
                 if (has_ext) {
                     std::memcpy(
                         ext_d + lo_u * static_cast<std::size_t>(kTpuTokExtFloatsV73),
@@ -5418,7 +5488,20 @@ public:
             if (pad_lo < hi) {
                 const auto plo = static_cast<std::size_t>(pad_lo);
                 const auto pcnt = static_cast<std::size_t>(hi - pad_lo);
-                std::memset(tok_d + plo * 39U * 128U, 0, pcnt * 39U * 128U * sizeof(u16));
+                if (is_packed) {
+                    std::memset(
+                        tok_meta_d + plo * static_cast<std::size_t>(kTokMetaU16Elems),
+                        0,
+                        pcnt * static_cast<std::size_t>(kTokMetaU16Elems) * sizeof(u16)
+                    );
+                    std::memset(
+                        tok_tile_d + plo * static_cast<std::size_t>(kTokTileU32Words),
+                        0,
+                        pcnt * static_cast<std::size_t>(kTokTileU32Words) * sizeof(u32)
+                    );
+                } else {
+                    std::memset(tok_d + plo * 39U * 128U, 0, pcnt * 39U * 128U * sizeof(u16));
+                }
                 if (has_ext) {
                     std::memset(
                         ext_d + plo * static_cast<std::size_t>(kTpuTokExtFloatsV73),
@@ -5491,7 +5574,11 @@ public:
         const auto evu = static_cast<std::size_t>(L.max_events);
         const bool has_ext = wire_has_tok_ext(L.wire_version);
         const bool has_cf = wire_has_cand_feat(L.wire_version);
-        auto* tok_d = reinterpret_cast<u16*>(base + L.maj_tok_u16.start);
+        const bool is_packed = L.packed_tok_pub;
+        auto* tok_d = is_packed ? nullptr : reinterpret_cast<u16*>(base + L.maj_tok_u16.start);
+        auto* tok_meta_d =
+            is_packed ? reinterpret_cast<u16*>(base + L.maj_tok_meta_u16.start) : nullptr;
+        u32* tok_tile_d = is_packed ? (base + L.maj_tok_tile_u32.start) : nullptr;
         auto* ext_d = has_ext ? reinterpret_cast<u16*>(base + L.maj_tok_ext_u16.start) : nullptr;
         auto* cf_d = has_cf ? reinterpret_cast<u16*>(base + L.maj_cand_feat_u16.start) : nullptr;
         u32* ev_d = base + L.maj_ev_u32.start;
@@ -5504,11 +5591,24 @@ public:
                 const int src = lane_ids[i];
                 const auto iu = static_cast<std::size_t>(i);
                 const auto su = static_cast<std::size_t>(src);
-                std::memcpy(
-                    tok_d + iu * 39U * 128U,
-                    bk.tok_pub_u16.ptr + su * 39U * 128U,
-                    39U * 128U * sizeof(u16)
-                );
+                if (is_packed) {
+                    std::memcpy(
+                        tok_meta_d + iu * static_cast<std::size_t>(kTokMetaU16Elems),
+                        bk.tok_meta_u16.ptr + su * static_cast<std::size_t>(kTokMetaU16Elems),
+                        static_cast<std::size_t>(kTokMetaU16Elems) * sizeof(u16)
+                    );
+                    std::memcpy(
+                        tok_tile_d + iu * static_cast<std::size_t>(kTokTileU32Words),
+                        bk.tok_tile_u32.ptr + su * static_cast<std::size_t>(kTokTileU32Words),
+                        static_cast<std::size_t>(kTokTileU32Words) * sizeof(u32)
+                    );
+                } else {
+                    std::memcpy(
+                        tok_d + iu * 39U * 128U,
+                        bk.tok_pub_u16.ptr + su * 39U * 128U,
+                        39U * 128U * sizeof(u16)
+                    );
+                }
                 if (has_ext) {
                     std::memcpy(
                         ext_d + iu * static_cast<std::size_t>(kTpuTokExtFloatsV73),
@@ -5532,7 +5632,20 @@ public:
             if (pad_lo < hi) {
                 const auto plo = static_cast<std::size_t>(pad_lo);
                 const auto pcnt = static_cast<std::size_t>(hi - pad_lo);
-                std::memset(tok_d + plo * 39U * 128U, 0, pcnt * 39U * 128U * sizeof(u16));
+                if (is_packed) {
+                    std::memset(
+                        tok_meta_d + plo * static_cast<std::size_t>(kTokMetaU16Elems),
+                        0,
+                        pcnt * static_cast<std::size_t>(kTokMetaU16Elems) * sizeof(u16)
+                    );
+                    std::memset(
+                        tok_tile_d + plo * static_cast<std::size_t>(kTokTileU32Words),
+                        0,
+                        pcnt * static_cast<std::size_t>(kTokTileU32Words) * sizeof(u32)
+                    );
+                } else {
+                    std::memset(tok_d + plo * 39U * 128U, 0, pcnt * 39U * 128U * sizeof(u16));
+                }
                 if (has_ext) {
                     std::memset(
                         ext_d + plo * static_cast<std::size_t>(kTpuTokExtFloatsV73),
@@ -5723,16 +5836,30 @@ public:
         const auto evu = dst_pub.evu;
         const bool has_ext = dst_pub.has_ext;
         const bool has_cf = dst_pub.has_cf;
+        const bool is_packed = dst_pub.packed_tok_pub;
         auto copy_range = [&](int lo, int hi) {
             const int copy_hi = std::min(hi, w);
             for (int i = lo; i < copy_hi; ++i) {
                 const auto iu = static_cast<std::size_t>(i);
                 const auto su = static_cast<std::size_t>(src_slots[i]);
-                std::memcpy(
-                    dst_pub.tok + iu * 39U * 128U,
-                    cur_pub.tok + su * 39U * 128U,
-                    39U * 128U * sizeof(u16)
-                );
+                if (is_packed) {
+                    std::memcpy(
+                        dst_pub.tok_meta + iu * static_cast<std::size_t>(kTokMetaU16Elems),
+                        cur_pub.tok_meta + su * static_cast<std::size_t>(kTokMetaU16Elems),
+                        static_cast<std::size_t>(kTokMetaU16Elems) * sizeof(u16)
+                    );
+                    std::memcpy(
+                        dst_pub.tok_tile + iu * static_cast<std::size_t>(kTokTileU32Words),
+                        cur_pub.tok_tile + su * static_cast<std::size_t>(kTokTileU32Words),
+                        static_cast<std::size_t>(kTokTileU32Words) * sizeof(u32)
+                    );
+                } else {
+                    std::memcpy(
+                        dst_pub.tok + iu * 39U * 128U,
+                        cur_pub.tok + su * 39U * 128U,
+                        39U * 128U * sizeof(u16)
+                    );
+                }
                 if (has_ext) {
                     std::memcpy(
                         dst_pub.ext + iu * static_cast<std::size_t>(kTpuTokExtFloatsV73),
@@ -5756,7 +5883,20 @@ public:
             if (pad_lo < hi) {
                 const auto plo = static_cast<std::size_t>(pad_lo);
                 const auto pcnt = static_cast<std::size_t>(hi - pad_lo);
-                std::memset(dst_pub.tok + plo * 39U * 128U, 0, pcnt * 39U * 128U * sizeof(u16));
+                if (is_packed) {
+                    std::memset(
+                        dst_pub.tok_meta + plo * static_cast<std::size_t>(kTokMetaU16Elems),
+                        0,
+                        pcnt * static_cast<std::size_t>(kTokMetaU16Elems) * sizeof(u16)
+                    );
+                    std::memset(
+                        dst_pub.tok_tile + plo * static_cast<std::size_t>(kTokTileU32Words),
+                        0,
+                        pcnt * static_cast<std::size_t>(kTokTileU32Words) * sizeof(u32)
+                    );
+                } else {
+                    std::memset(dst_pub.tok + plo * 39U * 128U, 0, pcnt * 39U * 128U * sizeof(u16));
+                }
                 if (has_ext) {
                     std::memset(
                         dst_pub.ext + plo * static_cast<std::size_t>(kTpuTokExtFloatsV73),
@@ -5847,7 +5987,11 @@ public:
         const auto bu = static_cast<std::size_t>(bucket);
         const auto evu = static_cast<std::size_t>(L.max_events);
         const bool has_ext = wire_has_tok_ext(L.wire_version);
-        auto* tok_d = reinterpret_cast<u16*>(base + L.tok_pub_u16.start);
+        const bool is_packed = L.packed_tok_pub;
+        auto* tok_d = is_packed ? nullptr : reinterpret_cast<u16*>(base + L.tok_pub_u16.start);
+        auto* tok_meta_d =
+            is_packed ? reinterpret_cast<u16*>(base + L.tok_meta_u16.start) : nullptr;
+        u32* tok_tile_d = is_packed ? (base + L.tok_tile_u32.start) : nullptr;
         auto* priv_d = reinterpret_cast<u16*>(base + L.priv_extra_u16.start);
         auto* ext_d = has_ext ? reinterpret_cast<u16*>(base + L.tok_ext_u16.start) : nullptr;
         u32* ev_d = base + L.ev_u32.start;
@@ -5859,11 +6003,24 @@ public:
             if (lo < copy_hi) {
                 const auto lo_u = static_cast<std::size_t>(lo);
                 const auto cnt = static_cast<std::size_t>(copy_hi - lo);
-                std::memcpy(
-                    tok_d + lo_u * 39U * 128U,
-                    bk.tok_pub_u16.ptr + lo_u * 39U * 128U,
-                    cnt * 39U * 128U * sizeof(u16)
-                );
+                if (is_packed) {
+                    std::memcpy(
+                        tok_meta_d + lo_u * static_cast<std::size_t>(kTokMetaU16Elems),
+                        bk.tok_meta_u16.ptr + lo_u * static_cast<std::size_t>(kTokMetaU16Elems),
+                        cnt * static_cast<std::size_t>(kTokMetaU16Elems) * sizeof(u16)
+                    );
+                    std::memcpy(
+                        tok_tile_d + lo_u * static_cast<std::size_t>(kTokTileU32Words),
+                        bk.tok_tile_u32.ptr + lo_u * static_cast<std::size_t>(kTokTileU32Words),
+                        cnt * static_cast<std::size_t>(kTokTileU32Words) * sizeof(u32)
+                    );
+                } else {
+                    std::memcpy(
+                        tok_d + lo_u * 39U * 128U,
+                        bk.tok_pub_u16.ptr + lo_u * 39U * 128U,
+                        cnt * 39U * 128U * sizeof(u16)
+                    );
+                }
                 std::memcpy(
                     priv_d + lo_u * 39U * 16U,
                     bk.priv_extra_u16.ptr + lo_u * 39U * 16U,
@@ -5891,7 +6048,20 @@ public:
             if (pad_lo < hi) {
                 const auto plo = static_cast<std::size_t>(pad_lo);
                 const auto pcnt = static_cast<std::size_t>(hi - pad_lo);
-                std::memset(tok_d + plo * 39U * 128U, 0, pcnt * 39U * 128U * sizeof(u16));
+                if (is_packed) {
+                    std::memset(
+                        tok_meta_d + plo * static_cast<std::size_t>(kTokMetaU16Elems),
+                        0,
+                        pcnt * static_cast<std::size_t>(kTokMetaU16Elems) * sizeof(u16)
+                    );
+                    std::memset(
+                        tok_tile_d + plo * static_cast<std::size_t>(kTokTileU32Words),
+                        0,
+                        pcnt * static_cast<std::size_t>(kTokTileU32Words) * sizeof(u32)
+                    );
+                } else {
+                    std::memset(tok_d + plo * 39U * 128U, 0, pcnt * 39U * 128U * sizeof(u16));
+                }
                 std::memset(priv_d + plo * 39U * 16U, 0, pcnt * 39U * 16U * sizeof(u16));
                 if (has_ext) {
                     std::memset(
@@ -5950,7 +6120,11 @@ public:
         const auto bu = static_cast<std::size_t>(bucket);
         const auto evu = static_cast<std::size_t>(L.max_events);
         const bool has_ext = wire_has_tok_ext(L.wire_version);
-        auto* tok_d = reinterpret_cast<u16*>(base + L.tok_pub_u16.start);
+        const bool is_packed = L.packed_tok_pub;
+        auto* tok_d = is_packed ? nullptr : reinterpret_cast<u16*>(base + L.tok_pub_u16.start);
+        auto* tok_meta_d =
+            is_packed ? reinterpret_cast<u16*>(base + L.tok_meta_u16.start) : nullptr;
+        u32* tok_tile_d = is_packed ? (base + L.tok_tile_u32.start) : nullptr;
         auto* priv_d = reinterpret_cast<u16*>(base + L.priv_extra_u16.start);
         auto* ext_d = has_ext ? reinterpret_cast<u16*>(base + L.tok_ext_u16.start) : nullptr;
         u32* ev_d = base + L.ev_u32.start;
@@ -5962,11 +6136,24 @@ public:
                 const int src = lane_ids[i];
                 const auto iu = static_cast<std::size_t>(i);
                 const auto su = static_cast<std::size_t>(src);
-                std::memcpy(
-                    tok_d + iu * 39U * 128U,
-                    bk.tok_pub_u16.ptr + su * 39U * 128U,
-                    39U * 128U * sizeof(u16)
-                );
+                if (is_packed) {
+                    std::memcpy(
+                        tok_meta_d + iu * static_cast<std::size_t>(kTokMetaU16Elems),
+                        bk.tok_meta_u16.ptr + su * static_cast<std::size_t>(kTokMetaU16Elems),
+                        static_cast<std::size_t>(kTokMetaU16Elems) * sizeof(u16)
+                    );
+                    std::memcpy(
+                        tok_tile_d + iu * static_cast<std::size_t>(kTokTileU32Words),
+                        bk.tok_tile_u32.ptr + su * static_cast<std::size_t>(kTokTileU32Words),
+                        static_cast<std::size_t>(kTokTileU32Words) * sizeof(u32)
+                    );
+                } else {
+                    std::memcpy(
+                        tok_d + iu * 39U * 128U,
+                        bk.tok_pub_u16.ptr + su * 39U * 128U,
+                        39U * 128U * sizeof(u16)
+                    );
+                }
                 std::memcpy(
                     priv_d + iu * 39U * 16U,
                     bk.priv_extra_u16.ptr + su * 39U * 16U,
@@ -5987,7 +6174,20 @@ public:
             if (pad_lo < hi) {
                 const auto plo = static_cast<std::size_t>(pad_lo);
                 const auto pcnt = static_cast<std::size_t>(hi - pad_lo);
-                std::memset(tok_d + plo * 39U * 128U, 0, pcnt * 39U * 128U * sizeof(u16));
+                if (is_packed) {
+                    std::memset(
+                        tok_meta_d + plo * static_cast<std::size_t>(kTokMetaU16Elems),
+                        0,
+                        pcnt * static_cast<std::size_t>(kTokMetaU16Elems) * sizeof(u16)
+                    );
+                    std::memset(
+                        tok_tile_d + plo * static_cast<std::size_t>(kTokTileU32Words),
+                        0,
+                        pcnt * static_cast<std::size_t>(kTokTileU32Words) * sizeof(u32)
+                    );
+                } else {
+                    std::memset(tok_d + plo * 39U * 128U, 0, pcnt * 39U * 128U * sizeof(u16));
+                }
                 std::memset(priv_d + plo * 39U * 16U, 0, pcnt * 39U * 16U * sizeof(u16));
                 if (has_ext) {
                     std::memset(
@@ -6087,6 +6287,10 @@ public:
 
     [[nodiscard]] int max_events() const noexcept {
         return max_events_;
+    }
+
+    [[nodiscard]] bool packed_tok_pub() const noexcept {
+        return packed_tok_pub_;
     }
 
     [[nodiscard]] WorkPool& pool() noexcept {
@@ -6513,6 +6717,8 @@ private:
 
     struct PubBufPtrs {
         u16* tok = nullptr;
+        u32* tok_tile = nullptr;
+        u16* tok_meta = nullptr;
         u16* ext = nullptr;
         u16* cf = nullptr;
         u32* ev = nullptr;
@@ -6521,6 +6727,7 @@ private:
         i32* lc = nullptr;
         std::size_t evu = 0;
         int wire_version = kWireVersionV72;
+        bool packed_tok_pub = false;
         bool has_ext = false;
         bool has_cf = false;
 
@@ -6531,7 +6738,13 @@ private:
             const bool he = wire_has_tok_ext(L.wire_version);
             const bool hcf = wire_has_cand_feat(L.wire_version);
             PubBufPtrs p{};
-            p.tok = reinterpret_cast<u16*>(base + L.maj_tok_u16.start);
+            p.packed_tok_pub = L.packed_tok_pub;
+            if (L.packed_tok_pub) {
+                p.tok_tile = base + L.maj_tok_tile_u32.start;
+                p.tok_meta = reinterpret_cast<u16*>(base + L.maj_tok_meta_u16.start);
+            } else {
+                p.tok = reinterpret_cast<u16*>(base + L.maj_tok_u16.start);
+            }
             p.ext = he ? reinterpret_cast<u16*>(base + L.maj_tok_ext_u16.start) : nullptr;
             p.cf = hcf ? reinterpret_cast<u16*>(base + L.maj_cand_feat_u16.start) : nullptr;
             p.ev = base + L.maj_ev_u32.start;
@@ -6730,7 +6943,20 @@ private:
         const auto lu = static_cast<std::size_t>(orig_lane);
         const auto pu = static_cast<std::size_t>(pub_slot);
         if (zero_payload) {
-            std::memset(pub.tok + pu * 39U * 128U, 0, 39U * 128U * sizeof(u16));
+            if (pub.packed_tok_pub) {
+                std::memset(
+                    pub.tok_tile + pu * static_cast<std::size_t>(kTokTileU32Words),
+                    0,
+                    static_cast<std::size_t>(kTokTileU32Words) * sizeof(u32)
+                );
+                std::memset(
+                    pub.tok_meta + pu * static_cast<std::size_t>(kTokMetaU16Elems),
+                    0,
+                    static_cast<std::size_t>(kTokMetaU16Elems) * sizeof(u16)
+                );
+            } else {
+                std::memset(pub.tok + pu * 39U * 128U, 0, 39U * 128U * sizeof(u16));
+            }
             if (pub.has_ext) {
                 std::memset(
                     pub.ext + pu * static_cast<std::size_t>(kTpuTokExtFloatsV73),
@@ -6778,17 +7004,32 @@ private:
         u16* v8_ext_dst = (is_v8 && pub.ext != nullptr)
             ? (pub.ext + pu * static_cast<std::size_t>(kTpuTokExtFloatsV8))
             : nullptr;
-        encode_actor_tokens_v72_fast(
-            tables_,
-            s,
-            rules_,
-            meta_,
-            false,
-            pub.tok + pu * 39U * 128U,
-            &sh,
-            v73_shared_ptr,
-            v8_ext_dst
-        );
+        if (pub.packed_tok_pub) {
+            encode_actor_tokens_v72_packed(
+                tables_,
+                s,
+                rules_,
+                meta_,
+                false,
+                pub.tok_tile + pu * static_cast<std::size_t>(kTokTileU32Words),
+                pub.tok_meta + pu * static_cast<std::size_t>(kTokMetaU16Elems),
+                &sh,
+                nullptr,
+                v8_ext_dst
+            );
+        } else {
+            encode_actor_tokens_v72_fast(
+                tables_,
+                s,
+                rules_,
+                meta_,
+                false,
+                pub.tok + pu * 39U * 128U,
+                &sh,
+                v73_shared_ptr,
+                v8_ext_dst
+            );
+        }
         u32* ev_dst = pub.ev + pu * pub.evu;
         int el = 0;
         static_assert(sizeof(PublicEventV72) == sizeof(u32), "PublicEventV72 must be 4 bytes");
@@ -6881,6 +7122,7 @@ private:
     int batch_size_ = 512;
     int wire_version_ = kWireVersionV72;
     int max_events_ = kMaxEventsV72;
+    bool packed_tok_pub_ = false;
     WorkPool pool_;
     std::deque<SearchSlotBank> slots_;
     std::vector<int> cached_step_buckets_;

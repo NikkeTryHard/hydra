@@ -2795,12 +2795,24 @@ def _score_tapped_loop_logits(
     return logits_k1
 
 
+def _extract_packed_col112_f32(tok_tile_u32: jax.Array) -> jax.Array:
+    """Extract dense `col112` (`dama_yaku_live_frac`) `[..., 34]` f32 from `S2[104..120]`."""
+    u32 = jnp.uint32
+    lead = tok_tile_u32.shape[:-1]
+    pairs = tok_tile_u32[..., 360:377].astype(u32)
+    lo = lax.bitcast_convert_type(pairs << u32(16), jnp.float32)
+    hi = lax.bitcast_convert_type(pairs & u32(0xFFFF0000), jnp.float32)
+    return jnp.stack([lo, hi], axis=-1).reshape((*lead, 34))
+
+
 def actor_minibatch_loss(
     actor_params: ParamsDict,
     cfg: V72ModelConfig,
     rl_cfg: V72RlConfig,
     *,
-    tokens_bf16: jax.Array,  # [B, 39, 112] or [B, 39, 128] bf16/u16
+    tokens_bf16: jax.Array | None = None,  # [B, 39, 112] or [B, 39, 128] bf16/u16
+    tokens_packed: tuple[jax.Array, jax.Array]
+    | None = None,  # ([B, 384] u32, [B, 5, 128] bf16/u16)
     tokens_ext_bf16: jax.Array | None = None,  # [B, 39, 16] bf16/u16 (v7.3)
     events_u32: jax.Array,  # [B, max_events] u32 (72 or 96)
     event_lens: jax.Array,  # [B] i32
@@ -2879,7 +2891,11 @@ def actor_minibatch_loss(
             "filtering policy gradients on hidden-world privileged Q-spread biases "
             "the public-state actor objective and is disabled."
         )
-    B = tokens_bf16.shape[0]
+    if tokens_packed is not None:
+        B = tokens_packed[0].shape[0]
+    else:
+        assert tokens_bf16 is not None, "Either tokens_bf16 or tokens_packed must be provided"
+        B = tokens_bf16.shape[0]
     hero_b = hero_mask.astype(jnp.bool_)
     hero_f = hero_b.astype(jnp.float32)
     skip_bh = (float(rl_cfg.b1_weight) <= 0.0) and (float(rl_cfg.b2_weight) <= 0.0)
@@ -2943,6 +2959,7 @@ def actor_minibatch_loss(
         actor_params,
         cfg,
         tokens_bf16,
+        tokens_packed=tokens_packed,
         tokens_ext_bf16=tokens_ext_bf16,
         events_u32=events_u32,
         event_lens=event_lens,
@@ -3020,12 +3037,17 @@ def actor_minibatch_loss(
     p_dama_tgt = float(getattr(rl_cfg, "p_dama_target", 0.25))
     rd_one_sided = bool(getattr(rl_cfg, "kl_riichi_dama_one_sided", False))
     dama_yaku_live_34: jax.Array | None = None
-    if use_rd_fkl and rd_one_sided and (tokens_bf16.shape[-1] >= 113):
-        dama_yaku_live_34 = (
-            lax.bitcast_convert_type(tokens_bf16[:, 0:34, 112], jnp.bfloat16).astype(jnp.float32)
-            if tokens_bf16.dtype == jnp.uint16
-            else tokens_bf16[:, 0:34, 112].astype(jnp.float32)
-        )
+    if use_rd_fkl and rd_one_sided:
+        if tokens_packed is not None:
+            dama_yaku_live_34 = _extract_packed_col112_f32(tokens_packed[0])
+        elif tokens_bf16 is not None and (tokens_bf16.shape[-1] >= 113):
+            dama_yaku_live_34 = (
+                lax.bitcast_convert_type(tokens_bf16[:, 0:34, 112], jnp.bfloat16).astype(
+                    jnp.float32
+                )
+                if tokens_bf16.dtype == jnp.uint16
+                else tokens_bf16[:, 0:34, 112].astype(jnp.float32)
+            )
     dr_p_gate_p0 = float(getattr(rl_cfg, "dr_p_gate_p0", 0.0))
     # R-02 P0 FIX: disable kuba_baseline unconditionally under DR (gate to ep==0 ONLY when DR is off!)
     kuba_possible = bool(rl_cfg.kuba_baseline and (not rl_cfg.dr_control_variate))
@@ -4152,7 +4174,18 @@ def actor_minibatch_loss(
     # P1-06 FIX: keep live entropy / uniform-KL exploration gradient on guaranteed-4th suicide-win
     # turns (tok[38, 114] CertBottom Tsumo | tok[38, 116] still_4th_ends Ron+Tsumo) while keeping
     # normal non-suicide wins 100% masked so win_take stays ~100% on normal wins.
-    if tokens_bf16.shape[-1] >= 117:
+    if tokens_packed is not None:
+        meta_tok = tokens_packed[1]
+        if meta_tok.shape[-1] >= 117:
+            tok_m38 = (
+                lax.bitcast_convert_type(meta_tok[:, 4, 114:117], jnp.bfloat16).astype(jnp.float32)
+                if meta_tok.dtype == jnp.uint16
+                else meta_tok[:, 4, 114:117].astype(jnp.float32)
+            )
+            cb_or_still4th = (tok_m38[:, 0] > 0.5) | (tok_m38[:, 2] > 0.5)
+        else:
+            cb_or_still4th = jnp.zeros((B,), dtype=jnp.bool_)
+    elif tokens_bf16 is not None and tokens_bf16.shape[-1] >= 117:
         tok_m38 = (
             lax.bitcast_convert_type(tokens_bf16[:, 38, 114:117], jnp.bfloat16).astype(jnp.float32)
             if tokens_bf16.dtype == jnp.uint16
@@ -4489,6 +4522,7 @@ def actor_minibatch_loss(
                 actor_params,
                 cfg,
                 tokens_bf16,
+                tokens_packed=tokens_packed,
                 events_u32=events_u32,
                 event_lens=event_lens,
                 tokens_ext_bf16=tokens_ext_bf16,
@@ -5033,7 +5067,10 @@ def privq_minibatch_loss(
     cfg: V72ModelConfig,
     rl_cfg: V72RlConfig,
     *,
-    tokens_priv_bf16: jax.Array,  # [B, 39, 128] bf16 OR [B, 39, 112] when tokens_priv_extra_bf16 is given
+    tokens_priv_bf16: jax.Array
+    | None = None,  # [B, 39, 128] bf16 OR [B, 39, 112] when tokens_priv_extra_bf16 is given
+    tokens_packed: tuple[jax.Array, jax.Array]
+    | None = None,  # ([B, 384] u32, [B, 5, 128] bf16/u16)
     tokens_priv_extra_bf16: jax.Array
     | None = None,  # optional [B, 39, 16] bf16 split-stem fast path
     tokens_ext_bf16: jax.Array | None = None,  # optional [B, 39, 16] bf16/u16 (v7.3)
@@ -5083,6 +5120,7 @@ def privq_minibatch_loss(
         privq_params,
         cfg,
         tokens_priv_bf16,
+        tokens_packed=tokens_packed,
         tokens_priv_extra_bf16=tokens_priv_extra_bf16,
         tokens_ext_bf16=tokens_ext_bf16,
         events_u32=events_u32,
@@ -5255,7 +5293,10 @@ def privq_tv_loss(
     cfg: V72ModelConfig,
     rl_cfg: V72RlConfig,
     *,
-    tokens_priv_bf16: jax.Array,  # [B, 39, 128] bf16 OR [B, 39, 112] when tokens_priv_extra_bf16 is given
+    tokens_priv_bf16: jax.Array
+    | None = None,  # [B, 39, 128] bf16 OR [B, 39, 112] when tokens_priv_extra_bf16 is given
+    tokens_packed: tuple[jax.Array, jax.Array]
+    | None = None,  # ([B, 384] u32, [B, 5, 128] bf16/u16)
     tokens_priv_extra_bf16: jax.Array
     | None = None,  # optional [B, 39, 16] bf16 split-stem fast path
     tokens_ext_bf16: jax.Array | None = None,  # optional [B, 39, 16] bf16/u16 (v7.3)
@@ -5289,6 +5330,7 @@ def privq_tv_loss(
         privq_params,
         cfg,
         tokens_priv_bf16,
+        tokens_packed=tokens_packed,
         tokens_priv_extra_bf16=tokens_priv_extra_bf16,
         tokens_ext_bf16=tokens_ext_bf16,
         events_u32=events_u32,

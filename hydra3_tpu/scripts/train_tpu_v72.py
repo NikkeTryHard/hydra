@@ -347,13 +347,15 @@ def create_mahcu_tpu_pool(
     fork_per_seat_draw_queues: bool = True,
     enable_aivat_vr2: bool = False,
     wire_version: int = 6,
+    packed_tok_pub: bool = False,
 ) -> Any:
-    """Construct `MahCuTpuPool` with graceful backward compat for older `.so` when VR-2/v7.3 is off."""
+    """Construct `MahCuTpuPool` with graceful backward compat for older `.so` when VR-2/v7.3/packed is off."""
     supports_aivat = _pool_cls_supports_kwarg(pool_cls, "enable_aivat_vr2", "enable_aivat_vr2")
     supports_psq = _pool_cls_supports_kwarg(
         pool_cls, "fork_per_seat_draw_queues", "fork_per_seat_draw_queues"
     )
     supports_wv = _pool_cls_supports_kwarg(pool_cls, "wire_version", "wire_version")
+    supports_ptok = _pool_cls_supports_kwarg(pool_cls, "packed_tok_pub", "packed_tok_pub")
     wv_i = int(wire_version)
     if enable_aivat_vr2 and (not supports_aivat):
         raise RuntimeError(
@@ -365,6 +367,11 @@ def create_mahcu_tpu_pool(
             f"wire_version={wv_i} requires a _mahcu_tpu_ext build supporting wire_version; "
             "rebuild hydra3_tpu/cpp before running with --wire-version 7."
         )
+    if packed_tok_pub and (not supports_ptok):
+        raise RuntimeError(
+            "packed_tok_pub=True requires a _mahcu_tpu_ext build supporting packed_tok_pub; "
+            "rebuild hydra3_tpu/cpp before running with --packed-tok-pub."
+        )
     kwargs: dict[str, Any] = {
         "privq_factorization_a": bool(privq_factorization_a),
         "crn_group": int(crn_group),
@@ -375,6 +382,8 @@ def create_mahcu_tpu_pool(
         kwargs["enable_aivat_vr2"] = bool(enable_aivat_vr2)
     if supports_wv:
         kwargs["wire_version"] = wv_i
+    if packed_tok_pub:
+        kwargs["packed_tok_pub"] = True
     return pool_cls(
         tables_dir,
         batch_per_cohort,
@@ -1768,6 +1777,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=(
             "Override preset observation/event wire version: 6=v7.2 (72 events), "
             "7=v7.3 (96 events + tok_ext/cand_feat), or 8=v6_ext16 (72 events + 16-col S3-equiv tok_ext)."
+        ),
+    )
+    p.add_argument(
+        "--packed-tok-pub",
+        action="store_true",
+        default=False,
+        help=(
+            "Opt-in Wave-145 bit-packed public token wire (tok_tile_u32 + tok_meta_u16, "
+            "3.38x smaller H2D & -2.48 GB TPU HBM; requires --wire-version in (6, 8))."
         ),
     )
     p.add_argument(
@@ -4536,6 +4554,18 @@ def main() -> None:
         args, init_actor_path=init_actor_path, init_privq_path=init_privq_path
     )
     wire_version = int(actor_cfg.wire_version)
+    if args.packed_tok_pub and wire_version not in (WIRE_VERSION_V72, WIRE_VERSION_V8):
+        raise ValueError(
+            f"--packed-tok-pub requires --wire-version in (6, 8), got {wire_version!r}"
+        )
+    if args.packed_tok_pub and (
+        float(args.frozen_league_frac) > 0.0
+        or (league_mix is not None and sum(max(float(x), 0.0) for x in league_mix[1:4]) > 0.0)
+    ):
+        raise ValueError(
+            "--packed-tok-pub does not support frozen league "
+            "(--frozen-league-frac > 0 or non-self-play --league-table-mix)"
+        )
     if args.enable_hyperball and wire_version >= 7:
         raise ValueError(
             "--enable-hyperball is forbidden with --wire-version >= 7 (v7.3 zero-init "
@@ -4842,6 +4872,7 @@ def main() -> None:
         opd_buffer_grad_ratio_target=float(args.opd_buffer_grad_ratio_target),
         opd_buffer_lr_scale=float(args.opd_buffer_lr_scale),
         wire_version=wire_version,
+        packed_tok_pub=bool(args.packed_tok_pub),
         v73_new_layer_lr_mult=float(args.v73_new_layer_lr_mult),
         v73_new_layer_warmup_gens=int(args.v73_new_layer_warmup_gens),
     )
@@ -4959,6 +4990,8 @@ def main() -> None:
             extra_flags.append(
                 f"v73_lr_mult=({rl_cfg.v73_new_layer_lr_mult:g},{rl_cfg.v73_new_layer_warmup_gens}g)"
             )
+    if rl_cfg.packed_tok_pub:
+        extra_flags.append("ptok=1")
     if privq_cfg.enable_qboost_4seat:
         extra_flags.append("qboost4=1")
     if privq_cfg.uses_critic_perm24:
@@ -5542,6 +5575,7 @@ def main() -> None:
         fork_per_seat_draw_queues=rl_cfg.fork_per_seat_draw_queues,
         enable_aivat_vr2=rl_cfg.aivat_in_rl,
         wire_version=wire_version,
+        packed_tok_pub=bool(rl_cfg.packed_tok_pub),
     )
     for c in range(args.num_cohorts):
         pool.reset_cohort(c, True)

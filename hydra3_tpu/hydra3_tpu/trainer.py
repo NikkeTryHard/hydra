@@ -65,6 +65,8 @@ from .config import (
     TOK_EXT_COLS_V73,
     VR2_AIVAT_CHANNELS,
     VR2_RIDGE_DIM,
+    WIRE_VERSION_V8,
+    WIRE_VERSION_V72,
     WIRE_VERSION_V73,
     V72ModelConfig,
     V72RlConfig,
@@ -100,6 +102,15 @@ from .eval_tpu import (
     eval_infer_params_to_dict,
     unpack_flat_part_u32,
     unpack_flat_part_v73_u32,
+)
+from .kernels.stem_pack_3g_packed_vmem import (
+    TOK_META_ROWS as _TOK_META_ROWS,
+)
+from .kernels.stem_pack_3g_packed_vmem import (
+    TOK_TILE_U32_COLS as _TOK_TILE_U32_COLS,
+)
+from .kernels.stem_pack_3g_packed_vmem import (
+    unpack_tok_pub_packed_jax,
 )
 from .model import ParamsDict, event_gru_forward, forward_model, reprice_q4_rel_from_rank4
 from .opd_buffer import OpdShardBuffer
@@ -137,6 +148,7 @@ from .s3_symmetry import (
     S3_TILE37_GATHER,
     S3_TILE37_LUT,
     permute_privq_batch,
+    permute_tok_pub_packed,
     project_s3_equiv_params,
 )
 from .safetensors_io import (
@@ -226,7 +238,7 @@ def _sample_single_interv_hero_step(
     h_logits: jax.Array,  # [B_h, 32] f32 (scaled by inv_t if any)
     h_lc: jax.Array,  # [B_h] i32
     h_desc: jax.Array,  # [B_h, 32, 16] i8
-    h_tok: jax.Array,  # [B_h, 39, 128] bf16/u16
+    h_tok: jax.Array | None,  # [B_h, 39, 128] bf16/u16 (None when tokens_packed is given)
     si_state: TableExplorationState,  # [Bc]
     pending_td: jax.Array,  # [Bc] bool
     heldout_mask: jax.Array,  # [Bc] bool
@@ -234,6 +246,7 @@ def _sample_single_interv_hero_step(
     *,
     hero_gids: jax.Array | None = None,  # [B_h] i32 in 0..Bc-1 (Bc = padded slot)
     active_mask: jax.Array | None = None,  # [Bc] bool when hero_gids is None
+    tokens_packed: tuple[jax.Array, jax.Array] | None = None,
 ) -> tuple[TableExplorationState, jax.Array, jax.Array, SingleIntervStepRec]:
     """Sample hero actions via Report #5 single-intervention and update `[Bc]` state in-place."""
     st_cur = reset_completed_tables(si_state, pending_td)
@@ -257,6 +270,7 @@ def _sample_single_interv_hero_step(
             si_cfg,
             active_mask=active_mask,
             heldout_mask=heldout_mask,
+            tokens_packed=tokens_packed,
         )
         ch_local = jnp.clip(res.chosen_local, 0, jnp.maximum(lc_i32 - 1, 0))
         rec = SingleIntervStepRec(
@@ -285,6 +299,7 @@ def _sample_single_interv_hero_step(
         si_cfg,
         active_mask=active_h,
         heldout_mask=ho_sub,
+        tokens_packed=tokens_packed,
     )
     ch_local = jnp.clip(res.chosen_local, 0, jnp.maximum(lc_i32 - 1, 0))
     dst_gids = jnp.where(active_h, gids_i32, jnp.int32(Bc))
@@ -618,8 +633,84 @@ class S34OorasuReplayArchive:
         return sel_lanes
 
 
+def _is_packed_raw_slices(slices: Mapping[str, Any]) -> bool:
+    """Return True iff `slices` uses Wave-145 bit-packed `(tok_tile_u32, tok_meta_u16)` layout."""
+    return bool(slices.get("packed_tok_pub", False)) or (
+        ("tok_tile_u32" in slices) and ("tok_meta_u16" in slices)
+    )
+
+
+def _call_raw_k_slices_fn(
+    fn: Any,
+    k_steps: int,
+    bc: int,
+    *,
+    wire_version: int = 6,
+    packed_tok_pub: bool = False,
+) -> dict[str, Any]:
+    """Call `flat_raw_k_slices` forwarding `packed_tok_pub=True` only when enabled."""
+    if not packed_tok_pub:
+        return _call_slices_fn(fn, k_steps, bc, wire_version=wire_version)
+    try:
+        return fn(k_steps, bc, wire_version=int(wire_version), packed_tok_pub=True)
+    except TypeError as exc:
+        raise RuntimeError(
+            "packed_tok_pub=True requires _mahcu_tpu_ext flat_raw_k_slices(..., packed_tok_pub=True); "
+            "rebuild hydra3_tpu/cpp before running with --packed-tok-pub."
+        ) from exc
+
+
+def _extract_packed_col112_f32(tok_tile_u32: jax.Array) -> jax.Array:
+    """Extract dense `col112` (`dama_yaku_live_frac`) `[..., 34]` f32 from `S2[104..120]`."""
+    u32 = jnp.uint32
+    lead = tok_tile_u32.shape[:-1]
+    pairs = tok_tile_u32[..., 360:377].astype(u32)
+    lo = lax.bitcast_convert_type(pairs << u32(16), jnp.float32)
+    hi = lax.bitcast_convert_type(pairs & u32(0xFFFF0000), jnp.float32)
+    return jnp.stack([lo, hi], axis=-1).reshape((*lead, 34))
+
+
+def stamp_delta_u4(
+    tok_or_meta: Any,
+    du4: Any,
+    *,
+    n_rows: int | None = None,
+) -> Any:
+    """Stamp Hero `delta_u4` `[N, 4]` onto match row 38 `91:95` (`tok_pub[:, 38, 91:95]` or `tok_meta[:, 4, 91:95]`).
+
+    Mutates NumPy arrays in-place (returning the array) and returns an updated JAX array for JAX inputs.
+    """
+    n_r = int(tok_or_meta.shape[-2])
+    if n_r == 39:
+        row_idx = 38
+    elif n_r == _TOK_META_ROWS:
+        row_idx = 4
+    else:
+        raise ValueError(
+            f"stamp_delta_u4 expects token rows 39 (unpacked) or {_TOK_META_ROWS} (packed), "
+            f"got shape {tok_or_meta.shape}"
+        )
+    N = int(du4.shape[0]) if n_rows is None else int(n_rows)
+    if N <= 0:
+        return tok_or_meta
+    if isinstance(tok_or_meta, np.ndarray):
+        vals_np = np.asarray(du4[:N])
+        if tok_or_meta.dtype == np.uint16 and vals_np.dtype != np.uint16:
+            vals_np = vals_np.astype(np.dtype(jnp.bfloat16)).view(np.uint16)
+        elif tok_or_meta.dtype != vals_np.dtype:
+            vals_np = vals_np.astype(tok_or_meta.dtype)
+        tok_or_meta[:N, row_idx, 91:95] = vals_np
+        return tok_or_meta
+    vals_j = jnp.asarray(du4[:N])
+    if tok_or_meta.dtype == jnp.uint16 and vals_j.dtype != jnp.uint16:
+        vals_j = lax.bitcast_convert_type(vals_j.astype(jnp.bfloat16), jnp.uint16)
+    elif tok_or_meta.dtype != vals_j.dtype:
+        vals_j = vals_j.astype(tok_or_meta.dtype)
+    return tok_or_meta.at[:N, row_idx, 91:95].set(vals_j)
+
+
 def _build_otb_phi_state_tb(
-    tok_pub_tb: jax.Array,  # [T, B, 39, PUBLIC_WIRE_WIDTH] bf16
+    tok_pub_tb: jax.Array,  # [T, B, 39, W] or packed tok_meta [T, B, 5, W] bf16/u16
     desc_bk_tb: jax.Array,  # [T, B, 32, 16] i8
     legal_counts_tb: jax.Array,  # [T, B] i32
     old_lp_tb: jax.Array,  # [T, B, 32] f32
@@ -669,9 +760,15 @@ def _build_otb_phi_state_tb(
         if v_state_tb is not None
         else jnp.zeros_like(v_exp)
     )
-    wall_rem = tok_pub_tb[:, :, 38, 89].astype(jnp.float32)
-    is_dealer = tok_pub_tb[:, :, 34, 4].astype(jnp.float32)
-    any_opp_rii = jnp.max(tok_pub_tb[:, :, 35:38, 26].astype(jnp.float32), axis=-1)
+    tok_f = (
+        lax.bitcast_convert_type(tok_pub_tb, jnp.bfloat16).astype(jnp.float32)
+        if tok_pub_tb.dtype == jnp.uint16
+        else tok_pub_tb.astype(jnp.float32)
+    )
+    row_off = 0 if int(tok_f.shape[-2]) == _TOK_META_ROWS else 34
+    wall_rem = tok_f[:, :, row_off + 4, 89]
+    is_dealer = tok_f[:, :, row_off + 0, 4]
+    any_opp_rii = jnp.max(tok_f[:, :, row_off + 1 : row_off + 4, 26], axis=-1)
     ones_tb = jnp.ones_like(v_exp, dtype=jnp.float32)
     return jnp.concatenate(
         [
@@ -1528,6 +1625,38 @@ def _unpack_flat_slice_actor_v73_u32(
     return maj_ext, maj_cf
 
 
+def _unpack_flat_raw1_actor_packed_split_bf16(
+    flat_bf16: jax.Array,
+    flat_tail: jax.Array,
+    Bc: int,
+    slices: dict[str, Any],
+    *,
+    wire_version: int = 6,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Zero-bitcast packed actor slice from single-upload raw-1 split-BF16 tick buffer."""
+    B = int(Bc)
+    max_ev = _flat_slice_max_events(slices, wire_version)
+    _, s_meta, n_meta_bf, _, _, s_tail = _flat_raw_k_split_bounds(slices, B)
+    s_meta_bf = s_meta * 2
+    tok_meta_bf16 = flat_bf16[s_meta_bf : s_meta_bf + n_meta_bf].reshape(B, _TOK_META_ROWS, 128)
+    s_tile = _flat_slice_start(slices, "tok_tile_u32") - s_tail
+    tok_tile_u32 = flat_tail[s_tile : s_tile + B * _TOK_TILE_U32_COLS].reshape(
+        B, _TOK_TILE_U32_COLS
+    )
+    s_ev = _flat_slice_start(slices, "events_u32") - s_tail
+    ev = flat_tail[s_ev : s_ev + B * max_ev].reshape(B, max_ev)
+    s_el = _flat_slice_start(slices, "event_lens") - s_tail
+    el = lax.bitcast_convert_type(flat_tail[s_el : s_el + B], jnp.int32)
+    dbk_key = "desc_bk" if "desc_bk" in slices else "desc_bk_i8"
+    s_dbk = _flat_slice_start(slices, dbk_key) - s_tail
+    desc = lax.bitcast_convert_type(
+        flat_tail[s_dbk : s_dbk + (B * 32 * 16) // 4], jnp.int8
+    ).reshape(B, 32, 16)
+    s_lc = _flat_slice_start(slices, "legal_counts") - s_tail
+    lcs = lax.bitcast_convert_type(flat_tail[s_lc : s_lc + B], jnp.int32)
+    return tok_tile_u32, tok_meta_bf16, ev, el, desc, lcs
+
+
 def _unpack_flat_raw1_actor_split_bf16(
     flat_bf16: jax.Array,
     flat_tail: jax.Array,
@@ -1643,7 +1772,12 @@ def _make_lean_raw_k_slices(
     """
     orig_total = _flat_total_words(slices)
     dbk_key = "desc_bk" if "desc_bk" in slices else "desc_bk_i8"
-    keep_keys = ("events_u32", "event_lens", dbk_key, "legal_counts")
+    is_packed = _is_packed_raw_slices(slices)
+    keep_keys: tuple[str, ...] = (
+        ("tok_tile_u32", "events_u32", "event_lens", dbk_key, "legal_counts")
+        if is_packed
+        else ("events_u32", "event_lens", dbk_key, "legal_counts")
+    )
     if any(
         k not in slices
         for k in keep_keys + ("b1_cd1_u8", "b2_wait_u32", "b2_danger_u32", "actor_seat")
@@ -1712,7 +1846,7 @@ def _build_raw_k_slot_views(
     """Pre-slice contiguous `(K, Bc, ...)` views into a C++ `raw_k` 1D uint32 slab (10 v6 / 12 v7)."""
     M = int(K) * int(Bc)
     max_ev = _flat_slice_max_events(slices, wire_version)
-    s_tok = _flat_slice_start(slices, "tok_pub_pad128_u16")
+    is_packed = _is_packed_raw_slices(slices)
     s_priv = _flat_slice_start(slices, "priv_extra_u16")
     s_ev = _flat_slice_start(slices, "events_u32")
     s_el = _flat_slice_start(slices, "event_lens")
@@ -1731,8 +1865,25 @@ def _build_raw_k_slot_views(
         b1_view = raw_u32[s_b1 : s_b1 + M * 37].view(np.uint8).reshape(K, Bc, 4, 37)
         b2w_view = raw_u32[s_b2w : s_b2w + M * 6].reshape(K, Bc, 6)
         b2d_view = raw_u32[s_b2d : s_b2d + M * 6].reshape(K, Bc, 6)
-    base = (
-        raw_u32[s_tok : s_tok + (M * 39 * 128) // 2].view(np.uint16).reshape(K, Bc, 39, 128),
+    if is_packed:
+        s_meta = _flat_slice_start(slices, "tok_meta_u16")
+        s_tile = _flat_slice_start(slices, "tok_tile_u32")
+        tok_view: np.ndarray = (
+            raw_u32[s_meta : s_meta + (M * _TOK_META_ROWS * 128) // 2]
+            .view(np.uint16)
+            .reshape(K, Bc, _TOK_META_ROWS, 128)
+        )
+        tile_view_opt: tuple[np.ndarray, ...] = (
+            raw_u32[s_tile : s_tile + M * _TOK_TILE_U32_COLS].reshape(K, Bc, _TOK_TILE_U32_COLS),
+        )
+    else:
+        s_tok = _flat_slice_start(slices, "tok_pub_pad128_u16")
+        tok_view = (
+            raw_u32[s_tok : s_tok + (M * 39 * 128) // 2].view(np.uint16).reshape(K, Bc, 39, 128)
+        )
+        tile_view_opt = ()
+    base: tuple[np.ndarray, ...] = (
+        tok_view,
         raw_u32[s_priv : s_priv + (M * 39 * PRIV_EXTRA_COLS) // 2]
         .view(np.uint16)
         .reshape(K, Bc, 39, PRIV_EXTRA_COLS),
@@ -1744,7 +1895,7 @@ def _build_raw_k_slot_views(
         b2w_view,
         b2d_view,
         raw_u32[s_seat : s_seat + M].view(np.int32).reshape(K, Bc),
-    )
+    ) + tile_view_opt
     has_ext, s_ext, n_ext_bf, has_cf, s_cf, n_cf_bf = _flat_raw_k_v73_bf16_bounds(slices, M)
     if has_ext:
         base = base + (
@@ -1799,38 +1950,70 @@ def _flat_raw_k_split_bounds(
     Splits `raw_k` flat buffer into contiguous 1D `bfloat16` token/priv/(v7.3 ext+cand_feat) prefix
     (`[0 : s_tail * 2]`) and small `uint32` metadata tail (`[s_tail : total_words]`), eliminating
     width-changing `u32 -> u16` SparseCore format calls and `broadcast.12/18` stalls on TPU v6e!
+    When `slices` uses packed `tok_pub` (`"packed_tok_pub": True` / `"tok_meta_u16"` + `"tok_tile_u32"`),
+    `s_tok` / `n_tok_bf` describe the `[B, 5, 128]` BF16 `tok_meta_u16` prefix (`7.8x` smaller!) and
+    `tok_tile_u32` lives at the start of the `uint32` tail (`>= s_tail`).
     """
     M = int(B_micro)
-    tok_key = "tok_pub_pad128_u16" if "tok_pub_pad128_u16" in slices else "tok_pub_u16"
-    s_tok = _flat_slice_start(slices, tok_key)
-    v_tok = slices[tok_key]
-    tok_span = (
-        (int(v_tok[1]) - int(v_tok[0])) if isinstance(v_tok, (tuple, list)) else (M * 39 * 64)
-    )
-    n_tok_128 = (M * 39 * 128) // 2
-    n_tok_pub = (M * 39 * PUBLIC_WIRE_WIDTH) // 2
-    is_pad128 = tok_key == "tok_pub_pad128_u16" or tok_span >= n_tok_128
-    n_tok_words = n_tok_128 if is_pad128 else n_tok_pub
+    is_packed = _is_packed_raw_slices(slices)
     s_priv = _flat_slice_start(slices, "priv_extra_u16")
     n_priv_words = (M * 39 * PRIV_EXTRA_COLS) // 2
     dbk_key = "desc_bk" if "desc_bk" in slices else "desc_bk_i8"
-    tail_keys = (
-        "events_u32",
-        "event_lens",
-        dbk_key,
-        "legal_counts",
-        "b1_cd1_u8",
-        "b2_wait_u32",
-        "b2_danger_u32",
-        "actor_seat",
-    )
-    s_tail = min(_flat_slice_start(slices, k) for k in tail_keys)
-    can_split = (
-        s_tok >= 0
-        and (s_tok + n_tok_words) <= s_tail
-        and s_priv >= 0
-        and (s_priv + n_priv_words) <= s_tail
-    )
+    if is_packed:
+        s_tok = _flat_slice_start(slices, "tok_meta_u16")
+        n_tok_words = (M * _TOK_META_ROWS * 128) // 2
+        tail_keys: tuple[str, ...] = (
+            "tok_tile_u32",
+            "events_u32",
+            "event_lens",
+            dbk_key,
+            "legal_counts",
+            "b1_cd1_u8",
+            "b2_wait_u32",
+            "b2_danger_u32",
+            "actor_seat",
+        )
+        s_tail = min(_flat_slice_start(slices, k) for k in tail_keys)
+        s_tile = _flat_slice_start(slices, "tok_tile_u32")
+        tile_span = _flat_slice_span(slices, "tok_tile_u32")
+        meta_span = _flat_slice_span(slices, "tok_meta_u16")
+        can_split = (
+            s_tok >= 0
+            and meta_span >= n_tok_words
+            and (s_tok + n_tok_words) <= s_tail
+            and s_priv >= 0
+            and (s_priv + n_priv_words) <= s_tail
+            and s_tile >= s_tail
+            and tile_span >= (M * _TOK_TILE_U32_COLS)
+        )
+    else:
+        tok_key = "tok_pub_pad128_u16" if "tok_pub_pad128_u16" in slices else "tok_pub_u16"
+        s_tok = _flat_slice_start(slices, tok_key)
+        v_tok = slices[tok_key]
+        tok_span = (
+            (int(v_tok[1]) - int(v_tok[0])) if isinstance(v_tok, (tuple, list)) else (M * 39 * 64)
+        )
+        n_tok_128 = (M * 39 * 128) // 2
+        n_tok_pub = (M * 39 * PUBLIC_WIRE_WIDTH) // 2
+        is_pad128 = tok_key == "tok_pub_pad128_u16" or tok_span >= n_tok_128
+        n_tok_words = n_tok_128 if is_pad128 else n_tok_pub
+        tail_keys = (
+            "events_u32",
+            "event_lens",
+            dbk_key,
+            "legal_counts",
+            "b1_cd1_u8",
+            "b2_wait_u32",
+            "b2_danger_u32",
+            "actor_seat",
+        )
+        s_tail = min(_flat_slice_start(slices, k) for k in tail_keys)
+        can_split = (
+            s_tok >= 0
+            and (s_tok + n_tok_words) <= s_tail
+            and s_priv >= 0
+            and (s_priv + n_priv_words) <= s_tail
+        )
     has_ext, s_ext, n_ext_bf, has_cf, s_cf, n_cf_bf = _flat_raw_k_v73_bf16_bounds(slices, M)
     if has_ext:
         can_split = can_split and s_ext >= 0 and (s_ext + n_ext_bf // 2) <= s_tail
@@ -1859,13 +2042,25 @@ def _unpack_flat_raw_k_split_bf16(
     out_M = M if out_b_micro is None else int(out_b_micro)
     assert G * M == out_G * out_M, f"raw_k unpack row mismatch: {G} * {M} != {out_G} * {out_M}"
     max_ev = _flat_slice_max_events(slices, wire_version)
+    is_packed = _is_packed_raw_slices(slices)
     _, s_tok, n_tok_bf, s_priv, n_priv_bf, s_tail = _flat_raw_k_split_bounds(slices, M)
     has_ext, s_ext, n_ext_bf, has_cf, s_cf, n_cf_bf = _flat_raw_k_v73_bf16_bounds(slices, M)
     s_tok_bf = s_tok * 2
     s_priv_bf = s_priv * 2
-    is_pad128 = n_tok_bf == (M * 39 * 128)
+    is_pad128 = (not is_packed) and (n_tok_bf == (M * 39 * 128))
 
-    if is_pad128:
+    tok_bf: jax.Array | None
+    tok_meta_bf: jax.Array | None = None
+    if is_packed:
+        tok_bf = None
+        tok_meta_bf = jnp.stack(
+            [
+                g[s_tok_bf : s_tok_bf + n_tok_bf].reshape(M, _TOK_META_ROWS, 128)
+                for g in flat_bf16_groups
+            ],
+            axis=0,
+        ).reshape(out_G, out_M, _TOK_META_ROWS, 128)
+    elif is_pad128:
         tok_bf = jnp.stack(
             [
                 g[s_tok_bf : s_tok_bf + n_tok_bf].reshape(M, 39, 128)[:, :, :PUBLIC_WIRE_WIDTH]
@@ -1914,6 +2109,12 @@ def _unpack_flat_raw_k_split_bf16(
         ).reshape(out_G, out_M, 32, CAND_FEAT_COLS_V73)
 
     tail_all = jnp.stack(flat_tail_groups, axis=0)
+    tok_tile_u32: jax.Array | None = None
+    if is_packed:
+        s_tile = _flat_slice_start(slices, "tok_tile_u32") - s_tail
+        tok_tile_u32 = tail_all[:, s_tile : s_tile + M * _TOK_TILE_U32_COLS].reshape(
+            out_G, out_M, _TOK_TILE_U32_COLS
+        )
     s_ev = _flat_slice_start(slices, "events_u32") - s_tail
     events_u32 = tail_all[:, s_ev : s_ev + M * max_ev].reshape(out_G, out_M, max_ev)
 
@@ -1967,6 +2168,8 @@ def _unpack_flat_raw_k_split_bf16(
         actor_seat=actor_seat,
         tok_ext_bf16=tok_ext_bf,
         cand_feat_bf16=cand_feat_bf,
+        tok_tile_u32=tok_tile_u32,
+        tok_meta_bf16=tok_meta_bf,
     )
 
 
@@ -1980,7 +2183,7 @@ def _unpack_one_flat_raw_k_split_bf16(
     need_priv: bool = True,
     need_actor: bool = True,
 ) -> tuple[
-    jax.Array,
+    jax.Array | tuple[jax.Array, jax.Array],
     jax.Array | None,
     jax.Array | None,
     jax.Array | None,
@@ -1993,11 +2196,18 @@ def _unpack_one_flat_raw_k_split_bf16(
     """Single-group zero-bitcast unpack of `(bf16_g, tail_g)` for pipelined per-group sweeps."""
     M = int(B_micro)
     max_ev = _flat_slice_max_events(slices, wire_version)
+    is_packed = _is_packed_raw_slices(slices)
     _, s_tok, n_tok_bf, s_priv, n_priv_bf, s_tail = _flat_raw_k_split_bounds(slices, M)
     has_ext, s_ext, n_ext_bf, has_cf, s_cf, n_cf_bf = _flat_raw_k_v73_bf16_bounds(slices, M)
     s_tok_bf = s_tok * 2
-    is_pad128 = n_tok_bf == (M * 39 * 128)
-    if is_pad128:
+    if is_packed:
+        tok_meta_bf = bf16_g[s_tok_bf : s_tok_bf + n_tok_bf].reshape(M, _TOK_META_ROWS, 128)
+        s_tile = _flat_slice_start(slices, "tok_tile_u32") - s_tail
+        tok_tile_u32 = tail_g[s_tile : s_tile + M * _TOK_TILE_U32_COLS].reshape(
+            M, _TOK_TILE_U32_COLS
+        )
+        tok_bf: jax.Array | tuple[jax.Array, jax.Array] = (tok_tile_u32, tok_meta_bf)
+    elif n_tok_bf == (M * 39 * 128):
         tok_bf = bf16_g[s_tok_bf : s_tok_bf + n_tok_bf].reshape(M, 39, 128)[
             :, :, :PUBLIC_WIRE_WIDTH
         ]
@@ -2064,7 +2274,7 @@ def _unpack_one_flat_raw_k_u32(
     need_priv: bool = True,
     need_actor: bool = True,
 ) -> tuple[
-    jax.Array,
+    jax.Array | tuple[jax.Array, jax.Array],
     jax.Array | None,
     jax.Array | None,
     jax.Array | None,
@@ -2077,23 +2287,34 @@ def _unpack_one_flat_raw_k_u32(
     """Single-group unpack of a 1D uint32 `raw_k` slab for pipelined per-group sweeps."""
     M = int(B_micro)
     max_ev = _flat_slice_max_events(slices, wire_version)
-    tok_key = "tok_pub_pad128_u16" if "tok_pub_pad128_u16" in slices else "tok_pub_u16"
-    s_tok = _flat_slice_start(slices, tok_key)
-    v_tok = slices[tok_key]
-    tok_span = (
-        (int(v_tok[1]) - int(v_tok[0])) if isinstance(v_tok, (tuple, list)) else (M * 39 * 64)
-    )
-    n_tok_128 = (M * 39 * 128) // 2
-    n_tok_pub = (M * 39 * PUBLIC_WIRE_WIDTH) // 2
-    if tok_key == "tok_pub_pad128_u16" or tok_span >= n_tok_128:
-        tok_u16 = lax.bitcast_convert_type(raw_g[s_tok : s_tok + n_tok_128], jnp.uint16).reshape(
-            M, 39, 128
+    if _is_packed_raw_slices(slices):
+        s_meta = _flat_slice_start(slices, "tok_meta_u16")
+        tok_meta_bf = lax.bitcast_convert_type(
+            raw_g[s_meta : s_meta + (M * _TOK_META_ROWS * 128) // 2], jnp.bfloat16
+        ).reshape(M, _TOK_META_ROWS, 128)
+        s_tile = _flat_slice_start(slices, "tok_tile_u32")
+        tok_tile_u32 = raw_g[s_tile : s_tile + M * _TOK_TILE_U32_COLS].reshape(
+            M, _TOK_TILE_U32_COLS
         )
-        tok_bf = lax.bitcast_convert_type(tok_u16[:, :, :PUBLIC_WIRE_WIDTH], jnp.bfloat16)
+        tok_bf: jax.Array | tuple[jax.Array, jax.Array] = (tok_tile_u32, tok_meta_bf)
     else:
-        tok_bf = lax.bitcast_convert_type(raw_g[s_tok : s_tok + n_tok_pub], jnp.bfloat16).reshape(
-            M, 39, PUBLIC_WIRE_WIDTH
+        tok_key = "tok_pub_pad128_u16" if "tok_pub_pad128_u16" in slices else "tok_pub_u16"
+        s_tok = _flat_slice_start(slices, tok_key)
+        v_tok = slices[tok_key]
+        tok_span = (
+            (int(v_tok[1]) - int(v_tok[0])) if isinstance(v_tok, (tuple, list)) else (M * 39 * 64)
         )
+        n_tok_128 = (M * 39 * 128) // 2
+        n_tok_pub = (M * 39 * PUBLIC_WIRE_WIDTH) // 2
+        if tok_key == "tok_pub_pad128_u16" or tok_span >= n_tok_128:
+            tok_u16 = lax.bitcast_convert_type(
+                raw_g[s_tok : s_tok + n_tok_128], jnp.uint16
+            ).reshape(M, 39, 128)
+            tok_bf = lax.bitcast_convert_type(tok_u16[:, :, :PUBLIC_WIRE_WIDTH], jnp.bfloat16)
+        else:
+            tok_bf = lax.bitcast_convert_type(
+                raw_g[s_tok : s_tok + n_tok_pub], jnp.bfloat16
+            ).reshape(M, 39, PUBLIC_WIRE_WIDTH)
     if need_priv:
         s_priv = _flat_slice_start(slices, "priv_extra_u16")
         priv_bf: jax.Array | None = lax.bitcast_convert_type(
@@ -2255,24 +2476,37 @@ def _unpack_flat_raw_k_batch(
         f"raw_k batch unpack row mismatch: {G} * {M} != {out_G} * {out_M}"
     )
     max_ev = _flat_slice_max_events(slices, wire_version)
-
-    tok_key = "tok_pub_pad128_u16" if "tok_pub_pad128_u16" in slices else "tok_pub_u16"
-    s_tok = _flat_slice_start(slices, tok_key)
-    v_tok = slices[tok_key]
-    tok_span = (
-        (int(v_tok[1]) - int(v_tok[0])) if isinstance(v_tok, (tuple, list)) else (M * 39 * 64)
-    )
-    n_tok_128 = (M * 39 * 128) // 2
-    n_tok_pub = (M * 39 * PUBLIC_WIRE_WIDTH) // 2
-    if tok_key == "tok_pub_pad128_u16" or tok_span >= n_tok_128:
-        tok_u16 = lax.bitcast_convert_type(
-            flat_all[:, s_tok : s_tok + n_tok_128], jnp.uint16
-        ).reshape(out_G, out_M, 39, 128)
-        tok_bf = lax.bitcast_convert_type(tok_u16[:, :, :, :PUBLIC_WIRE_WIDTH], jnp.bfloat16)
+    tok_bf: jax.Array | None
+    tok_tile_u32: jax.Array | None = None
+    tok_meta_bf: jax.Array | None = None
+    if _is_packed_raw_slices(slices):
+        tok_bf = None
+        s_meta = _flat_slice_start(slices, "tok_meta_u16")
+        tok_meta_bf = lax.bitcast_convert_type(
+            flat_all[:, s_meta : s_meta + (M * _TOK_META_ROWS * 128) // 2], jnp.bfloat16
+        ).reshape(out_G, out_M, _TOK_META_ROWS, 128)
+        s_tile = _flat_slice_start(slices, "tok_tile_u32")
+        tok_tile_u32 = flat_all[:, s_tile : s_tile + M * _TOK_TILE_U32_COLS].reshape(
+            out_G, out_M, _TOK_TILE_U32_COLS
+        )
     else:
-        tok_bf = lax.bitcast_convert_type(
-            flat_all[:, s_tok : s_tok + n_tok_pub], jnp.bfloat16
-        ).reshape(out_G, out_M, 39, PUBLIC_WIRE_WIDTH)
+        tok_key = "tok_pub_pad128_u16" if "tok_pub_pad128_u16" in slices else "tok_pub_u16"
+        s_tok = _flat_slice_start(slices, tok_key)
+        v_tok = slices[tok_key]
+        tok_span = (
+            (int(v_tok[1]) - int(v_tok[0])) if isinstance(v_tok, (tuple, list)) else (M * 39 * 64)
+        )
+        n_tok_128 = (M * 39 * 128) // 2
+        n_tok_pub = (M * 39 * PUBLIC_WIRE_WIDTH) // 2
+        if tok_key == "tok_pub_pad128_u16" or tok_span >= n_tok_128:
+            tok_u16 = lax.bitcast_convert_type(
+                flat_all[:, s_tok : s_tok + n_tok_128], jnp.uint16
+            ).reshape(out_G, out_M, 39, 128)
+            tok_bf = lax.bitcast_convert_type(tok_u16[:, :, :, :PUBLIC_WIRE_WIDTH], jnp.bfloat16)
+        else:
+            tok_bf = lax.bitcast_convert_type(
+                flat_all[:, s_tok : s_tok + n_tok_pub], jnp.bfloat16
+            ).reshape(out_G, out_M, 39, PUBLIC_WIRE_WIDTH)
 
     if skip_priv_extra:
         priv_bf: jax.Array | None = None
@@ -2347,6 +2581,8 @@ def _unpack_flat_raw_k_batch(
         actor_seat=actor_seat,
         tok_ext_bf16=tok_ext_bf,
         cand_feat_bf16=cand_feat_bf,
+        tok_tile_u32=tok_tile_u32,
+        tok_meta_bf16=tok_meta_bf,
     )
 
 
@@ -2426,7 +2662,7 @@ class PartitionedLeagueStep(NamedTuple):
 class PackedRolloutGroup(NamedTuple):
     """Compact `[B_micro, ...]` packed rollout group resident on TPU HBM."""
 
-    tok_pub_bf16: jax.Array  # [B_micro, 39, 128] bf16
+    tok_pub_bf16: jax.Array | None  # [B_micro, 39, 128] bf16 (None when packed_tok_pub=True)
     priv_extra_bf16: jax.Array | None  # [B_micro, 39, 16] bf16 (None when Pure-TV skips crit_slab)
     events_u32: jax.Array  # [B_micro, max_events] u32 (72 or 96)
     event_lens: jax.Array  # [B_micro] i32
@@ -2436,8 +2672,20 @@ class PackedRolloutGroup(NamedTuple):
     b2_wait_u32: jax.Array  # [B_micro, 3, 2] u32
     b2_danger_u32: jax.Array  # [B_micro, 3, 2] u32
     actor_seat: jax.Array  # [B_micro] i32
-    tok_ext_bf16: jax.Array | None = None  # [B_micro, 39, 16] bf16 (v7.3)
+    tok_ext_bf16: jax.Array | None = None  # [B_micro, 39, 16] bf16 (v7.3/v8)
     cand_feat_bf16: jax.Array | None = None  # [B_micro, 32, 16] bf16 (v7.3)
+    tok_tile_u32: jax.Array | None = None  # [B_micro, 384] u32 (packed_tok_pub=True)
+    tok_meta_bf16: jax.Array | None = None  # [B_micro, 5, 128] bf16 (packed_tok_pub=True)
+
+
+def _pkt_tokens_args(
+    pkt: PackedRolloutGroup,
+) -> tuple[jax.Array | None, tuple[jax.Array, jax.Array] | None]:
+    """Return `(tokens_bf16, tokens_packed)` for `forward_model` / `actor_minibatch_loss`."""
+    if pkt.tok_tile_u32 is not None and pkt.tok_meta_bf16 is not None:
+        return None, (pkt.tok_tile_u32, pkt.tok_meta_bf16)
+    assert pkt.tok_pub_bf16 is not None
+    return pkt.tok_pub_bf16, None
 
 
 class OpdTargetsAll(NamedTuple):
@@ -2453,7 +2701,7 @@ class OpdTargetsAll(NamedTuple):
 class BootRawPacket(NamedTuple):
     """Post-horizon cohort state for ValueHead bootstrap (stacked & bitcast inside JIT)."""
 
-    tok_pub_pad128_u16: jax.Array  # [Bc, 39, 128] u16
+    tok_pub_pad128_u16: jax.Array | None  # [Bc, 39, 128] u16 (None when packed_tok_pub=True)
     priv_extra_u16: jax.Array  # [Bc, 39, 16] u16
     events_u32: jax.Array  # [Bc, max_events] u32 (72 or 96)
     event_lens: jax.Array  # [Bc] i32
@@ -2461,8 +2709,10 @@ class BootRawPacket(NamedTuple):
     desc_bk: jax.Array | None = None  # optional [Bc, 32, 16] i8 (VR-1C unify_trunc_head)
     legal_counts: jax.Array | None = None  # optional [Bc] i32 (VR-1C unify_trunc_head)
     boot_beh_lp: jax.Array | None = None  # optional [Bc, 32] f32 (VR-1C unify_trunc_head)
-    tok_ext_u16: jax.Array | None = None  # optional [Bc, 39, 16] u16 (v7.3)
+    tok_ext_u16: jax.Array | None = None  # optional [Bc, 39, 16] u16 (v7.3/v8)
     cand_feat_u16: jax.Array | None = None  # optional [Bc, 32, 16] u16 (v7.3 unify_trunc_head)
+    tok_tile_u32: jax.Array | None = None  # optional [Bc, 384] u32 (packed_tok_pub=True)
+    tok_meta_u16: jax.Array | None = None  # optional [Bc, 5, 128] u16 (packed_tok_pub=True)
 
 
 class StepOutcome(NamedTuple):
@@ -2812,14 +3062,26 @@ def _part_to_league_step_np(part: dict[str, Any], v: dict[str, Any]) -> tuple[An
     return base
 
 
-def _views_to_boot_np(v: dict[str, Any], *, include_desc: bool = False) -> tuple[np.ndarray, ...]:
-    base = (
-        _get_tok_pad128_u16(v),
-        v["priv_extra_u16"],
-        v["events_u32"],
-        np.asarray(v["event_lens"], dtype=np.int32),
-        np.asarray(v["actor_seat"], dtype=np.int32),
-    )
+def _views_to_boot_np(
+    v: dict[str, Any], *, include_desc: bool = False, packed_tok_pub: bool = False
+) -> tuple[np.ndarray, ...]:
+    if packed_tok_pub:
+        base: tuple[np.ndarray, ...] = (
+            v["tok_tile_u32"],
+            v["tok_meta_u16"],
+            v["priv_extra_u16"],
+            v["events_u32"],
+            np.asarray(v["event_lens"], dtype=np.int32),
+            np.asarray(v["actor_seat"], dtype=np.int32),
+        )
+    else:
+        base = (
+            _get_tok_pad128_u16(v),
+            v["priv_extra_u16"],
+            v["events_u32"],
+            np.asarray(v["event_lens"], dtype=np.int32),
+            np.asarray(v["actor_seat"], dtype=np.int32),
+        )
     if include_desc:
         return base + (_get_desc_bk_np(v), np.asarray(v["legal_counts"], dtype=np.int32))
     return base
@@ -3055,10 +3317,11 @@ def build_commitment_gate_q_beh_bk(
     old_logp_or_logits_bk: jax.Array,  # [B, 32] f32
     legal_counts: jax.Array,  # [B] i32
     desc_bk: jax.Array,  # [B, 32, 16] i8
-    tok_pub: jax.Array,  # [B, 39, >=117] u16 (bf16 bitcast) or bf16/f32
+    tok_pub: jax.Array | None,  # [B, 39, >=117] u16/bf16/f32 (None when tokens_packed is given)
     commit_floor: float,
     *,
     hero_mask: jax.Array | None = None,  # optional [B] bool (only gate Hero turns)
+    tokens_packed: tuple[jax.Array, jax.Array] | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Build exact renormalized commitment-gate behavior distribution `q_beh_bk` and `p_old_bk`.
 
@@ -3090,7 +3353,22 @@ def build_commitment_gate_q_beh_bk(
     face_bk = desc_bk[:, :, _DESC_COL_PRIMARY_FACE].astype(jnp.int32)
     decl_rii_bk = desc_bk[:, :, _DESC_COL_DECLARE_RIICHI].astype(jnp.int32)
 
-    if tok_pub.shape[-1] >= 117:
+    if tokens_packed is not None:
+        tok_tile_u32, tok_meta = tokens_packed
+        dama_yaku_34 = _extract_packed_col112_f32(tok_tile_u32)
+        if tok_meta.shape[-1] >= 117:
+            m38_cb = (
+                lax.bitcast_convert_type(tok_meta[:, 4, 114:117], jnp.bfloat16).astype(jnp.float32)
+                if tok_meta.dtype == jnp.uint16
+                else tok_meta[:, 4, 114:117].astype(jnp.float32)
+            )
+            cb_or_still4th = (m38_cb[:, 0] > 0.5) | (m38_cb[:, 2] > 0.5)
+        else:
+            cb_or_still4th = jnp.zeros((B,), dtype=jnp.bool_)
+        b_ar = jnp.arange(B, dtype=jnp.int32)[:, None]
+        face_safe = jnp.clip(face_bk, 0, 33)
+        dama_yaku_ok = (face_bk >= 0) & (face_bk < 34) & (dama_yaku_34[b_ar, face_safe] >= 0.5)
+    elif tok_pub is not None and tok_pub.shape[-1] >= 117:
         if tok_pub.dtype == jnp.uint16:
             dama_yaku_34 = lax.bitcast_convert_type(tok_pub[:, :34, 112], jnp.bfloat16).astype(
                 jnp.float32
@@ -3105,7 +3383,7 @@ def build_commitment_gate_q_beh_bk(
         b_ar = jnp.arange(B, dtype=jnp.int32)[:, None]
         face_safe = jnp.clip(face_bk, 0, 33)
         dama_yaku_ok = (face_bk >= 0) & (face_bk < 34) & (dama_yaku_34[b_ar, face_safe] >= 0.5)
-    elif tok_pub.shape[-1] >= 113:
+    elif tok_pub is not None and tok_pub.shape[-1] >= 113:
         if tok_pub.dtype == jnp.uint16:
             dama_yaku_34 = lax.bitcast_convert_type(tok_pub[:, :34, 112], jnp.bfloat16).astype(
                 jnp.float32
@@ -3192,10 +3470,11 @@ def sample_gumbel_with_commit_floor_dense_bk(
     logits_bk: jax.Array,
     legal_counts: jax.Array,
     desc_bk: jax.Array,
-    tok_pub: jax.Array,
+    tok_pub: jax.Array | None,
     commit_floor: float,
     *,
     hero_mask: jax.Array | None = None,
+    tokens_packed: tuple[jax.Array, jax.Array] | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Sample `a_t ~ q_beh_bk` while returning exact actor `old_logp_bk = log p_old`.
 
@@ -3214,7 +3493,13 @@ def sample_gumbel_with_commit_floor_dense_bk(
     masked = jnp.where(valid_bk, logits_bk.astype(jnp.float32), jnp.float32(-1.0e30))
     old_logp_bk = jnp.where(valid_bk, jax.nn.log_softmax(masked, axis=-1), jnp.float32(-1.0e30))
     q_beh_bk, _ = build_commitment_gate_q_beh_bk(
-        old_logp_bk, lc_i32, desc_bk, tok_pub, commit_floor, hero_mask=hero_mask
+        old_logp_bk,
+        lc_i32,
+        desc_bk,
+        tok_pub,
+        commit_floor,
+        hero_mask=hero_mask,
+        tokens_packed=tokens_packed,
     )
     log_q_beh = jnp.where(
         valid_bk & (q_beh_bk > jnp.float32(0.0)),
@@ -3939,16 +4224,40 @@ def _put_boot_packet(
     device: jax.Device | jax.sharding.Sharding,
     *,
     boot_beh_lp: jax.Array | None = None,
+    packed_tok_pub: bool = False,
 ) -> BootRawPacket:
     has_ext = "tok_ext_u16" in v
     has_cf = "cand_feat_u16" in v
+    use_packed = bool(packed_tok_pub) or (
+        ("tok_tile_u32" in v) and ("tok_meta_u16" in v) and ("tok_pub_pad128_u16" not in v)
+    )
     if boot_beh_lp is not None:
-        raw_b = _views_to_boot_np(v, include_desc=True)
+        raw_b = _views_to_boot_np(v, include_desc=True, packed_tok_pub=use_packed)
         if has_ext:
             raw_b = raw_b + (v["tok_ext_u16"],)
         if has_cf:
             raw_b = raw_b + (v["cand_feat_u16"],)
         vals = _put_tuple(raw_b, device)
+        if use_packed:
+            idx_v = 8
+            ext_d = vals[idx_v] if has_ext else None
+            if has_ext:
+                idx_v += 1
+            cf_d = vals[idx_v] if has_cf else None
+            return BootRawPacket(
+                tok_pub_pad128_u16=None,
+                priv_extra_u16=vals[2],
+                events_u32=vals[3],
+                event_lens=vals[4],
+                actor_seat=vals[5],
+                desc_bk=vals[6],
+                legal_counts=vals[7],
+                boot_beh_lp=boot_beh_lp,
+                tok_ext_u16=ext_d,
+                cand_feat_u16=cf_d,
+                tok_tile_u32=vals[0],
+                tok_meta_u16=vals[1],
+            )
         idx_v = 7
         ext_d = vals[idx_v] if has_ext else None
         if has_ext:
@@ -3966,10 +4275,21 @@ def _put_boot_packet(
             tok_ext_u16=ext_d,
             cand_feat_u16=cf_d,
         )
-    raw_b = _views_to_boot_np(v, include_desc=False)
+    raw_b = _views_to_boot_np(v, include_desc=False, packed_tok_pub=use_packed)
     if has_ext:
         raw_b = raw_b + (v["tok_ext_u16"],)
     vals = _put_tuple(raw_b, device)
+    if use_packed:
+        return BootRawPacket(
+            tok_pub_pad128_u16=None,
+            priv_extra_u16=vals[2],
+            events_u32=vals[3],
+            event_lens=vals[4],
+            actor_seat=vals[5],
+            tok_ext_u16=(vals[6] if has_ext else None),
+            tok_tile_u32=vals[0],
+            tok_meta_u16=vals[1],
+        )
     return BootRawPacket(
         tok_pub_pad128_u16=vals[0],
         priv_extra_u16=vals[1],
@@ -4220,7 +4540,7 @@ def _extract_cert_top_mask(
     legal_counts: jax.Array,
     tok_pub_128: jax.Array,
 ) -> jax.Array:
-    """Return `[B, 32]` bool CertTop mask (prefers `flags.cert_top_mask` when present)."""
+    """Return `[B, 32]` bool CertTop mask (accepts `[B, 39, C]` unpacked or `[B, 5, C]` packed `tok_meta`)."""
     ct = getattr(flags, "cert_top_mask", None)
     if ct is not None:
         return ct
@@ -4232,7 +4552,8 @@ def _extract_cert_top_mask(
         else tok_pub_128.astype(jnp.float32)
     )
     kind = desc_bk[:, :, 1].astype(jnp.int32)
-    is_ct = tok_f[:, 38, 115] > 0.5
+    match_row = 4 if int(tok_f.shape[-2]) == _TOK_META_ROWS else 38
+    is_ct = tok_f[:, match_row, 115] > 0.5
     return valid & ((kind == 9) | (kind == 10)) & is_ct[:, None] & (lc[:, None] >= 2)
 
 
@@ -4519,6 +4840,32 @@ class Hydra3TpuTrainer:
                 "new layers have ||W_0|| = 0 and cannot be normalized onto a non-zero hypersphere)."
             )
         self._wire_version: int = int(actor_cfg.wire_version)
+        self._packed_tok_pub: bool = bool(getattr(rl_cfg, "packed_tok_pub", False))
+        if self._packed_tok_pub:
+            if self._wire_version not in (WIRE_VERSION_V72, WIRE_VERSION_V8):
+                raise ValueError(
+                    f"packed_tok_pub=True requires wire_version in (6, 8), got {self._wire_version!r}"
+                )
+            if float(rl_cfg.frozen_league_frac) > 0.0 or (
+                rl_cfg.league_table_mix is not None
+                and sum(max(float(x), 0.0) for x in rl_cfg.league_table_mix[1:4]) > 0.0
+            ):
+                raise ValueError(
+                    "packed_tok_pub=True does not support frozen league "
+                    "(set frozen_league_frac=0.0 and league_table_mix=None)"
+                )
+            if int(rl_cfg.fork_max_count) > 0:
+                raise ValueError(
+                    "packed_tok_pub=True does not support fork_max_count > 0 "
+                    f"(got fork_max_count={rl_cfg.fork_max_count})"
+                )
+            if rl_cfg.aivat_in_rl and int(rl_cfg.imag_deal_m) > 0:
+                raise ValueError(
+                    "packed_tok_pub=True does not support aivat_in_rl=True with imag_deal_m > 0 "
+                    f"(got imag_deal_m={rl_cfg.imag_deal_m}; set imag_deal_m=0)"
+                )
+            if str(rl_cfg.opd_mode).strip().lower() == "hybrid_4ply":
+                raise ValueError("packed_tok_pub=True does not support opd_mode='hybrid_4ply'")
         self._max_events: int = int(actor_cfg.max_events)
         self._has_tok_ext: bool = bool(actor_cfg.has_tok_ext)
         self._has_cand_feat: bool = bool(actor_cfg.has_cand_feat)
@@ -4823,6 +5170,7 @@ class Hydra3TpuTrainer:
                 wire_version=self._wire_version,
                 multi_utility=self._use_multi_utility,
                 uniform_train=bool(getattr(rl_cfg, "tv_uniform_train", False)),
+                packed_tok_pub=self._packed_tok_pub,
             )
             if rl_cfg.tv_critic_slots > 0
             else None
@@ -6593,12 +6941,15 @@ class Hydra3TpuTrainer:
         prof_n4 = seat_prof_id_g4[:N]
         act_prof = prof_n4[ar_n, seats]
         du4_u16 = self._mu_delta_u4_u16[act_prof]
+        tok_meta = v.get("tok_meta_u16")
         tok_p128 = v.get("tok_pub_pad128_u16")
         tok_p = v.get("tok_pub_u16")
+        if tok_meta is not None:
+            stamp_delta_u4(tok_meta, du4_u16, n_rows=N)
         if tok_p128 is not None:
-            tok_p128[:N, 38, 91:95] = du4_u16
+            stamp_delta_u4(tok_p128, du4_u16, n_rows=N)
         if tok_p is not None and (tok_p128 is None or not np.shares_memory(tok_p, tok_p128)):
-            tok_p[:N, 38, 91:95] = du4_u16
+            stamp_delta_u4(tok_p, du4_u16, n_rows=N)
         if stamp_priv and self._ctde_priv_u4 and ("priv_extra_u16" in v):
             opp_seats = (seats[:, None] + np.array([1, 2, 3], dtype=np.int32)[None, :]) & 3
             opp_prof = prof_n4[ar_n[:, None], opp_seats]
@@ -7641,6 +7992,13 @@ class Hydra3TpuTrainer:
             actor_seat=None,  # type: ignore[arg-type]
             tok_ext_bf16=tok_row4_fmt if has_tok_ext else None,  # type: ignore[arg-type]
             cand_feat_bf16=None,  # type: ignore[arg-type]
+            tok_tile_u32=None,  # type: ignore[arg-type]
+            tok_meta_bf16=None,  # type: ignore[arg-type]
+        )
+        pkts_all_packed_out_s = pkts_all_out_s._replace(
+            tok_pub_bf16=None,
+            tok_tile_u32=None,
+            tok_meta_bf16=tok_row4_fmt,  # type: ignore[arg-type]
         )
         pack_out_s = (pkts_all_out_s, None, None, None)
         self._tok_row4_fmt = tok_row4_fmt
@@ -7651,7 +8009,16 @@ class Hydra3TpuTrainer:
             None,
             None,
         )
-        crit_slab_out_s = crit_slab_out_shardings(self._sharding, has_v73_ext=has_tok_ext)
+        self._pack_out_s_packed = (pkts_all_packed_out_s, None, None, None)
+        self._pack_out_s_packed_nopriv = (
+            pkts_all_packed_out_s._replace(priv_extra_bf16=None),
+            None,
+            None,
+            None,
+        )
+        crit_slab_out_s = crit_slab_out_shardings(
+            self._sharding, has_v73_ext=has_tok_ext, packed_tok_pub=self._packed_tok_pub
+        )
         skip_belief_targets = self._skip_belief_targets
 
         # Rollout Stack & Pack (pinned {3,2,1,0:T(8,128)(2,1)} token layout matching stem_pack_3g_vmem)
@@ -8575,11 +8942,14 @@ class Hydra3TpuTrainer:
                 valid_bk = slot_k < lc_i32[:, None]
                 active_b = (lc_i32 >= 2) & hero_m.astype(jnp.bool_)
 
+                tok_bf_m, tok_pk_m = _pkt_tokens_args(pkt_m)
+
                 if run_actor_ema and (not use_ema_bucket):
                     a_out = forward_model(
                         actor_ema,
                         actor_cfg,
-                        pkt_m.tok_pub_bf16,
+                        tok_bf_m,
+                        tokens_packed=tok_pk_m,
                         tokens_ext_bf16=pkt_m.tok_ext_bf16,
                         events_u32=pkt_m.events_u32,
                         event_lens=pkt_m.event_lens,
@@ -8621,7 +8991,8 @@ class Hydra3TpuTrainer:
                 q_out = forward_model(
                     privq_ema,
                     privq_cfg,
-                    pkt_m.tok_pub_bf16,
+                    tok_bf_m,
+                    tokens_packed=tok_pk_m,
                     tokens_priv_extra_bf16=pkt_m.priv_extra_bf16,
                     tokens_ext_bf16=pkt_m.tok_ext_bf16,
                     events_u32=pkt_m.events_u32,
@@ -8729,9 +9100,10 @@ class Hydra3TpuTrainer:
                         old_m,
                         pkt_m.legal_counts,
                         pkt_m.desc_bk,
-                        pkt_m.tok_pub_bf16,
+                        tok_bf_m,
                         q_beh_floor,
                         hero_mask=hero_m,
+                        tokens_packed=tok_pk_m,
                     )
                     p_old_ch = jnp.sum(jnp.where(ch_mask, p_old_norm_q, 0.0), axis=-1)
                     q_beh_ch = jnp.sum(jnp.where(ch_mask, q_beh_m, 0.0), axis=-1)
@@ -8851,12 +9223,9 @@ class Hydra3TpuTrainer:
 
                 st_flat = jnp.concatenate([b.actor_seat for b in boot_pkts], axis=0)
 
-                boot_tok_parts = [
-                    lax.bitcast_convert_type(
-                        b.tok_pub_pad128_u16[:, :, :PUBLIC_WIRE_WIDTH], jnp.bfloat16
-                    )
-                    for b in boot_pkts
-                ]
+                is_boot_packed = all(
+                    (b.tok_tile_u32 is not None) and (b.tok_meta_u16 is not None) for b in boot_pkts
+                )
                 boot_priv_parts = [
                     lax.bitcast_convert_type(b.priv_extra_u16, jnp.bfloat16) for b in boot_pkts
                 ]
@@ -8871,21 +9240,58 @@ class Hydra3TpuTrainer:
                 )
                 boot_ev_parts = [b.events_u32 for b in boot_pkts]
                 boot_el_parts = [b.event_lens for b in boot_pkts]
-                if B_tot < B_micro:
-                    pad_b = B_micro - B_tot
-                    boot_tok_parts.append(
-                        jnp.zeros((pad_b, 39, PUBLIC_WIRE_WIDTH), dtype=jnp.bfloat16)
-                    )
-                    boot_priv_parts.append(
-                        jnp.zeros((pad_b, 39, PRIV_EXTRA_COLS), dtype=jnp.bfloat16)
-                    )
-                    if has_boot_ext:
-                        boot_ext_parts.append(
-                            jnp.zeros((pad_b, 39, TOK_EXT_COLS_V73), dtype=jnp.bfloat16)
+                boot_tok_in: jax.Array | None = None
+                boot_tok_packed: tuple[jax.Array, jax.Array] | None = None
+                if is_boot_packed:
+                    boot_tile_parts = [b.tok_tile_u32 for b in boot_pkts]  # type: ignore[misc]
+                    boot_meta_parts = [
+                        lax.bitcast_convert_type(b.tok_meta_u16, jnp.bfloat16)  # type: ignore[arg-type]
+                        for b in boot_pkts
+                    ]
+                    if B_tot < B_micro:
+                        pad_b = B_micro - B_tot
+                        boot_tile_parts.append(
+                            jnp.zeros((pad_b, _TOK_TILE_U32_COLS), dtype=jnp.uint32)
                         )
-                    boot_ev_parts.append(jnp.zeros((pad_b, max_ev), dtype=jnp.uint32))
-                    boot_el_parts.append(jnp.zeros((pad_b,), dtype=jnp.int32))
-                boot_tok_in = jnp.concatenate(boot_tok_parts, axis=0)
+                        boot_meta_parts.append(
+                            jnp.zeros((pad_b, _TOK_META_ROWS, 128), dtype=jnp.bfloat16)
+                        )
+                        boot_priv_parts.append(
+                            jnp.zeros((pad_b, 39, PRIV_EXTRA_COLS), dtype=jnp.bfloat16)
+                        )
+                        if has_boot_ext:
+                            boot_ext_parts.append(
+                                jnp.zeros((pad_b, 39, TOK_EXT_COLS_V73), dtype=jnp.bfloat16)
+                            )
+                        boot_ev_parts.append(jnp.zeros((pad_b, max_ev), dtype=jnp.uint32))
+                        boot_el_parts.append(jnp.zeros((pad_b,), dtype=jnp.int32))
+                    boot_tok_packed = (
+                        jnp.concatenate(boot_tile_parts, axis=0),  # type: ignore[arg-type]
+                        jnp.concatenate(boot_meta_parts, axis=0),
+                    )
+                else:
+                    boot_tok_parts = [
+                        lax.bitcast_convert_type(
+                            b.tok_pub_pad128_u16[:, :, :PUBLIC_WIRE_WIDTH],  # type: ignore[index]
+                            jnp.bfloat16,
+                        )
+                        for b in boot_pkts
+                    ]
+                    if B_tot < B_micro:
+                        pad_b = B_micro - B_tot
+                        boot_tok_parts.append(
+                            jnp.zeros((pad_b, 39, PUBLIC_WIRE_WIDTH), dtype=jnp.bfloat16)
+                        )
+                        boot_priv_parts.append(
+                            jnp.zeros((pad_b, 39, PRIV_EXTRA_COLS), dtype=jnp.bfloat16)
+                        )
+                        if has_boot_ext:
+                            boot_ext_parts.append(
+                                jnp.zeros((pad_b, 39, TOK_EXT_COLS_V73), dtype=jnp.bfloat16)
+                            )
+                        boot_ev_parts.append(jnp.zeros((pad_b, max_ev), dtype=jnp.uint32))
+                        boot_el_parts.append(jnp.zeros((pad_b,), dtype=jnp.int32))
+                    boot_tok_in = jnp.concatenate(boot_tok_parts, axis=0)
                 boot_priv_in = jnp.concatenate(boot_priv_parts, axis=0)
                 boot_ext_in = jnp.concatenate(boot_ext_parts, axis=0) if has_boot_ext else None
                 boot_ev_in = jnp.concatenate(boot_ev_parts, axis=0)
@@ -8945,6 +9351,7 @@ class Hydra3TpuTrainer:
                         privq_ema,
                         privq_cfg,
                         boot_tok_in,
+                        tokens_packed=boot_tok_packed,
                         tokens_priv_extra_bf16=boot_priv_in,
                         tokens_ext_bf16=boot_ext_in,
                         events_u32=boot_ev_in,
@@ -8964,6 +9371,7 @@ class Hydra3TpuTrainer:
                         privq_ema,
                         privq_cfg,
                         boot_tok_in,
+                        tokens_packed=boot_tok_packed,
                         tokens_priv_extra_bf16=boot_priv_in,
                         tokens_ext_bf16=boot_ext_in,
                         events_u32=boot_ev_in,
@@ -9350,8 +9758,13 @@ class Hydra3TpuTrainer:
                         compact_78_fn = _compact_78
 
                         assert pkts_all.priv_extra_bf16 is not None
+                        is_pkts_packed = (pkts_all.tok_tile_u32 is not None) and (
+                            pkts_all.tok_meta_bf16 is not None
+                        )
                         crit_slab = CriticReplayGroup(
-                            tok_pub_bf16=_compact_78(pkts_all.tok_pub_bf16),
+                            tok_pub_bf16=(
+                                None if is_pkts_packed else _compact_78(pkts_all.tok_pub_bf16)  # type: ignore[arg-type]
+                            ),
                             priv_extra_bf16=_compact_78(pkts_all.priv_extra_bf16),
                             events_u32=_compact_78(pkts_all.events_u32),
                             event_lens=_compact_78(pkts_all.event_lens),
@@ -9370,6 +9783,16 @@ class Hydra3TpuTrainer:
                             ),
                             u4_act=(
                                 _compact_78(u4_act_all_mu) if u4_act_all_mu is not None else None
+                            ),
+                            tok_tile_u32=(
+                                _compact_78(pkts_all.tok_tile_u32)
+                                if (is_pkts_packed and pkts_all.tok_tile_u32 is not None)
+                                else None
+                            ),
+                            tok_meta_bf16=(
+                                _compact_78(pkts_all.tok_meta_bf16)
+                                if (is_pkts_packed and pkts_all.tok_meta_bf16 is not None)
+                                else None
                             ),
                         )
                     else:
@@ -9419,6 +9842,8 @@ class Hydra3TpuTrainer:
                             tok_ext_bf16=pkts_all.tok_ext_bf16,
                             chosen_cand_feat_bf16=chosen_cf_all,
                             u4_act=u4_act_all_mu,
+                            tok_tile_u32=pkts_all.tok_tile_u32,
+                            tok_meta_bf16=pkts_all.tok_meta_bf16,
                         )
 
                 # P1-4: Hero-mask adv_mean & adv_std telemetry so losing league opponents never skew adv_mean!
@@ -9615,7 +10040,26 @@ class Hydra3TpuTrainer:
             ) -> jax.Array:
                 n_tot_rows = n_grp_total * B_micro
                 k_cap_rows = int(k_groups) * B_micro
-                tok_flat = pkts_all.tok_pub_bf16.reshape(n_tot_rows, 39, PUBLIC_WIRE_WIDTH)
+                is_pkts_packed = (pkts_all.tok_tile_u32 is not None) and (
+                    pkts_all.tok_meta_bf16 is not None
+                )
+                tok_flat = (
+                    None
+                    if is_pkts_packed
+                    else pkts_all.tok_pub_bf16.reshape(  # type: ignore[union-attr]
+                        n_tot_rows, 39, PUBLIC_WIRE_WIDTH
+                    )
+                )
+                tile_flat = (
+                    pkts_all.tok_tile_u32.reshape(n_tot_rows, _TOK_TILE_U32_COLS)
+                    if (is_pkts_packed and pkts_all.tok_tile_u32 is not None)
+                    else None
+                )
+                meta_flat = (
+                    pkts_all.tok_meta_bf16.reshape(n_tot_rows, _TOK_META_ROWS, 128)
+                    if (is_pkts_packed and pkts_all.tok_meta_bf16 is not None)
+                    else None
+                )
                 tok_ext_flat = (
                     pkts_all.tok_ext_bf16.reshape(n_tot_rows, 39, TOK_EXT_COLS_V73)
                     if pkts_all.tok_ext_bf16 is not None
@@ -9637,7 +10081,12 @@ class Hydra3TpuTrainer:
                     a_out = forward_model(
                         actor_ema,
                         actor_cfg,
-                        tok_flat[idx_m],
+                        tok_flat[idx_m] if tok_flat is not None else None,
+                        tokens_packed=(
+                            (tile_flat[idx_m], meta_flat[idx_m])
+                            if (tile_flat is not None and meta_flat is not None)
+                            else None
+                        ),
                         tokens_ext_bf16=(tok_ext_flat[idx_m] if tok_ext_flat is not None else None),
                         events_u32=ev_flat[idx_m],
                         event_lens=el_flat[idx_m],
@@ -9678,10 +10127,12 @@ class Hydra3TpuTrainer:
                 def _ema_full_body(_, xs):
                     pkt_m, hero_m = xs
                     lc_m = pkt_m.legal_counts.astype(jnp.int32)
+                    tok_bf_m, tok_pk_m = _pkt_tokens_args(pkt_m)
                     a_out = forward_model(
                         actor_ema,
                         actor_cfg,
-                        pkt_m.tok_pub_bf16,
+                        tok_bf_m,
+                        tokens_packed=tok_pk_m,
                         tokens_ext_bf16=pkt_m.tok_ext_bf16,
                         events_u32=pkt_m.events_u32,
                         event_lens=pkt_m.event_lens,
@@ -10399,14 +10850,16 @@ class Hydra3TpuTrainer:
                     ks_lp_m,
                     si_m,
                 ) = grp_t
+                tok_bf_m, tok_pk_m = _pkt_tokens_args(pkt_m)
                 q_beh_m = (
                     build_commitment_gate_q_beh_bk(
                         old_m,
                         pkt_m.legal_counts,
                         pkt_m.desc_bk,
-                        pkt_m.tok_pub_bf16,
+                        tok_bf_m,
                         q_beh_floor,
                         hero_mask=hero_m,
+                        tokens_packed=tok_pk_m,
                     )[0]
                     if use_q_beh
                     else None
@@ -10432,7 +10885,8 @@ class Hydra3TpuTrainer:
                     p_eff,
                     actor_cfg,
                     rl_cfg,
-                    tokens_bf16=pkt_m.tok_pub_bf16,
+                    tokens_bf16=tok_bf_m,
+                    tokens_packed=tok_pk_m,
                     tokens_priv_extra_bf16=(
                         pkt_m.priv_extra_bf16 if self._use_reading_target else None
                     ),
@@ -11119,6 +11573,21 @@ class Hydra3TpuTrainer:
                 }
                 crit_ro_w_cfg = float(getattr(rl_cfg, "critic_rollout_weight", 1.0))
                 tql_idx_d = jnp.asarray(tql_idx_np, dtype=jnp.int32) if use_privq_tql else None
+                crit_is_packed = bool(
+                    (
+                        crit_slab is not None
+                        and crit_slab.tok_tile_u32 is not None
+                        and crit_slab.tok_meta_bf16 is not None
+                    )
+                    or (
+                        crit_slab is None
+                        and use_unified_tv
+                        and tv_ring is not None
+                        and tv_ring[0].dtype == jnp.uint32
+                        and tv_ring[0].ndim == 2
+                        and int(tv_ring[0].shape[-1]) == _TOK_TILE_U32_COLS
+                    )
+                )
 
                 def _fetch_replay_batch(idx_i: jax.Array):
                     assert crit_slab is not None
@@ -11153,8 +11622,11 @@ class Hydra3TpuTrainer:
                         )
                         tgt_b = lax.dynamic_index_in_dim(d_tgt_all, d_idx, axis=0, keepdims=False)
                         dcv_b = (obs_b, u37_b, seat_b, val_b, tgt_b)
+                    tok_item: Any = (
+                        (cg.tok_tile_u32, cg.tok_meta_bf16) if crit_is_packed else cg.tok_pub_bf16
+                    )
                     return (
-                        cg.tok_pub_bf16,
+                        tok_item,
                         cg.priv_extra_bf16,
                         cg.events_u32,
                         cg.event_lens,
@@ -11200,16 +11672,29 @@ class Hydra3TpuTrainer:
                     )
                     r_blk = jax.random.randint(s3_key, (), 0, S3_NUM_PERMS, dtype=jnp.int32)
                     perm_id = jnp.asarray(S3_COMPOSE)[r_blk, pos_in_blk]
-                    perm_d = permute_privq_batch(
-                        {
-                            "tok_pub_bf16": tok_p,
-                            "priv_extra_bf16": priv_ex,
-                            "tok_ext_bf16": tok_ext,
-                            "events_u32": ev,
-                            "chosen_desc_i8": ch_desc,
-                        },
-                        perm_id,
-                    )
+                    if crit_is_packed:
+                        tok_out: Any = permute_tok_pub_packed(tok_p[0], tok_p[1], perm_id)
+                        perm_d = permute_privq_batch(
+                            {
+                                "priv_extra_bf16": priv_ex,
+                                "tok_ext_bf16": tok_ext,
+                                "events_u32": ev,
+                                "chosen_desc_i8": ch_desc,
+                            },
+                            perm_id,
+                        )
+                    else:
+                        perm_d = permute_privq_batch(
+                            {
+                                "tok_pub_bf16": tok_p,
+                                "priv_extra_bf16": priv_ex,
+                                "tok_ext_bf16": tok_ext,
+                                "events_u32": ev,
+                                "chosen_desc_i8": ch_desc,
+                            },
+                            perm_id,
+                        )
+                        tok_out = perm_d["tok_pub_bf16"]
                     if dcv_b is not None:
                         obs_d, u37_d, seat_d, val_d, tgt_dv4_d = dcv_b
                         obs_i = obs_d.astype(jnp.int32)
@@ -11223,7 +11708,7 @@ class Hydra3TpuTrainer:
                         u37_p = jnp.take(u37_d, jnp.asarray(S3_TILE37_GATHER)[perm_id], axis=-1)
                         dcv_b = (obs_p, u37_p, seat_d, val_d, tgt_dv4_d)
                     return (
-                        perm_d["tok_pub_bf16"],
+                        tok_out,
                         perm_d["priv_extra_bf16"],
                         perm_d["events_u32"],
                         el,
@@ -11255,9 +11740,18 @@ class Hydra3TpuTrainer:
                         dcv_b,
                     ) = batch_t
                     if use_privq_tql and tql_idx_d is not None:
+                        tok_tql = (
+                            unpack_tok_pub_packed_jax(
+                                tok_p[0][tql_idx_d],
+                                tok_p[1][tql_idx_d],
+                                s3_zero_suited_green=bool(privq_cfg.enable_s3_equiv),
+                            )
+                            if crit_is_packed
+                            else tok_p[tql_idx_d]
+                        )
                         tql_sub: tuple[jax.Array, ...] | None = (
                             (
-                                tok_p[tql_idx_d],
+                                tok_tql,
                                 priv_ex[tql_idx_d],
                                 ev[tql_idx_d],
                                 el[tql_idx_d],
@@ -11265,7 +11759,7 @@ class Hydra3TpuTrainer:
                             )
                             if tok_ext is not None
                             else (
-                                tok_p[tql_idx_d],
+                                tok_tql,
                                 priv_ex[tql_idx_d],
                                 ev[tql_idx_d],
                                 el[tql_idx_d],
@@ -11277,7 +11771,8 @@ class Hydra3TpuTrainer:
                         p_eff,
                         privq_cfg,
                         rl_cfg,
-                        tokens_priv_bf16=tok_p,
+                        tokens_priv_bf16=None if crit_is_packed else tok_p,
+                        tokens_packed=tok_p if crit_is_packed else None,
                         tokens_priv_extra_bf16=priv_ex,
                         tokens_ext_bf16=tok_ext,
                         events_u32=ev,
@@ -11298,16 +11793,19 @@ class Hydra3TpuTrainer:
 
                 if use_unified_tv:
                     assert tv_ring is not None
+                    tv_off = 1 if crit_is_packed else 0
                     has_tv_ext = bool(
-                        privq_cfg.has_tok_ext and len(tv_ring) >= 8 and tv_ring[7].ndim == 3
+                        privq_cfg.has_tok_ext
+                        and len(tv_ring) >= (8 + tv_off)
+                        and tv_ring[7 + tv_off].ndim == 3
                     )
                     has_tv_cf = bool(
                         privq_cfg.has_cand_feat
-                        and len(tv_ring) >= 9
-                        and tv_ring[8].ndim == 2
-                        and int(tv_ring[8].shape[-1]) == CAND_FEAT_COLS_V73
+                        and len(tv_ring) >= (9 + tv_off)
+                        and tv_ring[8 + tv_off].ndim == 2
+                        and int(tv_ring[8 + tv_off].shape[-1]) == CAND_FEAT_COLS_V73
                     )
-                    tv_u4_idx = 7 + int(has_tv_ext) + int(has_tv_cf)
+                    tv_u4_idx = 7 + tv_off + int(has_tv_ext) + int(has_tv_cf)
                     has_tv_u4 = bool(len(tv_ring) > tv_u4_idx)
 
                     def _zero_dcv_tv():
@@ -11330,41 +11828,65 @@ class Hydra3TpuTrainer:
                             dtype=jnp.int32,
                         )
                         zeros_b = jnp.zeros((B_micro,), dtype=jnp.float32)
+                        tv_tok_item: Any = (
+                            (tv_ring[0][r_idx], tv_ring[1][r_idx])
+                            if crit_is_packed
+                            else tv_ring[0][r_idx]
+                        )
                         return (
-                            tv_ring[0][r_idx],
-                            tv_ring[1][r_idx],
-                            tv_ring[2][r_idx],
-                            tv_ring[3][r_idx],
-                            tv_ring[4][r_idx],
-                            tv_ring[5][r_idx],
-                            tv_ring[6][r_idx],
+                            tv_tok_item,
+                            tv_ring[1 + tv_off][r_idx],
+                            tv_ring[2 + tv_off][r_idx],
+                            tv_ring[3 + tv_off][r_idx],
+                            tv_ring[4 + tv_off][r_idx],
+                            tv_ring[5 + tv_off][r_idx],
+                            tv_ring[6 + tv_off][r_idx],
                             zeros_b,
                             zeros_b,
-                            tv_ring[7][r_idx] if has_tv_ext else None,
-                            tv_ring[8][r_idx] if has_tv_cf else None,
+                            tv_ring[7 + tv_off][r_idx] if has_tv_ext else None,
+                            tv_ring[8 + tv_off][r_idx] if has_tv_cf else None,
                             tv_ring[tv_u4_idx][r_idx] if has_tv_u4 else None,
                             _zero_dcv_tv(),
                         )
 
                     def _zero_tv_batch(_):
                         zeros_b = jnp.zeros((B_micro,), dtype=jnp.float32)
+                        tv_tok_zero: Any = (
+                            (
+                                jnp.zeros((B_micro, _TOK_TILE_U32_COLS), dtype=tv_ring[0].dtype),
+                                jnp.zeros(
+                                    (B_micro, _TOK_META_ROWS, PUBLIC_WIRE_WIDTH),
+                                    dtype=tv_ring[1].dtype,
+                                ),
+                            )
+                            if crit_is_packed
+                            else jnp.zeros((B_micro, 39, PUBLIC_WIRE_WIDTH), dtype=tv_ring[0].dtype)
+                        )
                         return (
-                            jnp.zeros((B_micro, 39, PUBLIC_WIRE_WIDTH), dtype=tv_ring[0].dtype),
-                            jnp.zeros((B_micro, 39, PRIV_EXTRA_COLS), dtype=tv_ring[1].dtype),
-                            jnp.zeros((B_micro, max_ev), dtype=tv_ring[2].dtype),
-                            jnp.zeros((B_micro,), dtype=tv_ring[3].dtype),
-                            jnp.zeros((B_micro, 16), dtype=tv_ring[4].dtype),
-                            jnp.zeros((B_micro,), dtype=tv_ring[5].dtype),
-                            jnp.zeros((B_micro, 4, 4), dtype=tv_ring[6].dtype),
+                            tv_tok_zero,
+                            jnp.zeros(
+                                (B_micro, 39, PRIV_EXTRA_COLS), dtype=tv_ring[1 + tv_off].dtype
+                            ),
+                            jnp.zeros((B_micro, max_ev), dtype=tv_ring[2 + tv_off].dtype),
+                            jnp.zeros((B_micro,), dtype=tv_ring[3 + tv_off].dtype),
+                            jnp.zeros((B_micro, 16), dtype=tv_ring[4 + tv_off].dtype),
+                            jnp.zeros((B_micro,), dtype=tv_ring[5 + tv_off].dtype),
+                            jnp.zeros((B_micro, 4, 4), dtype=tv_ring[6 + tv_off].dtype),
                             zeros_b,
                             zeros_b,
                             (
-                                jnp.zeros((B_micro, 39, TOK_EXT_COLS_V73), dtype=tv_ring[7].dtype)
+                                jnp.zeros(
+                                    (B_micro, 39, TOK_EXT_COLS_V73),
+                                    dtype=tv_ring[7 + tv_off].dtype,
+                                )
                                 if has_tv_ext
                                 else None
                             ),
                             (
-                                jnp.zeros((B_micro, CAND_FEAT_COLS_V73), dtype=tv_ring[8].dtype)
+                                jnp.zeros(
+                                    (B_micro, CAND_FEAT_COLS_V73),
+                                    dtype=tv_ring[8 + tv_off].dtype,
+                                )
                                 if has_tv_cf
                                 else None
                             ),
@@ -11732,14 +12254,24 @@ class Hydra3TpuTrainer:
                 "tv_critic_ev": z0,
                 "tv_critic_bias": z0,
             }
-            has_tv_ext = bool(privq_cfg.has_tok_ext and len(tv_ring) >= 8 and tv_ring[7].ndim == 3)
+            tv_is_packed = bool(
+                tv_ring[0].dtype == jnp.uint32
+                and tv_ring[0].ndim == 2
+                and int(tv_ring[0].shape[-1]) == _TOK_TILE_U32_COLS
+            )
+            tv_off = 1 if tv_is_packed else 0
+            has_tv_ext = bool(
+                privq_cfg.has_tok_ext
+                and len(tv_ring) >= (8 + tv_off)
+                and tv_ring[7 + tv_off].ndim == 3
+            )
             has_tv_cf = bool(
                 privq_cfg.has_cand_feat
-                and len(tv_ring) >= 9
-                and tv_ring[8].ndim == 2
-                and int(tv_ring[8].shape[-1]) == CAND_FEAT_COLS_V73
+                and len(tv_ring) >= (9 + tv_off)
+                and tv_ring[8 + tv_off].ndim == 2
+                and int(tv_ring[8 + tv_off].shape[-1]) == CAND_FEAT_COLS_V73
             )
-            tv_u4_idx = 7 + int(has_tv_ext) + int(has_tv_cf)
+            tv_u4_idx = 7 + tv_off + int(has_tv_ext) + int(has_tv_cf)
             has_tv_u4 = bool(len(tv_ring) > tv_u4_idx)
 
             def _tv_loop(i, carry):
@@ -11748,26 +12280,42 @@ class Hydra3TpuTrainer:
                 idx = jax.random.randint(
                     k_p, shape=(tv_bs,), minval=0, maxval=jnp.maximum(tv_fill, 1), dtype=jnp.int32
                 )
-                tv_tok = tv_ring[0][idx]
-                tv_priv = tv_ring[1][idx]
-                tv_ext = tv_ring[7][idx] if has_tv_ext else None
-                tv_ev = tv_ring[2][idx]
-                tv_desc = tv_ring[4][idx]
+                tv_tok: jax.Array | None = None if tv_is_packed else tv_ring[0][idx]
+                tv_packed: tuple[jax.Array, jax.Array] | None = (
+                    (tv_ring[0][idx], tv_ring[1][idx]) if tv_is_packed else None
+                )
+                tv_priv = tv_ring[1 + tv_off][idx]
+                tv_ext = tv_ring[7 + tv_off][idx] if has_tv_ext else None
+                tv_ev = tv_ring[2 + tv_off][idx]
+                tv_desc = tv_ring[4 + tv_off][idx]
                 tv_u4 = tv_ring[tv_u4_idx][idx] if has_tv_u4 else None
                 if use_s3_privq_replay:
                     s3_tv_key = jax.random.fold_in(k_p, jnp.int32(0x5333))
                     s3_tv_perm = jax.random.randint(s3_tv_key, (), 0, S3_NUM_PERMS, dtype=jnp.int32)
-                    tv_perm_d = permute_privq_batch(
-                        {
-                            "tok_pub_bf16": tv_tok,
-                            "priv_extra_bf16": tv_priv,
-                            "tok_ext_bf16": tv_ext,
-                            "events_u32": tv_ev,
-                            "chosen_desc_i8": tv_desc,
-                        },
-                        s3_tv_perm,
-                    )
-                    tv_tok = tv_perm_d["tok_pub_bf16"]
+                    if tv_is_packed:
+                        assert tv_packed is not None
+                        tv_packed = permute_tok_pub_packed(tv_packed[0], tv_packed[1], s3_tv_perm)
+                        tv_perm_d = permute_privq_batch(
+                            {
+                                "priv_extra_bf16": tv_priv,
+                                "tok_ext_bf16": tv_ext,
+                                "events_u32": tv_ev,
+                                "chosen_desc_i8": tv_desc,
+                            },
+                            s3_tv_perm,
+                        )
+                    else:
+                        tv_perm_d = permute_privq_batch(
+                            {
+                                "tok_pub_bf16": tv_tok,
+                                "priv_extra_bf16": tv_priv,
+                                "tok_ext_bf16": tv_ext,
+                                "events_u32": tv_ev,
+                                "chosen_desc_i8": tv_desc,
+                            },
+                            s3_tv_perm,
+                        )
+                        tv_tok = tv_perm_d["tok_pub_bf16"]
                     tv_priv = tv_perm_d["priv_extra_bf16"]
                     tv_ext = tv_perm_d["tok_ext_bf16"]
                     tv_ev = tv_perm_d["events_u32"]
@@ -11779,14 +12327,15 @@ class Hydra3TpuTrainer:
                         privq_cfg,
                         rl_cfg,
                         tokens_priv_bf16=tv_tok,
+                        tokens_packed=tv_packed,
                         tokens_priv_extra_bf16=tv_priv,
                         tokens_ext_bf16=tv_ext,
                         events_u32=tv_ev,
-                        event_lens=tv_ring[3][idx],
+                        event_lens=tv_ring[3 + tv_off][idx],
                         chosen_desc_i8=tv_desc,
-                        chosen_cand_feat_bf16=(tv_ring[8][idx] if has_tv_cf else None),
-                        term_returns=tv_ring[5][idx],
-                        term_rank4_onehot=tv_ring[6][idx],
+                        chosen_cand_feat_bf16=(tv_ring[8 + tv_off][idx] if has_tv_cf else None),
+                        term_returns=tv_ring[5 + tv_off][idx],
+                        term_rank4_onehot=tv_ring[6 + tv_off][idx],
                         u4=u4,
                         u4_act_b4=tv_u4,
                         kernel_ops=kops,
@@ -11808,7 +12357,7 @@ class Hydra3TpuTrainer:
         @jax.jit
         def tv_unif_eval_fn(
             privq_ema: ParamsDict,
-            tok_pub: jax.Array,
+            tok_pub: jax.Array | tuple[jax.Array, jax.Array],
             priv_ex: jax.Array,
             events: jax.Array,
             ev_lens: jax.Array,
@@ -11819,11 +12368,13 @@ class Hydra3TpuTrainer:
             ch_cf: jax.Array | None = None,
             u4_act: jax.Array | None = None,
         ):
+            is_pk_tv = isinstance(tok_pub, tuple)
             _, aux = privq_tv_loss(
                 privq_ema,
                 privq_cfg,
                 rl_cfg,
-                tokens_priv_bf16=tok_pub,
+                tokens_priv_bf16=None if is_pk_tv else tok_pub,
+                tokens_packed=tok_pub if is_pk_tv else None,
                 tokens_priv_extra_bf16=priv_ex,
                 tokens_ext_bf16=tok_ext,
                 events_u32=events,
@@ -11841,7 +12392,7 @@ class Hydra3TpuTrainer:
         @jax.jit
         def tv_unif_eval_append_fn(
             privq_ema: ParamsDict,
-            tok_pub: jax.Array,
+            tok_pub: jax.Array | tuple[jax.Array, jax.Array],
             priv_ex: jax.Array,
             events: jax.Array,
             ev_lens: jax.Array,
@@ -11854,11 +12405,13 @@ class Hydra3TpuTrainer:
             u4_act: jax.Array | None = None,
         ) -> jax.Array:
             """Evaluate held-out uniform TV loss and append 3 scalars for ONE single D2H transfer."""
+            is_pk_tv = isinstance(tok_pub, tuple)
             _, aux = privq_tv_loss(
                 privq_ema,
                 privq_cfg,
                 rl_cfg,
-                tokens_priv_bf16=tok_pub,
+                tokens_priv_bf16=None if is_pk_tv else tok_pub,
+                tokens_packed=tok_pub if is_pk_tv else None,
                 tokens_priv_extra_bf16=priv_ex,
                 tokens_ext_bf16=tok_ext,
                 events_u32=events,
@@ -12130,11 +12683,19 @@ class Hydra3TpuTrainer:
                 )
                 otb_phi_state_tb: jax.Array | None = None
                 if use_vr3_otb:
-                    tok_pub_tb_v = _merge_ctb(
-                        pkts_all.tok_pub_bf16.reshape(
-                            num_cohorts_v, T_v, Bc, SEQ_LEN, PUBLIC_WIRE_WIDTH
+                    if pkts_all.tok_meta_bf16 is not None:
+                        tok_pub_tb_v = _merge_ctb(
+                            pkts_all.tok_meta_bf16.reshape(
+                                num_cohorts_v, T_v, Bc, _TOK_META_ROWS, 128
+                            )
                         )
-                    )
+                    else:
+                        assert pkts_all.tok_pub_bf16 is not None
+                        tok_pub_tb_v = _merge_ctb(
+                            pkts_all.tok_pub_bf16.reshape(
+                                num_cohorts_v, T_v, Bc, SEQ_LEN, PUBLIC_WIRE_WIDTH
+                            )
+                        )
                     v_st_tb_v = (
                         _merge_ctb(v_state_all.reshape(num_cohorts_v, T_v, Bc))
                         if v_state_all is not None
@@ -12607,6 +13168,31 @@ class Hydra3TpuTrainer:
                         gamma_purif=tgt.gamma_purif,
                     )
 
+                if pkts_all.tok_tile_u32 is not None and pkts_all.tok_meta_bf16 is not None:
+
+                    def _one_grp_packed(args):
+                        tile_g, meta_g, desc_g, lc_g, old_g, ema_g, q_g, hero_g = args
+                        tok_g = unpack_tok_pub_packed_jax(
+                            tile_g,
+                            meta_g,
+                            s3_zero_suited_green=bool(actor_cfg.enable_s3_equiv),
+                        )
+                        return _one_grp((tok_g, desc_g, lc_g, old_g, ema_g, q_g, hero_g))
+
+                    return lax.map(
+                        _one_grp_packed,
+                        (
+                            pkts_all.tok_tile_u32,
+                            pkts_all.tok_meta_bf16,
+                            pkts_all.desc_bk,
+                            pkts_all.legal_counts,
+                            old_all,
+                            ema_all,
+                            q_all,
+                            hero_all,
+                        ),
+                    )
+                assert pkts_all.tok_pub_bf16 is not None
                 return lax.map(
                     _one_grp,
                     (
@@ -12667,10 +13253,34 @@ class Hydra3TpuTrainer:
 
             @jax.jit
             def _ks_teacher_full_impl(pkts_all: PackedRolloutGroup) -> jax.Array:
+                if pkts_all.tok_tile_u32 is not None and pkts_all.tok_meta_bf16 is not None:
+
+                    def _body_pk(_, xs):
+                        tile_m, meta_m, desc_m, lc_m = xs
+                        tok_m = unpack_tok_pub_packed_jax(
+                            tile_m,
+                            meta_m,
+                            s3_zero_suited_green=bool(actor_cfg.enable_s3_equiv),
+                        )
+                        return None, _ks_score_one_group(tok_m, desc_m, lc_m)
+
+                    _, lp_all = lax.scan(
+                        _body_pk,
+                        None,
+                        (
+                            pkts_all.tok_tile_u32,
+                            pkts_all.tok_meta_bf16,
+                            pkts_all.desc_bk,
+                            pkts_all.legal_counts,
+                        ),
+                    )
+                    return lp_all
+
                 def _body(_, xs):
                     tok_m, desc_m, lc_m = xs
                     return None, _ks_score_one_group(tok_m, desc_m, lc_m)
 
+                assert pkts_all.tok_pub_bf16 is not None
                 _, lp_all = lax.scan(
                     _body,
                     None,
@@ -12687,16 +13297,37 @@ class Hydra3TpuTrainer:
                     gather_idx: jax.Array,
                     inv_idx: jax.Array,
                 ) -> jax.Array:
-                    tok_flat = pkts_all.tok_pub_bf16.reshape(n_tot_rows_ks, 39, PUBLIC_WIRE_WIDTH)
                     desc_flat = pkts_all.desc_bk.reshape(n_tot_rows_ks, 32, 16)
                     lc_flat = pkts_all.legal_counts.reshape(n_tot_rows_ks)
-
-                    def _body(_, idx_m: jax.Array):
-                        return None, _ks_score_one_group(
-                            tok_flat[idx_m], desc_flat[idx_m], lc_flat[idx_m]
+                    if pkts_all.tok_tile_u32 is not None and pkts_all.tok_meta_bf16 is not None:
+                        tile_flat = pkts_all.tok_tile_u32.reshape(n_tot_rows_ks, _TOK_TILE_U32_COLS)
+                        meta_flat = pkts_all.tok_meta_bf16.reshape(
+                            n_tot_rows_ks, _TOK_META_ROWS, 128
                         )
 
-                    _, lp_cmp_g = lax.scan(_body, None, gather_idx)
+                        def _body_pk(_, idx_m: jax.Array):
+                            tok_m = unpack_tok_pub_packed_jax(
+                                tile_flat[idx_m],
+                                meta_flat[idx_m],
+                                s3_zero_suited_green=bool(actor_cfg.enable_s3_equiv),
+                            )
+                            return None, _ks_score_one_group(
+                                tok_m, desc_flat[idx_m], lc_flat[idx_m]
+                            )
+
+                        _, lp_cmp_g = lax.scan(_body_pk, None, gather_idx)
+                    else:
+                        assert pkts_all.tok_pub_bf16 is not None
+                        tok_flat = pkts_all.tok_pub_bf16.reshape(
+                            n_tot_rows_ks, 39, PUBLIC_WIRE_WIDTH
+                        )
+
+                        def _body(_, idx_m: jax.Array):
+                            return None, _ks_score_one_group(
+                                tok_flat[idx_m], desc_flat[idx_m], lc_flat[idx_m]
+                            )
+
+                        _, lp_cmp_g = lax.scan(_body, None, gather_idx)
                     lp_with_pad = jnp.concatenate(
                         [
                             lp_cmp_g.reshape(k_cap_rows, 32),
@@ -13510,6 +14141,7 @@ class Hydra3TpuTrainer:
         rkops = self.rollout_kernel_ops
         Bc = self.rl_cfg.batch_per_cohort
         slices_frozen = dict(raw1_slices)
+        is_packed = _is_packed_raw_slices(slices_frozen)
         has_tok_ext = self._has_tok_ext
         si_cfg = self._si_cfg
 
@@ -13519,18 +14151,29 @@ class Hydra3TpuTrainer:
             raw1_tail: jax.Array,
             temp_f32: jax.Array,
         ):
-            tok_p128, ev, el, desc_bk, lcs = _unpack_flat_raw1_actor_split_bf16(
-                raw1_bf16, raw1_tail, Bc, slices_frozen, wire_version=wire_v
-            )
             tok_ext, cand_feat = (
                 _unpack_flat_raw1_actor_v73_split_bf16(raw1_bf16, Bc, slices_frozen)
                 if has_tok_ext
                 else (None, None)
             )
+            if is_packed:
+                tok_tile_u32, tok_meta_bf16, ev, el, desc_bk, lcs = (
+                    _unpack_flat_raw1_actor_packed_split_bf16(
+                        raw1_bf16, raw1_tail, Bc, slices_frozen, wire_version=wire_v
+                    )
+                )
+                tok_p128: jax.Array | None = None
+                tok_pk: tuple[jax.Array, jax.Array] | None = (tok_tile_u32, tok_meta_bf16)
+            else:
+                tok_p128, ev, el, desc_bk, lcs = _unpack_flat_raw1_actor_split_bf16(
+                    raw1_bf16, raw1_tail, Bc, slices_frozen, wire_version=wire_v
+                )
+                tok_pk = None
             out = forward_model(
                 rollout_infer_params_to_dict(actor_inf),
                 actor_cfg,
                 tok_p128,
+                tokens_packed=tok_pk,
                 tokens_ext_bf16=tok_ext,
                 events_u32=ev,
                 event_lens=el,
@@ -13546,7 +14189,7 @@ class Hydra3TpuTrainer:
             inv_t = jnp.float32(1.0) / jnp.maximum(
                 temp_f32.astype(jnp.float32), jnp.float32(1.0e-6)
             )
-            return out.action_logits * inv_t, tok_p128, desc_bk, lcs
+            return out.action_logits * inv_t, tok_p128, tok_pk, desc_bk, lcs
 
         if use_si:
             assert si_cfg is not None
@@ -13563,11 +14206,20 @@ class Hydra3TpuTrainer:
                 heldout_mask: jax.Array,
             ) -> tuple[jax.Array, jax.Array, jax.Array, TableExplorationState, SingleIntervStepRec]:
                 next_key, (step_key,) = _split_rng_key_raw_compat(rng_key, 2)
-                lg, tok_p128, desc_bk, lcs = _eval_sp_raw1(
+                lg, tok_p128, tok_pk, desc_bk, lcs = _eval_sp_raw1(
                     actor_inf, raw1_bf16, raw1_tail, temp_f32
                 )
                 next_st, ch_local, old_logp_bk, si_rec = _sample_single_interv_hero_step(
-                    step_key, lg, lcs, desc_bk, tok_p128, si_state, pending_td, heldout_mask, si_cfg
+                    step_key,
+                    lg,
+                    lcs,
+                    desc_bk,
+                    tok_p128,
+                    si_state,
+                    pending_td,
+                    heldout_mask,
+                    si_cfg,
+                    tokens_packed=tok_pk,
                 )
                 return next_key, ch_local, old_logp_bk, next_st, si_rec
 
@@ -13584,10 +14236,18 @@ class Hydra3TpuTrainer:
         ) -> tuple[jax.Array, jax.Array, jax.Array]:
             """Zero-bitcast raw-1 self-play rollout step: returns (next_key, ch_local, old_lp)."""
             next_key, (step_key,) = _split_rng_key_raw_compat(rng_key, 2)
-            lg, tok_p128, desc_bk, lcs = _eval_sp_raw1(actor_inf, raw1_bf16, raw1_tail, temp_f32)
+            lg, tok_p128, tok_pk, desc_bk, lcs = _eval_sp_raw1(
+                actor_inf, raw1_bf16, raw1_tail, temp_f32
+            )
             if self._use_q_beh:
                 ch_local, old_logp_bk = sample_gumbel_with_commit_floor_dense_bk(
-                    step_key, lg, lcs, desc_bk, tok_p128, self._q_beh_commit_floor
+                    step_key,
+                    lg,
+                    lcs,
+                    desc_bk,
+                    tok_p128,
+                    self._q_beh_commit_floor,
+                    tokens_packed=tok_pk,
                 )
             else:
                 ch_local, _, old_logp_bk, _ = sample_gumbel_actions_dense_bk(
@@ -13622,8 +14282,12 @@ class Hydra3TpuTrainer:
             return fn
 
         slices_frozen = dict(raw1_slices)
+        is_packed = _is_packed_raw_slices(slices_frozen)
         max_ev = _flat_slice_max_events(slices_frozen, wire_v)
-        pack_out_s = self._pack_out_s_nopriv if skip_priv else self._pack_out_s
+        if is_packed:
+            pack_out_s = self._pack_out_s_packed_nopriv if skip_priv else self._pack_out_s_packed
+        else:
+            pack_out_s = self._pack_out_s_nopriv if skip_priv else self._pack_out_s
         _, s_tok, n_tok_bf, s_priv, n_priv_bf, s_tail = _flat_raw_k_split_bounds(slices_frozen, Bc)
         has_ext, s_ext, n_ext_bf, has_cf, s_cf, n_cf_bf = _flat_raw_k_v73_bf16_bounds(
             slices_frozen, Bc
@@ -13632,7 +14296,8 @@ class Hydra3TpuTrainer:
         s_priv_bf = s_priv * 2
         s_ext_bf = s_ext * 2
         s_cf_bf = s_cf * 2
-        is_pad128 = n_tok_bf == (Bc * 39 * 128)
+        is_pad128 = (not is_packed) and (n_tok_bf == (Bc * 39 * 128))
+        s_tile = (_flat_slice_start(slices_frozen, "tok_tile_u32") - s_tail) if is_packed else 0
         s_ev = _flat_slice_start(slices_frozen, "events_u32") - s_tail
         s_el = _flat_slice_start(slices_frozen, "event_lens") - s_tail
         dbk_key = "desc_bk" if "desc_bk" in slices_frozen else "desc_bk_i8"
@@ -13658,7 +14323,18 @@ class Hydra3TpuTrainer:
             flat_ch_local: tuple[jax.Array, ...],  # N_steps * [Bc] i32
             flat_old: tuple[jax.Array, ...],  # N_steps * [Bc, 32] f32
         ) -> tuple[PackedRolloutGroup, jax.Array, jax.Array, jax.Array]:
-            if is_pad128:
+            tok_bf: jax.Array | None
+            tok_meta_bf: jax.Array | None = None
+            if is_packed:
+                tok_bf = None
+                tok_meta_bf = jnp.stack(
+                    [
+                        g[s_tok_bf : s_tok_bf + n_tok_bf].reshape(Bc, _TOK_META_ROWS, 128)
+                        for g in flat_bf16_steps
+                    ],
+                    axis=0,
+                ).reshape(n_grp_total, B_micro, _TOK_META_ROWS, 128)
+            elif is_pad128:
                 tok_bf = jnp.stack(
                     [
                         g[s_tok_bf : s_tok_bf + n_tok_bf].reshape(Bc, 39, 128)[
@@ -13707,6 +14383,13 @@ class Hydra3TpuTrainer:
                 ).reshape(n_grp_total, B_micro, 32, CAND_FEAT_COLS_V73)
 
             tail_all = jnp.stack(flat_tail_steps, axis=0)
+            tok_tile_u32: jax.Array | None = (
+                tail_all[:, s_tile : s_tile + Bc * _TOK_TILE_U32_COLS].reshape(
+                    n_grp_total, B_micro, _TOK_TILE_U32_COLS
+                )
+                if is_packed
+                else None
+            )
             events_u32 = tail_all[:, s_ev : s_ev + Bc * max_ev].reshape(
                 n_grp_total, B_micro, max_ev
             )
@@ -13750,6 +14433,8 @@ class Hydra3TpuTrainer:
                 actor_seat=actor_seat,
                 tok_ext_bf16=tok_ext_bf,
                 cand_feat_bf16=cand_feat_bf,
+                tok_tile_u32=tok_tile_u32,
+                tok_meta_bf16=tok_meta_bf,
             )
             ch_ns = jnp.stack(flat_ch_local, axis=0).reshape(n_grp_total, B_micro).astype(jnp.int32)
             old_ns = jnp.stack(flat_old, axis=0).reshape(n_grp_total, B_micro, 32)
@@ -14116,7 +14801,11 @@ class Hydra3TpuTrainer:
             return fn
 
         slices_frozen = dict(raw_slices)
-        pack_out_s = self._pack_out_s_nopriv if skip_priv else self._pack_out_s
+        is_packed_rk = _is_packed_raw_slices(slices_frozen)
+        if is_packed_rk:
+            pack_out_s = self._pack_out_s_packed_nopriv if skip_priv else self._pack_out_s_packed
+        else:
+            pack_out_s = self._pack_out_s_nopriv if skip_priv else self._pack_out_s
 
         if use_split:
             if use_both_lp and pre_unpart_old_lp:
@@ -14327,13 +15016,15 @@ class Hydra3TpuTrainer:
 
         def _eval_privq_one(
             privq_ema: ParamsDict,
-            tok_bf: jax.Array,
+            tok_bf: jax.Array | None,
             priv_bf: jax.Array,
             tok_ext_bf: jax.Array | None,
             events_u32: jax.Array,
             event_lens: jax.Array,
             actor_seat: jax.Array,
             prof_seat_m: jax.Array | None,
+            *,
+            tokens_packed: tuple[jax.Array, jax.Array] | None = None,
         ) -> Any:
             u4_rel4_m: jax.Array = u4
             if use_mu and (prof_seat_m is not None) and (mu_u4_tbl is not None):
@@ -14346,6 +15037,7 @@ class Hydra3TpuTrainer:
                 privq_ema,
                 privq_cfg,
                 tok_bf,
+                tokens_packed=tokens_packed,
                 tokens_priv_extra_bf16=priv_bf,
                 tokens_ext_bf16=tok_ext_bf,
                 events_u32=events_u32,
@@ -14384,7 +15076,7 @@ class Hydra3TpuTrainer:
                 tail_g: jax.Array,
                 prof_seat_m: jax.Array | None = None,
             ) -> Any:
-                tok_bf, priv_bf, tok_ext_bf, _, ev, el, _, _, seat = (
+                tok_item, priv_bf, tok_ext_bf, _, ev, el, _, _, seat = (
                     _unpack_one_flat_raw_k_split_bf16(
                         bf16_g,
                         tail_g,
@@ -14396,8 +15088,17 @@ class Hydra3TpuTrainer:
                     )
                 )
                 assert priv_bf is not None and seat is not None
+                is_pk_item = isinstance(tok_item, tuple)
                 return _eval_privq_one(
-                    privq_ema, tok_bf, priv_bf, tok_ext_bf, ev, el, seat, prof_seat_m
+                    privq_ema,
+                    None if is_pk_item else tok_item,
+                    priv_bf,
+                    tok_ext_bf,
+                    ev,
+                    el,
+                    seat,
+                    prof_seat_m,
+                    tokens_packed=tok_item if is_pk_item else None,
                 )
 
             fn = _pipe_privq_split_fn
@@ -14409,7 +15110,7 @@ class Hydra3TpuTrainer:
                 raw_g: jax.Array,
                 prof_seat_m: jax.Array | None = None,
             ) -> Any:
-                tok_bf, priv_bf, tok_ext_bf, _, ev, el, _, _, seat = _unpack_one_flat_raw_k_u32(
+                tok_item, priv_bf, tok_ext_bf, _, ev, el, _, _, seat = _unpack_one_flat_raw_k_u32(
                     raw_g,
                     B_micro,
                     slices_frozen,
@@ -14418,8 +15119,17 @@ class Hydra3TpuTrainer:
                     need_actor=False,
                 )
                 assert priv_bf is not None and seat is not None
+                is_pk_item = isinstance(tok_item, tuple)
                 return _eval_privq_one(
-                    privq_ema, tok_bf, priv_bf, tok_ext_bf, ev, el, seat, prof_seat_m
+                    privq_ema,
+                    None if is_pk_item else tok_item,
+                    priv_bf,
+                    tok_ext_bf,
+                    ev,
+                    el,
+                    seat,
+                    prof_seat_m,
+                    tokens_packed=tok_item if is_pk_item else None,
                 )
 
             fn = _pipe_privq_u32_fn
@@ -14454,6 +15164,7 @@ class Hydra3TpuTrainer:
             fn = _pipe_privq_grp_fn
         elif mode == "raw1_selfplay":
             max_ev = _flat_slice_max_events(slices_frozen, wire_v)
+            is_packed_r1 = _is_packed_raw_slices(slices_frozen)
             _, s_tok, n_tok_bf, s_priv, n_priv_bf, s_tail = _flat_raw_k_split_bounds(
                 slices_frozen, Bc
             )
@@ -14461,7 +15172,10 @@ class Hydra3TpuTrainer:
             s_tok_bf = s_tok * 2
             s_priv_bf = s_priv * 2
             s_ext_bf = s_ext * 2
-            is_pad128 = n_tok_bf == (Bc * 39 * 128)
+            is_pad128 = (not is_packed_r1) and (n_tok_bf == (Bc * 39 * 128))
+            s_tile = (
+                (_flat_slice_start(slices_frozen, "tok_tile_u32") - s_tail) if is_packed_r1 else 0
+            )
             s_ev = _flat_slice_start(slices_frozen, "events_u32") - s_tail
             s_el = _flat_slice_start(slices_frozen, "event_lens") - s_tail
             s_seat = _flat_slice_start(slices_frozen, "actor_seat") - s_tail
@@ -14473,24 +15187,6 @@ class Hydra3TpuTrainer:
                 tail_k: tuple[jax.Array, ...],
                 prof_seat_m: jax.Array | None = None,
             ) -> Any:
-                if is_pad128:
-                    tok_bf = jnp.stack(
-                        [
-                            g[s_tok_bf : s_tok_bf + n_tok_bf].reshape(Bc, 39, 128)[
-                                :, :, :PUBLIC_WIRE_WIDTH
-                            ]
-                            for g in bf16_k
-                        ],
-                        axis=0,
-                    ).reshape(B_micro, 39, PUBLIC_WIRE_WIDTH)
-                else:
-                    tok_bf = jnp.stack(
-                        [
-                            g[s_tok_bf : s_tok_bf + n_tok_bf].reshape(Bc, 39, PUBLIC_WIRE_WIDTH)
-                            for g in bf16_k
-                        ],
-                        axis=0,
-                    ).reshape(B_micro, 39, PUBLIC_WIRE_WIDTH)
                 priv_bf = jnp.stack(
                     [
                         g[s_priv_bf : s_priv_bf + n_priv_bf].reshape(Bc, 39, PRIV_EXTRA_COLS)
@@ -14517,6 +15213,46 @@ class Hydra3TpuTrainer:
                 seat = lax.bitcast_convert_type(
                     tail_stack[:, s_seat : s_seat + Bc], jnp.int32
                 ).reshape(B_micro)
+                if is_packed_r1:
+                    tok_meta_bf = jnp.stack(
+                        [
+                            g[s_tok_bf : s_tok_bf + n_tok_bf].reshape(Bc, _TOK_META_ROWS, 128)
+                            for g in bf16_k
+                        ],
+                        axis=0,
+                    ).reshape(B_micro, _TOK_META_ROWS, 128)
+                    tok_tile_u32 = tail_stack[:, s_tile : s_tile + Bc * _TOK_TILE_U32_COLS].reshape(
+                        B_micro, _TOK_TILE_U32_COLS
+                    )
+                    return _eval_privq_one(
+                        privq_ema,
+                        None,
+                        priv_bf,
+                        tok_ext_bf,
+                        ev,
+                        el,
+                        seat,
+                        prof_seat_m,
+                        tokens_packed=(tok_tile_u32, tok_meta_bf),
+                    )
+                if is_pad128:
+                    tok_bf = jnp.stack(
+                        [
+                            g[s_tok_bf : s_tok_bf + n_tok_bf].reshape(Bc, 39, 128)[
+                                :, :, :PUBLIC_WIRE_WIDTH
+                            ]
+                            for g in bf16_k
+                        ],
+                        axis=0,
+                    ).reshape(B_micro, 39, PUBLIC_WIRE_WIDTH)
+                else:
+                    tok_bf = jnp.stack(
+                        [
+                            g[s_tok_bf : s_tok_bf + n_tok_bf].reshape(Bc, 39, PUBLIC_WIRE_WIDTH)
+                            for g in bf16_k
+                        ],
+                        axis=0,
+                    ).reshape(B_micro, 39, PUBLIC_WIRE_WIDTH)
                 return _eval_privq_one(
                     privq_ema, tok_bf, priv_bf, tok_ext_bf, ev, el, seat, prof_seat_m
                 )
@@ -14554,7 +15290,7 @@ class Hydra3TpuTrainer:
 
         def _eval_actor_ema_one(
             actor_ema: ParamsDict,
-            tok_bf: jax.Array,
+            tok_bf: jax.Array | None,
             tok_ext_bf: jax.Array | None,
             cand_feat_bf: jax.Array | None,
             events_u32: jax.Array,
@@ -14562,11 +15298,14 @@ class Hydra3TpuTrainer:
             desc_bk: jax.Array,
             legal_counts: jax.Array,
             hero_m: jax.Array,
+            *,
+            tokens_packed: tuple[jax.Array, jax.Array] | None = None,
         ) -> jax.Array:
             a_out = forward_model(
                 actor_ema,
                 actor_cfg,
                 tok_bf,
+                tokens_packed=tokens_packed,
                 tokens_ext_bf16=tok_ext_bf,
                 events_u32=events_u32,
                 event_lens=event_lens,
@@ -14597,7 +15336,7 @@ class Hydra3TpuTrainer:
                 tail_g: jax.Array,
                 hero_m: jax.Array,
             ) -> jax.Array:
-                tok_bf, _, tok_ext_bf, cand_feat_bf, ev, el, desc_bk, lc, _ = (
+                tok_item, _, tok_ext_bf, cand_feat_bf, ev, el, desc_bk, lc, _ = (
                     _unpack_one_flat_raw_k_split_bf16(
                         bf16_g,
                         tail_g,
@@ -14609,8 +15348,18 @@ class Hydra3TpuTrainer:
                     )
                 )
                 assert desc_bk is not None and lc is not None
+                is_pk_item = isinstance(tok_item, tuple)
                 return _eval_actor_ema_one(
-                    actor_ema, tok_bf, tok_ext_bf, cand_feat_bf, ev, el, desc_bk, lc, hero_m
+                    actor_ema,
+                    None if is_pk_item else tok_item,
+                    tok_ext_bf,
+                    cand_feat_bf,
+                    ev,
+                    el,
+                    desc_bk,
+                    lc,
+                    hero_m,
+                    tokens_packed=tok_item if is_pk_item else None,
                 )
 
             fn = _pipe_actor_split_fn
@@ -14622,7 +15371,7 @@ class Hydra3TpuTrainer:
                 raw_g: jax.Array,
                 hero_m: jax.Array,
             ) -> jax.Array:
-                tok_bf, _, tok_ext_bf, cand_feat_bf, ev, el, desc_bk, lc, _ = (
+                tok_item, _, tok_ext_bf, cand_feat_bf, ev, el, desc_bk, lc, _ = (
                     _unpack_one_flat_raw_k_u32(
                         raw_g,
                         B_micro,
@@ -14633,8 +15382,18 @@ class Hydra3TpuTrainer:
                     )
                 )
                 assert desc_bk is not None and lc is not None
+                is_pk_item = isinstance(tok_item, tuple)
                 return _eval_actor_ema_one(
-                    actor_ema, tok_bf, tok_ext_bf, cand_feat_bf, ev, el, desc_bk, lc, hero_m
+                    actor_ema,
+                    None if is_pk_item else tok_item,
+                    tok_ext_bf,
+                    cand_feat_bf,
+                    ev,
+                    el,
+                    desc_bk,
+                    lc,
+                    hero_m,
+                    tokens_packed=tok_item if is_pk_item else None,
                 )
 
             fn = _pipe_actor_u32_fn
@@ -14674,6 +15433,7 @@ class Hydra3TpuTrainer:
             fn = _pipe_actor_grp_fn
         elif mode == "raw1_selfplay":
             max_ev = _flat_slice_max_events(slices_frozen, wire_v)
+            is_packed_r1 = _is_packed_raw_slices(slices_frozen)
             _, s_tok, n_tok_bf, _, _, s_tail = _flat_raw_k_split_bounds(slices_frozen, Bc)
             has_ext, s_ext, n_ext_bf, has_cf, s_cf, n_cf_bf = _flat_raw_k_v73_bf16_bounds(
                 slices_frozen, Bc
@@ -14681,7 +15441,10 @@ class Hydra3TpuTrainer:
             s_tok_bf = s_tok * 2
             s_ext_bf = s_ext * 2
             s_cf_bf = s_cf * 2
-            is_pad128 = n_tok_bf == (Bc * 39 * 128)
+            is_pad128 = (not is_packed_r1) and (n_tok_bf == (Bc * 39 * 128))
+            s_tile = (
+                (_flat_slice_start(slices_frozen, "tok_tile_u32") - s_tail) if is_packed_r1 else 0
+            )
             s_ev = _flat_slice_start(slices_frozen, "events_u32") - s_tail
             s_el = _flat_slice_start(slices_frozen, "event_lens") - s_tail
             dbk_key = "desc_bk" if "desc_bk" in slices_frozen else "desc_bk_i8"
@@ -14695,24 +15458,6 @@ class Hydra3TpuTrainer:
                 tail_k: tuple[jax.Array, ...],
                 hero_m: jax.Array,
             ) -> jax.Array:
-                if is_pad128:
-                    tok_bf = jnp.stack(
-                        [
-                            g[s_tok_bf : s_tok_bf + n_tok_bf].reshape(Bc, 39, 128)[
-                                :, :, :PUBLIC_WIRE_WIDTH
-                            ]
-                            for g in bf16_k
-                        ],
-                        axis=0,
-                    ).reshape(B_micro, 39, PUBLIC_WIRE_WIDTH)
-                else:
-                    tok_bf = jnp.stack(
-                        [
-                            g[s_tok_bf : s_tok_bf + n_tok_bf].reshape(Bc, 39, PUBLIC_WIRE_WIDTH)
-                            for g in bf16_k
-                        ],
-                        axis=0,
-                    ).reshape(B_micro, 39, PUBLIC_WIRE_WIDTH)
                 tok_ext_bf = (
                     jnp.stack(
                         [
@@ -14746,6 +15491,47 @@ class Hydra3TpuTrainer:
                 lc = lax.bitcast_convert_type(tail_stack[:, s_lc : s_lc + Bc], jnp.int32).reshape(
                     B_micro
                 )
+                if is_packed_r1:
+                    tok_meta_bf = jnp.stack(
+                        [
+                            g[s_tok_bf : s_tok_bf + n_tok_bf].reshape(Bc, _TOK_META_ROWS, 128)
+                            for g in bf16_k
+                        ],
+                        axis=0,
+                    ).reshape(B_micro, _TOK_META_ROWS, 128)
+                    tok_tile_u32 = tail_stack[:, s_tile : s_tile + Bc * _TOK_TILE_U32_COLS].reshape(
+                        B_micro, _TOK_TILE_U32_COLS
+                    )
+                    return _eval_actor_ema_one(
+                        actor_ema,
+                        None,
+                        tok_ext_bf,
+                        cand_feat_bf,
+                        ev,
+                        el,
+                        desc_bk,
+                        lc,
+                        hero_m,
+                        tokens_packed=(tok_tile_u32, tok_meta_bf),
+                    )
+                if is_pad128:
+                    tok_bf = jnp.stack(
+                        [
+                            g[s_tok_bf : s_tok_bf + n_tok_bf].reshape(Bc, 39, 128)[
+                                :, :, :PUBLIC_WIRE_WIDTH
+                            ]
+                            for g in bf16_k
+                        ],
+                        axis=0,
+                    ).reshape(B_micro, 39, PUBLIC_WIRE_WIDTH)
+                else:
+                    tok_bf = jnp.stack(
+                        [
+                            g[s_tok_bf : s_tok_bf + n_tok_bf].reshape(Bc, 39, PUBLIC_WIRE_WIDTH)
+                            for g in bf16_k
+                        ],
+                        axis=0,
+                    ).reshape(B_micro, 39, PUBLIC_WIRE_WIDTH)
                 return _eval_actor_ema_one(
                     actor_ema, tok_bf, tok_ext_bf, cand_feat_bf, ev, el, desc_bk, lc, hero_m
                 )
@@ -14868,6 +15654,11 @@ class Hydra3TpuTrainer:
         s_bool = _sds((), jnp.bool_)
 
         use_league = (league_opp is not None) and (self._league_eff_opp_frac > 0.0)
+        if self._packed_tok_pub and (use_league or (league_opp is not None)):
+            raise ValueError(
+                "warmup_compile with packed_tok_pub=True does not support league mode "
+                "(league_opp must be None and frozen_league_frac must be 0.0)"
+            )
         fps_fn = (
             flat_part_slices_fn if flat_part_slices_fn is not None else _get_flat_part_slices_fn()
         )
@@ -14903,7 +15694,9 @@ class Hydra3TpuTrainer:
         )
         skip_bt_wu = self._skip_belief_targets
         raw1_slices_wu = (
-            _call_slices_fn(frk_fn, 1, Bc, wire_version=wire_v)
+            _call_raw_k_slices_fn(
+                frk_fn, 1, Bc, wire_version=wire_v, packed_tok_pub=self._packed_tok_pub
+            )
             if (flat_rollout_selfplay_on and frk_fn is not None)
             else None
         )
@@ -14979,8 +15772,12 @@ class Hydra3TpuTrainer:
             cand_feat_u16=_sds((Bc, 32, CAND_FEAT_COLS_V73), jnp.uint16) if has_cand_feat else None,
         )
         pkts_all_sds = PackedRolloutGroup(
-            tok_pub_bf16=_sds(
-                (n_grp_total, B_micro, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16, fmt=tok_row4_fmt
+            tok_pub_bf16=(
+                None
+                if self._packed_tok_pub
+                else _sds(
+                    (n_grp_total, B_micro, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16, fmt=tok_row4_fmt
+                )
             ),
             priv_extra_bf16=_sds(
                 (n_grp_total, B_micro, 39, PRIV_EXTRA_COLS), jnp.bfloat16, fmt=tok_row4_fmt
@@ -15001,6 +15798,16 @@ class Hydra3TpuTrainer:
             cand_feat_bf16=(
                 _sds((n_grp_total, B_micro, 32, CAND_FEAT_COLS_V73), jnp.bfloat16)
                 if has_cand_feat
+                else None
+            ),
+            tok_tile_u32=(
+                _sds((n_grp_total, B_micro, _TOK_TILE_U32_COLS), jnp.uint32)
+                if self._packed_tok_pub
+                else None
+            ),
+            tok_meta_bf16=(
+                _sds((n_grp_total, B_micro, _TOK_META_ROWS, 128), jnp.bfloat16, fmt=tok_row4_fmt)
+                if self._packed_tok_pub
                 else None
             ),
         )
@@ -15040,7 +15847,9 @@ class Hydra3TpuTrainer:
         )
         if rl_cfg.unify_trunc_head:
             boot_pkt_sds = BootRawPacket(
-                tok_pub_pad128_u16=_sds((Bc, 39, 128), jnp.uint16),
+                tok_pub_pad128_u16=None
+                if self._packed_tok_pub
+                else _sds((Bc, 39, 128), jnp.uint16),
                 priv_extra_u16=_sds((Bc, 39, PRIV_EXTRA_COLS), jnp.uint16),
                 events_u32=_sds((Bc, max_ev), jnp.uint32),
                 event_lens=_sds((Bc,), jnp.int32),
@@ -15052,15 +15861,29 @@ class Hydra3TpuTrainer:
                 cand_feat_u16=_sds((Bc, 32, CAND_FEAT_COLS_V73), jnp.uint16)
                 if has_cand_feat
                 else None,
+                tok_tile_u32=_sds((Bc, _TOK_TILE_U32_COLS), jnp.uint32)
+                if self._packed_tok_pub
+                else None,
+                tok_meta_u16=_sds((Bc, _TOK_META_ROWS, 128), jnp.uint16)
+                if self._packed_tok_pub
+                else None,
             )
         else:
             boot_pkt_sds = BootRawPacket(
-                tok_pub_pad128_u16=_sds((Bc, 39, 128), jnp.uint16),
+                tok_pub_pad128_u16=None
+                if self._packed_tok_pub
+                else _sds((Bc, 39, 128), jnp.uint16),
                 priv_extra_u16=_sds((Bc, 39, PRIV_EXTRA_COLS), jnp.uint16),
                 events_u32=_sds((Bc, max_ev), jnp.uint32),
                 event_lens=_sds((Bc,), jnp.int32),
                 actor_seat=_sds((Bc,), jnp.int32),
                 tok_ext_u16=_sds((Bc, 39, TOK_EXT_COLS_V73), jnp.uint16) if has_tok_ext else None,
+                tok_tile_u32=_sds((Bc, _TOK_TILE_U32_COLS), jnp.uint32)
+                if self._packed_tok_pub
+                else None,
+                tok_meta_u16=_sds((Bc, _TOK_META_ROWS, 128), jnp.uint16)
+                if self._packed_tok_pub
+                else None,
             )
         boot_pkts_sds = tuple(boot_pkt_sds for _ in range(C))
 
@@ -15070,8 +15893,10 @@ class Hydra3TpuTrainer:
             else n_crit_grp_total
         )
         crit_slab_sds = CriticReplayGroup(
-            tok_pub_bf16=_sds(
-                (s_crit, B_micro, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16, fmt=tok_row4_fmt
+            tok_pub_bf16=(
+                None
+                if self._packed_tok_pub
+                else _sds((s_crit, B_micro, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16, fmt=tok_row4_fmt)
             ),
             priv_extra_bf16=_sds(
                 (s_crit, B_micro, 39, PRIV_EXTRA_COLS), jnp.bfloat16, fmt=tok_row4_fmt
@@ -15092,17 +15917,39 @@ class Hydra3TpuTrainer:
                 _sds((s_crit, B_micro, CAND_FEAT_COLS_V73), jnp.bfloat16) if has_cand_feat else None
             ),
             u4_act=_sds((s_crit, B_micro, 4), jnp.float32) if self._use_multi_utility else None,
+            tok_tile_u32=(
+                _sds((s_crit, B_micro, _TOK_TILE_U32_COLS), jnp.uint32)
+                if self._packed_tok_pub
+                else None
+            ),
+            tok_meta_bf16=(
+                _sds((s_crit, B_micro, _TOK_META_ROWS, 128), jnp.bfloat16, fmt=tok_row4_fmt)
+                if self._packed_tok_pub
+                else None
+            ),
         )
         if self._has_tv_feature and self._tv_ring is not None:
-            tv_ring_sds_tmp: tuple[jax.ShapeDtypeStruct, ...] = (
-                _sds((self._tv_ring.cap, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16),
-                _sds((self._tv_ring.cap, 39, PRIV_EXTRA_COLS), jnp.bfloat16),
-                _sds((self._tv_ring.cap, max_ev), jnp.uint32),
-                _sds((self._tv_ring.cap,), jnp.int32),
-                _sds((self._tv_ring.cap, 16), jnp.int8),
-                _sds((self._tv_ring.cap,), jnp.float32),
-                _sds((self._tv_ring.cap, 4, 4), jnp.float32),
-            )
+            if self._packed_tok_pub:
+                tv_ring_sds_tmp: tuple[jax.ShapeDtypeStruct, ...] = (
+                    _sds((self._tv_ring.cap, _TOK_TILE_U32_COLS), jnp.uint32),
+                    _sds((self._tv_ring.cap, _TOK_META_ROWS, PUBLIC_WIRE_WIDTH), jnp.bfloat16),
+                    _sds((self._tv_ring.cap, 39, PRIV_EXTRA_COLS), jnp.bfloat16),
+                    _sds((self._tv_ring.cap, max_ev), jnp.uint32),
+                    _sds((self._tv_ring.cap,), jnp.int32),
+                    _sds((self._tv_ring.cap, 16), jnp.int8),
+                    _sds((self._tv_ring.cap,), jnp.float32),
+                    _sds((self._tv_ring.cap, 4, 4), jnp.float32),
+                )
+            else:
+                tv_ring_sds_tmp = (
+                    _sds((self._tv_ring.cap, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16),
+                    _sds((self._tv_ring.cap, 39, PRIV_EXTRA_COLS), jnp.bfloat16),
+                    _sds((self._tv_ring.cap, max_ev), jnp.uint32),
+                    _sds((self._tv_ring.cap,), jnp.int32),
+                    _sds((self._tv_ring.cap, 16), jnp.int8),
+                    _sds((self._tv_ring.cap,), jnp.float32),
+                    _sds((self._tv_ring.cap, 4, 4), jnp.float32),
+                )
             if has_tok_ext:
                 tv_ring_sds_tmp = tv_ring_sds_tmp + (
                     _sds((self._tv_ring.cap, 39, TOK_EXT_COLS_V73), jnp.bfloat16),
@@ -15144,8 +15991,14 @@ class Hydra3TpuTrainer:
         comb_slot_all_sds = _sds((n_steps, Bc), jnp.int32)
 
         gen_crit_slab_sds = CriticReplayGroup(
-            tok_pub_bf16=_sds(
-                (n_crit_grp_total, B_micro, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16, fmt=tok_row4_fmt
+            tok_pub_bf16=(
+                None
+                if self._packed_tok_pub
+                else _sds(
+                    (n_crit_grp_total, B_micro, 39, PUBLIC_WIRE_WIDTH),
+                    jnp.bfloat16,
+                    fmt=tok_row4_fmt,
+                )
             ),
             priv_extra_bf16=_sds(
                 (n_crit_grp_total, B_micro, 39, PRIV_EXTRA_COLS), jnp.bfloat16, fmt=tok_row4_fmt
@@ -15174,6 +16027,20 @@ class Hydra3TpuTrainer:
             u4_act=(
                 _sds((n_crit_grp_total, B_micro, 4), jnp.float32)
                 if self._use_multi_utility
+                else None
+            ),
+            tok_tile_u32=(
+                _sds((n_crit_grp_total, B_micro, _TOK_TILE_U32_COLS), jnp.uint32)
+                if self._packed_tok_pub
+                else None
+            ),
+            tok_meta_bf16=(
+                _sds(
+                    (n_crit_grp_total, B_micro, _TOK_META_ROWS, 128),
+                    jnp.bfloat16,
+                    fmt=tok_row4_fmt,
+                )
+                if self._packed_tok_pub
                 else None
             ),
         )
@@ -15651,7 +16518,9 @@ class Hydra3TpuTrainer:
                 )
                 B_stage_wu = K_stage_wu * Bc
                 n_stage_wu = n_steps // K_stage_wu
-                raw_k_slices = _call_slices_fn(frk_fn, K_stage_wu, Bc, wire_version=wire_v)
+                raw_k_slices = _call_raw_k_slices_fn(
+                    frk_fn, K_stage_wu, Bc, wire_version=wire_v, packed_tok_pub=self._packed_tok_pub
+                )
                 if skip_bt_wu and has_raw_k_slot_views:
                     _, eff_rk_slices, _ = _make_lean_raw_k_slices(raw_k_slices, B_stage_wu)
                 else:
@@ -16087,7 +16956,10 @@ class Hydra3TpuTrainer:
                 (
                     "replay_slab_update",
                     get_slab_update_slot_jit(
-                        self.device, has_v73_ext=has_tok_ext, has_u4_act=self._use_multi_utility
+                        self.device,
+                        has_v73_ext=has_tok_ext,
+                        has_u4_act=self._use_multi_utility,
+                        packed_tok_pub=self._packed_tok_pub,
                     ).lower(crit_slab_sds, gen_crit_slab_sds, s_i32),
                 )
             )
@@ -16737,12 +17609,20 @@ class Hydra3TpuTrainer:
                 tv_eval_tail = (_sds((B_u, 39, TOK_EXT_COLS_V73), jnp.bfloat16),)
             else:
                 tv_eval_tail = ()
+            tv_eval_tok_sds: Any = (
+                (
+                    _sds((B_u, _TOK_TILE_U32_COLS), jnp.uint32),
+                    _sds((B_u, _TOK_META_ROWS, PUBLIC_WIRE_WIDTH), jnp.bfloat16),
+                )
+                if self._packed_tok_pub
+                else _sds((B_u, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16)
+            )
             lowered_jobs.append(
                 (
                     "tv_unif_eval",
                     self._tv_unif_eval.lower(
                         q_ro_sds,
-                        _sds((B_u, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16),
+                        tv_eval_tok_sds,
                         _sds((B_u, 39, PRIV_EXTRA_COLS), jnp.bfloat16),
                         _sds((B_u, max_ev), jnp.uint32),
                         _sds((B_u,), jnp.int32),
@@ -19895,15 +20775,49 @@ class Hydra3TpuTrainer:
             return cached_views[c] if is_native_pool else pool.views(c)
 
         sample_v0 = _get_views(0)
+        pool_packed_attr = getattr(pool, "packed_tok_pub", None)
+        if pool_packed_attr is not None:
+            pool_is_packed: bool | None = bool(pool_packed_attr)
+        elif "packed_tok_pub" in sample_v0:
+            pool_is_packed = bool(sample_v0["packed_tok_pub"])
+        elif ("tok_tile_u32" in sample_v0) or ("tok_meta_u16" in sample_v0):
+            pool_is_packed = True
+        elif ("tok_pub_u16" in sample_v0) or ("tok_pub_pad128_u16" in sample_v0):
+            pool_is_packed = False
+        else:
+            pool_is_packed = None
+        if pool_is_packed is not None and pool_is_packed != self._packed_tok_pub:
+            raise ValueError(
+                f"Pool/trainer packed_tok_pub mismatch: trainer has packed_tok_pub={self._packed_tok_pub} "
+                f"but pool exposes packed_tok_pub={pool_is_packed} "
+                "(construct MahCuTpuPool(..., packed_tok_pub=rl_cfg.packed_tok_pub))"
+            )
+        if self._packed_tok_pub and not (
+            ("tok_tile_u32" in sample_v0) and ("tok_meta_u16" in sample_v0)
+        ):
+            raise ValueError(
+                "packed_tok_pub=True requires pool.views(c) to expose 'tok_tile_u32' and 'tok_meta_u16'"
+            )
         fps_fn = _get_flat_part_slices_fn(pool)
         fp4_fn = _get_flat_part4_slices_fn(pool)
         frk_fn = _get_flat_raw_k_slices_fn(pool)
         wire_v = self._wire_version
         raw1_slices = (
-            _call_slices_fn(frk_fn, 1, Bc, wire_version=wire_v)
+            _call_raw_k_slices_fn(
+                frk_fn, 1, Bc, wire_version=wire_v, packed_tok_pub=self._packed_tok_pub
+            )
             if ((frk_fn is not None) and ("raw1_u32" in sample_v0) and (Bc >= 64))
             else None
         )
+        if raw1_slices is not None:
+            raw1_arr0 = sample_v0["raw1_u32"]
+            exp_raw1_words = _flat_total_words(raw1_slices)
+            if int(raw1_arr0.size) < exp_raw1_words:
+                raise ValueError(
+                    f"Pool raw1_u32 size ({int(raw1_arr0.size)} words) < expected flat_raw_k_slices "
+                    f"total_words ({exp_raw1_words}, wire_version={wire_v}, "
+                    f"packed_tok_pub={self._packed_tok_pub})"
+                )
         raw1_writeable = bool(
             ("raw1_u32" in sample_v0)
             and isinstance(sample_v0["raw1_u32"], np.ndarray)
@@ -19952,6 +20866,17 @@ class Hydra3TpuTrainer:
         use_host_part_league = use_league and has_host_part
         use_flat_rollout_league = use_league and has_flat_rollout
         use_flat_rollout_selfplay = (not use_league) and has_flat_selfplay
+        if self._packed_tok_pub:
+            if use_league:
+                raise ValueError(
+                    "packed_tok_pub=True currently requires self-play raw1_selfplay mode "
+                    "(frozen league opponents are not yet supported with packed_tok_pub)"
+                )
+            if not use_flat_rollout_selfplay:
+                raise ValueError(
+                    "packed_tok_pub=True requires native raw1_selfplay mode "
+                    "(batch_per_cohort >= 64 and pool exposing packed raw1_u32 + flat_raw_k_slices)"
+                )
         use_flat_rollout_any = use_flat_rollout_league or use_flat_rollout_selfplay
         use_host_staged_groups = use_host_part_league and (T % K == 0)
         use_flat_raw_k = (
@@ -20006,7 +20931,9 @@ class Hydra3TpuTrainer:
             opd_per_wave = 0
 
         # Auto parallel-compile warmup on live TPU before Gen 1 (8 workers; skipped on CPU!)
-        want_league_warm = use_league or (self._league_eff_opp_frac > 0.0)
+        want_league_warm = (not self._packed_tok_pub) and (
+            use_league or (self._league_eff_opp_frac > 0.0)
+        )
         use_flat_rollout_warm = use_flat_rollout_any or (want_league_warm and has_flat_rollout)
         use_flat_raw_k_warm = use_flat_raw_k or (
             want_league_warm
@@ -20067,7 +20994,9 @@ class Hydra3TpuTrainer:
         )
 
         raw_k_slices = (
-            _call_slices_fn(frk_fn, K_stage, Bc, wire_version=wire_v)
+            _call_raw_k_slices_fn(
+                frk_fn, K_stage, Bc, wire_version=wire_v, packed_tok_pub=self._packed_tok_pub
+            )
             if (use_flat_raw_k and frk_fn is not None)
             else None
         )
@@ -20237,6 +21166,14 @@ class Hydra3TpuTrainer:
         raw_k_slot_views: list[tuple[np.ndarray, tuple[np.ndarray, ...]]] | None = None
         if use_flat_raw_k and eff_raw_k_slices is not None and has_init_raw_k:
             pool.init_raw_k_staging(K_stage, n_raw_k_slots_per_c * C)
+            exp_rk_words = _flat_total_words(eff_raw_k_slices)
+            rk0_u32 = pool.get_raw_k_flat_u32(0)
+            if int(rk0_u32.size) < exp_rk_words:
+                raise ValueError(
+                    f"Pool raw_k_flat_u32 size ({int(rk0_u32.size)} words) < expected "
+                    f"flat_raw_k_slices total_words ({exp_rk_words}, wire_version={wire_v}, "
+                    f"packed_tok_pub={self._packed_tok_pub})"
+                )
             if not use_cpp_fused_pack_stage:
                 raw_k_slot_views = []
                 for slot_i in range(n_raw_k_slots_per_c * C):
@@ -20311,7 +21248,8 @@ class Hydra3TpuTrainer:
         )
         has_cpp_tv_select = hasattr(pool, "select_tv_capture")
         use_cpp_tv_uniform_into = bool(
-            (self._tv_ring is not None)
+            (not self._packed_tok_pub)
+            and (self._tv_ring is not None)
             and self._tv_ring.uniform_train
             and hasattr(pool, "select_tv_uniform_into")
             and (getattr(pool, "max_events", self._tv_ring.max_events) == self._tv_ring.max_events)
@@ -23377,7 +24315,9 @@ class Hydra3TpuTrainer:
             v_c: dict[str, Any], boot_job: tuple[str, Any, Any]
         ) -> BootRawPacket:
             boot_lp_d = _dispatch_boot_beh_lp(boot_job)
-            return _put_boot_packet(v_c, self._sharding, boot_beh_lp=boot_lp_d)
+            return _put_boot_packet(
+                v_c, self._sharding, boot_beh_lp=boot_lp_d, packed_tok_pub=self._packed_tok_pub
+            )
 
         def _eval_boot_beh_lp(cohort_idx: int, v_c: dict[str, Any]) -> jax.Array:
             """Synchronous fallback for VR-1C boot behavior log-probs when async H2D is inactive."""
@@ -23543,49 +24483,75 @@ class Hydra3TpuTrainer:
                         )
                     else:
                         pre_call_opp, pre_riichi_opp = _extract_call_riichi_opp(v_cur, Bc)
-                        tok_pub_v = v_cur.get("tok_pub_u16")
-                        tv_win_legal = (
-                            (tok_pub_v[:, 34, 56] != 0)
-                            if tok_pub_v is not None
-                            else (
-                                (
-                                    (v_cur["desc_bk"][:, :, 1] == 9)
-                                    | (v_cur["desc_bk"][:, :, 1] == 10)
-                                ).any(axis=1)
-                                if has_desc_bk
-                                else None
-                            )
-                        )
-                        tv_opp_threat = (
-                            (
-                                (tok_pub_v[:, 35:38, 26] != 0) | (tok_pub_v[:, 35:38, 33] >= 0x3F00)
+                        tok_meta_v = v_cur.get("tok_meta_u16") if self._packed_tok_pub else None
+                        tok_pub_v = None if tok_meta_v is not None else v_cur.get("tok_pub_u16")
+                        if tok_meta_v is not None:
+                            tv_win_legal: np.ndarray | None = tok_meta_v[:, 0, 56] != 0
+                            tv_opp_threat: np.ndarray | None = (
+                                (tok_meta_v[:, 1:4, 26] != 0) | (tok_meta_v[:, 1:4, 33] >= 0x3F00)
                             ).any(axis=1)
-                            if tok_pub_v is not None
-                            else None
-                        )
-                        tv_round_id = (
-                            (np.asarray(v_cur["round_key"], dtype=np.int32) >> 8)
-                            if has_round_key
-                            else None
-                        )
-                        tv_cb_or_still4th = (
-                            (
+                            tv_cb_or_still4th: np.ndarray | None = (
                                 (
                                     (
-                                        np.asarray(tok_pub_v[:, 38, 114], dtype=np.uint32)
+                                        np.asarray(tok_meta_v[:, 4, 114], dtype=np.uint32)
                                         << np.uint32(16)
                                     ).view(np.float32)
                                     > 0.5
                                 )
                                 | (
                                     (
-                                        np.asarray(tok_pub_v[:, 38, 116], dtype=np.uint32)
+                                        np.asarray(tok_meta_v[:, 4, 116], dtype=np.uint32)
                                         << np.uint32(16)
                                     ).view(np.float32)
                                     > 0.5
                                 )
+                                if tok_meta_v.shape[-1] >= 117
+                                else None
                             )
-                            if (tok_pub_v is not None and tok_pub_v.shape[-1] >= 117)
+                        else:
+                            tv_win_legal = (
+                                (tok_pub_v[:, 34, 56] != 0)
+                                if tok_pub_v is not None
+                                else (
+                                    (
+                                        (v_cur["desc_bk"][:, :, 1] == 9)
+                                        | (v_cur["desc_bk"][:, :, 1] == 10)
+                                    ).any(axis=1)
+                                    if has_desc_bk
+                                    else None
+                                )
+                            )
+                            tv_opp_threat = (
+                                (
+                                    (tok_pub_v[:, 35:38, 26] != 0)
+                                    | (tok_pub_v[:, 35:38, 33] >= 0x3F00)
+                                ).any(axis=1)
+                                if tok_pub_v is not None
+                                else None
+                            )
+                            tv_cb_or_still4th = (
+                                (
+                                    (
+                                        (
+                                            np.asarray(tok_pub_v[:, 38, 114], dtype=np.uint32)
+                                            << np.uint32(16)
+                                        ).view(np.float32)
+                                        > 0.5
+                                    )
+                                    | (
+                                        (
+                                            np.asarray(tok_pub_v[:, 38, 116], dtype=np.uint32)
+                                            << np.uint32(16)
+                                        ).view(np.float32)
+                                        > 0.5
+                                    )
+                                )
+                                if (tok_pub_v is not None and tok_pub_v.shape[-1] >= 117)
+                                else None
+                            )
+                        tv_round_id = (
+                            (np.asarray(v_cur["round_key"], dtype=np.int32) >> 8)
+                            if has_round_key
                             else None
                         )
                         tv_idx = self._tv_ring.select_capture_indices(
@@ -23610,7 +24576,11 @@ class Hydra3TpuTrainer:
                             + ch_local_np[tv_idx]
                         )
                         ch_desc_sub = v_cur["desc_compact"][flat_ch_sub]
-                    tok_sub = v_cur["tok_pub_u16"][tv_idx]
+                    tok_sub: np.ndarray | tuple[np.ndarray, np.ndarray] = (
+                        (v_cur["tok_tile_u32"][tv_idx], v_cur["tok_meta_u16"][tv_idx])
+                        if self._packed_tok_pub
+                        else v_cur["tok_pub_u16"][tv_idx]
+                    )
                     priv_sub = v_cur["priv_extra_u16"][tv_idx]
                     ev_sub = v_cur["events_u32"][tv_idx]
                     el_sub = np.asarray(v_cur["event_lens"][tv_idx], dtype=np.int32)
@@ -24441,11 +25411,18 @@ class Hydra3TpuTrainer:
                         )
                     else:
                         boot_futs[cohort_idx] = h2d_exec.submit(
-                            _put_boot_packet, v_next, self._sharding, boot_beh_lp=None
+                            _put_boot_packet,
+                            v_next,
+                            self._sharding,
+                            boot_beh_lp=None,
+                            packed_tok_pub=self._packed_tok_pub,
                         )
                 elif not rl_cfg.unify_trunc_head:
                     boot_pkts[cohort_idx] = _put_boot_packet(
-                        v_next, self._sharding, boot_beh_lp=None
+                        v_next,
+                        self._sharding,
+                        boot_beh_lp=None,
+                        packed_tok_pub=self._packed_tok_pub,
                     )
             else:
                 _submit_rollout_tick(
@@ -24639,7 +25616,10 @@ class Hydra3TpuTrainer:
                             _eval_boot_beh_lp(c_b, v_boot) if rl_cfg.unify_trunc_head else None
                         )
                         boot_pkts[c_b] = _put_boot_packet(
-                            v_boot, self._sharding, boot_beh_lp=boot_lp_d
+                            v_boot,
+                            self._sharding,
+                            boot_beh_lp=boot_lp_d,
+                            packed_tok_pub=self._packed_tok_pub,
                         )
 
                 if use_flat_raw_k:
@@ -26726,29 +27706,39 @@ class Hydra3TpuTrainer:
         if run_tv_unif:
             assert self._tv_ring is not None
             ub = self._tv_ring.sample_uniform_eval_batch_split(512, self.device)
-            ub_has_ext = bool(self._has_tok_ext and len(ub) >= 8 and ub[7].ndim == 3)
+            if self._packed_tok_pub:
+                ub_tok_arg: Any = (ub[0], ub[1])
+                ub_rest = ub[2:]
+            else:
+                ub_tok_arg = ub[0]
+                ub_rest = ub[1:]
+            ub_has_ext = bool(self._has_tok_ext and len(ub_rest) >= 7 and ub_rest[6].ndim == 3)
             ub_has_cf = bool(
                 self._has_cand_feat
-                and len(ub) >= 9
-                and ub[8].ndim == 2
-                and int(ub[8].shape[-1]) == CAND_FEAT_COLS_V73
+                and len(ub_rest) >= 8
+                and ub_rest[7].ndim == 2
+                and int(ub_rest[7].shape[-1]) == CAND_FEAT_COLS_V73
             )
-            ub_u4_idx = 7 + int(ub_has_ext) + int(ub_has_cf)
-            ub_u4 = ub[ub_u4_idx] if len(ub) > ub_u4_idx else None
+            ub_u4_idx = 6 + int(ub_has_ext) + int(ub_has_cf)
+            ub_u4 = ub_rest[ub_u4_idx] if len(ub_rest) > ub_u4_idx else None
             if ub_u4 is not None:
                 ub_tail: tuple[Any, ...] = (
-                    ub[7] if ub_has_ext else None,
-                    ub[8] if ub_has_cf else None,
+                    ub_rest[6] if ub_has_ext else None,
+                    ub_rest[7] if ub_has_cf else None,
                     ub_u4,
                 )
             elif ub_has_cf:
-                ub_tail = (ub[7], ub[8])
+                ub_tail = (ub_rest[6], ub_rest[7])
             elif ub_has_ext:
-                ub_tail = (ub[7],)
+                ub_tail = (ub_rest[6],)
             else:
                 ub_tail = ()
             final_scalars_d = self._tv_unif_eval_append(
-                self._with_privq_ro(privq_ema), *ub[:7], packed_scalars_d, *ub_tail
+                self._with_privq_ro(privq_ema),
+                ub_tok_arg,
+                *ub_rest[:6],
+                packed_scalars_d,
+                *ub_tail,
             )
             del ub
         else:

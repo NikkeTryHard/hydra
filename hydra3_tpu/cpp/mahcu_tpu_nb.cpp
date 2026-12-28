@@ -355,11 +355,16 @@ nb::dict eps_2d_pack_to_dict(const Eps2DPack& p2d) {
     return d;
 }
 
-nb::dict flat_part_slices_py(int b_maj, int b_min, int wire_version) {
-    const FlatPartLayout L = compute_flat_part_layout(b_maj, b_min, wire_version);
+nb::dict flat_part_slices_py(int b_maj, int b_min, int wire_version, bool packed_tok_pub = false) {
+    const FlatPartLayout L = compute_flat_part_layout(b_maj, b_min, wire_version, packed_tok_pub);
     nb::dict d;
-    d["maj_tok_u16"] = slice_tuple(L.maj_tok_u16);
-    d["min_tok_u16"] = slice_tuple(L.min_tok_u16);
+    if (L.packed_tok_pub) {
+        d["maj_tok_meta_u16"] = slice_tuple(L.maj_tok_meta_u16);
+        d["min_tok_meta_u16"] = slice_tuple(L.min_tok_meta_u16);
+    } else {
+        d["maj_tok_u16"] = slice_tuple(L.maj_tok_u16);
+        d["min_tok_u16"] = slice_tuple(L.min_tok_u16);
+    }
     if (hydra3::tpu_host::wire_has_tok_ext(L.wire_version)) {
         d["maj_tok_ext_u16"] = slice_tuple(L.maj_tok_ext_u16);
         d["min_tok_ext_u16"] = slice_tuple(L.min_tok_ext_u16);
@@ -368,28 +373,88 @@ nb::dict flat_part_slices_py(int b_maj, int b_min, int wire_version) {
         d["maj_cand_feat_u16"] = slice_tuple(L.maj_cand_feat_u16);
         d["min_cand_feat_u16"] = slice_tuple(L.min_cand_feat_u16);
     }
+    if (L.packed_tok_pub) {
+        d["maj_tok_tile_u32"] = slice_tuple(L.maj_tok_tile_u32);
+        d["min_tok_tile_u32"] = slice_tuple(L.min_tok_tile_u32);
+    }
     d["maj_ev_u32"] = slice_tuple(L.maj_ev_u32);
     d["min_ev_u32"] = slice_tuple(L.min_ev_u32);
     d["maj_desc_bk_i8"] = slice_tuple(L.maj_desc_bk_i8);
     d["min_desc_bk_i8"] = slice_tuple(L.min_desc_bk_i8);
     d["meta_i32"] = slice_tuple(L.meta_i32);
     d["total_words"] = nb::make_tuple(nb::int_(0), nb::int_(L.total_words));
+    if (L.packed_tok_pub) {
+        d["packed_tok_pub"] = nb::bool_(true);
+    }
     return d;
 }
 
-nb::dict flat_part4_slices_py(int b_h, int b_o0, int b_o1, int b_o2, int wire_version) {
-    const FlatPart4Layout L = compute_flat_part4_layout(b_h, b_o0, b_o1, b_o2, wire_version);
+nb::dict flat_pub_slices_py(int bucket_size, int wire_version, bool packed_tok_pub = false) {
+    if (bucket_size <= 0) {
+        throw std::invalid_argument("flat_pub_slices: bucket_size must be positive");
+    }
+    const FlatPartLayout L = compute_flat_part_layout(bucket_size, 0, wire_version, packed_tok_pub);
+    const std::size_t bu = static_cast<std::size_t>(bucket_size);
     nb::dict d;
-    d["h_tok"] = slice_tuple(L.tok_u16[0]);
+    if (L.packed_tok_pub) {
+        d["tok_meta_u16"] = slice_tuple(L.maj_tok_meta_u16);
+    } else {
+        d["tok_pub"] = slice_tuple(L.maj_tok_u16);
+    }
+    if (hydra3::tpu_host::wire_has_tok_ext(L.wire_version)) {
+        d["tok_ext"] = slice_tuple(L.maj_tok_ext_u16);
+        d["tok_ext_u16"] = slice_tuple(L.maj_tok_ext_u16);
+    }
+    if (hydra3::tpu_host::wire_has_cand_feat(L.wire_version)) {
+        d["cand_feat"] = slice_tuple(L.maj_cand_feat_u16);
+        d["cand_feat_u16"] = slice_tuple(L.maj_cand_feat_u16);
+    }
+    if (L.packed_tok_pub) {
+        d["tok_tile_u32"] = slice_tuple(L.maj_tok_tile_u32);
+    }
+    d["events_u32"] = slice_tuple(L.maj_ev_u32);
+    d["desc_bk"] = slice_tuple(L.maj_desc_bk_i8);
+    d["meta_i32"] = slice_tuple(L.meta_i32);
+    d["event_lens"] = nb::make_tuple(nb::int_(L.meta_i32.start), nb::int_(L.meta_i32.start + bu));
+    d["legal_counts"] =
+        nb::make_tuple(nb::int_(L.meta_i32.start + bu), nb::int_(L.meta_i32.start + 2U * bu));
+    d["total_words"] = nb::make_tuple(nb::int_(0), nb::int_(L.total_words));
+    d["packed_tok_pub"] = nb::bool_(L.packed_tok_pub);
+    return d;
+}
+
+nb::dict flat_part4_slices_py(
+    int b_h,
+    int b_o0,
+    int b_o1,
+    int b_o2,
+    int wire_version,
+    bool packed_tok_pub = false
+) {
+    const FlatPart4Layout L =
+        compute_flat_part4_layout(b_h, b_o0, b_o1, b_o2, wire_version, packed_tok_pub);
+    nb::dict d;
+    if (L.packed_tok_pub) {
+        d["h_tok_meta"] = slice_tuple(L.tok_meta_u16[0]);
+        d["o0_tok_meta"] = slice_tuple(L.tok_meta_u16[1]);
+        d["o1_tok_meta"] = slice_tuple(L.tok_meta_u16[2]);
+        d["o2_tok_meta"] = slice_tuple(L.tok_meta_u16[3]);
+        d["h_tok_tile"] = slice_tuple(L.tok_tile_u32[0]);
+        d["o0_tok_tile"] = slice_tuple(L.tok_tile_u32[1]);
+        d["o1_tok_tile"] = slice_tuple(L.tok_tile_u32[2]);
+        d["o2_tok_tile"] = slice_tuple(L.tok_tile_u32[3]);
+    } else {
+        d["h_tok"] = slice_tuple(L.tok_u16[0]);
+        d["o0_tok"] = slice_tuple(L.tok_u16[1]);
+        d["o1_tok"] = slice_tuple(L.tok_u16[2]);
+        d["o2_tok"] = slice_tuple(L.tok_u16[3]);
+    }
     d["h_ev"] = slice_tuple(L.ev_u32[0]);
     d["h_desc"] = slice_tuple(L.desc_bk_i8[0]);
-    d["o0_tok"] = slice_tuple(L.tok_u16[1]);
     d["o0_ev"] = slice_tuple(L.ev_u32[1]);
     d["o0_desc"] = slice_tuple(L.desc_bk_i8[1]);
-    d["o1_tok"] = slice_tuple(L.tok_u16[2]);
     d["o1_ev"] = slice_tuple(L.ev_u32[2]);
     d["o1_desc"] = slice_tuple(L.desc_bk_i8[2]);
-    d["o2_tok"] = slice_tuple(L.tok_u16[3]);
     d["o2_ev"] = slice_tuple(L.ev_u32[3]);
     d["o2_desc"] = slice_tuple(L.desc_bk_i8[3]);
     if (hydra3::tpu_host::wire_has_tok_ext(L.wire_version)) {
@@ -406,33 +471,53 @@ nb::dict flat_part4_slices_py(int b_h, int b_o0, int b_o1, int b_o2, int wire_ve
     }
     d["meta"] = slice_tuple(L.meta_i32);
     d["total_u32"] = nb::int_(L.total_words);
+    if (L.packed_tok_pub) {
+        d["packed_tok_pub"] = nb::bool_(true);
+    }
     return d;
 }
 
-nb::dict flat_boot_slices_py(int bsz, int wire_version) {
-    const FlatBootLayout L = compute_flat_boot_layout(bsz, wire_version);
+nb::dict flat_boot_slices_py(int bsz, int wire_version, bool packed_tok_pub = false) {
+    const FlatBootLayout L = compute_flat_boot_layout(bsz, wire_version, packed_tok_pub);
     nb::dict d;
-    d["tok_pub_u16"] = slice_tuple(L.tok_pub_u16);
+    if (L.packed_tok_pub) {
+        d["tok_meta_u16"] = slice_tuple(L.tok_meta_u16);
+    } else {
+        d["tok_pub_u16"] = slice_tuple(L.tok_pub_u16);
+    }
     d["priv_extra_u16"] = slice_tuple(L.priv_extra_u16);
     if (hydra3::tpu_host::wire_has_tok_ext(L.wire_version)) {
         d["tok_ext_u16"] = slice_tuple(L.tok_ext_u16);
     }
+    if (L.packed_tok_pub) {
+        d["tok_tile_u32"] = slice_tuple(L.tok_tile_u32);
+    }
     d["ev_u32"] = slice_tuple(L.ev_u32);
     d["meta_i32"] = slice_tuple(L.meta_i32);
     d["total_words"] = nb::make_tuple(nb::int_(0), nb::int_(L.total_words));
+    if (L.packed_tok_pub) {
+        d["packed_tok_pub"] = nb::bool_(true);
+    }
     return d;
 }
 
-nb::dict flat_raw_k_slices_py(int k_steps, int bc, int wire_version) {
-    const FlatRawKLayout L = compute_flat_raw_k_layout(k_steps, bc, wire_version);
+nb::dict flat_raw_k_slices_py(int k_steps, int bc, int wire_version, bool packed_tok_pub = false) {
+    const FlatRawKLayout L = compute_flat_raw_k_layout(k_steps, bc, wire_version, packed_tok_pub);
     nb::dict d;
-    d["tok_pub_pad128_u16"] = slice_tuple(L.tok_pub_pad128_u16);
+    if (L.packed_tok_pub) {
+        d["tok_meta_u16"] = slice_tuple(L.tok_meta_u16);
+    } else {
+        d["tok_pub_pad128_u16"] = slice_tuple(L.tok_pub_pad128_u16);
+    }
     d["priv_extra_u16"] = slice_tuple(L.priv_extra_u16);
     if (hydra3::tpu_host::wire_has_tok_ext(L.wire_version)) {
         d["tok_ext_u16"] = slice_tuple(L.tok_ext_u16);
     }
     if (hydra3::tpu_host::wire_has_cand_feat(L.wire_version)) {
         d["cand_feat_u16"] = slice_tuple(L.cand_feat_u16);
+    }
+    if (L.packed_tok_pub) {
+        d["tok_tile_u32"] = slice_tuple(L.tok_tile_u32);
     }
     d["events_u32"] = slice_tuple(L.events_u32);
     d["event_lens"] = slice_tuple(L.event_lens);
@@ -443,6 +528,9 @@ nb::dict flat_raw_k_slices_py(int k_steps, int bc, int wire_version) {
     d["b2_danger_u32"] = slice_tuple(L.b2_danger_u32);
     d["actor_seat"] = slice_tuple(L.actor_seat);
     d["total_words"] = nb::make_tuple(nb::int_(0), nb::int_(L.total_words));
+    if (L.packed_tok_pub) {
+        d["packed_tok_pub"] = nb::bool_(true);
+    }
     return d;
 }
 
@@ -451,11 +539,25 @@ nb::dict get_cohort_views(MahCuTpuPool& pool, int cohort) {
     const std::size_t B = static_cast<std::size_t>(bf.batch);
     const std::size_t M = static_cast<std::size_t>(bf.max_tc);
     nb::dict d;
-    d["tok_pub_u16"] = view_nd(
-        bf.tok_pub,
-        {B, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuTokenWidthV72)}
-    );
-    d["tok_pub_pad128_u16"] = view_nd(bf.tok_pub_pad128, {B, 39U, 128U});
+    if (bf.packed_tok_pub) {
+        d["tok_tile_u32"] = view_nd(
+            bf.tok_tile_u32,
+            {B, static_cast<std::size_t>(hydra3::tpu_host::kTokTileU32Words)}
+        );
+        d["tok_meta_u16"] = view_nd(
+            bf.tok_meta_u16,
+            {B,
+             static_cast<std::size_t>(hydra3::tpu_host::kTokMetaRows),
+             static_cast<std::size_t>(hydra3::tpu_host::kTpuTokenWidthV72)}
+        );
+        d["packed_tok_pub"] = nb::bool_(true);
+    } else {
+        d["tok_pub_u16"] = view_nd(
+            bf.tok_pub,
+            {B, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuTokenWidthV72)}
+        );
+        d["tok_pub_pad128_u16"] = view_nd(bf.tok_pub_pad128, {B, 39U, 128U});
+    }
     d["priv_extra_u16"] = view_nd(
         bf.priv_extra,
         {B, 39U, static_cast<std::size_t>(hydra3::tpu_host::kTpuPrivExtraColsV72)}
@@ -2632,7 +2734,21 @@ inline nb::dict search_slot_views_to_dict(SearchSlotBank& bk) {
         static_cast<std::size_t>(bk.active_pub_bucket > 0 ? bk.active_pub_bucket : bk.capacity);
     nb::dict d;
     d["flat_pub_u32"] = view_nd(bk.flat_pub.flat_u32, {bk.flat_pub.layout.total_words});
-    d["tok_pub_u16"] = view_nd(bk.tok_pub_u16, {pub_bu, 39U, 128U});
+    if (bk.packed_tok_pub) {
+        d["tok_tile_u32"] = view_nd(
+            bk.tok_tile_u32,
+            {pub_bu, static_cast<std::size_t>(hydra3::tpu_host::kTokTileU32Words)}
+        );
+        d["tok_meta_u16"] = view_nd(
+            bk.tok_meta_u16,
+            {pub_bu,
+             static_cast<std::size_t>(hydra3::tpu_host::kTokMetaRows),
+             static_cast<std::size_t>(hydra3::tpu_host::kTpuTokenWidthV72)}
+        );
+        d["packed_tok_pub"] = nb::bool_(true);
+    } else {
+        d["tok_pub_u16"] = view_nd(bk.tok_pub_u16, {pub_bu, 39U, 128U});
+    }
     d["priv_extra_u16"] = view_nd(bk.priv_extra_u16, {bu, 39U, 16U});
     if (hydra3::tpu_host::wire_has_tok_ext(bk.wire_version)) {
         d["tok_ext_u16"] =
@@ -6448,6 +6564,9 @@ NB_MODULE(_mahcu_tpu_ext, m) {
     m.attr("PUBLIC_WIRE_WIDTH") = nb::int_(hydra3::tpu_host::kTpuTokenWidthV72);
     m.attr("PRIV_EXTRA_COLS") = nb::int_(hydra3::tpu_host::kTpuPrivExtraColsV72);
     m.attr("PRIV_WIRE_WIDTH") = nb::int_(hydra3::tpu_host::kTpuPrivTokenWidthV72);
+    m.attr("TOK_TILE_U32_WORDS") = nb::int_(hydra3::tpu_host::kTokTileU32Words);
+    m.attr("TOK_META_U16_ELEMS") = nb::int_(hydra3::tpu_host::kTokMetaU16Elems);
+    m.attr("TOK_META_ROWS") = nb::int_(hydra3::tpu_host::kTokMetaRows);
     m.attr("H3GRP2_HEADER_BYTES") = nb::int_(hydra3::tpu_host::kH3Grp2HeaderBytes);
     m.attr("H3GRP2_PAYLOAD_FLOATS") = nb::int_(hydra3::tpu_host::kH3Grp2PayloadFloats);
     m.attr("H3GRP2_TOTAL_BYTES") = nb::int_(hydra3::tpu_host::kH3Grp2TotalBytes);
@@ -6474,7 +6593,17 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("b_maj"),
         nb::arg("b_min"),
         nb::arg("wire_version") = mahcu::kWireVersionV72,
+        nb::arg("packed_tok_pub") = false,
         "Compute exact 128-u32-aligned (start_u32, end_u32) slices for flat 1D u32 partition H2D."
+    );
+    m.def(
+        "flat_pub_slices",
+        &flat_pub_slices_py,
+        nb::arg("bucket_size"),
+        nb::arg("wire_version") = mahcu::kWireVersionV72,
+        nb::arg("packed_tok_pub") = false,
+        "Compute exact 128-u32-aligned (start_u32, end_u32) slices for BeliefSearchPool flat_pub "
+        "H2D."
     );
     m.def(
         "flat_part4_slices",
@@ -6484,6 +6613,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("b_o1"),
         nb::arg("b_o2"),
         nb::arg("wire_version") = mahcu::kWireVersionV72,
+        nb::arg("packed_tok_pub") = false,
         "Compute exact 128-u32-aligned (start_u32, end_u32) slices for 4-bucket flat 1D u32 H2D."
     );
     m.def(
@@ -6491,6 +6621,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         &flat_boot_slices_py,
         nb::arg("bsz"),
         nb::arg("wire_version") = mahcu::kWireVersionV72,
+        nb::arg("packed_tok_pub") = false,
         "Compute exact 128-u32-aligned (start_u32, end_u32) slices for flat 1D u32 Stage-2 boot "
         "H2D."
     );
@@ -6500,6 +6631,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("K"),
         nb::arg("Bc"),
         nb::arg("wire_version") = mahcu::kWireVersionV72,
+        nb::arg("packed_tok_pub") = false,
         "Compute exact 128-u32-aligned (start_u32, end_u32) slices for flat 1D u32 K-step "
         "RolloutRawStep H2D."
     );
@@ -6528,7 +6660,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                 int,
                 bool,
                 bool,
-                int>(),
+                int,
+                bool>(),
             nb::arg("tables_dir"),
             nb::arg("batch_per_cohort"),
             nb::arg("num_cohorts") = 2,
@@ -6540,7 +6673,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("crn_group") = 1,
             nb::arg("fork_per_seat_draw_queues") = true,
             nb::arg("enable_aivat_vr2") = false,
-            nb::arg("wire_version") = mahcu::kWireVersionV72
+            nb::arg("wire_version") = mahcu::kWireVersionV72,
+            nb::arg("packed_tok_pub") = false
         )
         .def(
             "reset_cohort",
@@ -8048,6 +8182,29 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("lean") = false
         )
         .def(
+            "raw1_slices",
+            [](const MahCuTpuPool& pool) {
+                return flat_raw_k_slices_py(
+                    1,
+                    pool.batch_per_cohort(),
+                    pool.wire_version(),
+                    pool.packed_tok_pub()
+                );
+            }
+        )
+        .def(
+            "raw_k_slices",
+            [](const MahCuTpuPool& pool, int k_steps) {
+                return flat_raw_k_slices_py(
+                    k_steps,
+                    pool.batch_per_cohort(),
+                    pool.wire_version(),
+                    pool.packed_tok_pub()
+                );
+            },
+            nb::arg("k_steps")
+        )
+        .def(
             "get_state_bytes",
             [](const MahCuTpuPool& pool, int cohort, int game_idx) {
                 const mahcu::State& st = pool.state(cohort, game_idx);
@@ -8071,6 +8228,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         .def_prop_ro("emit_draw_cv37", &MahCuTpuPool::emit_draw_cv37)
         .def_prop_ro("wire_version", &MahCuTpuPool::wire_version)
         .def_prop_ro("max_events", &MahCuTpuPool::max_events)
+        .def_prop_ro("packed_tok_pub", &MahCuTpuPool::packed_tok_pub)
         .def_prop_ro("fork_snap_count", &MahCuTpuPool::fork_snap_count)
         .def_prop_ro("imag_deal_snap_count", &MahCuTpuPool::imag_deal_snap_count);
 
@@ -9033,21 +9191,24 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                int batch_size,
                int num_threads,
                int wire_version,
-               int num_slots) {
+               int num_slots,
+               bool packed_tok_pub) {
                 new (self) BeliefSearchPool(
                     tables_dir,
                     batch_size,
                     num_threads,
                     mahcu::RuleConfig::tenhou_houou(),
                     wire_version,
-                    num_slots
+                    num_slots,
+                    packed_tok_pub
                 );
             },
             nb::arg("tables_dir"),
             nb::arg("batch_size") = 512,
             nb::arg("num_threads") = 0,
             nb::arg("wire_version") = mahcu::kWireVersionV72,
-            nb::arg("num_slots") = 2
+            nb::arg("num_slots") = 2,
+            nb::arg("packed_tok_pub") = false
         )
         .def("load_vgrp", &BeliefSearchPool::load_vgrp, nb::arg("path"))
         .def("set_vgrp", &BeliefSearchPool::set_vgrp, nb::arg("vgrp"))
@@ -9695,11 +9856,19 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("slot"),
             nb::arg("lane")
         )
+        .def(
+            "flat_pub_slices",
+            [](const BeliefSearchPool& self, int bucket_size) {
+                return flat_pub_slices_py(bucket_size, self.wire_version(), self.packed_tok_pub());
+            },
+            nb::arg("bucket_size")
+        )
         .def_prop_ro("batch_size", &BeliefSearchPool::batch_size)
         .def_prop_ro("num_slots", &BeliefSearchPool::num_slots)
         .def_prop_ro("num_threads", &BeliefSearchPool::num_threads)
         .def_prop_ro("wire_version", &BeliefSearchPool::wire_version)
-        .def_prop_ro("max_events", &BeliefSearchPool::max_events);
+        .def_prop_ro("max_events", &BeliefSearchPool::max_events)
+        .def_prop_ro("packed_tok_pub", &BeliefSearchPool::packed_tok_pub);
 
     m.def(
         "sample_conserved_worlds_b1_b2",
