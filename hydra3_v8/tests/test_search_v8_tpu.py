@@ -264,8 +264,9 @@ def test_cli_cleanliness_zero_legacy_flags_and_portfolio_crn_invariance() -> Non
     non_help_actions = [a for a in parser._actions if a.dest != "help"]
     all_opt_strings = {opt for a in non_help_actions for opt in a.option_strings}
 
-    # Strict zero-bloat CLI: only the 60 explicit Hydra v8 flags, zero legacy bloat flags.
-    assert len(non_help_actions) == 60
+    # Strict zero-bloat CLI: only the 61 explicit Hydra v8 flags, zero legacy bloat flags.
+    assert len(non_help_actions) == 61
+    assert "--packed-tok-pub" in all_opt_strings
     assert "--use-residual-cv" in all_opt_strings
     assert "--hard-gate-threat-only" in all_opt_strings
     assert "--hard-gate-b2-danger-thr" in all_opt_strings
@@ -339,7 +340,31 @@ def test_cli_cleanliness_zero_legacy_flags_and_portfolio_crn_invariance() -> Non
     assert math.isclose(cfg.margin_gate_tau_m, -1.0)
     assert math.isclose(cfg.ggse_eps, 0.0)
     assert cfg.dep_phys_gamma == ()
+    assert cfg.packed_tok_pub is False
     assert cfg.portfolio_paths() == ("a.st",)
+
+    for ok_wv in (6, 8):
+        args_pk = parser.parse_args(
+            [
+                "--cand-ckpt",
+                "a.st",
+                "--opp-ckpt",
+                "b.st",
+                "--wire-version",
+                str(ok_wv),
+                "--packed-tok-pub",
+            ]
+        )
+        cfg_pk = V8SearchConfig(**vars(args_pk))
+        cfg_pk.validate()
+        assert cfg_pk.packed_tok_pub is True
+    _assert_raises(
+        ValueError,
+        "--packed-tok-pub",
+        V8SearchConfig(
+            cand_ckpt="a.st", opp_ckpt="b.st", wire_version=7, packed_tok_pub=True
+        ).validate,
+    )
 
     args_o4 = parser.parse_args(
         [
@@ -13576,6 +13601,907 @@ def test_wave143c_merged_mis_1call_and_hard_root_accum_parity() -> None:
         np.testing.assert_array_equal(w_all_rc, worlds_split_2x2[k_rc])
 
 
+def test_wave145e_packed_tok_pub_rollout_and_p3_fused_0ulp_parity() -> None:
+    """Verify Wave-145E packed_tok_pub wiring: P=1, bound const_args, P=3 fused, & 0-ULP parity."""
+    import os
+
+    os.environ.setdefault("JAX_PLATFORMS", "cpu")
+    os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+    ensure_tpu_import_path()
+    import jax
+    import jax.numpy as jnp
+    from hydra3_tpu.config import TOK_EXT_COLS_V73, V72ModelConfig
+    from hydra3_tpu.eval_tpu import pack_eval_infer_params
+    from hydra3_tpu.kernels.stem_pack_3g_packed_vmem import unpack_tok_pub_packed_jax
+    from hydra3_tpu.model import forward_model
+    from hydra3_tpu.safetensors_io import init_model_params
+
+    # 1) create_belief_search_pool feature detection & 9 -> 6 slot fallback.
+    seen_calls: list[dict[str, Any]] = []
+
+    class _LegacyPoolMext:
+        class BeliefSearchPool:
+            def __init__(
+                self,
+                tables_dir: str,
+                *,
+                batch_size: int = 512,
+                num_threads: int = 0,
+                wire_version: int = 6,
+                num_slots: int = 2,
+            ) -> None:
+                seen_calls.append(
+                    {
+                        "tables_dir": tables_dir,
+                        "batch_size": batch_size,
+                        "num_threads": num_threads,
+                        "wire_version": wire_version,
+                        "num_slots": num_slots,
+                    }
+                )
+
+    create_belief_search_pool(
+        _LegacyPoolMext(),
+        "tbl",
+        batch_size=256,
+        num_threads=4,
+        wire_version=6,
+        num_slots=6,
+        packed_tok_pub=False,
+    )
+    assert len(seen_calls) == 1 and "packed_tok_pub" not in seen_calls[0]
+
+    packed_calls: list[tuple[int, bool]] = []
+
+    class _PackedPoolMext:
+        class BeliefSearchPool:
+            def __init__(
+                self,
+                tables_dir: str,
+                *,
+                batch_size: int = 512,
+                num_threads: int = 0,
+                wire_version: int = 6,
+                num_slots: int = 2,
+                packed_tok_pub: bool = False,
+            ) -> None:
+                del tables_dir, batch_size, num_threads, wire_version
+                packed_calls.append((num_slots, packed_tok_pub))
+                if num_slots > 6:
+                    raise ValueError("num_slots > 6")
+
+    create_belief_search_pool(
+        _PackedPoolMext(),
+        "tbl",
+        batch_size=256,
+        num_threads=4,
+        wire_version=8,
+        num_slots=9,
+        packed_tok_pub=True,
+    )
+    assert packed_calls == [(9, True), (6, True)]
+
+    # Summary JSON carries search_packed_tok_pub cleanly.
+    cfg_sum = V8SearchConfig(cand_ckpt="a.st", opp_ckpt="b.st", wire_version=8, packed_tok_pub=True)
+    summ = build_v8_summary_dict(
+        {"arena_pl_raw": 0.0},
+        V8SearchTelemetry().to_dict(),
+        cfg_sum,
+        vgrp_path=Path("vgrp.bin"),
+        portfolio_paths=("a.st",),
+        infonce_use_physics=False,
+        b2_bias=0.0,
+    )
+    assert summ["search_packed_tok_pub"] is True
+
+    # 2) Packed slice schemas: Wave-145D BeliefSearchPool.flat_pub_slices (start, len)
+    #    AND extended mext.flat_part_slices(..., packed_tok_pub=True) (start, end).
+    def _align128(n: int) -> int:
+        return ((n + 127) // 128) * 128
+
+    def _mock_flat_pub_slices_packed(b: int, wv: int) -> dict[str, Any]:
+        off = 0
+        out: dict[str, Any] = {"packed_tok_pub": True}
+
+        def _take(name: str, raw_w: int) -> None:
+            nonlocal off
+            out[name] = (off, raw_w)
+            off += _align128(raw_w)
+
+        _take("tok_tile_u32", 384 * b)
+        _take("tok_meta_u16", 320 * b)
+        if wv == 8:
+            _take("tok_ext", b * 39 * (TOK_EXT_COLS_V73 // 2))
+        _take("events_u32", 72 * b)
+        _take("desc_bk", 128 * b)
+        _take("event_lens", b)
+        _take("legal_counts", b)
+        out["total_words"] = off
+        return out
+
+    def _mock_flat_part_slices_packed_end(b: int, wv: int) -> dict[str, Any]:
+        """Exact `mahcu_tpu_pool.hpp` `compute_flat_part_layout(..., packed_tok_pub=true)` order."""
+        off = 0
+        out: dict[str, Any] = {"packed_tok_pub": True, "maj_tok_u16": (0, 0)}
+
+        def _take(name: str, raw_w: int) -> None:
+            nonlocal off
+            al = _align128(raw_w)
+            out[name] = (off, off + al)
+            off += al
+
+        _take("maj_tok_meta_u16", 320 * b)
+        if wv == 8:
+            _take("maj_tok_ext_u16", b * 39 * (TOK_EXT_COLS_V73 // 2))
+        _take("maj_tok_tile_u32", 384 * b)
+        _take("maj_ev_u32", 72 * b)
+        _take("maj_desc_bk_i8", 128 * b)
+        _take("meta_i32", 2 * b)
+        out["total_words"] = (0, off)
+        return out
+
+    class _PackedPoolSlices:
+        def __init__(self, wv: int) -> None:
+            self._wv = wv
+
+        def flat_pub_slices(self, bucket: int) -> dict[str, Any]:
+            return _mock_flat_pub_slices_packed(bucket, self._wv)
+
+    class _DualMext:
+        @staticmethod
+        def flat_part_slices(
+            b: int, b_min: int = 0, wire_version: int = 6, packed_tok_pub: bool = False
+        ) -> dict[str, Any]:
+            if packed_tok_pub:
+                return _mock_flat_part_slices_packed_end(b, wire_version)
+            sl_u_d: dict[str, Any] = dict(_mock_soa_flat_part_slices(b, b_min, wire_version))
+            # Verify zero-span packed sentinel fields on unpacked dicts never trip is_packed!
+            sl_u_d["packed_tok_pub"] = False
+            sl_u_d["maj_tok_meta_u16"] = (0, 0)
+            sl_u_d["maj_tok_tile_u32"] = (sl_u_d["maj_ev_u32"][0], sl_u_d["maj_ev_u32"][0])
+            return sl_u_d
+
+    # Verify ~3x (2.98x for v6, 2.46x for v8) smaller packed total_words across realistic buckets.
+    for b_chk in (128, 512, 2048):
+        unp_v6 = _mock_soa_flat_part_slices(b_chk, 0, 6)["total_words"][1]
+        pk_v6 = _mock_flat_pub_slices_packed(b_chk, 6)["total_words"]
+        assert unp_v6 / pk_v6 > 2.90, f"v6 B={b_chk}: ratio={unp_v6 / pk_v6:.3f}x < 2.90x"
+        unp_v8 = _mock_soa_flat_part_slices(b_chk, 0, 8)["total_words"][1]
+        pk_v8 = _mock_flat_pub_slices_packed(b_chk, 8)["total_words"]
+        assert unp_v8 / pk_v8 > 2.40, f"v8 B={b_chk}: ratio={unp_v8 / pk_v8:.3f}x < 2.40x"
+
+    # 3) Synthetic valid TokPubPacked + exact unpacked twin via unpack_tok_pub_packed_jax.
+    def _make_synthetic_packed_and_unpacked_twins(
+        rng_l: np.random.Generator, b_sz: int, wv: int, *, use_part_end: bool = False
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray | None,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]:
+        bf16_dt = np.dtype(jnp.bfloat16)
+        tile_u32 = np.zeros((b_sz, 384), dtype=np.uint32)
+        for bi in range(b_sz):
+            # Populate w0..w7 bitfields for rows 0..33 with legal non-NaN bit ranges.
+            inv_du_u32 = np.float32(1.0 / float(rng_l.integers(24, 71))).view(np.uint32)
+            tile_u32[bi, 256 + 100] = inv_du_u32
+            for r in range(34):
+                w0 = (
+                    1
+                    | (int(rng_l.integers(0, 5)) << 1)
+                    | (int(rng_l.integers(0, 32)) << 4)
+                    | (int(rng_l.integers(0, 8)) << 12)
+                    | (int(rng_l.integers(0, 2)) << 15)
+                    | (int(rng_l.integers(0, 2)) << 16)
+                    | (int(rng_l.integers(0, 8)) << 17)
+                    | (int(rng_l.integers(0, 5)) << 20)
+                    | (int(rng_l.integers(0, 5)) << 23)
+                    | (int(rng_l.integers(0, 6)) << 26)
+                    | (int(rng_l.integers(0, 5)) << 29)
+                )
+                w1 = int(rng_l.integers(0, 1 << 30))
+                w2 = int(rng_l.integers(0, 1 << 24))
+                w3 = (
+                    int(rng_l.integers(0, 3))
+                    | (int(rng_l.integers(0, 3)) << 2)
+                    | (int(rng_l.integers(0, 3)) << 4)
+                    | (int(rng_l.integers(0, 5)) << 6)
+                    | (int(rng_l.integers(0, 5)) << 9)
+                    | (int(rng_l.integers(0, 5)) << 12)
+                    | (int(rng_l.integers(0, 5)) << 15)
+                    | (int(rng_l.integers(0, 5)) << 18)
+                    | (int(rng_l.integers(0, 5)) << 21)
+                    | (int(rng_l.integers(0, 5)) << 24)
+                    | (int(rng_l.integers(0, 4)) << 27)
+                    | (int(rng_l.integers(0, 3)) << 29)
+                )
+                w4 = int(rng_l.integers(0, 1 << 27))
+                w5 = (
+                    int(rng_l.integers(0, 19))
+                    | (int(rng_l.integers(0, 19)) << 5)
+                    | (int(rng_l.integers(0, 19)) << 10)
+                    | (int(rng_l.integers(0, 19)) << 15)
+                    | (int(rng_l.integers(0, 19)) << 20)
+                    | (int(rng_l.integers(0, 19)) << 25)
+                    | (int(rng_l.integers(0, 4)) << 30)
+                )
+                w6 = (
+                    int(rng_l.integers(0, 33))
+                    | (int(rng_l.integers(0, 33)) << 6)
+                    | (int(rng_l.integers(0, 33)) << 12)
+                    | (int(rng_l.integers(0, 33)) << 18)
+                    | (int(rng_l.integers(0, 33)) << 24)
+                )
+                w7 = (
+                    int(rng_l.integers(0, 33))
+                    | (int(rng_l.integers(0, 33)) << 6)
+                    | (int(rng_l.integers(0, 128)) << 12)
+                    | (int(rng_l.integers(0, 5)) << 21)
+                    | (int(rng_l.integers(0, 65)) << 24)
+                )
+                words = (w0, w1, w2, w3, w4, w5, w6, w7)
+                if r < 32:
+                    for wi in range(4):
+                        tile_u32[bi, wi * 32 + r] = np.uint32(words[wi])
+                        tile_u32[bi, 128 + wi * 32 + r] = np.uint32(words[4 + wi])
+                else:
+                    for wi in range(8):
+                        tile_u32[bi, 256 + wi * 2 + (r - 32)] = np.uint32(words[wi])
+            # Valid finite BF16s in sparse Dama slots (first 4 rows) + dense col112.
+            row_ids = [0, 7, 26, 33] + [0xFF] * 12
+            for j in range(4):
+                tile_u32[bi, 256 + 96 + j] = np.uint32(
+                    row_ids[4 * j]
+                    | (row_ids[4 * j + 1] << 8)
+                    | (row_ids[4 * j + 2] << 16)
+                    | (row_ids[4 * j + 3] << 24)
+                )
+            dama_bf = rng_l.uniform(-0.5, 1.0, size=(5, 4, 2)).astype(bf16_dt)
+            dama_u32 = dama_bf.view(np.uint32).reshape(5, 4)
+            for p_i in range(5):
+                tile_u32[bi, 256 + 16 + p_i * 16 : 256 + 16 + p_i * 16 + 4] = dama_u32[p_i]
+            c112_bf = rng_l.uniform(0.0, 1.0, size=(17, 2)).astype(bf16_dt)
+            tile_u32[bi, 256 + 104 : 256 + 121] = c112_bf.view(np.uint32).reshape(17)
+
+        meta_bf16 = rng_l.normal(0.0, 0.5, size=(b_sz, 5, 128)).astype(bf16_dt)
+        unpacked_tok = np.asarray(
+            unpack_tok_pub_packed_jax(jnp.asarray(tile_u32), jnp.asarray(meta_bf16)),
+            dtype=bf16_dt,
+        )
+        tok_ext_bf16 = (
+            rng_l.normal(0.0, 0.4, size=(b_sz, 39, TOK_EXT_COLS_V73)).astype(bf16_dt)
+            if wv == 8
+            else None
+        )
+        ev_u32 = rng_l.integers(0, 64, size=(b_sz, 72), dtype=np.uint32)
+        db_i8 = rng_l.integers(0, 34, size=(b_sz, 32, 16), dtype=np.int8)
+        el_i32 = rng_l.integers(1, 8, size=(b_sz,), dtype=np.int32)
+        lc_i32 = rng_l.integers(2, 12, size=(b_sz,), dtype=np.int32)
+
+        # Build unpacked flat_u32 matching _mock_soa_flat_part_slices(b_sz, 0, wv).
+        sl_u = _mock_soa_flat_part_slices(b_sz, 0, wv)
+        buf_u = np.zeros((sl_u["total_words"][1],), dtype=np.uint32)
+        s_mt = sl_u["maj_tok_u16"][0]
+        buf_u[s_mt : s_mt + (b_sz * 39 * 128) // 2] = unpacked_tok.reshape(-1).view(np.uint32)
+        if tok_ext_bf16 is not None:
+            s_ex = sl_u["maj_tok_ext_u16"][0]
+            buf_u[s_ex : s_ex + (b_sz * 39 * TOK_EXT_COLS_V73) // 2] = tok_ext_bf16.reshape(
+                -1
+            ).view(np.uint32)
+        s_ev = sl_u["maj_ev_u32"][0]
+        buf_u[s_ev : s_ev + b_sz * 72] = ev_u32.reshape(-1)
+        s_db = sl_u["maj_desc_bk_i8"][0]
+        buf_u[s_db : s_db + b_sz * 128] = db_i8.reshape(-1).view(np.uint32)
+        s_m = sl_u["meta_i32"][0]
+        buf_u[s_m : s_m + b_sz] = el_i32.view(np.uint32)
+        buf_u[s_m + b_sz : s_m + 2 * b_sz] = lc_i32.view(np.uint32)
+
+        # Build packed flat_u32 matching either flat_pub_slices (start, len) or flat_part_slices (start, end).
+        sl_p = (
+            _mock_flat_part_slices_packed_end(b_sz, wv)
+            if use_part_end
+            else _mock_flat_pub_slices_packed(b_sz, wv)
+        )
+        tot_p = (
+            sl_p["total_words"][1]
+            if isinstance(sl_p["total_words"], tuple)
+            else sl_p["total_words"]
+        )
+        buf_p = np.zeros((int(tot_p),), dtype=np.uint32)
+        tt_k = "maj_tok_tile_u32" if use_part_end else "tok_tile_u32"
+        tm_k = "maj_tok_meta_u16" if use_part_end else "tok_meta_u16"
+        s_tt = sl_p[tt_k][0]
+        buf_p[s_tt : s_tt + 384 * b_sz] = tile_u32.reshape(-1)
+        s_tm = sl_p[tm_k][0]
+        buf_p[s_tm : s_tm + 320 * b_sz] = meta_bf16.reshape(-1).view(np.uint32)
+        if tok_ext_bf16 is not None:
+            ek = "maj_tok_ext_u16" if use_part_end else "tok_ext"
+            s_exp = sl_p[ek][0]
+            buf_p[s_exp : s_exp + (b_sz * 39 * TOK_EXT_COLS_V73) // 2] = tok_ext_bf16.reshape(
+                -1
+            ).view(np.uint32)
+        evk = "maj_ev_u32" if use_part_end else "events_u32"
+        dbk = "maj_desc_bk_i8" if use_part_end else "desc_bk"
+        buf_p[sl_p[evk][0] : sl_p[evk][0] + b_sz * 72] = ev_u32.reshape(-1)
+        buf_p[sl_p[dbk][0] : sl_p[dbk][0] + b_sz * 128] = db_i8.reshape(-1).view(np.uint32)
+        if use_part_end:
+            sm_p = sl_p["meta_i32"][0]
+            buf_p[sm_p : sm_p + b_sz] = el_i32.view(np.uint32)
+            buf_p[sm_p + b_sz : sm_p + 2 * b_sz] = lc_i32.view(np.uint32)
+        else:
+            sel_p = sl_p["event_lens"][0]
+            slc_p = sl_p["legal_counts"][0]
+            buf_p[sel_p : sel_p + b_sz] = el_i32.view(np.uint32)
+            buf_p[slc_p : slc_p + b_sz] = lc_i32.view(np.uint32)
+
+        return buf_p, buf_u, tile_u32, meta_bf16, tok_ext_bf16, ev_u32, db_i8, el_i32, lc_i32
+
+    # 4) P=1 single-model (unbound + bound const_args) exact action AND logit parity (wv=6, wv=8).
+    rng = np.random.default_rng(1450145)
+    b_sz = 6
+    dev = jax.devices()[0]
+    sh = jax.sharding.SingleDeviceSharding(dev)
+
+    for wv, use_part_end in ((6, False), (8, False), (8, True)):
+        cfg_m = V72ModelConfig(width=256, depth=2, heads=4, ff_dim=512, wire_version=wv)
+        params = jax.device_put(init_model_params(cfg_m, seed=145 + wv), sh)
+        inf_p = pack_eval_infer_params(params, cfg_m, None)
+        sp_sl = None if use_part_end else _PackedPoolSlices(wv)
+
+        jits_u, splits_u = build_rollout_bucket_jits(_DualMext(), cfg_m, {}, (b_sz,), wv)
+        jits_p, splits_p = build_rollout_bucket_jits(
+            _DualMext(), cfg_m, {}, (b_sz,), wv, packed_tok_pub=True, sp=sp_sl
+        )
+        bnd_p, splits_bp = build_bound_rollout_bucket_jits(
+            _DualMext(), cfg_m, {}, inf_p, (b_sz,), wv, packed_tok_pub=True, sp=sp_sl
+        )
+        assert splits_bp == splits_p
+        assert splits_p[b_sz][1] < splits_u[b_sz][1]
+
+        buf_p, buf_u, tile_u32, meta_bf16, tok_ext_bf16, ev_u32, db_i8, el_i32, lc_i32 = (
+            _make_synthetic_packed_and_unpacked_twins(rng, b_sz, wv, use_part_end=use_part_end)
+        )
+        assert buf_p.size == splits_p[b_sz][1] and buf_u.size == splits_u[b_sz][1]
+
+        act_u = np.asarray(jits_u[b_sz](inf_p, jnp.asarray(buf_u)), dtype=np.int32)
+        act_p = np.asarray(jits_p[b_sz](inf_p, jnp.asarray(buf_p)), dtype=np.int32)
+        np.testing.assert_array_equal(act_p, act_u)
+        if _simplified_const_hoisting_enabled():
+            act_bp = np.asarray(bnd_p[b_sz](buf_p), dtype=np.int32)
+            np.testing.assert_array_equal(act_bp, act_u)
+            low_bp = bnd_p[b_sz].lower(buf_p)
+            ca_bp = getattr(getattr(low_bp, "_lowering", None), "const_args", None)
+            assert ca_bp is not None and len(ca_bp) > 0
+            assert len(low_bp.as_text()) < 500_000
+
+        # Also verify exact 0.0 (< 1e-4) action_logits parity via direct forward_model call.
+        out_p = forward_model(
+            params,
+            cfg_m,
+            None,
+            tokens_packed=(jnp.asarray(tile_u32), jnp.asarray(meta_bf16)),
+            tokens_ext_bf16=(jnp.asarray(tok_ext_bf16) if tok_ext_bf16 is not None else None),
+            events_u32=jnp.asarray(ev_u32),
+            event_lens=jnp.asarray(el_i32),
+            desc_bk=None,
+            desc_u32=jnp.asarray(db_i8.view(np.uint32).reshape(b_sz, 32, 4)),
+            legal_counts=jnp.asarray(lc_i32),
+            return_dense_bk=True,
+            skip_value_head=True,
+            skip_belief_heads=True,
+            kernel_ops={},
+        )
+        out_u = forward_model(
+            params,
+            cfg_m,
+            unpack_tok_pub_packed_jax(jnp.asarray(tile_u32), jnp.asarray(meta_bf16)),
+            tokens_ext_bf16=(jnp.asarray(tok_ext_bf16) if tok_ext_bf16 is not None else None),
+            events_u32=jnp.asarray(ev_u32),
+            event_lens=jnp.asarray(el_i32),
+            desc_bk=None,
+            desc_u32=jnp.asarray(db_i8.view(np.uint32).reshape(b_sz, 32, 4)),
+            legal_counts=jnp.asarray(lc_i32),
+            return_dense_bk=True,
+            skip_value_head=True,
+            skip_belief_heads=True,
+            kernel_ops={},
+        )
+        assert out_p.action_logits is not None and out_u.action_logits is not None
+        max_diff = float(
+            np.max(
+                np.abs(
+                    np.asarray(out_p.action_logits, dtype=np.float32)
+                    - np.asarray(out_u.action_logits, dtype=np.float32)
+                )
+            )
+        )
+        assert max_diff == 0.0, f"wv={wv}: expected 0.0 logit diff, got {max_diff}"
+
+    # 5) P=3 fused Single-JIT super-wave (const_args hoisting AND _ExplicitFusedPortfolioStep)
+    #    for BOTH homogeneous v8 and heterogeneous (v8, v6, v8) portfolios!
+    cfg_v8 = V72ModelConfig(width=256, depth=2, heads=4, ff_dim=512, wire_version=8)
+    cfg_v6 = V72ModelConfig(width=256, depth=2, heads=4, ff_dim=512, wire_version=6)
+    sp_sl_v8 = _PackedPoolSlices(8)
+    for label, p_cfgs in (
+        ("homo_v8", (cfg_v8, cfg_v8, cfg_v8)),
+        ("hetero_v8_v6_v8", (cfg_v8, cfg_v6, cfg_v8)),
+    ):
+        p_infs = tuple(
+            pack_eval_infer_params(
+                jax.device_put(init_model_params(c, seed=1450 + idx), sh), c, None
+            )
+            for idx, c in enumerate(p_cfgs)
+        )
+        p_ops = ({}, {}, {})
+        fused_u = build_fused_portfolio_rollout_jits(
+            _DualMext(), p_cfgs, p_ops, p_infs, (b_sz,), 8, packed_tok_pub=False
+        )
+        fused_p = build_fused_portfolio_rollout_jits(
+            _DualMext(), p_cfgs, p_ops, p_infs, (b_sz,), 8, packed_tok_pub=True, sp=sp_sl_v8
+        )
+        twins_3 = [_make_synthetic_packed_and_unpacked_twins(rng, b_sz, 8) for _ in range(3)]
+        flats_p3 = tuple(t[0] for t in twins_3)
+        flats_u3 = tuple(t[1] for t in twins_3)
+        out_fp = np.asarray(fused_p[b_sz](*flats_p3), dtype=np.int32)
+        out_fu = np.asarray(fused_u[b_sz](*flats_u3), dtype=np.int32)
+        assert out_fp.shape == (3, b_sz)
+        np.testing.assert_array_equal(out_fp, out_fu, err_msg=f"{label}: P=3 packed != unpacked")
+        if _simplified_const_hoisting_enabled():
+            low_fp = fused_p[b_sz].lower(*flats_p3)
+            ca_fp = getattr(getattr(low_fp, "_lowering", None), "const_args", None)
+            assert ca_fp is not None and len(ca_fp) > 0
+            assert len(low_fp.as_text()) < 1_000_000
+
+        # Also verify _ExplicitFusedPortfolioStep fallback (hoisting off) keeps 0-ULP parity.
+        with patch("hydra3_v8._runtime._simplified_const_hoisting_enabled", return_value=False):
+            fused_p_exp = build_fused_portfolio_rollout_jits(
+                _DualMext(), p_cfgs, p_ops, p_infs, (b_sz,), 8, packed_tok_pub=True, sp=sp_sl_v8
+            )
+            out_fp_exp = np.asarray(fused_p_exp[b_sz](*flats_p3), dtype=np.int32)
+            np.testing.assert_array_equal(out_fp_exp, out_fu)
+
+    # 6) Packed FlatPubLayout + pack_coalesced_flat_pub_u32 (tail coalescing & P=3 bucket lifting).
+    lay_a = resolve_flat_pub_layout(_DualMext(), 4, 8, packed_tok_pub=True, sp=sp_sl_v8)
+    lay_b = resolve_flat_pub_layout(_DualMext(), 6, 8, packed_tok_pub=True, sp=sp_sl_v8)
+    lay_d = resolve_flat_pub_layout(_DualMext(), 12, 8, packed_tok_pub=True, sp=sp_sl_v8)
+    lay_unp = resolve_flat_pub_layout(_DualMext(), 12, 8, packed_tok_pub=False)
+    assert lay_a is not None and lay_b is not None and lay_d is not None and lay_unp is not None
+    assert lay_a.is_packed and lay_b.is_packed and lay_d.is_packed and (not lay_unp.is_packed)
+    assert lay_d.tot_w < lay_unp.tot_w
+
+    t_a = _make_synthetic_packed_and_unpacked_twins(rng, 4, 8)
+    t_b = _make_synthetic_packed_and_unpacked_twins(rng, 6, 8)
+    coal_p = pack_coalesced_flat_pub_u32([(t_a[0], lay_a, 3), (t_b[0], lay_b, 4)], lay_d)
+    assert coal_p.shape == (lay_d.tot_w,) and coal_p.dtype == np.uint32
+    np.testing.assert_array_equal(
+        coal_p[lay_d.s_tok_tile : lay_d.s_tok_tile + 3 * 384],
+        t_a[0][lay_a.s_tok_tile : lay_a.s_tok_tile + 3 * 384],
+    )
+    np.testing.assert_array_equal(
+        coal_p[lay_d.s_tok_tile + 3 * 384 : lay_d.s_tok_tile + 7 * 384],
+        t_b[0][lay_b.s_tok_tile : lay_b.s_tok_tile + 4 * 384],
+    )
+    np.testing.assert_array_equal(
+        coal_p[lay_d.s_tok_meta : lay_d.s_tok_meta + 3 * 320],
+        t_a[0][lay_a.s_tok_meta : lay_a.s_tok_meta + 3 * 320],
+    )
+    np.testing.assert_array_equal(
+        coal_p[lay_d.s_tok_meta + 3 * 320 : lay_d.s_tok_meta + 7 * 320],
+        t_b[0][lay_b.s_tok_meta : lay_b.s_tok_meta + 4 * 320],
+    )
+    assert bool(np.all(coal_p[lay_d.eff_s_lc + 7 : lay_d.eff_s_lc + 12] == 1))
+    _assert_raises(
+        ValueError,
+        "Incompatible FlatPubLayout",
+        pack_coalesced_flat_pub_u32,
+        [(t_a[0], lay_a, 3)],
+        lay_unp,
+    )
+
+    # 7) warmup_v8_tpu_buckets warms bound + fused JITs with exact packed total_words.
+    wu_sizes_bnd: list[int] = []
+    wu_sizes_fused: list[tuple[int, ...]] = []
+    pk_tot_b6 = int(_mock_flat_pub_slices_packed(6, 8)["total_words"])
+    warmup_v8_tpu_buckets(
+        root_jit=lambda *_a: jnp.zeros((1,), dtype=jnp.float32),
+        hero_fwd_p={},
+        hero_buckets=(2,),
+        wire_v=8,
+        jits_by_cfg={},
+        portfolio_cfgs=(cfg_v8, cfg_v8, cfg_v8),
+        portfolio_infs=({}, {}, {}),
+        rollout_buckets=(6,),
+        pub_splits={6: (lay_b.s_ev, pk_tot_b6)},
+        infonce_jit=None,
+        infonce_params=None,
+        infonce_use_physics=False,
+        hero_width=256,
+        k_prop=8,
+        sh=sh,
+        portfolio_bound_jits=tuple(
+            {
+                6: lambda arr: (
+                    wu_sizes_bnd.append(int(arr.size)),
+                    jnp.zeros((6,), dtype=jnp.int32),
+                )[1]
+            }
+            for _ in range(3)
+        ),
+        fused_portfolio_jits={
+            6: lambda *arrs: (
+                wu_sizes_fused.append(tuple(int(a.size) for a in arrs)),
+                jnp.zeros((3, 6), dtype=jnp.int32),
+            )[1]
+        },
+        packed_tok_pub=True,
+    )
+    assert wu_sizes_bnd == [pk_tot_b6, pk_tot_b6, pk_tot_b6]
+    assert wu_sizes_fused == [(pk_tot_b6, pk_tot_b6, pk_tot_b6)]
+    _assert_raises(
+        ValueError,
+        "packed_tok_pub requires wire_v in (6, 8)",
+        warmup_v8_tpu_buckets,
+        root_jit=lambda *_a: jnp.zeros((1,)),
+        hero_fwd_p={},
+        hero_buckets=(),
+        wire_v=7,
+        jits_by_cfg={},
+        portfolio_cfgs=(),
+        portfolio_infs=(),
+        rollout_buckets=(),
+        pub_splits={},
+        infonce_jit=None,
+        infonce_params=None,
+        infonce_use_physics=False,
+        hero_width=256,
+        k_prop=8,
+        sh=sh,
+        packed_tok_pub=True,
+    )
+
+    # 8) End-to-end V8SearchEngine parity: packed_tok_pub=True + P=3 fused super-wave (with
+    #    bucket drop & packed _lift_flat_to_bucket) vs packed_tok_pub=False!
+    e2e_buckets = (4, 8)
+    e2e_cfg_m = (cfg_v8, cfg_v6, cfg_v8)
+    e2e_infs = tuple(
+        pack_eval_infer_params(jax.device_put(init_model_params(c, seed=1459 + idx), sh), c, None)
+        for idx, c in enumerate(e2e_cfg_m)
+    )
+    e2e_twins_by_key: dict[tuple[int, int, int], tuple[np.ndarray, np.ndarray]] = {}
+    for m_k in range(3):
+        for ply_k in range(2):
+            for b_k in e2e_buckets:
+                tp, tu, *_ = _make_synthetic_packed_and_unpacked_twins(rng, b_k, 8)
+                e2e_twins_by_key[(m_k, ply_k, b_k)] = (tp, tu)
+
+    class _E2EExtPool:
+        def get_hero_state_bytes_and_actions(
+            self, _c: int, slots: np.ndarray
+        ) -> tuple[list[bytes], np.ndarray]:
+            n = int(slots.size)
+            return [b"PK_E2E_STATE_000" for _ in range(n)], np.tile(
+                np.arange(32, dtype=np.int32)[None, :], (n, 1)
+            )
+
+    class _E2EMext(_DualMext):
+        def sample_conserved_worlds_b1_b2_batch(
+            self, _sp: Any, sb_list: list[bytes], *_a: Any, K: int, **_kw: Any
+        ) -> dict[str, Any]:
+            g = len(sb_list)
+            return {
+                "worlds_4x37": np.zeros((g, K, 4, 37), dtype=np.uint8),
+                "world_valid": np.ones((g, K), dtype=np.uint8),
+                "log_lik_delta": np.zeros((g, K), dtype=np.float32),
+                "raw_riichi_invalid": 0,
+            }
+
+    class _E2ESearchPool:
+        def __init__(self, *, packed: bool) -> None:
+            self.num_slots = 6
+            self.packed = packed
+            self.slots: list[dict[str, Any]] = [{} for _ in range(6)]
+            self._buckets: tuple[int, ...] = ()
+
+        def flat_pub_slices(self, bucket: int) -> dict[str, Any]:
+            if self.packed:
+                return _mock_flat_pub_slices_packed(bucket, 8)
+            return _mock_soa_flat_part_slices(bucket, 0, 8)
+
+        def configure_step_defaults(self, buckets: Any, payoff: Any = None) -> None:
+            del payoff
+            self._buckets = tuple(int(b) for b in buckets)
+
+        def load_stage2_wave_ragged(
+            self,
+            sid: int,
+            _sb: list[bytes],
+            w_arr: np.ndarray,
+            pair_root_local: np.ndarray,
+            pair_cand_act_id: np.ndarray,
+            **kw: Any,
+        ) -> int:
+            del pair_root_local
+            k_w = int(w_arr.shape[1])
+            n_l = int(pair_cand_act_id.size) * k_w
+            src_kw = np.asarray(kw["src_kw"], dtype=np.int32)
+            m_tag = int(src_kw[0, 0] % 3) if src_kw.size > 0 else 0
+            self.slots[sid] = {
+                "active": np.ones((n_l,), dtype=np.uint8),
+                "latched": np.zeros((n_l,), dtype=np.uint8),
+                "leaf_util": np.zeros((n_l,), dtype=np.float32),
+                "act_ids": np.repeat(pair_cand_act_id, k_w),
+                "m_tag": m_tag,
+                "ply": 0,
+                "n_lanes": n_l,
+                "sum_acts": np.zeros((n_l,), dtype=np.int32),
+            }
+            return n_l
+
+        def pack_slot_flat_pub_u32(self, sid: int, bucket: int) -> np.ndarray:
+            st = self.slots[sid]
+            tp, tu = e2e_twins_by_key[(int(st["m_tag"]), int(st["ply"]), int(bucket))]
+            return tp if self.packed else tu
+
+        def step_wave_and_pack_pub_fast(
+            self,
+            sid: int,
+            acts: np.ndarray,
+            compact_mode: bool = True,
+            actions_are_cand_idx: bool = True,
+            auto_step_forced: bool = True,
+            return_done_roots: bool = False,
+        ) -> tuple[int, ...]:
+            del compact_mode, actions_are_cand_idx, auto_step_forced
+            st = self.slots[sid]
+            n_l = int(st["n_lanes"])
+            active_idx = np.flatnonzero(st["active"] > 0)
+            st["sum_acts"][active_idx] += np.asarray(acts[: int(active_idx.size)], dtype=np.int32)
+            st["ply"] += 1
+            if st["ply"] == 1:
+                # Stagger model 0 to drop from bucket 8 -> bucket 4 while models 1,2 stay at 8
+                # so P=3 fused super-wave exercises packed `_lift_flat_to_bucket`!
+                if int(st["m_tag"]) == 0 and n_l > 4:
+                    st["active"][4:] = 0
+                    st["latched"][4:] = 1
+                    st["leaf_util"][4:] = 0.1 * st["act_ids"][4:].astype(np.float32) + 0.01 * st[
+                        "sum_acts"
+                    ][4:].astype(np.float32)
+                n_act = int(np.sum(st["active"] > 0))
+                b_next = pick_bucket(n_act, self._buckets)
+                return (n_act, b_next, 0) if return_done_roots else (n_act, b_next)
+            rem = st["active"] > 0
+            st["active"][rem] = 0
+            st["latched"][rem] = 1
+            st["leaf_util"][rem] = 0.25 * st["act_ids"][rem].astype(np.float32) + 0.01 * st[
+                "sum_acts"
+            ][rem].astype(np.float32)
+            return (0, 0, 1) if return_done_roots else (0, 0)
+
+        def get_slot_views(self, sid: int) -> dict[str, Any]:
+            return self.slots[sid]
+
+    def _run_e2e_p3(packed_flag: bool) -> tuple[np.ndarray, int]:
+        sp_e2e = _E2ESearchPool(packed=packed_flag)
+        jits_e2e = tuple(
+            build_rollout_bucket_jits(
+                _E2EMext(), c, {}, e2e_buckets, 8, packed_tok_pub=packed_flag, sp=sp_e2e
+            )
+            for c in e2e_cfg_m
+        )
+        splits_e2e = jits_e2e[0][1]
+        bnd_e2e = tuple(
+            build_bound_rollout_bucket_jits(
+                _E2EMext(), c, {}, inf, e2e_buckets, 8, packed_tok_pub=packed_flag, sp=sp_e2e
+            )[0]
+            for c, inf in zip(e2e_cfg_m, e2e_infs)
+        )
+        fused_e2e = build_fused_portfolio_rollout_jits(
+            _E2EMext(),
+            e2e_cfg_m,
+            ({}, {}, {}),
+            e2e_infs,
+            e2e_buckets,
+            8,
+            packed_tok_pub=packed_flag,
+            sp=sp_e2e,
+        )
+        cfg_e2e = V8SearchConfig(
+            cand_ckpt="a.st",
+            opp_ckpt="b.st",
+            rollout_ckpts="a.st,b.st,c.st",
+            wire_version=8,
+            k_worlds=12,
+            shortlist_m=2,
+            tau=0.025,
+            margin_thr=2.0,
+            max_rollout_ply=4,
+            fuse_portfolio_waves=True,
+            packed_tok_pub=packed_flag,
+        )
+        eng = V8SearchEngine(
+            cfg=cfg_e2e,
+            mext=_E2EMext(),
+            eval_pool=_E2EExtPool(),
+            sp=sp_e2e,
+            root_actor_fn=lambda *_a: {
+                "action_logits": np.array([[1.2, 1.0] + [-9.0] * 30], dtype=np.float32),
+                "b1_probs": np.full((1, 4, 37), 0.25, dtype=np.float32),
+                "b2_wait_probs": np.full((1, 3, 34), 0.1, dtype=np.float32),
+            },
+            portfolio_infer_params=e2e_infs,
+            portfolio_rollout_jits=tuple(j for j, _ in jits_e2e),
+            pub_splits=splits_e2e,
+            rollout_buckets=e2e_buckets,
+            wave_cap=8,
+            u4_payoff=np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32),
+            sharding=None,
+            b2_logit_bias=0.0,
+            is_cpu=True,
+            num_slots=6,
+            portfolio_bound_jits=bnd_e2e,
+            fused_portfolio_jits=fused_e2e,
+            fuse_portfolio_waves=True,
+            packed_tok_pub=packed_flag,
+        )
+        prep_e2e = {
+            "n_hero": 1,
+            "hero_tok_pad128_u16": np.zeros((1, 39, 128), dtype=np.uint16),
+            "hero_events_u32": np.zeros((1, 72), dtype=np.uint32),
+            "hero_event_lens": np.zeros((1,), dtype=np.int32),
+            "hero_desc_bk": np.zeros((1, 32, 16), dtype=np.int8),
+            "hero_legal_counts": np.array([2], dtype=np.int32),
+        }
+        try:
+            return eng.select_cohort_actions(0, prep_e2e), eng._fused_portfolio_launches
+        finally:
+            eng.close()
+
+    ch_packed, fl_packed = _run_e2e_p3(True)
+    ch_unpacked, fl_unpacked = _run_e2e_p3(False)
+    np.testing.assert_array_equal(ch_packed, ch_unpacked)
+    assert fl_packed >= 2 and fl_packed == fl_unpacked
+
+    # 9) Wave-136A fail-closed mismatch guards: sp.packed_tok_pub, sp.wire_version,
+    #    unpacked sp.flat_pub_slices, missing tok_ext/cand_feat, and no-wv fallback on wv=8.
+    class _MismatchSP:
+        def __init__(
+            self,
+            *,
+            packed_attr: bool | None = None,
+            wv_attr: int | None = None,
+            slices_fn: Any = None,
+        ) -> None:
+            if packed_attr is not None:
+                self.packed_tok_pub = packed_attr
+            if wv_attr is not None:
+                self.wire_version = wv_attr
+            if slices_fn is not None:
+                self.flat_pub_slices = slices_fn
+
+    _assert_raises(
+        ValueError,
+        "packed_tok_pub",
+        build_rollout_bucket_jits,
+        _DualMext(),
+        cfg_v8,
+        {},
+        (6,),
+        8,
+        packed_tok_pub=True,
+        sp=_MismatchSP(packed_attr=False),
+    )
+    _assert_raises(
+        ValueError,
+        "packed_tok_pub",
+        build_rollout_bucket_jits,
+        _DualMext(),
+        cfg_v8,
+        {},
+        (6,),
+        8,
+        packed_tok_pub=False,
+        sp=_MismatchSP(packed_attr=True),
+    )
+    _assert_raises(
+        ValueError,
+        "returned unpacked layout",
+        build_rollout_bucket_jits,
+        _DualMext(),
+        cfg_v8,
+        {},
+        (6,),
+        8,
+        packed_tok_pub=True,
+        sp=_MismatchSP(slices_fn=lambda b: _mock_soa_flat_part_slices(b, 0, 8)),
+    )
+    _assert_raises(
+        ValueError,
+        "wire_version",
+        build_rollout_bucket_jits,
+        _DualMext(),
+        cfg_v8,
+        {},
+        (6,),
+        8,
+        packed_tok_pub=True,
+        sp=_MismatchSP(packed_attr=True, wv_attr=6),
+    )
+    _assert_raises(
+        ValueError,
+        "wire_version",
+        resolve_flat_pub_layout,
+        _DualMext(),
+        6,
+        8,
+        packed_tok_pub=True,
+        sp=_MismatchSP(packed_attr=True, wv_attr=6),
+    )
+    _assert_raises(
+        ValueError,
+        "missing tok_ext",
+        build_rollout_bucket_jits,
+        _DualMext(),
+        cfg_v8,
+        {},
+        (6,),
+        8,
+        packed_tok_pub=True,
+        sp=_MismatchSP(slices_fn=lambda b: _mock_flat_pub_slices_packed(b, 6)),
+    )
+    assert (
+        resolve_flat_pub_layout(
+            _DualMext(),
+            6,
+            8,
+            packed_tok_pub=True,
+            sp=_MismatchSP(slices_fn=lambda b: _mock_flat_pub_slices_packed(b, 6)),
+        )
+        is None
+    )
+
+    class _V6OnlyPackedMext:
+        @staticmethod
+        def flat_part_slices(
+            b: int, _b_min: int = 0, packed_tok_pub: bool = False
+        ) -> dict[str, Any]:
+            return (
+                _mock_flat_part_slices_packed_end(b, 6)
+                if packed_tok_pub
+                else _mock_soa_flat_part_slices(b, 0, 6)
+            )
+
+    assert resolve_flat_pub_layout(_V6OnlyPackedMext(), 6, 8, packed_tok_pub=True) is None
+    assert resolve_flat_pub_layout(_V6OnlyPackedMext(), 6, 6, packed_tok_pub=True) is not None
+
+    for eng_pk, sp_pk in ((True, False), (False, True)):
+        _assert_raises(
+            ValueError,
+            "packed_tok_pub",
+            V8SearchEngine,
+            cfg=V8SearchConfig(
+                cand_ckpt="a.st", opp_ckpt="b.st", wire_version=8, packed_tok_pub=eng_pk
+            ),
+            mext=_DualMext(),
+            eval_pool=_E2EExtPool(),
+            sp=_MismatchSP(packed_attr=sp_pk),
+            root_actor_fn=lambda *_a: {},
+            portfolio_infer_params=("p0",),
+            portfolio_rollout_jits=({},),
+            pub_splits={},
+            rollout_buckets=(),
+            wave_cap=8,
+            u4_payoff=np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32),
+            sharding=None,
+            b2_logit_bias=0.0,
+            is_cpu=True,
+        )
+
+
 def main() -> int:
     tests = (
         test_god_equation_arithmetic_kl_anchor_crn_and_strategy_fusion,
@@ -13638,6 +14564,7 @@ def main() -> int:
         test_wave143c_mp_pikl_deterministic_mode_vs_sampled,
         test_wave143c_per_root_s1_s2_overlap_0ulp_parity,
         test_wave143c_merged_mis_1call_and_hard_root_accum_parity,
+        test_wave145e_packed_tok_pub_rollout_and_p3_fused_0ulp_parity,
     )
     for fn in tests:
         fn()

@@ -2837,14 +2837,189 @@ def pack_rollout_weights(params: Any, cfg: Any, ops: dict[str, Any], sh: Any) ->
 
 
 _FLAT_W_TOK_U32: int = 39 * 64
+_FLAT_W_TOK_TILE_U32: int = 384
+_FLAT_W_TOK_META_U32: int = 320
 _FLAT_W_EXT_U32: int = 39 * 8
 _FLAT_W_CF_U32: int = 32 * 8
 _FLAT_W_DB_U32: int = 32 * 4
 
 
+def resolve_rollout_wave_cap(k_worlds: int, shortlist_m: int, *, is_cpu: bool) -> int:
+    """Compute rollout wave capacity matching TPU (6144) vs CPU (256) floor."""
+    min_w = int(k_worlds) * int(shortlist_m)
+    return max(6144, min_w) if (not is_cpu) else max(256, min_w)
+
+
+def _is_packed_pub_slices(sl: Mapping[str, Any]) -> bool:
+    """Return True iff `sl` encodes non-empty bit-packed `(tok_tile_u32, tok_meta_u16)` tokens."""
+    if "packed_tok_pub" in sl and not bool(sl["packed_tok_pub"]):
+        return False
+    start_len = _slices_use_start_len(sl)
+    if ("tok_tile_u32" in sl) and ("tok_meta_u16" in sl):
+        return (
+            _slice_span_u32(sl, "tok_tile_u32", start_len=start_len) > 0
+            and _slice_span_u32(sl, "tok_meta_u16", start_len=start_len) > 0
+        )
+    if ("maj_tok_tile_u32" in sl) and ("maj_tok_meta_u16" in sl):
+        return (
+            _slice_span_u32(sl, "maj_tok_tile_u32", start_len=start_len) > 0
+            and _slice_span_u32(sl, "maj_tok_meta_u16", start_len=start_len) > 0
+        )
+    return False
+
+
+def _slices_use_start_len(sl: Mapping[str, Any]) -> bool:
+    """Return True when slice tuples use `(start_u32, count_u32)` rather than `(start, end)`."""
+    for k, v in sl.items():
+        if k == "total_words":
+            continue
+        if isinstance(v, (tuple, list)) and len(v) >= 2:
+            a, b_val = int(v[0]), int(v[1])
+            if a > 0 and 0 < b_val < a:
+                return True
+    return False
+
+
+def _slice_start_u32(sl: Mapping[str, Any], key: str) -> int:
+    v = sl[key]
+    return int(v[0]) if isinstance(v, (tuple, list)) else int(v)
+
+
+def _slice_span_u32(sl: Mapping[str, Any], key: str, *, start_len: bool) -> int:
+    if key not in sl:
+        return 0
+    v = sl[key]
+    if not isinstance(v, (tuple, list)) or len(v) < 2:
+        return 0
+    a, b_val = int(v[0]), int(v[1])
+    if b_val <= 0:
+        return 0
+    if start_len:
+        return b_val
+    return max(0, b_val - a)
+
+
+def _slice_total_words(sl: Mapping[str, Any]) -> int:
+    tw = sl["total_words"]
+    return int(tw[1]) if isinstance(tw, (tuple, list)) and len(tw) >= 2 else int(tw)
+
+
+def _find_slice_key(
+    sl: Mapping[str, Any],
+    candidates: Sequence[str],
+    *,
+    min_span: int = 0,
+    start_len: bool = False,
+) -> str | None:
+    for key in candidates:
+        if key not in sl:
+            continue
+        if min_span <= 0 or _slice_span_u32(sl, key, start_len=start_len) >= min_span:
+            return key
+    return None
+
+
+def _get_rollout_pub_slices(
+    mext: Any,
+    bucket: int,
+    wire_v: int,
+    *,
+    packed_tok_pub: bool = False,
+    sp: Any = None,
+) -> Mapping[str, Any] | None:
+    """Fetch SoA rollout slice metadata from `sp.flat_pub_slices` or `mext.flat_*_slices`."""
+    b = int(bucket)
+    wv = int(wire_v)
+    if b <= 0:
+        return None
+    if sp is not None:
+        sp_packed = getattr(sp, "packed_tok_pub", None)
+        if isinstance(sp_packed, bool) and sp_packed != bool(packed_tok_pub):
+            raise ValueError(
+                f"SearchPool packed_tok_pub={sp_packed} disagrees with requested "
+                f"packed_tok_pub={bool(packed_tok_pub)}"
+            )
+        sp_wv = getattr(sp, "wire_version", None)
+        if isinstance(sp_wv, int) and (not isinstance(sp_wv, bool)) and int(sp_wv) != wv:
+            raise ValueError(
+                f"SearchPool wire_version={int(sp_wv)} disagrees with requested wire_version={wv}"
+            )
+    if not packed_tok_pub:
+        fn = getattr(mext, "flat_part_slices", None)
+        if fn is None:
+            return None
+        try:
+            sl = fn(b, 0, wire_version=wv)
+        except TypeError:
+            if wv != 6:
+                return None
+            sl = fn(b, 0)
+        return sl if isinstance(sl, Mapping) else None
+
+    if wv not in (6, 8):
+        raise ValueError(f"--packed-tok-pub requires --wire-version in (6, 8), got {wv}")
+
+    sp_fn = getattr(sp, "flat_pub_slices", None) if sp is not None else None
+    if callable(sp_fn):
+        for args, kw in (((b,), {}), ((b,), {"wire_version": wv})):
+            try:
+                sl_sp = sp_fn(*args, **kw)
+            except TypeError:
+                continue
+            if isinstance(sl_sp, Mapping):
+                if not _is_packed_pub_slices(sl_sp):
+                    raise ValueError(
+                        f"sp.flat_pub_slices({b}) returned unpacked layout while "
+                        "packed_tok_pub=True was requested"
+                    )
+                return sl_sp
+
+    pub_fn = getattr(mext, "flat_pub_slices", None) if mext is not None else None
+    if callable(pub_fn):
+        pub_calls: tuple[tuple[tuple[Any, ...], dict[str, Any]], ...] = (
+            (
+                ((b,), {"wire_version": wv, "packed_tok_pub": True}),
+                ((b,), {"packed_tok_pub": True}),
+                ((b,), {"wire_version": wv}),
+                ((b,), {}),
+            )
+            if wv == 6
+            else (
+                ((b,), {"wire_version": wv, "packed_tok_pub": True}),
+                ((b,), {"wire_version": wv}),
+            )
+        )
+        for args, kw in pub_calls:
+            try:
+                sl_pub = pub_fn(*args, **kw)
+            except TypeError:
+                continue
+            if isinstance(sl_pub, Mapping) and _is_packed_pub_slices(sl_pub):
+                return sl_pub
+
+    part_fn = getattr(mext, "flat_part_slices", None) if mext is not None else None
+    if callable(part_fn):
+        part_calls: tuple[tuple[tuple[Any, ...], dict[str, Any]], ...] = (
+            (
+                ((b, 0), {"wire_version": wv, "packed_tok_pub": True}),
+                ((b, 0), {"packed_tok_pub": True}),
+            )
+            if wv == 6
+            else (((b, 0), {"wire_version": wv, "packed_tok_pub": True}),)
+        )
+        for args, kw in part_calls:
+            try:
+                sl_part = part_fn(*args, **kw)
+            except TypeError:
+                continue
+            if isinstance(sl_part, Mapping) and _is_packed_pub_slices(sl_part):
+                return sl_part
+    return None
+
+
 @dataclass(frozen=True)
 class FlatPubLayout:
-    """SoA `uint32` word offsets for a `flat_part_slices(bucket, 0, wire_version)` buffer."""
+    """SoA `uint32` word offsets for a flat public rollout buffer (unpacked or packed)."""
 
     bucket: int
     s_tok: int
@@ -2855,57 +3030,117 @@ class FlatPubLayout:
     s_meta: int
     w_ev: int
     tot_w: int
+    s_tok_tile: int = -1
+    s_tok_meta: int = -1
+    s_lc: int = -1
+
+    @property
+    def is_packed(self) -> bool:
+        return self.s_tok_tile >= 0 and self.s_tok_meta >= 0
+
+    @property
+    def eff_s_lc(self) -> int:
+        return self.s_lc if self.s_lc >= 0 else (self.s_meta + self.bucket)
 
 
-def resolve_flat_pub_layout(mext: Any, bucket: int, wire_v: int) -> FlatPubLayout | None:
-    """Resolve SoA `uint32` offsets for `flat_part_slices(bucket, 0, wire_version)`."""
-    fn = getattr(mext, "flat_part_slices", None)
-    if fn is None:
-        return None
+def resolve_flat_pub_layout(
+    mext: Any,
+    bucket: int,
+    wire_v: int,
+    *,
+    packed_tok_pub: bool = False,
+    sp: Any = None,
+) -> FlatPubLayout | None:
+    """Resolve SoA `uint32` offsets for `flat_part_slices` or packed `flat_pub_slices`."""
     b = int(bucket)
     wv = int(wire_v)
     if b <= 0:
         return None
-    try:
-        sl = fn(b, 0, wire_version=wv)
-    except TypeError:
-        if wv != 6:
-            return None
-        sl = fn(b, 0)
-    if not isinstance(sl, Mapping):
+    if packed_tok_pub and wv not in (6, 8):
+        return None
+    sl = _get_rollout_pub_slices(mext, b, wv, packed_tok_pub=packed_tok_pub, sp=sp)
+    if sl is None or "total_words" not in sl:
         return None
 
-    def _start(k: str) -> int:
-        v = sl[k]
-        return int(v[0]) if isinstance(v, (tuple, list)) else int(v)
-
-    def _span(k: str) -> int:
-        if k not in sl:
-            return 0
-        v = sl[k]
-        return (int(v[1]) - int(v[0])) if isinstance(v, (tuple, list)) and len(v) >= 2 else 0
-
-    tw = sl.get("total_words")
-    if tw is None:
-        return None
-    tot_w = int(tw[1]) if isinstance(tw, (tuple, list)) and len(tw) >= 2 else int(tw)
+    start_len = _slices_use_start_len(sl)
+    tot_w = _slice_total_words(sl)
     w_ev = 96 if wv == 7 else 72
-    try:
-        s_tok = _start("maj_tok_u16")
-        s_ev = _start("maj_ev_u32")
-        s_db = _start("maj_desc_bk_i8")
-        s_meta = _start("meta_i32")
-    except KeyError:
+    is_packed = _is_packed_pub_slices(sl)
+    if packed_tok_pub and not is_packed:
         return None
-    has_ext = (wv in (7, 8)) and (_span("maj_tok_ext_u16") >= b * _FLAT_W_EXT_U32)
-    has_cf = (wv == 7) and (_span("maj_cand_feat_u16") >= b * _FLAT_W_CF_U32)
-    s_ext = _start("maj_tok_ext_u16") if has_ext else -1
-    s_cf = _start("maj_cand_feat_u16") if has_cf else -1
+
+    ev_key = _find_slice_key(sl, ("maj_ev_u32", "events_u32", "ev_u32"))
+    db_key = _find_slice_key(sl, ("maj_desc_bk_i8", "desc_bk", "desc_bk_i8"))
+    if ev_key is None or db_key is None:
+        return None
+    s_ev = _slice_start_u32(sl, ev_key)
+    s_db = _slice_start_u32(sl, db_key)
+    if "event_lens" in sl and "legal_counts" in sl:
+        s_meta = _slice_start_u32(sl, "event_lens")
+        s_lc = _slice_start_u32(sl, "legal_counts")
+    elif "meta_i32" in sl:
+        s_meta = _slice_start_u32(sl, "meta_i32")
+        s_lc = s_meta + b
+    else:
+        return None
+
+    if is_packed:
+        tt_key = "tok_tile_u32" if "tok_tile_u32" in sl else "maj_tok_tile_u32"
+        tm_key = "tok_meta_u16" if "tok_meta_u16" in sl else "maj_tok_meta_u16"
+        s_tok = -1
+        s_tok_tile = _slice_start_u32(sl, tt_key)
+        s_tok_meta = _slice_start_u32(sl, tm_key)
+    else:
+        tok_key = _find_slice_key(sl, ("maj_tok_u16", "tok_pub"))
+        if tok_key is None:
+            return None
+        s_tok = _slice_start_u32(sl, tok_key)
+        s_tok_tile = -1
+        s_tok_meta = -1
+
+    ext_key = (
+        _find_slice_key(
+            sl,
+            ("maj_tok_ext_u16", "tok_ext", "tok_ext_u16"),
+            min_span=b * _FLAT_W_EXT_U32,
+            start_len=start_len,
+        )
+        if wv in (7, 8)
+        else None
+    )
+    cf_key = (
+        _find_slice_key(
+            sl,
+            ("maj_cand_feat_u16", "cand_feat", "cand_feat_u16"),
+            min_span=b * _FLAT_W_CF_U32,
+            start_len=start_len,
+        )
+        if (wv == 7 and not is_packed)
+        else None
+    )
+    s_ext = _slice_start_u32(sl, ext_key) if ext_key is not None else -1
+    s_cf = _slice_start_u32(sl, cf_key) if cf_key is not None else -1
+    if (wv in (7, 8) and s_ext < 0) or (wv == 7 and (not is_packed) and s_cf < 0):
+        return None
+
+    tok_ok = (
+        (
+            s_tok_tile >= 0
+            and s_tok_meta >= 0
+            and s_tok_tile + b * _FLAT_W_TOK_TILE_U32 <= tot_w
+            and s_tok_meta + b * _FLAT_W_TOK_META_U32 <= tot_w
+        )
+        if is_packed
+        else (s_tok >= 0 and s_tok + b * _FLAT_W_TOK_U32 <= tot_w)
+    )
     if (
-        s_tok + b * _FLAT_W_TOK_U32 > tot_w
+        (not tok_ok)
         or s_ev + b * w_ev > tot_w
         or s_db + b * _FLAT_W_DB_U32 > tot_w
-        or s_meta + 2 * b > tot_w
+        or s_meta + b > tot_w
+        or s_lc + b > tot_w
+        or (s_ext >= 0 and s_ext + b * _FLAT_W_EXT_U32 > tot_w)
+        or (s_cf >= 0 and s_cf + b * _FLAT_W_CF_U32 > tot_w)
     ):
         return None
     return FlatPubLayout(
@@ -2918,6 +3153,9 @@ def resolve_flat_pub_layout(mext: Any, bucket: int, wire_v: int) -> FlatPubLayou
         s_meta=s_meta,
         w_ev=w_ev,
         tot_w=tot_w,
+        s_tok_tile=s_tok_tile,
+        s_tok_meta=s_tok_meta,
+        s_lc=s_lc,
     )
 
 
@@ -2929,6 +3167,7 @@ def pack_coalesced_flat_pub_u32(
     out = np.zeros((dst.tot_w,), dtype=np.uint32)
     b_d = dst.bucket
     w_ev = dst.w_ev
+    dst_s_lc = dst.eff_s_lc
     off = 0
     for flat_s, ls, n_r in items:
         if n_r <= 0:
@@ -2937,16 +3176,26 @@ def pack_coalesced_flat_pub_u32(
             raise ValueError(f"Source rows ({n_r}) exceed source bucket ({ls.bucket})")
         if (
             ls.w_ev != w_ev
+            or ls.is_packed != dst.is_packed
             or (ls.s_ext >= 0) != (dst.s_ext >= 0)
             or (ls.s_cf >= 0) != (dst.s_cf >= 0)
         ):
             raise ValueError(f"Incompatible FlatPubLayout between src={ls} and dst={dst}")
         if off + n_r > b_d:
             raise ValueError(f"Coalesced rows ({off + n_r}) exceed destination bucket ({b_d})")
-        b_s = ls.bucket
-        out[dst.s_tok + off * _FLAT_W_TOK_U32 : dst.s_tok + (off + n_r) * _FLAT_W_TOK_U32] = flat_s[
-            ls.s_tok : ls.s_tok + n_r * _FLAT_W_TOK_U32
-        ]
+        if dst.is_packed:
+            out[
+                dst.s_tok_tile + off * _FLAT_W_TOK_TILE_U32 : dst.s_tok_tile
+                + (off + n_r) * _FLAT_W_TOK_TILE_U32
+            ] = flat_s[ls.s_tok_tile : ls.s_tok_tile + n_r * _FLAT_W_TOK_TILE_U32]
+            out[
+                dst.s_tok_meta + off * _FLAT_W_TOK_META_U32 : dst.s_tok_meta
+                + (off + n_r) * _FLAT_W_TOK_META_U32
+            ] = flat_s[ls.s_tok_meta : ls.s_tok_meta + n_r * _FLAT_W_TOK_META_U32]
+        else:
+            out[dst.s_tok + off * _FLAT_W_TOK_U32 : dst.s_tok + (off + n_r) * _FLAT_W_TOK_U32] = (
+                flat_s[ls.s_tok : ls.s_tok + n_r * _FLAT_W_TOK_U32]
+            )
         if dst.s_ext >= 0 and ls.s_ext >= 0:
             out[dst.s_ext + off * _FLAT_W_EXT_U32 : dst.s_ext + (off + n_r) * _FLAT_W_EXT_U32] = (
                 flat_s[ls.s_ext : ls.s_ext + n_r * _FLAT_W_EXT_U32]
@@ -2961,13 +3210,12 @@ def pack_coalesced_flat_pub_u32(
         out[dst.s_db + off * _FLAT_W_DB_U32 : dst.s_db + (off + n_r) * _FLAT_W_DB_U32] = flat_s[
             ls.s_db : ls.s_db + n_r * _FLAT_W_DB_U32
         ]
+        ls_s_lc = ls.eff_s_lc
         out[dst.s_meta + off : dst.s_meta + off + n_r] = flat_s[ls.s_meta : ls.s_meta + n_r]
-        out[dst.s_meta + b_d + off : dst.s_meta + b_d + off + n_r] = flat_s[
-            ls.s_meta + b_s : ls.s_meta + b_s + n_r
-        ]
+        out[dst_s_lc + off : dst_s_lc + off + n_r] = flat_s[ls_s_lc : ls_s_lc + n_r]
         off += n_r
     if off < b_d:
-        out[dst.s_meta + b_d + off : dst.s_meta + 2 * b_d] = np.uint32(1)
+        out[dst_s_lc + off : dst_s_lc + b_d] = np.uint32(1)
     return out
 
 
@@ -2976,6 +3224,9 @@ def _resolve_rollout_bucket_specs(
     model_cfg: Any,
     buckets: tuple[int, ...],
     wire_v: int,
+    *,
+    packed_tok_pub: bool = False,
+    sp: Any = None,
 ) -> tuple[
     dict[int, tuple[int, ...]],
     dict[int, tuple[int, int]],
@@ -2986,17 +3237,15 @@ def _resolve_rollout_bucket_specs(
     int,
 ]:
     """Validate wire compatibility and resolve per-bucket SoA `uint32` slice offsets."""
-    from hydra3_tpu.eval_tpu import (
-        _call_slices_fn,
-        _flat_slice_span,
-        _flat_slice_start,
-    )
-
     from hydra3_tpu import config as tpu_cfg
 
     tok_ext_cols = int(tpu_cfg.TOK_EXT_COLS_V73)
     cand_feat_cols = int(tpu_cfg.CAND_FEAT_COLS_V73)
     wv_i = int(wire_v)
+    if packed_tok_pub and wv_i not in (6, 8):
+        raise ValueError(
+            f"--packed-tok-pub requires wire_version in (6, 8), got wire_version={wv_i}"
+        )
     max_ev_fn = getattr(tpu_cfg, "default_max_events_for_wire", lambda w: 96 if int(w) == 7 else 72)
     has_ext_fn = getattr(tpu_cfg, "wire_has_tok_ext", lambda w: int(w) in (7, 8))
     has_cf_fn = getattr(tpu_cfg, "wire_has_cand_feat", lambda w: int(w) == 7)
@@ -3019,20 +3268,108 @@ def _resolve_rollout_bucket_specs(
     offsets_by_b: dict[int, tuple[int, ...]] = {}
     splits: dict[int, tuple[int, int]] = {}
     for b in buckets:
-        sl = _call_slices_fn(mext.flat_part_slices, b, 0, wire_version=wv_i)
+        sl = _get_rollout_pub_slices(mext, b, wv_i, packed_tok_pub=packed_tok_pub, sp=sp)
+        if sl is None:
+            raise RuntimeError(
+                f"Unable to resolve rollout flat pub slices (bucket={b}, wire_version={wv_i}, "
+                f"packed_tok_pub={packed_tok_pub})"
+            )
+        is_packed = _is_packed_pub_slices(sl)
+        if packed_tok_pub and not is_packed:
+            raise RuntimeError(
+                f"packed_tok_pub=True requested, but slice dict lacks 'tok_tile_u32'/'tok_meta_u16' "
+                f"(bucket={b}, wire_version={wv_i})"
+            )
+        start_len = _slices_use_start_len(sl)
+        tot_w = _slice_total_words(sl)
         n_ext = (b * 39 * tok_ext_cols) // 2
         n_cf = (b * 32 * cand_feat_cols) // 2
-        s_mt = _flat_slice_start(sl, "maj_tok_u16")
-        has_ext = pool_has_ext and _flat_slice_span(sl, "maj_tok_ext_u16") >= n_ext
-        has_cf = pool_has_cf and _flat_slice_span(sl, "maj_cand_feat_u16") >= n_cf
-        s_ext = _flat_slice_start(sl, "maj_tok_ext_u16") if has_ext else -1
-        s_cf = _flat_slice_start(sl, "maj_cand_feat_u16") if has_cf else -1
-        s_me = _flat_slice_start(sl, "maj_ev_u32")
-        s_md = _flat_slice_start(sl, "maj_desc_bk_i8")
-        s_meta = _flat_slice_start(sl, "meta_i32")
-        s_tail = min(s_me, s_md, s_meta)
-        splits[b] = (s_tail, int(sl["total_words"][1]))
-        offsets_by_b[b] = (b, s_mt, s_ext, n_ext, s_cf, n_cf, s_me, s_md, s_meta)
+        if is_packed:
+            tt_key = "tok_tile_u32" if "tok_tile_u32" in sl else "maj_tok_tile_u32"
+            tm_key = "tok_meta_u16" if "tok_meta_u16" in sl else "maj_tok_meta_u16"
+            s_mt = -1
+            s_tt = _slice_start_u32(sl, tt_key)
+            s_tm = _slice_start_u32(sl, tm_key)
+        else:
+            tok_key = _find_slice_key(sl, ("maj_tok_u16", "tok_pub"))
+            if tok_key is None:
+                raise KeyError(f"Unpacked slice dict missing 'maj_tok_u16'/'tok_pub': {list(sl)}")
+            s_mt = _slice_start_u32(sl, tok_key)
+            s_tt = -1
+            s_tm = -1
+        ext_key = (
+            _find_slice_key(
+                sl,
+                ("maj_tok_ext_u16", "tok_ext", "tok_ext_u16"),
+                min_span=n_ext,
+                start_len=start_len,
+            )
+            if pool_has_ext
+            else None
+        )
+        cf_key = (
+            _find_slice_key(
+                sl,
+                ("maj_cand_feat_u16", "cand_feat", "cand_feat_u16"),
+                min_span=n_cf,
+                start_len=start_len,
+            )
+            if (pool_has_cf and not is_packed)
+            else None
+        )
+        s_ext = _slice_start_u32(sl, ext_key) if ext_key is not None else -1
+        s_cf = _slice_start_u32(sl, cf_key) if cf_key is not None else -1
+        if (cfg_has_ext or pool_has_ext) and s_ext < 0:
+            raise ValueError(
+                f"Rollout slice dict missing tok_ext for wire_version={wv_i} "
+                f"(bucket={b}, packed_tok_pub={is_packed})"
+            )
+        if cfg_has_cf and s_cf < 0:
+            raise ValueError(
+                f"Rollout slice dict missing cand_feat for wire_version={wv_i} "
+                f"(bucket={b}, packed_tok_pub={is_packed})"
+            )
+        ev_key = _find_slice_key(sl, ("maj_ev_u32", "events_u32", "ev_u32"))
+        db_key = _find_slice_key(sl, ("maj_desc_bk_i8", "desc_bk", "desc_bk_i8"))
+        if ev_key is None or db_key is None:
+            raise KeyError(f"Rollout slice dict missing events/desc_bk keys: {list(sl)}")
+        s_me = _slice_start_u32(sl, ev_key)
+        s_md = _slice_start_u32(sl, db_key)
+        if "event_lens" in sl and "legal_counts" in sl:
+            s_el = _slice_start_u32(sl, "event_lens")
+            s_lc = _slice_start_u32(sl, "legal_counts")
+        elif "meta_i32" in sl:
+            s_el = _slice_start_u32(sl, "meta_i32")
+            s_lc = s_el + b
+        else:
+            raise KeyError(
+                f"Rollout slice dict missing meta_i32 or event_lens/legal_counts: {list(sl)}"
+            )
+        if is_packed and (
+            s_tt + b * _FLAT_W_TOK_TILE_U32 > tot_w or s_tm + b * _FLAT_W_TOK_META_U32 > tot_w
+        ):
+            raise ValueError(
+                f"Packed slice out of bounds (b={b}, s_tt={s_tt}, s_tm={s_tm}, tot_w={tot_w})"
+            )
+        if (not is_packed) and (s_mt + b * _FLAT_W_TOK_U32 > tot_w):
+            raise ValueError(
+                f"Unpacked tok slice out of bounds (b={b}, s_mt={s_mt}, tot_w={tot_w})"
+            )
+        if (
+            s_me + b * max_ev > tot_w
+            or s_md + b * _FLAT_W_DB_U32 > tot_w
+            or s_el + b > tot_w
+            or s_lc + b > tot_w
+            or (s_ext >= 0 and s_ext + n_ext > tot_w)
+            or (s_cf >= 0 and s_cf + n_cf > tot_w)
+        ):
+            raise ValueError(
+                f"Rollout tail slice out of bounds (b={b}, s_me={s_me}, s_md={s_md}, "
+                f"s_el={s_el}, s_lc={s_lc}, tot_w={tot_w})"
+            )
+        s_tail = min(s_me, s_md, s_el, s_lc)
+        splits[b] = (s_tail, tot_w)
+        offsets_by_b[b] = (b, s_mt, s_tt, s_tm, s_ext, n_ext, s_cf, n_cf, s_me, s_md, s_el, s_lc)
     return offsets_by_b, splits, cfg_has_ext, cfg_has_cf, max_ev, tok_ext_cols, cand_feat_cols
 
 
@@ -3049,17 +3386,14 @@ def _rollout_flat_u32_forward_jax(
     tok_ext_cols: int,
     cand_feat_cols: int,
 ) -> Any:
-    """Unpack one SoA `flat_u32` buffer and return greedy `[b0]` `int32` actions."""
+    """Unpack one SoA `flat_u32` buffer (unpacked or bit-packed) and return greedy `[b0]` actions."""
     import jax.numpy as jnp
     from hydra3_tpu.eval_tpu import eval_infer_params_to_dict
     from hydra3_tpu.model import forward_model
     from jax import lax
 
-    b0, mt, ext, ne, cf, ncf, me, md, meta = off
-    n_mt = (b0 * 39 * 128) // 2
-    tok = lax.bitcast_convert_type(
-        flat_u32[mt : mt + n_mt].reshape(b0, 39, 64), jnp.bfloat16
-    ).reshape(b0, 39, 128)
+    b0, mt, s_tt, s_tm, ext, ne, cf, ncf, me, md, s_el, s_lc = off
+    is_packed = (s_tt >= 0) and (s_tm >= 0)
     t_ext = (
         lax.bitcast_convert_type(
             flat_u32[ext : ext + ne].reshape(b0, 39, tok_ext_cols // 2),
@@ -3078,24 +3412,62 @@ def _rollout_flat_u32_forward_jax(
     )
     ev_u = flat_u32[me : me + b0 * max_ev].reshape(b0, max_ev)
     db_u = flat_u32[md : md + b0 * 128].reshape(b0, 32, 4)
-    meta_i = lax.bitcast_convert_type(flat_u32[meta : meta + 2 * b0], jnp.int32)
-    lc = jnp.maximum(meta_i[b0 : 2 * b0], jnp.int32(1))
-    out = forward_model(
-        eval_infer_params_to_dict(inf_p),
-        model_cfg,
-        tok,
-        tokens_ext_bf16=(t_ext if cfg_has_ext else None),
-        events_u32=ev_u,
-        event_lens=meta_i[:b0],
-        desc_bk=None,
-        desc_u32=db_u,
-        cand_feat_bf16=(c_f if cfg_has_cf else None),
-        legal_counts=lc,
-        return_dense_bk=True,
-        skip_value_head=True,
-        skip_belief_heads=True,
-        kernel_ops=kernel_ops,
-    )
+    if s_lc == s_el + b0:
+        meta_i = lax.bitcast_convert_type(flat_u32[s_el : s_el + 2 * b0], jnp.int32)
+        el = meta_i[:b0]
+        lc = jnp.maximum(meta_i[b0 : 2 * b0], jnp.int32(1))
+    else:
+        el = lax.bitcast_convert_type(flat_u32[s_el : s_el + b0], jnp.int32)
+        lc = jnp.maximum(
+            lax.bitcast_convert_type(flat_u32[s_lc : s_lc + b0], jnp.int32),
+            jnp.int32(1),
+        )
+    if is_packed:
+        tok_tile_u32 = flat_u32[s_tt : s_tt + _FLAT_W_TOK_TILE_U32 * b0].reshape(
+            b0, _FLAT_W_TOK_TILE_U32
+        )
+        tok_meta_bf16 = lax.bitcast_convert_type(
+            flat_u32[s_tm : s_tm + _FLAT_W_TOK_META_U32 * b0].reshape(b0, 5, 64),
+            jnp.bfloat16,
+        ).reshape(b0, 5, 128)
+        out = forward_model(
+            eval_infer_params_to_dict(inf_p),
+            model_cfg,
+            None,
+            tokens_packed=(tok_tile_u32, tok_meta_bf16),
+            tokens_ext_bf16=(t_ext if cfg_has_ext else None),
+            events_u32=ev_u,
+            event_lens=el,
+            desc_bk=None,
+            desc_u32=db_u,
+            cand_feat_bf16=None,
+            legal_counts=lc,
+            return_dense_bk=True,
+            skip_value_head=True,
+            skip_belief_heads=True,
+            kernel_ops=kernel_ops,
+        )
+    else:
+        n_mt = (b0 * 39 * 128) // 2
+        tok = lax.bitcast_convert_type(
+            flat_u32[mt : mt + n_mt].reshape(b0, 39, 64), jnp.bfloat16
+        ).reshape(b0, 39, 128)
+        out = forward_model(
+            eval_infer_params_to_dict(inf_p),
+            model_cfg,
+            tok,
+            tokens_ext_bf16=(t_ext if cfg_has_ext else None),
+            events_u32=ev_u,
+            event_lens=el,
+            desc_bk=None,
+            desc_u32=db_u,
+            cand_feat_bf16=(c_f if cfg_has_cf else None),
+            legal_counts=lc,
+            return_dense_bk=True,
+            skip_value_head=True,
+            skip_belief_heads=True,
+            kernel_ops=kernel_ops,
+        )
     assert out.action_logits is not None
     valid = jnp.arange(32, dtype=jnp.int32)[None, :] < lc[:, None]
     lg = jnp.where(valid, out.action_logits.astype(jnp.float32), jnp.float32(-1e30))
@@ -3108,12 +3480,17 @@ def build_rollout_bucket_jits(
     kernel_ops: dict[str, Any],
     buckets: tuple[int, ...],
     wire_v: int,
+    *,
+    packed_tok_pub: bool = False,
+    sp: Any = None,
 ) -> tuple[dict[int, Callable[..., Any]], dict[int, tuple[int, int]]]:
     """Build single-buffer contiguous `uint32` greedy rollout JITs and `(s_tail, total_words)`."""
     import jax
 
     offsets_by_b, splits, cfg_has_ext, cfg_has_cf, max_ev, tok_ext_cols, cand_feat_cols = (
-        _resolve_rollout_bucket_specs(mext, model_cfg, buckets, wire_v)
+        _resolve_rollout_bucket_specs(
+            mext, model_cfg, buckets, wire_v, packed_tok_pub=packed_tok_pub, sp=sp
+        )
     )
     jits: dict[int, Callable[..., Any]] = {}
     for b in buckets:
@@ -3176,6 +3553,9 @@ def build_bound_rollout_bucket_jits(
     inf_p: Any,
     buckets: tuple[int, ...],
     wire_v: int,
+    *,
+    packed_tok_pub: bool = False,
+    sp: Any = None,
 ) -> tuple[dict[int, Callable[[Any], Any]], dict[int, tuple[int, int]]]:
     """Build closure-bound `const_args` rollout JITs taking only raw `flat_u32` (35 -> 1 leaves).
 
@@ -3185,7 +3565,9 @@ def build_bound_rollout_bucket_jits(
     import jax
 
     offsets_by_b, splits, cfg_has_ext, cfg_has_cf, max_ev, tok_ext_cols, cand_feat_cols = (
-        _resolve_rollout_bucket_specs(mext, model_cfg, buckets, wire_v)
+        _resolve_rollout_bucket_specs(
+            mext, model_cfg, buckets, wire_v, packed_tok_pub=packed_tok_pub, sp=sp
+        )
     )
     if not _simplified_const_hoisting_enabled():
         return {}, splits
@@ -3222,6 +3604,9 @@ def build_fused_portfolio_rollout_jits(
     portfolio_infs: Sequence[Any],
     buckets: tuple[int, ...],
     wire_v: int,
+    *,
+    packed_tok_pub: bool = False,
+    sp: Any = None,
 ) -> dict[int, Callable[..., Any]]:
     """Build 100% bit-exact single-JIT `P`-model super-wave callables `(u0, ..., u_{P-1}) -> [P, B]`.
 
@@ -3246,7 +3631,10 @@ def build_fused_portfolio_rollout_jits(
     hoist_consts = _simplified_const_hoisting_enabled()
     p_infs_tuple = tuple(portfolio_infs)
     per_m_specs = [
-        _resolve_rollout_bucket_specs(mext, pc, buckets, wire_v) for pc in portfolio_cfgs
+        _resolve_rollout_bucket_specs(
+            mext, pc, buckets, wire_v, packed_tok_pub=packed_tok_pub, sp=sp
+        )
+        for pc in portfolio_cfgs
     ]
     fused_jits: dict[int, Callable[..., Any]] = {}
     for b in buckets:
@@ -3526,6 +3914,7 @@ def warmup_v8_tpu_buckets(
     sb_buckets: Sequence[int] | None = None,
     portfolio_bound_jits: Sequence[Mapping[int, Callable[[Any], Any]]] | None = None,
     fused_portfolio_jits: Mapping[int, Callable[..., Any]] | None = None,
+    packed_tok_pub: bool = False,
 ) -> None:
     """Pre-compile every static root, rollout, SafeBayes, and InfoNCE bucket before tick 1."""
     import jax
@@ -3535,6 +3924,10 @@ def warmup_v8_tpu_buckets(
 
     bf16_dt = np.dtype(jnp.bfloat16)
     wv_i = int(wire_v)
+    if packed_tok_pub and wv_i not in (6, 8):
+        raise ValueError(
+            f"warmup_v8_tpu_buckets: packed_tok_pub requires wire_v in (6, 8), got {wv_i}"
+        )
     max_ev_fn = getattr(tpu_cfg, "default_max_events_for_wire", lambda w: 96 if int(w) == 7 else 72)
     has_ext_fn = getattr(tpu_cfg, "wire_has_tok_ext", lambda w: int(w) in (7, 8))
     has_cf_fn = getattr(tpu_cfg, "wire_has_cand_feat", lambda w: int(w) == 7)
@@ -3693,6 +4086,7 @@ class LoadedTpuSearchModels:
     infonce_indexed_jit: Callable[..., Any] | None = None
     portfolio_bound_jits: tuple[dict[int, Callable[[Any], Any]], ...] = ()
     fused_portfolio_jits: Mapping[int, Callable[..., Any]] = field(default_factory=dict)
+    packed_tok_pub: bool = False
 
 
 def load_tpu_search_models(
@@ -3705,6 +4099,8 @@ def load_tpu_search_models(
     shortlist_m: int,
     oracle_belief: bool,
     infonce_ckpt: str,
+    packed_tok_pub: bool = False,
+    sp: Any = None,
 ) -> LoadedTpuSearchModels:
     """Load deduplicated Hero + portfolio params, optional InfoNCE, and bucket rollout JITs."""
     import jax
@@ -3775,8 +4171,7 @@ def load_tpu_search_models(
         ic_jit = make_infonce_score_jit(ic_cfg, use_physics=ic_phys)
         ic_idx_jit = make_infonce_score_indexed_jit(ic_cfg, use_physics=ic_phys, score_jit=ic_jit)
 
-    min_w = int(k_worlds) * int(shortlist_m)
-    wave_cap = max(6144, min_w) if (not is_cpu) else max(256, min_w)
+    wave_cap = resolve_rollout_wave_cap(k_worlds, shortlist_m, is_cpu=is_cpu)
     buckets = tuple(sorted({b for b in ROLLOUT_BUCKETS if b <= wave_cap} | {wave_cap}))
     jits_by_cfg: dict[Any, dict[int, Callable[..., Any]]] = {}
     pub_splits: dict[int, tuple[int, int]] = {}
@@ -3784,12 +4179,14 @@ def load_tpu_search_models(
         if pc not in jits_by_cfg:
             ops_p = _get_ops(pc.directed_graph_bias)
             jits_by_cfg[pc], pub_splits = build_rollout_bucket_jits(
-                mext, pc, ops_p, buckets, wire_v
+                mext, pc, ops_p, buckets, wire_v, packed_tok_pub=packed_tok_pub, sp=sp
             )
     p_ops = tuple(_get_ops(pc.directed_graph_bias) for pc in p_cfgs)
     if _simplified_const_hoisting_enabled():
         portfolio_bound_jits: tuple[dict[int, Callable[[Any], Any]], ...] = tuple(
-            build_bound_rollout_bucket_jits(mext, pc, ops_m, pinf, buckets, wire_v)[0]
+            build_bound_rollout_bucket_jits(
+                mext, pc, ops_m, pinf, buckets, wire_v, packed_tok_pub=packed_tok_pub, sp=sp
+            )[0]
             for pc, ops_m, pinf in zip(p_cfgs, p_ops, p_infs)
         )
     else:
@@ -3801,7 +4198,9 @@ def load_tpu_search_models(
         )
         portfolio_bound_jits = ()
     fused_portfolio_jits = (
-        build_fused_portfolio_rollout_jits(mext, p_cfgs, p_ops, p_infs, buckets, wire_v)
+        build_fused_portfolio_rollout_jits(
+            mext, p_cfgs, p_ops, p_infs, buckets, wire_v, packed_tok_pub=packed_tok_pub, sp=sp
+        )
         if len(p_cfgs) >= 2
         else {}
     )
@@ -3851,6 +4250,7 @@ def load_tpu_search_models(
         infonce_indexed_jit=ic_idx_jit,
         portfolio_bound_jits=portfolio_bound_jits,
         fused_portfolio_jits=fused_portfolio_jits,
+        packed_tok_pub=bool(packed_tok_pub),
     )
 
 
@@ -3998,6 +4398,10 @@ def validate_v8_config(
         raise ValueError(f"Unsupported --opp-type={cfg.opp_type!r}; valid={valid_opp_types}")
     if int(cfg.wire_version) not in (6, 7, 8):
         raise ValueError(f"--wire-version must be 6, 7, or 8, got {cfg.wire_version}")
+    if bool(getattr(cfg, "packed_tok_pub", False)) and int(cfg.wire_version) not in (6, 8):
+        raise ValueError(
+            f"--packed-tok-pub requires --wire-version in (6, 8), got {cfg.wire_version}"
+        )
     k_ok = cfg.k_worlds >= 0 if allow_zero_k else cfg.k_worlds > 0
     if (not k_ok) or min(cfg.games, cfg.cohort_batch, cfg.max_rollout_ply) <= 0:
         raise ValueError("--games, --cohort-batch, --k-worlds, --max-rollout-ply must be > 0")
@@ -5077,6 +5481,7 @@ def build_v8_summary_dict(
         "search_bernoulli_ep_include_tenpai": bool(
             getattr(cfg, "bernoulli_ep_include_tenpai", False)
         ),
+        "search_packed_tok_pub": bool(getattr(cfg, "packed_tok_pub", False)),
         "search_telemetry": tel_eff,
     }
 
@@ -5113,8 +5518,10 @@ def create_belief_search_pool(
     num_threads: int,
     wire_version: int,
     num_slots: int = 6,
+    packed_tok_pub: bool = False,
 ) -> Any:
-    """Construct `BeliefSearchPool` with `num_slots` and graceful fallback for older pools."""
+    """Construct `BeliefSearchPool` with `num_slots`, optional `packed_tok_pub`, and fallback."""
+    kw_packed: dict[str, Any] = {"packed_tok_pub": True} if packed_tok_pub else {}
     try:
         return mext.BeliefSearchPool(
             tables_dir,
@@ -5122,6 +5529,7 @@ def create_belief_search_pool(
             num_threads=num_threads,
             wire_version=wire_version,
             num_slots=num_slots,
+            **kw_packed,
         )
     except (ValueError, RuntimeError, IndexError):
         if int(num_slots) > 6:
@@ -5131,6 +5539,7 @@ def create_belief_search_pool(
                 num_threads=num_threads,
                 wire_version=wire_version,
                 num_slots=6,
+                **kw_packed,
             )
         raise
     except TypeError:
@@ -5139,6 +5548,7 @@ def create_belief_search_pool(
             batch_size=batch_size,
             num_threads=num_threads,
             wire_version=wire_version,
+            **kw_packed,
         )
 
 
@@ -5294,6 +5704,7 @@ def warmup_loaded_tpu_models(models: LoadedTpuSearchModels, ext_cfg: Any, cfg: A
         infonce_indexed_jit=models.infonce_indexed_jit,
         portfolio_bound_jits=models.portfolio_bound_jits or None,
         fused_portfolio_jits=models.fused_portfolio_jits if use_fused_p else None,
+        packed_tok_pub=bool(getattr(cfg, "packed_tok_pub", False)),
     )
 
 

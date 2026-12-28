@@ -70,6 +70,7 @@ from hydra3_v8._runtime import (
     recompress_rank_cube_stage2_survivors_np,
     resolve_b2_logit_bias,
     resolve_flat_pub_layout,
+    resolve_rollout_wave_cap,
     resolve_vgrp_ckpt_path,
     sample_hard_worlds,
     sample_raw_proposal_worlds,
@@ -383,6 +384,7 @@ class V8SearchConfig:
     s2_overlap_min_roots_e1: int = 32
     hard_root_accum_min: int = 0
     hard_root_accum_max_ticks: int = 8
+    packed_tok_pub: bool = False
 
     def __post_init__(self) -> None:
         if getattr(self, "cohort_batch", None) is None:
@@ -967,6 +969,7 @@ class V8SearchEngine:
     portfolio_bound_jits: tuple[dict[int, Callable[[Any], Any]], ...] = ()
     fused_portfolio_jits: Mapping[int, Callable[..., Any]] = field(default_factory=dict)
     fuse_portfolio_waves: bool | None = None
+    packed_tok_pub: bool | None = None
     _cohort_call_seq: dict[int, int] = field(default_factory=dict)
     _h2d_exec: ThreadPoolExecutor | None = field(default=None, init=False)
     _phys_exec: ThreadPoolExecutor | None = field(default=None, init=False)
@@ -1019,6 +1022,14 @@ class V8SearchEngine:
             self.batch_merged_cohort_prep = not bool(self.is_cpu)
         if self.fuse_portfolio_waves is None:
             self.fuse_portfolio_waves = bool(getattr(self.cfg, "fuse_portfolio_waves", True))
+        if self.packed_tok_pub is None:
+            self.packed_tok_pub = bool(getattr(self.cfg, "packed_tok_pub", False))
+        sp_packed = getattr(self.sp, "packed_tok_pub", None)
+        if isinstance(sp_packed, bool) and sp_packed != bool(self.packed_tok_pub):
+            raise ValueError(
+                f"SearchPool packed_tok_pub={sp_packed} disagrees with V8SearchEngine "
+                f"packed_tok_pub={bool(self.packed_tok_pub)}"
+            )
         if self.sharding is None:
             self._single_device_sharding = True
         else:
@@ -1090,7 +1101,13 @@ class V8SearchEngine:
     def _get_flat_layout(self, bucket: int) -> FlatPubLayout | None:
         b = int(bucket)
         if b not in self._flat_layouts:
-            lay = resolve_flat_pub_layout(self.mext, b, int(self.cfg.wire_version))
+            lay = resolve_flat_pub_layout(
+                self.mext,
+                b,
+                int(self.cfg.wire_version),
+                packed_tok_pub=bool(self.packed_tok_pub),
+                sp=self.sp,
+            )
             if lay is not None and (b not in self.pub_splits or lay.tot_w != self.pub_splits[b][1]):
                 lay = None
             self._flat_layouts[b] = lay
@@ -1272,8 +1289,16 @@ class V8SearchEngine:
         can_coalesce = (
             bool(self._enable_tail_coalesce)
             and bool(self.rollout_buckets)
-            and self.mext is not None
-            and hasattr(self.mext, "flat_part_slices")
+            and (
+                (
+                    self.mext is not None
+                    and (
+                        hasattr(self.mext, "flat_part_slices")
+                        or hasattr(self.mext, "flat_pub_slices")
+                    )
+                )
+                or (self.sp is not None and hasattr(self.sp, "flat_pub_slices"))
+            )
         )
         max_coal_sum = (
             min(_TAIL_COALESCE_MAX_SUM, int(self.rollout_buckets[-1])) if can_coalesce else 0
@@ -3774,6 +3799,23 @@ def evaluate_search_v8_tpu(
 
     wire_v = int(cfg.wire_version)
     portfolio_paths = cfg.portfolio_paths()
+    packed_tok = bool(cfg.packed_tok_pub)
+    req_slots = 9 if (len(portfolio_paths) == 3 and bool(cfg.fuse_portfolio_waves)) else 6
+    sp_cpp: Any | None = search_pool
+    if packed_tok and sp_cpp is None:
+        is_cpu_early = jax.devices()[0].platform == "cpu"
+        wave_cap_early = resolve_rollout_wave_cap(
+            cfg.k_worlds, cfg.shortlist_m, is_cpu=is_cpu_early
+        )
+        sp_cpp = create_belief_search_pool(
+            mext,
+            cfg.tables_dir,
+            batch_size=wave_cap_early,
+            num_threads=cfg.num_threads,
+            wire_version=wire_v,
+            num_slots=req_slots,
+            packed_tok_pub=True,
+        )
     models = load_tpu_search_models(
         mext=mext,
         cand_ckpt=cfg.cand_ckpt,
@@ -3783,6 +3825,8 @@ def evaluate_search_v8_tpu(
         shortlist_m=cfg.shortlist_m,
         oracle_belief=cfg.oracle_belief,
         infonce_ckpt=cfg.infonce_ckpt,
+        packed_tok_pub=packed_tok,
+        sp=sp_cpp,
     )
     hero_wv = getattr(models.hero_cfg, "wire_version", None)
     if hero_wv is not None and int(hero_wv) != wire_v:
@@ -3792,19 +3836,16 @@ def evaluate_search_v8_tpu(
         )
     b2_bias = resolve_b2_logit_bias(hero_meta=models.hero_meta, infonce_meta=models.infonce_meta)
 
-    req_slots = 9 if (len(portfolio_paths) == 3 and bool(cfg.fuse_portfolio_waves)) else 6
-    sp_cpp = (
-        search_pool
-        if search_pool is not None
-        else create_belief_search_pool(
+    if sp_cpp is None:
+        sp_cpp = create_belief_search_pool(
             mext,
             cfg.tables_dir,
             batch_size=models.wave_cap,
             num_threads=cfg.num_threads,
             wire_version=wire_v,
             num_slots=req_slots,
+            packed_tok_pub=packed_tok,
         )
-    )
     sp_cpp.load_vgrp(str(vgrp_path))
     prop_mode = resolve_proposal_mode(cfg.proposal_mode, cfg.constructive_tenpai)
     resamp_mode = resolve_resampler(cfg.resampler, cfg.cube_compress)
@@ -3825,7 +3866,8 @@ def evaluate_search_v8_tpu(
         f"mp_pikl=(tau={cfg.mp_pikl_tau},leak={cfg.mp_pikl_leak_weight},"
         f"det={cfg.mp_pikl_deterministic}) "
         f"mg_tau_m={cfg.margin_gate_tau_m} ggse={cfg.ggse_eps} "
-        f"accum=({cfg.hard_root_accum_min},{cfg.hard_root_accum_max_ticks})",
+        f"accum=({cfg.hard_root_accum_min},{cfg.hard_root_accum_max_ticks}) "
+        f"ptok={cfg.packed_tok_pub}",
         flush=True,
     )
 
@@ -3863,6 +3905,7 @@ def evaluate_search_v8_tpu(
         portfolio_bound_jits=models.portfolio_bound_jits,
         fused_portfolio_jits=models.fused_portfolio_jits,
         fuse_portfolio_waves=bool(cfg.fuse_portfolio_waves),
+        packed_tok_pub=packed_tok,
     )
 
     xprof_dir = cfg.profile_xprof_dir.strip()
@@ -4079,6 +4122,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ggse-eps", type=float, default=0.0)
     ap.add_argument("--hard-root-accum-min", type=int, default=0)
     ap.add_argument("--hard-root-accum-max-ticks", type=int, default=8)
+    ap.add_argument("--packed-tok-pub", action=argparse.BooleanOptionalAction, default=False)
     ap.add_argument("--oracle-belief", action="store_true")
     ap.add_argument("--num-threads", type=int, default=18)
     ap.add_argument("--json-out", default="")
