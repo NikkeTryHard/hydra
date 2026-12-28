@@ -911,6 +911,15 @@ def _cpp_search_select_enabled(mext: Any, attr: str) -> bool:
     )
 
 
+def _cpp_root_gate_enabled(mext: Any) -> bool:
+    """Return True when compiled C++23 fused root-gate/shortlist batch op is active on `mext`."""
+    return (
+        os.environ.get("HYDRA3_DISABLE_CPP_ROOT_GATE", "0") != "1"
+        and mext is not None
+        and hasattr(mext, "gate_and_build_shortlists_batch")
+    )
+
+
 def _pack_search_select_batch(
     g_list: Sequence[int],
     h_lps: Sequence[np.ndarray],
@@ -2401,57 +2410,158 @@ class V8SearchEngine:
         cfg_c = self._cfg_for_vc(cohort_idx)
         seed_job_c = self._seed_for_vc(cohort_idx)
         tel_c = self._telemetry_for_job(job_id_c)
-        eff_logits, chosen, has_ct, eff_cnt = apply_root_agari_and_twin_gate_np(
-            logits,
-            desc_h,
-            lc,
-            tok_h,
-            agari_certified=cfg_c.agari_certified,
-            collapse_red5_dominated=cfg_c.collapse_red5_dominated,
-        )
-        n_forced = int(np.sum(lc < 2))
-        tel_c.forced_turns += n_forced
-        tel_c.decision_turns += n_hero - n_forced
+        anti_gl = _cfg_anti_gridlock_active(cfg_c)
 
-        h_slots_l, h_cands, h_lps, n_inj = select_hard_turn_shortlists_np(
-            eff_logits,
-            desc_h,
-            lc,
-            tok_h,
-            has_ct,
-            eff_cnt,
-            margin_thr=cfg_c.margin_thr,
-            shortlist_m=cfg_c.shortlist_m,
-            min_prior=cfg_c.min_prior,
-            threat_margin_thr=cfg_c.threat_margin_thr,
-            inject_safe_shortlist=cfg_c.inject_safe_shortlist,
-            stratify_defensive=cfg_c.stratify_defensive,
-            zero_risk_3x34=None,
-            b2_danger_3x34=b2_danger_all,
-            hard_gate_threat_only=bool(getattr(cfg_c, "hard_gate_threat_only", False)),
-            hard_gate_b2_danger_thr=float(getattr(cfg_c, "hard_gate_b2_danger_thr", 0.0)),
-            hard_gate_exclude_calm_hero_rc=bool(
-                getattr(cfg_c, "hard_gate_exclude_calm_hero_rc", False)
-            ),
-        )
-        n_hard = len(h_slots_l)
-        if n_hard == 0:
-            return chosen, None
-        tel_c.hard_turns += n_hard
-        tel_c.safe_shortlist_injections += n_inj
+        margin_thr_f = float(cfg_c.margin_thr)
+        threat_margin_thr_f = float(cfg_c.threat_margin_thr)
+        b2_danger_thr_f = float(getattr(cfg_c, "hard_gate_b2_danger_thr", 0.0))
+        min_prior_f = float(cfg_c.min_prior)
+        prior_kl_floor_f = float(cfg_c.prior_kl_floor)
+        shortlist_m_i = int(cfg_c.shortlist_m)
 
-        h_slots = np.asarray(h_slots_l, dtype=np.int32)
-        if float(cfg_c.prior_kl_floor) < 0.0:
-            if cfg_c.oorasu_4th_kl_guard:
-                skip_floor_m = detect_oorasu_4th_must_push_np(tok_h[h_slots])
-                h_lps = [
-                    apply_prior_kl_floor_np(
-                        lp, cfg_c.prior_kl_floor, skip_floor=bool(skip_floor_m[g])
-                    )
-                    for g, lp in enumerate(h_lps)
-                ]
-            else:
-                h_lps = [apply_prior_kl_floor_np(lp, cfg_c.prior_kl_floor) for lp in h_lps]
+        use_cpp_gate = (
+            _cpp_root_gate_enabled(self.mext)
+            and n_hero > 0
+            and 1 <= shortlist_m_i <= 32
+            and tok_h.ndim == 3
+            and tok_h.shape == (n_hero, 39, 128)
+            and tok_h.dtype == np.uint16
+            and desc_h.ndim == 3
+            and desc_h.shape == (n_hero, 32, 16)
+            and desc_h.dtype == np.int8
+            and logits.ndim == 2
+            and logits.shape == (n_hero, 32)
+            and lc.ndim == 1
+            and lc.shape == (n_hero,)
+            and (
+                b2_danger_all is None
+                or (b2_danger_all.ndim == 3 and b2_danger_all.shape == (n_hero, 3, 34))
+            )
+            and math.isfinite(margin_thr_f)
+            and math.isfinite(threat_margin_thr_f)
+            and math.isfinite(b2_danger_thr_f)
+            and b2_danger_thr_f >= 0.0
+            and math.isfinite(min_prior_f)
+            and min_prior_f >= 0.0
+            and math.isfinite(prior_kl_floor_f)
+            and prior_kl_floor_f <= 0.0
+        )
+
+        is_s4w_hard: np.ndarray | None = None
+        if use_cpp_gate:
+            rg = self.mext.gate_and_build_shortlists_batch(
+                np.ascontiguousarray(logits, dtype=np.float32),
+                np.ascontiguousarray(desc_h, dtype=np.int8),
+                np.ascontiguousarray(lc, dtype=np.int32),
+                np.ascontiguousarray(tok_h, dtype=np.uint16),
+                b2_danger=(
+                    None
+                    if b2_danger_all is None
+                    else np.ascontiguousarray(b2_danger_all, dtype=np.float32)
+                ),
+                margin_thr=margin_thr_f,
+                threat_margin_thr=threat_margin_thr_f,
+                hard_gate_b2_danger_thr=b2_danger_thr_f,
+                min_prior=min_prior_f,
+                prior_kl_floor=prior_kl_floor_f,
+                shortlist_m=shortlist_m_i,
+                agari_certified=bool(cfg_c.agari_certified),
+                collapse_red5_dominated=bool(cfg_c.collapse_red5_dominated),
+                hard_gate_threat_only=bool(getattr(cfg_c, "hard_gate_threat_only", False)),
+                hard_gate_exclude_calm_hero_rc=bool(
+                    getattr(cfg_c, "hard_gate_exclude_calm_hero_rc", False)
+                ),
+                inject_safe_shortlist=bool(cfg_c.inject_safe_shortlist),
+                stratify_defensive=bool(cfg_c.stratify_defensive),
+                oorasu_4th_kl_guard=bool(cfg_c.oorasu_4th_kl_guard),
+                num_threads=max(0, int(getattr(self.cfg, "num_threads", 0))),
+            )
+            chosen = np.asarray(rg["chosen"], dtype=np.int32)
+            n_forced = int(rg["n_forced"])
+            tel_c.forced_turns += n_forced
+            tel_c.decision_turns += n_hero - n_forced
+            n_hard = int(rg["n_hard"])
+            if n_hard == 0:
+                return chosen, None
+            tel_c.hard_turns += n_hard
+            tel_c.safe_shortlist_injections += int(rg["n_injected"])
+            h_slots = np.asarray(rg["hard_slots"], dtype=np.int32)
+            h_slots_l = [int(x) for x in h_slots]
+            cands_mat = np.asarray(rg["cands"], dtype=np.int32)
+            cand_cnt = np.asarray(rg["cand_cnt"], dtype=np.int32)
+            lps_mat = np.asarray(rg["log_pis"], dtype=np.float64)
+            h_cands = [cands_mat[i, : int(cand_cnt[i])] for i in range(n_hard)]
+            h_lps = [lps_mat[i, : int(cand_cnt[i])] for i in range(n_hard)]
+            cand_mask = np.asarray(rg["cand_tile_mask"], dtype=np.float32)
+            sl_faces_raw = np.asarray(rg["sl_faces"], dtype=np.int32)
+            valid_fcols = np.flatnonzero(np.any(sl_faces_raw >= 0, axis=0))
+            m_faces_out = int(valid_fcols[-1]) + 1 if valid_fcols.size > 0 else 0
+            sl_faces = np.ascontiguousarray(sl_faces_raw[:, :m_faces_out], dtype=np.int32)
+            sl_has_non_discard = np.asarray(rg["sl_has_non_discard"], dtype=np.bool_)
+            is_s4w_hard = np.asarray(rg["is_s4w_hard"], dtype=np.bool_)
+            hero_seats = np.asarray(rg["hero_seats"], dtype=np.int32) if anti_gl else None
+            desc_hard = desc_h[h_slots]
+            tok_hard = tok_h[h_slots]
+        else:
+            eff_logits, chosen, has_ct, eff_cnt = apply_root_agari_and_twin_gate_np(
+                logits,
+                desc_h,
+                lc,
+                tok_h,
+                agari_certified=cfg_c.agari_certified,
+                collapse_red5_dominated=cfg_c.collapse_red5_dominated,
+            )
+            n_forced = int(np.sum(lc < 2))
+            tel_c.forced_turns += n_forced
+            tel_c.decision_turns += n_hero - n_forced
+
+            h_slots_l, h_cands, h_lps, n_inj = select_hard_turn_shortlists_np(
+                eff_logits,
+                desc_h,
+                lc,
+                tok_h,
+                has_ct,
+                eff_cnt,
+                margin_thr=cfg_c.margin_thr,
+                shortlist_m=cfg_c.shortlist_m,
+                min_prior=cfg_c.min_prior,
+                threat_margin_thr=cfg_c.threat_margin_thr,
+                inject_safe_shortlist=cfg_c.inject_safe_shortlist,
+                stratify_defensive=cfg_c.stratify_defensive,
+                zero_risk_3x34=None,
+                b2_danger_3x34=b2_danger_all,
+                hard_gate_threat_only=bool(getattr(cfg_c, "hard_gate_threat_only", False)),
+                hard_gate_b2_danger_thr=b2_danger_thr_f,
+                hard_gate_exclude_calm_hero_rc=bool(
+                    getattr(cfg_c, "hard_gate_exclude_calm_hero_rc", False)
+                ),
+            )
+            n_hard = len(h_slots_l)
+            if n_hard == 0:
+                return chosen, None
+            tel_c.hard_turns += n_hard
+            tel_c.safe_shortlist_injections += n_inj
+
+            h_slots = np.asarray(h_slots_l, dtype=np.int32)
+            if prior_kl_floor_f < 0.0:
+                if cfg_c.oorasu_4th_kl_guard:
+                    skip_floor_m = detect_oorasu_4th_must_push_np(tok_h[h_slots])
+                    h_lps = [
+                        apply_prior_kl_floor_np(
+                            lp, cfg_c.prior_kl_floor, skip_floor=bool(skip_floor_m[g])
+                        )
+                        for g, lp in enumerate(h_lps)
+                    ]
+                else:
+                    h_lps = [apply_prior_kl_floor_np(lp, cfg_c.prior_kl_floor) for lp in h_lps]
+            desc_hard = desc_h[h_slots]
+            tok_hard = tok_h[h_slots]
+            cand_mask = extract_top2_cand_tile_mask_np(desc_hard, h_cands)
+            sl_faces = extract_shortlist_tile_faces_np(
+                desc_hard, h_cands, max_m=max(4, shortlist_m_i)
+            )
+            sl_has_non_discard = extract_shortlist_has_non_discard_np(desc_hard, h_cands)
+            hero_seats = _extract_hero_seats_from_tok_np(tok_hard) if anti_gl else None
 
         sb_raw, aids_32 = self.eval_pool.get_hero_state_bytes_and_actions(cohort_idx, h_slots)
         sb_list, aids = [bytes(b) for b in sb_raw], np.asarray(aids_32, dtype=np.int32)
@@ -2465,16 +2575,7 @@ class V8SearchEngine:
         )
 
         seq_c, seed_c = self._next_cohort_seed(cohort_idx, base_seed=seed_job_c)
-        desc_hard = desc_h[h_slots]
-        tok_hard = tok_h[h_slots]
-        cand_mask = extract_top2_cand_tile_mask_np(desc_hard, h_cands)
-        sl_faces = extract_shortlist_tile_faces_np(
-            desc_hard, h_cands, max_m=max(4, int(cfg_c.shortlist_m))
-        )
-        sl_has_non_discard = extract_shortlist_has_non_discard_np(desc_hard, h_cands)
         snaps_bytes, snap_mask = fetch_hero_riichi_snaps(self.eval_pool, cohort_idx, h_slots, cfg_c)
-        anti_gl = _cfg_anti_gridlock_active(cfg_c)
-        hero_seats = _extract_hero_seats_from_tok_np(tok_hard) if anti_gl else None
         root_steps = (
             (
                 np.asarray(event_lens_h[h_slots], dtype=np.int32)
@@ -2507,6 +2608,7 @@ class V8SearchEngine:
             "cand_mask": cand_mask,
             "sl_faces": sl_faces,
             "sl_has_non_discard": sl_has_non_discard,
+            "is_s4w_hard": is_s4w_hard,
             "snaps_bytes": snaps_bytes,
             "snap_mask": snap_mask,
             "hero_seats": hero_seats,
@@ -2586,7 +2688,11 @@ class V8SearchEngine:
             [_make_root_copy_id(local_c, int(si), seq_c) for si in gated["h_slots_l"]],
             dtype=np.int32,
         )
-        is_s4w_hard = detect_s4w_roots_np(gated["tok_hard"])
+        is_s4w_hard = (
+            gated["is_s4w_hard"]
+            if gated.get("is_s4w_hard") is not None
+            else detect_s4w_roots_np(gated["tok_hard"])
+        )
         return {
             "cohort_idx": cohort_idx,
             "job_id": job_id_c,
@@ -4464,7 +4570,11 @@ class V8SearchEngine:
             h_slots = g["h_slots"]
             n_h_g = int(h_slots.size)
             n_newly_paused += n_h_g
-            is_s4w_g = detect_s4w_roots_np(g["tok_hard"])
+            is_s4w_g = (
+                g["is_s4w_hard"]
+                if g.get("is_s4w_hard") is not None
+                else detect_s4w_roots_np(g["tok_hard"])
+            )
             lanes_raw = prep_c.get("hero_nn_lanes")
             lanes_arr = (
                 np.asarray(lanes_raw, dtype=np.int32)
