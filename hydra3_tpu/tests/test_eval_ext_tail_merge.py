@@ -124,6 +124,85 @@ def _make_v72_prep(
     return prep
 
 
+def _make_epsilon_batch(
+    cohort: int,
+    tick: int,
+    *,
+    b_s: int,
+    n_opp: int,
+    ev_m: int = 112,
+    tr_m: int = 96,
+    act_m: int = 48,
+    row_offset: int = 0,
+) -> dict[str, np.ndarray]:
+    rc = np.zeros((b_s, 21), dtype=np.int32)
+    for i in range(n_opp):
+        rc[i, 0] = np.int32((cohort + 1) * 41 + tick * 17 + row_offset + i + 1)
+    rel_attr = np.zeros((b_s, 39 + ev_m, 9), dtype=np.int16)
+    rel_attr[:, 0, 2] = ev_m + 1
+    return {
+        "round_cat": rc,
+        "event_cat": np.zeros((b_s, ev_m, 12), dtype=np.int32),
+        "event_scalar": np.zeros((b_s, ev_m, 1), dtype=np.float32),
+        "n_events": np.full((b_s,), ev_m, dtype=np.int32),
+        "rel_attr": rel_attr,
+        "trans_cat": np.zeros((b_s, tr_m, 18), dtype=np.int32),
+        "action_col": np.zeros((b_s, act_m, 6), dtype=np.int32),
+        "n_actions": np.full((b_s,), min(act_m, 14), dtype=np.int32),
+    }
+
+
+def _make_epsilon_prep(
+    cohort: int,
+    tick: int,
+    *,
+    b_s: int,
+    n_alive: int,
+    n_hero: int,
+    n_opp: int,
+    ev_m: int = 112,
+    tr_m: int = 96,
+    act_m: int = 48,
+    n_strag: int = 0,
+) -> dict[str, Any]:
+    tok = np.zeros((b_s, 39, 128), dtype=np.uint16)
+    for i in range(n_hero):
+        tok[i, 0, 0] = np.uint16(((cohort + 1) * 79 + tick * 19 + i + 1) & 0xFFFF)
+    prep: dict[str, Any] = {
+        "cohort_done": False,
+        "n_alive": int(n_alive),
+        "n_hero": int(n_hero),
+        "n_opp": int(n_opp),
+        "b_hero": int(b_s),
+        "b_opp": int(b_s),
+        "hero_tok_pad128_u16": tok,
+        "hero_events_u32": np.zeros((b_s, 72), dtype=np.uint32),
+        "hero_event_lens": np.zeros((b_s,), dtype=np.int32),
+        "hero_desc_bk": np.full((b_s, 32, 16), -1, dtype=np.int8),
+        "hero_legal_counts": np.full((b_s,), 4, dtype=np.int32),
+    }
+    if n_opp > 0:
+        ns = max(0, min(int(n_strag), int(n_opp) - 1))
+        nm = int(n_opp) - ns
+        prep["n_opp_main"] = nm
+        prep["n_opp_strag"] = ns
+        prep["opp_batch"] = _make_epsilon_batch(
+            cohort, tick, b_s=b_s, n_opp=nm, ev_m=ev_m, tr_m=tr_m, act_m=act_m, row_offset=0
+        )
+        if ns > 0:
+            prep["opp_batch_strag"] = _make_epsilon_batch(
+                cohort,
+                tick,
+                b_s=min(b_s, 64) if b_s >= 64 else b_s,
+                n_opp=ns,
+                ev_m=112,
+                tr_m=96,
+                act_m=48,
+                row_offset=nm,
+            )
+    return prep
+
+
 def _run_mock_eval(
     *,
     opp_type: str,
@@ -133,17 +212,29 @@ def _run_mock_eval(
     selector_mode: str,
     max_ticks_by_cohort: tuple[int, int] = (6, 5),
     enable_p2: bool = False,
+    warmup_on_cpu: bool = False,
+    use_patched_adapter: bool = False,
+    has_eps_force_max_bucket: bool = True,
 ) -> dict[str, Any]:
     """Run `evaluate_ext_tpu` against a deterministic mock pool and capture call traces."""
     tiny_cfg = V72ModelConfig.from_preset("5m", is_priv_qcritic=False, wire_version=6)
-    max_bucket = int(nn_buckets[-1])
+    resolved_default = (
+        nn_buckets if nn_buckets else ext_mod.default_nn_buckets(cohort_batch, opp_type)
+    )
+    max_bucket = int(resolved_default[-1])
 
     step_log: list[tuple[int, int, Any, Any, Any]] = []
     opp_launch_sizes: list[int] = []
+    opp_launch_batches: list[int] = []
+    opp_shapes: list[tuple[int, int, int, int]] = []
+    eps_warmup_shapes: list[tuple[int, int, int, int]] = []
+    warmup_buckets_seen: list[tuple[int, ...]] = []
     p2_launch_sizes: list[int] = []
     single_hero_calls: list[tuple[int, int]] = []
     merged_hero_calls: list[tuple[int, int]] = []
     zero_ply_hero_batches: list[int] = []
+    seen_init_opp_buckets: list[tuple[int, ...]] = []
+    seen_step_opp_buckets: list[tuple[int, ...]] = []
 
     class _MockPool:
         def __init__(self) -> None:
@@ -152,6 +243,8 @@ def _run_mock_eval(
             self.packed_mortal = True
             self.ticks = [0, 0]
             self.last_n_p2 = [0, 0]
+            if has_eps_force_max_bucket:
+                self.epsilon_force_max_bucket = False
 
         def reset_ext_eval(self, **_kw: Any) -> None:
             self.ticks = [0, 0]
@@ -163,7 +256,8 @@ def _run_mock_eval(
                 return {"cohort_done": True, "n_hero": 0, "n_opp": 0, "n_alive": 0}
             return prep_fn(cohort, t)
 
-        def prepare_cohort_initial(self, cohort: int, _hb: Any, _ob: Any) -> dict[str, Any]:
+        def prepare_cohort_initial(self, cohort: int, _hb: Any, ob: Any) -> dict[str, Any]:
+            seen_init_opp_buckets.append(tuple(int(x) for x in ob))
             return self._prep(cohort)
 
         def check_mortal_pass2(self, cohort: int, opp_act: np.ndarray, _p2b: Any) -> dict[str, Any]:
@@ -192,7 +286,9 @@ def _run_mock_eval(
             h: np.ndarray | None,
             o: np.ndarray | None,
             p2: np.ndarray | None,
+            ob: Any,
         ) -> dict[str, Any]:
+            seen_step_opp_buckets.append(tuple(int(x) for x in ob))
             t = self.ticks[cohort]
             p_cur = self._prep(cohort)
             nh = int(p_cur["n_hero"])
@@ -211,14 +307,17 @@ def _run_mock_eval(
             return self._prep(cohort)
 
         def step_and_prepare_mortal(
-            self, c: int, h: Any, o: Any, p2: Any, _hb: Any, _ob: Any
+            self, c: int, h: Any, o: Any, p2: Any, _hb: Any, ob: Any
         ) -> dict[str, Any]:
-            return self._step(c, h, o, p2)
+            return self._step(c, h, o, p2, ob)
 
-        def step_and_prepare_v72(
-            self, c: int, h: Any, o: Any, _hb: Any, _ob: Any
+        def step_and_prepare_epsilon(
+            self, c: int, h: Any, o: Any, _hb: Any, ob: Any
         ) -> dict[str, Any]:
-            return self._step(c, h, o, None)
+            return self._step(c, h, o, None, ob)
+
+        def step_and_prepare_v72(self, c: int, h: Any, o: Any, _hb: Any, ob: Any) -> dict[str, Any]:
+            return self._step(c, h, o, None, ob)
 
         def get_finished_quad_aivat_and_combat(self) -> dict[str, Any]:
             return {
@@ -234,20 +333,66 @@ def _run_mock_eval(
                 "games_timed_out": 0,
             }
 
+    class _MockArrayResult:
+        """Thin wrapper supporting `.block_until_ready()` for warmup tests."""
+
+        def __init__(self, arr: np.ndarray) -> None:
+            self._arr = arr
+
+        def block_until_ready(self) -> np.ndarray:
+            return self._arr
+
+        def __array__(self, dtype: Any = None) -> np.ndarray:
+            return np.asarray(self._arr, dtype=dtype)
+
     class _MockOppAdapter:
-        def __init__(self) -> None:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
             self.opp_type = opp_type
             self.use_pallas = False
             self.use_packed_mortal = True
             self.opp_wire_version = 6
             self.opp_v72_cfg = None
+            self.eps_jit_2d = None
+            self.eps_jit_flat = None
+            self._max_allowed_opp_b = max_bucket
 
-        def warmup_buckets(self, _b: Any, _p2b: Any) -> None:
-            return None
+        def warmup_buckets(self, b_seq: Any, _p2b: Any) -> None:
+            b_tup = tuple(int(x) for x in b_seq)
+            warmup_buckets_seen.append(b_tup)
+            if b_tup:
+                self._max_allowed_opp_b = max(self._max_allowed_opp_b, b_tup[-1])
 
-        def stage_to_device(self, prep: dict[str, Any], _is_cpu: bool) -> tuple[int, np.ndarray]:
+        def _eps_batch_to_act(
+            self, ob: dict[str, Any]
+        ) -> tuple[tuple[int, int, int, int], np.ndarray]:
+            rc = np.asarray(ob["round_cat"])
+            ev_m = int(np.asarray(ob["event_cat"]).shape[1])
+            tr_m = int(np.asarray(ob["trans_cat"]).shape[1])
+            act_m = int(np.asarray(ob["action_col"]).shape[1])
+            shp = (int(rc.shape[0]), ev_m, tr_m, act_m)
+            return shp, (rc[:, 0] % 48).astype(np.int32)
+
+        def stage_to_device(self, prep: dict[str, Any], _is_cpu: bool) -> Any:
             n_o = int(prep.get("n_opp", 0))
-            assert n_o <= max_bucket, f"Opponent launch overflowed max_bucket: {n_o} > {max_bucket}"
+            if n_o <= 0:
+                return None
+            assert n_o <= self._max_allowed_opp_b, (
+                f"Opponent launch overflowed max_bucket: {n_o} > {self._max_allowed_opp_b}"
+            )
+            if opp_type == "epsilon760":
+                ob_main = prep["opp_batch"]
+                shp_m, arr_m = self._eps_batch_to_act(ob_main)
+                raw_strag = prep.get("opp_batch_strag")
+                n_strag = int(prep.get("n_opp_strag", 0))
+                if raw_strag is not None and n_strag > 0:
+                    n_main = int(prep.get("n_opp_main", n_o - n_strag))
+                    shp_s, arr_s = self._eps_batch_to_act(raw_strag)
+                    return ("split", n_o, shp_m, arr_m, n_main, shp_s, arr_s, n_strag)
+                is_warmup = bool(
+                    int(np.asarray(ob_main["round_cat"])[:, 0].sum()) == 0
+                    and n_o == int(np.asarray(ob_main["round_cat"]).shape[0])
+                )
+                return ("eps", n_o, shp_m, arr_m, is_warmup)
             if opp_type == "mortal0308":
                 if "opp_obs_bin" in prep:
                     arr = (np.asarray(prep["opp_obs_bin"])[:, 0, 0] % 46).astype(np.int32)
@@ -257,15 +402,33 @@ def _run_mock_eval(
                     )
             else:
                 arr = (np.asarray(prep["opp_tok_pad128_u16"])[:, 0, 0] % 32).astype(np.int32)
-            assert int(arr.shape[0]) <= max_bucket
-            return n_o, arr
+            assert int(arr.shape[0]) <= self._max_allowed_opp_b
+            return ("std", n_o, int(arr.shape[0]), arr)
 
-        def launch_staged(self, staged: tuple[int, np.ndarray]) -> np.ndarray:
-            n_o, arr = staged
+        def launch_staged(self, staged: Any) -> Any:
+            if staged is None:
+                return None
+            tag = staged[0]
+            if tag == "split":
+                _, n_o, shp_m, arr_m, n_main, shp_s, arr_s, n_strag = staged
+                opp_launch_sizes.append(n_o)
+                opp_shapes.append(shp_m)
+                opp_shapes.append(shp_s)
+                return ("split", arr_m, n_main, arr_s, n_strag)
+            if tag == "eps":
+                _, n_o, shp_m, arr_m, is_warmup = staged
+                if is_warmup:
+                    eps_warmup_shapes.append(shp_m)
+                    return _MockArrayResult(arr_m)
+                opp_launch_sizes.append(n_o)
+                opp_shapes.append(shp_m)
+                return arr_m
+            _, n_o, b_o, arr = staged
             opp_launch_sizes.append(n_o)
+            opp_launch_batches.append(b_o)
             return arr
 
-        def put_and_launch(self, prep: dict[str, Any], is_cpu: bool) -> np.ndarray:
+        def put_and_launch(self, prep: dict[str, Any], is_cpu: bool) -> Any:
             return self.launch_staged(self.stage_to_device(prep, is_cpu))
 
         def launch_mortal_p2(self, p2: dict[str, Any], _is_cpu: bool) -> np.ndarray:
@@ -325,9 +488,15 @@ def _run_mock_eval(
         p2_buckets=(8, 16),
         bidirectional=False,
         use_aivat=False,
-        warmup_on_cpu=False,
+        warmup_on_cpu=warmup_on_cpu,
     )
+    mock_pool = _MockPool()
     mock_dev = types.SimpleNamespace(platform="cpu", device_kind="cpu")
+    adapter_ctx = (
+        patch.object(ext_mod, "_OpponentAdapter", _MockOppAdapter)
+        if use_patched_adapter
+        else patch.object(ext_mod, "_OpponentAdapter", ext_mod._OpponentAdapter)
+    )
     with (
         patch.object(ext_mod, "_resolve_v72_cfg_from_ckpt", return_value=tiny_cfg),
         patch.object(ext_mod, "_load_v72_infer_params", return_value=(tiny_cfg, {"tag": 0})),
@@ -338,11 +507,12 @@ def _run_mock_eval(
         patch.object(ext_mod.jax, "device_get", side_effect=lambda x: x),
         patch.object(ext_mod.jax, "block_until_ready", side_effect=lambda x: x),
         patch.object(ext_mod.jax.sharding, "SingleDeviceSharding", side_effect=lambda d: d),
+        adapter_ctx,
     ):
         ext_mod.evaluate_ext_tpu(
             cfg_e,
-            pool=_MockPool(),
-            opp_adapter_override=_MockOppAdapter(),
+            pool=mock_pool,
+            opp_adapter_override=None if use_patched_adapter else _MockOppAdapter(),
             device=mock_dev,
             hero_action_selector=selector,
         )
@@ -354,10 +524,17 @@ def _run_mock_eval(
     return {
         "per_cohort": per_cohort,
         "opp_launch_sizes": opp_launch_sizes,
+        "opp_launch_batches": opp_launch_batches,
+        "opp_shapes": opp_shapes,
+        "eps_warmup_shapes": eps_warmup_shapes,
+        "warmup_buckets_seen": warmup_buckets_seen,
         "p2_launch_sizes": p2_launch_sizes,
         "single_hero_calls": single_hero_calls,
         "merged_hero_calls": merged_hero_calls,
         "zero_ply_hero_batches": zero_ply_hero_batches,
+        "seen_init_opp_buckets": seen_init_opp_buckets,
+        "seen_step_opp_buckets": seen_step_opp_buckets,
+        "pool_epsilon_force_max_bucket": getattr(mock_pool, "epsilon_force_max_bucket", None),
     }
 
 
@@ -1170,6 +1347,316 @@ def test_per_direction_quad_pl120_report8_gate_integration() -> None:
     assert gate_paired["lcb90_strong2_1v3"] > gate_unpaired["lcb90_strong2_1v3"]
 
 
+def test_epsilon760_search_lockstep_hero_merge_and_unmerged_opp_parity() -> None:
+    """Epsilon-760 search merges Hero in lockstep, keeps Opp unmerged (0 new shapes), bit-exact."""
+    buckets = (32, 64, 128, 256, 384, 512, 576, 1024)
+
+    # Scenario 1: realistic 1024-per-cohort search with:
+    # - tick 0: n_hero=500+500=1000 <= 1024, n_opp=524+524=1048 > 1024 (unmerged opp stays <= 1024,
+    #   so Hero MUST stay merged!)
+    # - tick 1: transient n_hero=530+530=1060 > 1024 spike -> unmerged fallback, automatic resume!
+    # - tick 2: empty-hero on cohort 0 + empty-opp on cohort 1 edge tick inside lockstep
+    # - ticks 3..5: merged lockstep until cohort 1 finishes early at tick 4, then clean single drain
+    def _prep_eps_1024(cohort: int, tick: int) -> dict[str, Any]:
+        if tick == 0:
+            nh, no, bs = 500, 524, 576
+        elif tick == 1:
+            nh, no, bs = 530, 470, 576
+        elif tick == 2:
+            nh = 0 if cohort == 0 else 400
+            no = 400 if cohort == 0 else 0
+            bs = 512
+        else:
+            nh, no, bs = 450, 450, 512
+        return _make_epsilon_prep(
+            cohort,
+            tick,
+            b_s=bs,
+            n_alive=1024,
+            n_hero=nh,
+            n_opp=no,
+            ev_m=112,
+            tr_m=96,
+            act_m=48,
+        )
+
+    res_search = _run_mock_eval(
+        opp_type="epsilon760",
+        cohort_batch=1024,
+        nn_buckets=buckets,
+        prep_fn=_prep_eps_1024,
+        selector_mode="merged",
+        max_ticks_by_cohort=(6, 4),
+    )
+    res_unm_ref = _run_mock_eval(
+        opp_type="epsilon760",
+        cohort_batch=1024,
+        nn_buckets=buckets,
+        prep_fn=_prep_eps_1024,
+        selector_mode="single_only",
+        max_ticks_by_cohort=(6, 4),
+    )
+
+    # 100% bit-exact per-cohort actions across every tick including early cohort-1 completion.
+    assert res_search["per_cohort"] == res_unm_ref["per_cohort"]
+    mrg_hero_calls = len(res_search["merged_hero_calls"]) + len(res_search["single_hero_calls"])
+    unm_hero_calls = len(res_unm_ref["single_hero_calls"])
+    assert len(res_search["merged_hero_calls"]) >= 3
+    assert mrg_hero_calls < unm_hero_calls
+    assert all(h0 + h1 <= 1024 for h0, h1 in res_search["merged_hero_calls"])
+    # Tick 0 (n_opp=524+524=1048 > 1024) MUST merge Hero while keeping opp unmerged!
+    assert (500, 500) in res_search["merged_hero_calls"]
+    # Epsilon opp stays strictly unmerged: exact same launch count and 0 new opp shapes!
+    assert len(res_search["opp_launch_sizes"]) == len(res_unm_ref["opp_launch_sizes"])
+    assert sorted(res_search["opp_launch_sizes"]) == sorted(res_unm_ref["opp_launch_sizes"])
+    assert set(res_search["opp_shapes"]) == set(res_unm_ref["opp_shapes"])
+    assert res_search["pool_epsilon_force_max_bucket"] is True
+    assert all(b == (64, 256, 512, 1024) for b in res_search["seen_init_opp_buckets"])
+    assert all(b == (64, 256, 512, 1024) for b in res_search["seen_step_opp_buckets"])
+
+    # 0-ply Epsilon AND single-only selector MUST remain 100% unchanged (no lockstep, no fmb).
+    res_0ply = _run_mock_eval(
+        opp_type="epsilon760",
+        cohort_batch=1024,
+        nn_buckets=buckets,
+        prep_fn=_prep_eps_1024,
+        selector_mode="none",
+        max_ticks_by_cohort=(6, 4),
+    )
+    assert res_0ply["per_cohort"] == res_unm_ref["per_cohort"]
+    assert res_0ply["merged_hero_calls"] == []
+    assert len(res_0ply["zero_ply_hero_batches"]) == unm_hero_calls
+    assert res_0ply["pool_epsilon_force_max_bucket"] is False
+    assert res_unm_ref["pool_epsilon_force_max_bucket"] is False
+    assert all(b == buckets for b in res_0ply["seen_init_opp_buckets"])
+    assert all(b == buckets for b in res_0ply["seen_step_opp_buckets"])
+    assert all(b == buckets for b in res_unm_ref["seen_init_opp_buckets"])
+
+    # Scenario 2: tick-0 transient n_hero spike + split straggler opp batch inside lockstep.
+    def _prep_eps_tick0_spike_and_split(cohort: int, tick: int) -> dict[str, Any]:
+        nh = 20 if tick == 0 else 4
+        return _make_epsilon_prep(
+            cohort,
+            tick,
+            b_s=32,
+            n_alive=10,
+            n_hero=nh,
+            n_opp=6,
+            ev_m=64 if tick == 2 else 112,
+            tr_m=64 if tick == 2 else 96,
+            act_m=48,
+            n_strag=2 if tick == 2 else 0,
+        )
+
+    res_split_m = _run_mock_eval(
+        opp_type="epsilon760",
+        cohort_batch=32,
+        nn_buckets=(8, 16, 32),
+        prep_fn=_prep_eps_tick0_spike_and_split,
+        selector_mode="merged",
+        max_ticks_by_cohort=(5, 4),
+    )
+    res_split_ref = _run_mock_eval(
+        opp_type="epsilon760",
+        cohort_batch=32,
+        nn_buckets=(8, 16, 32),
+        prep_fn=_prep_eps_tick0_spike_and_split,
+        selector_mode="single_only",
+        max_ticks_by_cohort=(5, 4),
+    )
+    assert res_split_m["per_cohort"] == res_split_ref["per_cohort"]
+    assert len(res_split_m["merged_hero_calls"]) >= 3
+    assert all(h0 + h1 <= 32 for h0, h1 in res_split_m["merged_hero_calls"])
+    assert len(res_split_m["opp_launch_sizes"]) == len(res_split_ref["opp_launch_sizes"])
+    assert set(res_split_m["opp_shapes"]) == set(res_split_ref["opp_shapes"])
+
+
+def test_epsilon760_search_cold_warmup_cut_vs_zero_ply() -> None:
+    """Search mode cuts Epsilon cold warmup 24 -> 4 compiles while 0-ply stays 24 compiles."""
+    # Direct helper checks across cohort sizes (including extra 1152 hero bucket).
+    assert ext_mod._resolve_eps_search_opp_buckets(
+        (32, 64, 128, 256, 384, 512, 576, 1024), 1024
+    ) == (64, 256, 512, 1024)
+    assert ext_mod._resolve_eps_search_opp_buckets(
+        (32, 64, 128, 256, 384, 512, 576, 1024, 1152), 1024
+    ) == (64, 256, 512, 1024)
+    assert ext_mod._resolve_eps_search_opp_buckets(
+        (32, 64, 128, 256, 384, 512, 576, 1024, 2048), 2048
+    ) == (64, 256, 512, 1024, 2048)
+    assert ext_mod._resolve_eps_search_opp_buckets((32, 64, 128, 256, 384, 512), 512) == (
+        64,
+        256,
+        512,
+    )
+    assert ext_mod._resolve_eps_search_opp_buckets((8, 16, 32), 32) == (8, 16, 32)
+
+    assert ext_mod._resolve_eps_warmup_plan((64, 256, 512, 1024), force_max_bucket=True) == (
+        (64, 256, 512, 1024),
+        ((112, 96, 48),),
+    )
+    assert ext_mod._resolve_eps_warmup_plan(
+        (32, 64, 128, 256, 384, 512, 576, 1024), force_max_bucket=False
+    ) == (
+        (32, 64, 128, 256, 384, 512, 576, 1024),
+        ((32, 48, 48), (64, 64, 48), (112, 96, 48)),
+    )
+
+    def _prep_warm(cohort: int, tick: int) -> dict[str, Any]:
+        return _make_epsilon_prep(cohort, tick, b_s=64, n_alive=32, n_hero=12, n_opp=12)
+
+    # 1) Search mode (merged selector, cohort_batch=1024, default buckets): 4 warmup compiles!
+    res_search = _run_mock_eval(
+        opp_type="epsilon760",
+        cohort_batch=1024,
+        nn_buckets=(),
+        prep_fn=_prep_warm,
+        selector_mode="merged",
+        max_ticks_by_cohort=(3, 3),
+        warmup_on_cpu=True,
+        use_patched_adapter=True,
+    )
+    assert res_search["pool_epsilon_force_max_bucket"] is True
+    assert res_search["eps_warmup_shapes"] == [
+        (64, 112, 96, 48),
+        (256, 112, 96, 48),
+        (512, 112, 96, 48),
+        (1024, 112, 96, 48),
+    ]
+
+    # 2) 0-ply mode (cohort_batch=1024, default buckets): 24 warmup compiles (100% unchanged)!
+    res_0ply = _run_mock_eval(
+        opp_type="epsilon760",
+        cohort_batch=1024,
+        nn_buckets=(),
+        prep_fn=_prep_warm,
+        selector_mode="none",
+        max_ticks_by_cohort=(3, 3),
+        warmup_on_cpu=True,
+        use_patched_adapter=True,
+    )
+    assert res_0ply["pool_epsilon_force_max_bucket"] is False
+    expected_0ply = [
+        (bi, ev, tr, act)
+        for bi in (32, 64, 128, 256, 384, 512, 576, 1024)
+        for ev, tr, act in ((32, 48, 48), (64, 64, 48), (112, 96, 48))
+    ]
+    assert res_0ply["eps_warmup_shapes"] == expected_0ply
+
+    # 3) Legacy pool without `epsilon_force_max_bucket`: fail-safe 4 x 3 = 12 warmup compiles.
+    res_legacy = _run_mock_eval(
+        opp_type="epsilon760",
+        cohort_batch=1024,
+        nn_buckets=(),
+        prep_fn=_prep_warm,
+        selector_mode="merged",
+        max_ticks_by_cohort=(3, 3),
+        warmup_on_cpu=True,
+        use_patched_adapter=True,
+        has_eps_force_max_bucket=False,
+    )
+    assert res_legacy["pool_epsilon_force_max_bucket"] is None
+    assert len(res_legacy["eps_warmup_shapes"]) == 12
+
+
+def test_search_merged_opp_1152_headroom_and_hero_bucket_alignment() -> None:
+    """Default search Mortal adds internal 1152 opp headroom while keeping hero_buckets aligned."""
+    # `default_nn_buckets` stays aligned with `search_v8_tpu.py` `hero_buckets` (no XLA mismatch).
+    assert ext_mod.default_nn_buckets(1024, "mortal0308") == (
+        32,
+        64,
+        128,
+        256,
+        384,
+        512,
+        640,
+        1024,
+    )
+    assert ext_mod.default_nn_buckets(1024, "v72") == (32, 64, 128, 256, 384, 512, 576, 1024)
+
+    base_m = ext_mod.default_nn_buckets(1024, "mortal0308")
+    assert ext_mod._resolve_merged_opp_buckets(
+        base_m,
+        1024,
+        "mortal0308",
+        has_merged_hero_selector=True,
+        explicit_nn_buckets=False,
+        has_opp_adapter_override=False,
+    ) == (*base_m, 1152)
+    assert (
+        ext_mod._resolve_merged_opp_buckets(
+            base_m,
+            1024,
+            "mortal0308",
+            has_merged_hero_selector=False,
+            explicit_nn_buckets=False,
+            has_opp_adapter_override=False,
+        )
+        == base_m
+    )
+    assert (
+        ext_mod._resolve_merged_opp_buckets(
+            base_m,
+            1024,
+            "mortal0308",
+            has_merged_hero_selector=True,
+            explicit_nn_buckets=True,
+            has_opp_adapter_override=False,
+        )
+        == base_m
+    )
+    assert (
+        ext_mod._resolve_merged_opp_buckets(
+            base_m,
+            1024,
+            "epsilon760",
+            has_merged_hero_selector=True,
+            explicit_nn_buckets=False,
+            has_opp_adapter_override=False,
+        )
+        == base_m
+    )
+
+    # End-to-end Mortal search with default `nn_buckets=()` and patched `_OpponentAdapter`:
+    # - tick 0: n_hero=500+500=1000 <= 1024, n_opp=524+524=1048 in (1024, 1152] -> STAYS MERGED!
+    # - tick 1: n_hero=520+520=1040 > 1024 -> safely respects max_hero_bucket=1024!
+    # - ticks 2..4: resumes lockstep cleanly with 100% bit-exact parity.
+    def _prep_mortal_1152(cohort: int, tick: int) -> dict[str, Any]:
+        if tick == 0:
+            nh, no = 500, 524
+        elif tick == 1:
+            nh, no = 520, 480
+        else:
+            nh, no = 490, 510
+        return _make_mortal_prep(cohort, tick, b_s=524, n_alive=1024, n_hero=nh, n_opp=no)
+
+    res_m = _run_mock_eval(
+        opp_type="mortal0308",
+        cohort_batch=1024,
+        nn_buckets=(),
+        prep_fn=_prep_mortal_1152,
+        selector_mode="merged",
+        max_ticks_by_cohort=(5, 4),
+        warmup_on_cpu=True,
+        use_patched_adapter=True,
+    )
+    res_ref = _run_mock_eval(
+        opp_type="mortal0308",
+        cohort_batch=1024,
+        nn_buckets=(),
+        prep_fn=_prep_mortal_1152,
+        selector_mode="single_only",
+        max_ticks_by_cohort=(5, 4),
+        warmup_on_cpu=True,
+        use_patched_adapter=True,
+    )
+    assert res_m["per_cohort"] == res_ref["per_cohort"]
+    assert res_m["warmup_buckets_seen"] == [(*base_m, 1152)]
+    assert (500, 500) in res_m["merged_hero_calls"]
+    assert 1048 in res_m["opp_launch_sizes"]
+    assert 1152 in res_m["opp_launch_batches"]
+    assert all(h0 + h1 <= 1024 for h0, h1 in res_m["merged_hero_calls"])
+
+
 if __name__ == "__main__":
     for _fn in (
         test_resolve_tail_merge_alive_cap_modes,
@@ -1181,6 +1668,9 @@ if __name__ == "__main__":
         test_pingpong_drain_into_transient_spike_resumes_lockstep,
         test_per_direction_quad_pl120_export_and_identities,
         test_per_direction_quad_pl120_report8_gate_integration,
+        test_epsilon760_search_lockstep_hero_merge_and_unmerged_opp_parity,
+        test_epsilon760_search_cold_warmup_cut_vs_zero_ply,
+        test_search_merged_opp_1152_headroom_and_hero_bucket_alignment,
     ):
         _fn()
         print(f"[PASS] {_fn.__name__}")

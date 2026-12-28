@@ -2495,6 +2495,80 @@ def _resolve_tail_merge_alive_cap(
     return min(2 * max_bucket, 2 * int(cfg_cohort_batch), 2 * int(cohort_b))
 
 
+def _resolve_eps_search_opp_buckets(
+    buckets: Sequence[int],
+    cohort_b: int,
+    *,
+    explicit_nn_buckets: bool = False,
+) -> tuple[int, ...]:
+    """Return compact per-cohort opp buckets for Epsilon-760 lockstep search mode.
+
+    In search mode, Epsilon-760 opponent inference stays unmerged per cohort (`n_opp <=
+    cohort_b`, `<1.5%` of tick wall time), while each Pallas `(bsz, max_ev, max_tr, max_act)`
+    graph takes `~8.6s` to compile. Pairing C++ `epsilon_force_max_bucket=True` (single
+    `(112, 96, 48)` shape) with coarse `(64, 256, 512, 1024)` buckets (clamped to `cohort_b`)
+    cuts cold warmup from `24 -> 4` compiles (`~206.5s -> ~35s`) with zero mid-eval recompiles
+    because C++ receives the exact same `opp_buckets`.
+    """
+    bc = max(1, int(cohort_b))
+    base = tuple(sorted({int(b) for b in buckets if int(b) > 0}))
+    if bc < 128 or (explicit_nn_buckets and base and len(base) <= 4):
+        small = tuple(b for b in base if b <= bc)
+        if not small:
+            return (bc,)
+        return small if small[-1] >= bc else (*small, bc)
+    coarse = [b for b in (64, 256, 512, 1024) if b <= bc]
+    if (not coarse) or coarse[-1] < bc:
+        coarse.append(bc)
+    return tuple(coarse)
+
+
+def _resolve_eps_warmup_plan(
+    opp_buckets: Sequence[int],
+    *,
+    force_max_bucket: bool,
+) -> tuple[tuple[int, ...], tuple[tuple[int, int, int], ...]]:
+    """Return `(warmup_bsz_buckets, warmup_ev_tr_act_shapes)` for Epsilon-760 cold warmup."""
+    b_set = {int(b) for b in opp_buckets if int(b) > 0}
+    if force_max_bucket:
+        return tuple(sorted(b_set)), ((112, 96, 48),)
+    if b_set and max(b_set) >= 128:
+        b_set.add(64)
+    return tuple(sorted(b_set)), ((32, 48, 48), (64, 64, 48), (112, 96, 48))
+
+
+def _resolve_merged_opp_buckets(
+    buckets: Sequence[int],
+    cohort_b: int,
+    opp_type: str,
+    *,
+    has_merged_hero_selector: bool,
+    explicit_nn_buckets: bool,
+    has_opp_adapter_override: bool,
+) -> tuple[int, ...]:
+    """Resolve merged-opponent buckets, adding `max_b + 128` headroom in default search mode.
+
+    At `cohort_b >= 1024` in bidirectional `1v3`/`3v1` search (`n_alive = 2048`), `n_opp`
+    fluctuates in `1025..1060` on ticks `1..25`. Extending only the internal merged-opponent
+    bucket ladder with `max_b + 128` (`1152`, exact 128-lane TPU MXU tile multiple) when
+    `opp_type in ("mortal0308", "v71", "v72")` eliminates `n_opp` unmerge blips without
+    mutating `default_nn_buckets` or clashing with `search_v8_tpu.py` `hero_buckets`.
+    """
+    base = tuple(sorted({int(b) for b in buckets if int(b) > 0}))
+    if (
+        has_merged_hero_selector
+        and (not explicit_nn_buckets)
+        and (not has_opp_adapter_override)
+        and opp_type in ("mortal0308", "v71", "v72")
+        and int(cohort_b) >= 1024
+        and base
+        and base[-1] == int(cohort_b)
+        and (base[-1] % 128) == 0
+    ):
+        return (*base, base[-1] + 128)
+    return base
+
+
 def _can_merge_hero_counts(
     prep0: dict[str, Any],
     prep1: dict[str, Any],
@@ -3743,6 +3817,30 @@ def evaluate_ext_tpu(
     n_cohorts = min(2, int(eval_pool.num_cohorts))
     buckets = cfg.resolve_buckets(cohort_b)
     p2_buckets = cfg.resolve_p2_buckets()
+    merged_hero_selector = (
+        getattr(hero_action_selector, "select_merged_cohort_actions", None)
+        if hero_action_selector is not None
+        else None
+    )
+    has_merged_hero_selector = hero_action_selector is not None and merged_hero_selector is not None
+    eps_unmerged_opp_lockstep = (opp_type == "epsilon760") and has_merged_hero_selector
+    pool_opp_buckets = (
+        _resolve_eps_search_opp_buckets(
+            buckets,
+            cohort_b,
+            explicit_nn_buckets=bool(cfg.nn_buckets),
+        )
+        if eps_unmerged_opp_lockstep
+        else buckets
+    )
+    merged_opp_buckets = _resolve_merged_opp_buckets(
+        buckets,
+        cohort_b,
+        opp_type,
+        has_merged_hero_selector=has_merged_hero_selector,
+        explicit_nn_buckets=bool(cfg.nn_buckets),
+        has_opp_adapter_override=(opp_adapter_override is not None),
+    )
 
     # Exact target game count matching C++ ExtEvalPool::reset_ext_eval quad rounding.
     dir_games = max(4, (int(cfg.games) + 1) // 2) if cfg.bidirectional else max(1, int(cfg.games))
@@ -3770,6 +3868,9 @@ def evaluate_ext_tpu(
         eff_max_ticks = req_max_ticks
 
     # Enable lossless bit-packed Mortal observations and compact Epsilon rel_attr + 2-way split.
+    # In Epsilon-760 search mode, also enable C++ `epsilon_force_max_bucket=True` so cold warmup
+    # compiles only the 1 canonical `(112, 96, 48)` shape across `pool_opp_buckets` (4 graphs vs
+    # 24), leaving 0-ply Epsilon eval 100% untouched.
     eval_pool_any: Any = eval_pool
     if opp_type == "mortal0308" and hasattr(eval_pool_any, "packed_mortal"):
         eval_pool_any.packed_mortal = True
@@ -3779,6 +3880,11 @@ def evaluate_ext_tpu(
         eval_pool_any.epsilon_2d_pack = bool(
             isinstance(opp_adapter, _OpponentAdapter) and opp_adapter.use_pallas
         )
+    if eps_unmerged_opp_lockstep and hasattr(eval_pool_any, "epsilon_force_max_bucket"):
+        eval_pool_any.epsilon_force_max_bucket = True
+    eps_force_max_bucket = opp_type == "epsilon760" and bool(
+        getattr(eval_pool_any, "epsilon_force_max_bucket", False)
+    )
     use_packed_mortal = opp_type == "mortal0308" and bool(
         getattr(eval_pool_any, "packed_mortal", False)
     )
@@ -3854,7 +3960,7 @@ def evaluate_ext_tpu(
                     jax.block_until_ready(pass_hero_jit(pass_hero_inf, *hero_w_dev))
                 warmed_hero_jits.add(id(pass_hero_jit))
             if not opp_warmed:
-                opp_adapter.warmup_buckets(buckets, p2_buckets)
+                opp_adapter.warmup_buckets(merged_opp_buckets, p2_buckets)
                 opp_warmed = True
 
         active_replay_prep: list[dict[str, Any] | None] = [None] * n_cohorts
@@ -3991,7 +4097,7 @@ def evaluate_ext_tpu(
             return h_np, o_np, p2_np
 
         initial_preps = [
-            eval_pool.prepare_cohort_initial(c, buckets, buckets) for c in range(n_cohorts)
+            eval_pool.prepare_cohort_initial(c, buckets, pool_opp_buckets) for c in range(n_cohorts)
         ]
         sample_ob: dict[str, Any] | None = next(
             (p["opp_batch"] for p in initial_preps if isinstance(p.get("opp_batch"), dict)),
@@ -4016,11 +4122,11 @@ def evaluate_ext_tpu(
             if use_2d_eps_warmup:
                 vmem_mod = importlib.import_module("hydra3_tpu.ext.epsilon_vmem")
                 pack_eps_2d_fn = vmem_mod.pack_eps_dict_to_2d
-            eps_warmup_buckets = tuple(
-                sorted(set(buckets) | ({64} if (buckets and max(buckets) >= 128) else set()))
+            eps_warmup_buckets, eps_warmup_shapes = _resolve_eps_warmup_plan(
+                pool_opp_buckets, force_max_bucket=eps_force_max_bucket
             )
             for bi in eps_warmup_buckets:
-                for ev_m, tr_m, act_m in ((32, 48, 48), (64, 64, 48), (112, 96, 48)):
+                for ev_m, tr_m, act_m in eps_warmup_shapes:
                     w_batch: dict[str, Any] = {}
                     for k, v in sample_ob.items():
                         if not isinstance(v, np.ndarray):
@@ -4107,23 +4213,82 @@ def evaluate_ext_tpu(
                         else (ready[ci].n_alive if ready[ci] is not None else cohort_b + 1)
                         for ci in range(2)
                     ]
-                    merged_hero_selector = (
-                        getattr(hero_action_selector, "select_merged_cohort_actions", None)
-                        if hero_action_selector is not None
-                        else None
-                    )
                     merge_alive_cap = _resolve_tail_merge_alive_cap(
                         buckets,
                         int(cfg.cohort_batch),
                         cohort_b,
-                        has_merged_hero_selector=(
-                            hero_action_selector is not None and merged_hero_selector is not None
-                        ),
+                        has_merged_hero_selector=has_merged_hero_selector,
                     )
-                    can_tail_merge = (opp_type in ("mortal0308", "v71", "v72")) and (
-                        replay_search_meta_fn is None
-                    )
+                    can_tail_merge = (
+                        (opp_type in ("mortal0308", "v71", "v72")) or eps_unmerged_opp_lockstep
+                    ) and (replay_search_meta_fn is None)
                     tail_merge_disabled = False
+
+                    def _launch_unmerged_opp(prep: dict[str, Any]) -> Any:
+                        if int(prep.get("n_opp", 0)) <= 0:
+                            return None
+                        if hasattr(opp_adapter, "put_and_launch"):
+                            if not has_async_opp_stage:
+                                raw_strag = prep.get("opp_batch_strag")
+                                n_strag = int(prep.get("n_opp_strag", 0))
+                                if raw_strag is not None and n_strag > 0:
+                                    n_main = int(prep.get("n_opp_main", prep.get("n_opp", 0)))
+                                    act0 = opp_adapter.put_and_launch(prep, is_cpu)
+                                    act1 = opp_adapter.put_and_launch(
+                                        {"n_opp": n_strag, "opp_batch": raw_strag}, is_cpu
+                                    )
+                                    return ("split", act0, n_main, act1, n_strag)
+                            return opp_adapter.put_and_launch(prep, is_cpu)
+                        return opp_adapter.launch_staged(opp_adapter.stage_to_device(prep, is_cpu))
+
+                    def _d2h_opp_single(o_d: Any, n_o: int) -> np.ndarray | None:
+                        if o_d is None or n_o <= 0:
+                            return None
+                        if isinstance(o_d, tuple) and len(o_d) == 5 and o_d[0] == "split":
+                            _, act0_d, n0_s, act1_d, n1_s = o_d
+                            a0_raw, a1_raw = jax.device_get((act0_d, act1_d))
+                            out_s = np.concatenate(
+                                (
+                                    np.asarray(a0_raw, dtype=np.int32)[: int(n0_s)],
+                                    np.asarray(a1_raw, dtype=np.int32)[: int(n1_s)],
+                                ),
+                                axis=0,
+                            )
+                            return np.ascontiguousarray(out_s[:n_o], dtype=np.int32)
+                        return np.ascontiguousarray(
+                            np.asarray(jax.device_get(o_d), dtype=np.int32)[:n_o], dtype=np.int32
+                        )
+
+                    def _d2h_unmerged_opp_pair(
+                        o_d_0: Any,
+                        n_o0: int,
+                        o_d_1: Any,
+                        n_o1: int,
+                    ) -> tuple[np.ndarray | None, np.ndarray | None]:
+                        is_split_0 = (
+                            isinstance(o_d_0, tuple) and len(o_d_0) == 5 and o_d_0[0] == "split"
+                        )
+                        is_split_1 = (
+                            isinstance(o_d_1, tuple) and len(o_d_1) == 5 and o_d_1[0] == "split"
+                        )
+                        if (
+                            (o_d_0 is not None)
+                            and (o_d_1 is not None)
+                            and n_o0 > 0
+                            and n_o1 > 0
+                            and (not is_split_0)
+                            and (not is_split_1)
+                        ):
+                            r0_raw, r1_raw = jax.device_get((o_d_0, o_d_1))
+                            return (
+                                np.ascontiguousarray(
+                                    np.asarray(r0_raw, dtype=np.int32)[:n_o0], dtype=np.int32
+                                ),
+                                np.ascontiguousarray(
+                                    np.asarray(r1_raw, dtype=np.int32)[:n_o1], dtype=np.int32
+                                ),
+                            )
+                        return _d2h_opp_single(o_d_0, n_o0), _d2h_opp_single(o_d_1, n_o1)
 
                     def _can_enter_tail_merge() -> bool:
                         return (
@@ -4349,7 +4514,8 @@ def evaluate_ext_tpu(
                                             c_i, eval_pool, None if done_dr else prep_dr
                                         )
 
-                            max_bucket = int(buckets[-1])
+                            max_hero_bucket = int(buckets[-1])
+                            max_opp_bucket = int(merged_opp_buckets[-1])
                             r0_dr = ready[0]
                             r1_dr = ready[1]
                             p0_dr = r0_dr.raw_prep if r0_dr is not None else None
@@ -4359,15 +4525,21 @@ def evaluate_ext_tpu(
                                 and (not cohort_done[1])
                                 and p0_dr is not None
                                 and p1_dr is not None
-                                and _opp_preps_structurally_mergeable(p0_dr, p1_dr, opp_type)
+                                and (
+                                    eps_unmerged_opp_lockstep
+                                    or _opp_preps_structurally_mergeable(p0_dr, p1_dr, opp_type)
+                                )
                             )
                             can_lockstep = (
                                 opp_struct_ok
                                 and p0_dr is not None
                                 and p1_dr is not None
                                 and (cohort_n_alive[0] + cohort_n_alive[1] <= merge_alive_cap)
-                                and _can_merge_hero_counts(p0_dr, p1_dr, max_bucket)
-                                and _can_merge_opp_preps(p0_dr, p1_dr, opp_type, max_bucket)
+                                and _can_merge_hero_counts(p0_dr, p1_dr, max_hero_bucket)
+                                and (
+                                    eps_unmerged_opp_lockstep
+                                    or _can_merge_opp_preps(p0_dr, p1_dr, opp_type, max_opp_bucket)
+                                )
                             )
                             if can_lockstep:
                                 assert p0_dr is not None and p1_dr is not None
@@ -4380,31 +4552,48 @@ def evaluate_ext_tpu(
                                     and (not cohort_done[1])
                                     and (cohort_n_alive[0] + cohort_n_alive[1] <= merge_alive_cap)
                                     and ticks < eff_max_ticks
-                                    and _can_merge_hero_counts(prep0, prep1, max_bucket)
-                                    and _can_merge_opp_preps(prep0, prep1, opp_type, max_bucket)
+                                    and _can_merge_hero_counts(prep0, prep1, max_hero_bucket)
+                                    and (
+                                        eps_unmerged_opp_lockstep
+                                        or _can_merge_opp_preps(
+                                            prep0, prep1, opp_type, max_opp_bucket
+                                        )
+                                    )
                                 ):
                                     if xprof_dir and (not xprof_active) and ticks == xprof_start:
                                         Path(xprof_dir).mkdir(parents=True, exist_ok=True)
                                         jax.profiler.start_trace(xprof_dir)
                                         xprof_active = True
 
-                                    merged_opp, n_o0, n_o1 = _merge_opp_preps(
-                                        prep0, prep1, opp_type, buckets
-                                    )
                                     o_d_m: Any = None
-                                    if merged_opp is not None:
-                                        if hasattr(opp_adapter, "put_and_launch"):
-                                            o_d_m = opp_adapter.put_and_launch(merged_opp, is_cpu)
-                                        else:
-                                            o_d_m = opp_adapter.launch_staged(
-                                                opp_adapter.stage_to_device(merged_opp, is_cpu)
-                                            )
+                                    o_d_0: Any = None
+                                    o_d_1: Any = None
+                                    if eps_unmerged_opp_lockstep:
+                                        n_o0 = int(prep0.get("n_opp", 0))
+                                        n_o1 = int(prep1.get("n_opp", 0))
+                                        o_d_0 = _launch_unmerged_opp(prep0) if n_o0 > 0 else None
+                                        o_d_1 = _launch_unmerged_opp(prep1) if n_o1 > 0 else None
+                                    else:
+                                        merged_opp, n_o0, n_o1 = _merge_opp_preps(
+                                            prep0, prep1, opp_type, merged_opp_buckets
+                                        )
+                                        if merged_opp is not None:
+                                            if hasattr(opp_adapter, "put_and_launch"):
+                                                o_d_m = opp_adapter.put_and_launch(
+                                                    merged_opp, is_cpu
+                                                )
+                                            else:
+                                                o_d_m = opp_adapter.launch_staged(
+                                                    opp_adapter.stage_to_device(merged_opp, is_cpu)
+                                                )
 
                                     n_h0 = int(prep0.get("n_hero", 0))
                                     n_h1 = int(prep1.get("n_hero", 0))
                                     h_np_0: np.ndarray | None = None
                                     h_np_1: np.ndarray | None = None
                                     o_np_m: np.ndarray | None = None
+                                    o_np_0: np.ndarray | None = None
+                                    o_np_1: np.ndarray | None = None
                                     if hero_action_selector is not None:
                                         if n_h0 > 0 or n_h1 > 0:
                                             if merged_hero_selector is not None:
@@ -4443,7 +4632,11 @@ def evaluate_ext_tpu(
                                                     )
                                                 else:
                                                     pass_replay_logger.clear_pending_hero_slots(c_i)
-                                        if o_d_m is not None:
+                                        if eps_unmerged_opp_lockstep:
+                                            o_np_0, o_np_1 = _d2h_unmerged_opp_pair(
+                                                o_d_0, n_o0, o_d_1, n_o1
+                                            )
+                                        elif o_d_m is not None:
                                             o_np_m = np.asarray(
                                                 jax.device_get(o_d_m), dtype=np.int32
                                             )
@@ -4542,9 +4735,7 @@ def evaluate_ext_tpu(
                                                         h_all_np[n_h0 : n_h0 + n_h1], dtype=np.int32
                                                     )
 
-                                    o_np_0: np.ndarray | None = None
-                                    o_np_1: np.ndarray | None = None
-                                    if o_np_m is not None:
+                                    if (not eps_unmerged_opp_lockstep) and (o_np_m is not None):
                                         if n_o0 > 0:
                                             o_np_0 = np.ascontiguousarray(
                                                 o_np_m[:n_o0], dtype=np.int32
@@ -5238,7 +5429,7 @@ def evaluate_ext_tpu(
             opp_p2: np.ndarray | None,
         ) -> dict[str, Any]:
             del opp_p2
-            return _pool_step_idx(cohort, hero_idx, opp_act, buckets, buckets)
+            return _pool_step_idx(cohort, hero_idx, opp_act, buckets, pool_opp_buckets)
 
     defer_mortal_opp_h2d = False
 

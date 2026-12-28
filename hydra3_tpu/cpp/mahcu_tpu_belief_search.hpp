@@ -4850,6 +4850,55 @@ public:
         }
     }
 
+    static constexpr int kStepSerialMaxWork = 48;
+
+    void configure_step_defaults(
+        const std::vector<int>& buckets,
+        const float payoff[4] = kDefaultPayoffPl120
+    ) {
+        if (buckets.empty()) {
+            throw std::invalid_argument(
+                "BeliefSearchPool::configure_step_defaults: buckets must not be empty"
+            );
+        }
+        int prev_b = 0;
+        for (const int b : buckets) {
+            if (b <= 0) {
+                throw std::invalid_argument(
+                    "BeliefSearchPool::configure_step_defaults: buckets must be positive"
+                );
+            }
+            if (b <= prev_b) {
+                throw std::invalid_argument(
+                    "BeliefSearchPool::configure_step_defaults: buckets must be strictly ascending"
+                );
+            }
+            prev_b = b;
+        }
+        const float* pf = (payoff != nullptr) ? payoff : kDefaultPayoffPl120;
+        for (int i = 0; i < 4; ++i) {
+            if (!std::isfinite(pf[i])) {
+                throw std::invalid_argument(
+                    "BeliefSearchPool::configure_step_defaults: payoff must be finite"
+                );
+            }
+        }
+        cached_step_buckets_ = buckets;
+        std::memcpy(cached_step_payoff_, pf, 4U * sizeof(float));
+    }
+
+    [[nodiscard]] const std::vector<int>& cached_step_buckets() const noexcept {
+        return cached_step_buckets_;
+    }
+
+    [[nodiscard]] const float* cached_step_payoff() const noexcept {
+        return cached_step_payoff_;
+    }
+
+    [[nodiscard]] int step_chunk_for_work(int n_work) const noexcept {
+        return compute_step_chunk(n_work);
+    }
+
     void load_vgrp(const std::string& path) {
         vgrp_.load_file(path);
     }
@@ -5707,6 +5756,34 @@ public:
         return StepAndPackResult{w, b_s, false, &dst, nullptr};
     }
 
+    StepAndPackResult step_wave_and_pack_pub_fast(
+        int slot,
+        const i32* actions,
+        int n_actions,
+        bool compact_mode = true,
+        bool actions_are_cand_idx = true,
+        bool auto_step_forced = true
+    ) {
+        if (cached_step_buckets_.empty()) {
+            throw std::logic_error(
+                "BeliefSearchPool::step_wave_and_pack_pub_fast: step defaults not configured"
+            );
+        }
+        const int cur_b = slot_bank(slot).active_pub_bucket;
+        const int* b_ptr = compact_mode ? cached_step_buckets_.data() : &cur_b;
+        const int b_cnt = compact_mode ? static_cast<int>(cached_step_buckets_.size()) : 1;
+        return step_wave_and_pack_pub(
+            slot,
+            actions,
+            n_actions,
+            actions_are_cand_idx,
+            b_ptr,
+            b_cnt,
+            cached_step_payoff_,
+            auto_step_forced
+        );
+    }
+
     // Pack first `bucket` lanes of `slot` (including priv_extra_u16 + rel_hero) into a single 1D
     // uint32 buffer matching flat_boot_slices(bucket) in parallel across `pool_`.
     FlatBootBuffer& pack_slot_flat_boot_u32(int slot, int bucket) {
@@ -6013,18 +6090,17 @@ public:
     }
 
 private:
-    // Serial fast-path threshold for rollout wave stepping: avoids waking 18-32 WorkPool
-    // threads (spin/futex/barrier overhead) on tiny S4W tail plies (n_work = 2..24).
-    // Safe and 100% bit-exact because each lane/pub_slot writes disjoint state with zero
-    // thread-index dependence and only accumulates an exact integer active count.
-    static constexpr int kStepSerialMaxWork = 24;
-
     [[nodiscard]] int compute_step_chunk(int n_work) const noexcept {
         if (n_work <= kStepSerialMaxWork) {
             return std::max(1, n_work);
         }
-        if (n_work <= 128) {
-            return 1;
+        const int n_threads = pool_.num_threads();
+        const int eff_t = std::max(1, std::min(n_threads, (n_work + 15) / 16));
+        if (eff_t < n_threads) {
+            // WorkPool::parallel_for_dynamic caps woken workers to ceil(n_work / chunk) - 1.
+            // Sizing chunk = ceil(n_work / eff_t) caps active threads to <= eff_t so tail plies
+            // (e.g. 49..272 lanes on an 18T pool) never thrash idle workers on tiny chunks.
+            return std::max(1, (n_work + eff_t - 1) / eff_t);
         }
         if (n_work <= 384) {
             return 2;
@@ -6034,7 +6110,7 @@ private:
         }
         return std::max(
             4,
-            belief_detail::compute_chunk(n_work, pool_.num_threads(), (n_work <= 2048) ? 8 : 16)
+            belief_detail::compute_chunk(n_work, n_threads, (n_work <= 2048) ? 8 : 16)
         );
     }
 
@@ -6739,6 +6815,8 @@ private:
     int max_events_ = kMaxEventsV72;
     WorkPool pool_;
     std::deque<SearchSlotBank> slots_;
+    std::vector<int> cached_step_buckets_;
+    float cached_step_payoff_[4] = {0.75F, 5.0F / 12.0F, -1.0F / 12.0F, -13.0F / 12.0F};
 };
 
 struct RepairValidateRiichiBatchResult {

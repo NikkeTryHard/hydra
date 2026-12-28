@@ -1661,6 +1661,9 @@ std::vector<int> parse_bucket_seq(const nb::object& obj, const char* name) {
     std::vector<int> out;
     try {
         for (nb::handle item : obj) {
+            if (nb::isinstance<nb::bool_>(item)) {
+                throw std::invalid_argument(std::string(name) + " must not contain bool values");
+            }
             out.push_back(nb::cast<int>(item));
         }
     } catch (const nb::cast_error&) {
@@ -9320,6 +9323,107 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("buckets") = nb::none(),
             nb::arg("payoff") = nb::none(),
             nb::arg("auto_step_forced") = false
+        )
+        .def(
+            "configure_step_defaults",
+            [](BeliefSearchPool& self, const nb::object& buckets, const nb::object& payoff) {
+                const std::vector<int> bvec = parse_bucket_seq(buckets, "buckets");
+                float pf[4];
+                if (nb::isinstance<nb::list>(payoff) || nb::isinstance<nb::tuple>(payoff)) {
+                    if (nb::len(payoff) != 4U) {
+                        throw nb::value_error("configure_step_defaults: payoff must have length 4");
+                    }
+                    std::size_t idx = 0U;
+                    try {
+                        for (nb::handle item : payoff) {
+                            if (nb::isinstance<nb::bool_>(item)) {
+                                throw nb::value_error(
+                                    "configure_step_defaults: payoff must not contain bool values"
+                                );
+                            }
+                            const double v = nb::cast<double>(item);
+                            if (!std::isfinite(v)) {
+                                throw nb::value_error(
+                                    "configure_step_defaults: payoff must be finite"
+                                );
+                            }
+                            pf[idx++] = static_cast<float>(v);
+                        }
+                    } catch (const nb::cast_error&) {
+                        throw nb::value_error(
+                            "configure_step_defaults: payoff entries must be numeric"
+                        );
+                    }
+                } else {
+                    parse_payoff4(payoff, pf);
+                }
+                self.configure_step_defaults(bvec, pf);
+            },
+            nb::arg("buckets"),
+            nb::arg("payoff") = nb::none()
+        )
+        .def(
+            "step_wave_and_pack_pub_fast",
+            [](BeliefSearchPool& self,
+               int slot_id,
+               nb::ndarray<nb::ro, nb::shape<-1>, nb::c_contig, nb::device::cpu> act_arr,
+               bool compact_mode,
+               bool actions_are_cand_idx,
+               bool auto_step_forced) {
+                if (self.cached_step_buckets().empty()) {
+                    throw nb::value_error(
+                        "step_wave_and_pack_pub_fast: call configure_step_defaults() first"
+                    );
+                }
+                const auto dt = act_arr.dtype();
+                const bool ok_i32 = (dt.lanes == 1U) && (dt.bits == 32U) &&
+                    (dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int));
+                if (!ok_i32) {
+                    throw nb::value_error(
+                        "step_wave_and_pack_pub_fast: act_arr must be contiguous 1D scalar int32"
+                    );
+                }
+                const auto& bk = self.slot_bank(slot_id);
+                const std::size_t n_act_u = act_arr.shape(0);
+                if (n_act_u > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+                    throw nb::value_error(
+                        "step_wave_and_pack_pub_fast: act_arr length exceeds int32 range"
+                    );
+                }
+                const int n_actions = static_cast<int>(n_act_u);
+                if (n_actions < bk.n_compacted) {
+                    throw nb::value_error(
+                        "step_wave_and_pack_pub_fast: act_arr length < n_compacted"
+                    );
+                }
+                const auto* act_ptr = static_cast<const std::int32_t*>(act_arr.data());
+                if (bk.n_compacted > 0 && act_ptr == nullptr) {
+                    throw nb::value_error("step_wave_and_pack_pub_fast: null act_arr data");
+                }
+                static constexpr std::int32_t kZeroAct = 0;
+                const std::int32_t* safe_act_ptr = (act_ptr != nullptr) ? act_ptr : &kZeroAct;
+                StepAndPackResult res{};
+                {
+                    nb::gil_scoped_release release;
+                    res = self.step_wave_and_pack_pub_fast(
+                        slot_id,
+                        safe_act_ptr,
+                        n_actions,
+                        compact_mode,
+                        actions_are_cand_idx,
+                        auto_step_forced
+                    );
+                }
+                if (res.n_active <= 0 || res.flat_buf == nullptr) {
+                    return nb::make_tuple(nb::int_(0), nb::int_(0));
+                }
+                return nb::make_tuple(nb::int_(res.n_active), nb::int_(res.bucket));
+            },
+            nb::arg("slot_id"),
+            nb::arg("act_arr"),
+            nb::arg("compact_mode") = true,
+            nb::arg("actions_are_cand_idx") = true,
+            nb::arg("auto_step_forced") = true
         )
         .def("count_nonhero_active", &BeliefSearchPool::count_nonhero_active, nb::arg("slot"))
         .def("count_steppable_active", &BeliefSearchPool::count_steppable_active, nb::arg("slot"))
