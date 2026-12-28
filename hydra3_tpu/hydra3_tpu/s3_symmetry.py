@@ -71,6 +71,8 @@ def _build_s3_tables() -> tuple[
     np.ndarray,
     np.ndarray,
     np.ndarray,
+    np.ndarray,
+    np.ndarray,
 ]:
     # Canonical lexicographical S_3 ordering on (man=0, pin=1, sou=2).
     # Note: perm_id=2 ([1, 0, 2]) swaps man <-> pin while fixing sou (Ryuuiisou-safe subgroup).
@@ -110,6 +112,17 @@ def _build_s3_tables() -> tuple[
             new_s, rank = divmod(new_t, 9)
             old_s = int(inv_perms[p, new_s])
             tok39_gather[p, new_t] = old_s * 9 + rank
+
+    # Packed TokPubPacked S0/S1 word-major gather table [6, 128] int32:
+    # S0 packs w[0..3][0..31], S1 packs w[4..7][0..31] (`w*32 + r`); honors 27..31 stay fixed.
+    packed_s01_gather = np.broadcast_to(np.arange(128, dtype=np.int32), (S3_NUM_PERMS, 128)).copy()
+    for p in range(S3_NUM_PERMS):
+        for w in range(4):
+            base = w * 32
+            for new_r in range(27):
+                packed_s01_gather[p, base + new_r] = base + int(tok39_gather[p, new_r])
+
+    tile34_gather = tok39_gather[:, :34].copy()
 
     # Column-gather table for [..., 4, 37] b1_cd1_u8:
     #   b1_perm[..., new_t] = b1[..., S3_TILE37_GATHER[p, new_t]]
@@ -177,6 +190,8 @@ def _build_s3_tables() -> tuple[
         meld_suit_idx_lut,
         meld_suit_lut,
         green_mask_34,
+        packed_s01_gather,
+        tile34_gather,
     ):
         arr.setflags(write=False)
 
@@ -193,6 +208,8 @@ def _build_s3_tables() -> tuple[
         meld_suit_idx_lut,
         meld_suit_lut,
         green_mask_34,
+        packed_s01_gather,
+        tile34_gather,
     )
 
 
@@ -209,6 +226,8 @@ def _build_s3_tables() -> tuple[
     _S3_MELD_SUIT_IDX_LUT_NP,
     _S3_MELD_SUIT_LUT_NP,
     _S3_GREEN_MASK_34_NP,
+    _S3_PACKED_S01_GATHER_NP,
+    _S3_TILE34_GATHER_NP,
 ) = _build_s3_tables()
 
 # Keep exported lookup tables as read-only NumPy arrays so importing this module never
@@ -226,6 +245,8 @@ for _tbl in (
     _S3_MELD_SUIT_IDX_LUT_NP,
     _S3_MELD_SUIT_LUT_NP,
     _S3_GREEN_MASK_34_NP,
+    _S3_PACKED_S01_GATHER_NP,
+    _S3_TILE34_GATHER_NP,
 ):
     _tbl.flags.writeable = False
 
@@ -269,6 +290,72 @@ def _permute_tokens39_rows(tokens: jax.Array, perm_id: PermId) -> jax.Array:
     return jnp.take_along_axis(tokens, gather_idx[..., None], axis=-2)
 
 
+def _permute_seat_rows_s3(seats: jax.Array, p_arr: jax.Array) -> jax.Array:
+    """Apply Traps #2 and #3 suit permutation strictly on seat rows `[..., 4, C]` (`34..37`)."""
+    lead = seats.shape[:-2]
+    inv3_tbl = jnp.asarray(_S3_INV_PERMS_NP)
+    suit_disc = seats[..., SUIT_DISC_COL_START : SUIT_DISC_COL_START + 3]  # [*lead, 4, 3]
+    if p_arr.ndim == 0:
+        new_suit_disc = jnp.take(suit_disc, inv3_tbl[p_arr], axis=-1)
+    else:
+        p_lead = jnp.broadcast_to(p_arr, lead)
+        inv3 = inv3_tbl[p_lead]  # [*lead, 3]
+        new_suit_disc = jnp.take_along_axis(suit_disc, inv3[..., None, :], axis=-1)
+    out = seats.at[..., SUIT_DISC_COL_START : SUIT_DISC_COL_START + 3].set(new_suit_disc)
+
+    meld_kind = out[..., 65:89:6]  # [*lead, 4, 4]
+    meld_suit = out[..., 66:90:6]  # [*lead, 4, 4]
+    meld_present = meld_kind.astype(jnp.float32) > jnp.float32(0.0)
+    old_suit = jnp.clip(
+        jnp.rint(meld_suit.astype(jnp.float32) * jnp.float32(3.0)).astype(jnp.int32), 0, 3
+    )
+    if p_arr.ndim == 0:
+        p_meld = p_arr
+    else:
+        p_meld = jnp.broadcast_to(p_arr, lead)[..., None, None]  # [*lead, 1, 1]
+    new_suit_idx = jnp.asarray(_S3_MELD_SUIT_IDX_LUT_NP)[p_meld, old_suit]
+    remapped_suit = jnp.asarray(_S3_MELD_SUIT_LUT_NP)[p_meld, old_suit].astype(seats.dtype)
+    should_update = meld_present & (old_suit < 3) & (new_suit_idx != old_suit)
+    new_meld_suit = jnp.where(should_update, remapped_suit, meld_suit)
+    return out.at[..., 66:90:6].set(new_meld_suit)
+
+
+def _sanitize_seat_rows_s3(seats: jax.Array) -> jax.Array:
+    """Apply Traps #2 and #3 sanitization strictly on seat rows `[..., 4, C]` (`34..37`)."""
+    cols = seats.shape[-1]
+    col_idx = jnp.arange(cols, dtype=jnp.int32)
+    half = jnp.asarray(0.5, dtype=seats.dtype)
+
+    # Trap #2: exact branchless 3-CAS compare-exchange sorting network in FP32.
+    a = seats[..., SUIT_DISC_COL_START].astype(jnp.float32)
+    b = seats[..., SUIT_DISC_COL_START + 1].astype(jnp.float32)
+    c = seats[..., SUIT_DISC_COL_START + 2].astype(jnp.float32)
+    ab_lo = jnp.minimum(a, b)
+    ab_hi = jnp.maximum(a, b)
+    hi = jnp.maximum(ab_hi, c)
+    t = jnp.minimum(ab_hi, c)
+    lo = jnp.minimum(ab_lo, t)
+    mid = jnp.maximum(ab_lo, t)
+
+    # Trap #3: replace suited meld suit entries (meld_present & old_suit < 3) with 0.5.
+    meld_kind = seats[..., 65:89:6].astype(jnp.float32)
+    meld_suit = seats[..., 66:90:6].astype(jnp.float32)
+    meld_rep = (meld_kind > jnp.float32(0.0)) & (
+        jnp.clip(jnp.rint(meld_suit * jnp.float32(3.0)).astype(jnp.int32), 0, 3) < 3
+    )
+    replace_meld = (
+        ((col_idx == MELD_SUIT_COLS[0]) & meld_rep[..., 0:1])
+        | ((col_idx == MELD_SUIT_COLS[1]) & meld_rep[..., 1:2])
+        | ((col_idx == MELD_SUIT_COLS[2]) & meld_rep[..., 2:3])
+        | ((col_idx == MELD_SUIT_COLS[3]) & meld_rep[..., 3:4])
+    )
+    out = jnp.where(replace_meld, half, seats)
+    out = jnp.where(col_idx == SUIT_DISC_COL_START, lo.astype(seats.dtype)[..., None], out)
+    out = jnp.where(col_idx == SUIT_DISC_COL_START + 1, mid.astype(seats.dtype)[..., None], out)
+    out = jnp.where(col_idx == SUIT_DISC_COL_START + 2, hi.astype(seats.dtype)[..., None], out)
+    return out
+
+
 def permute_tok_pub(
     tok_pub: jax.Array,
     perm_id: PermId,
@@ -299,7 +386,6 @@ def permute_tok_pub(
     is_u16 = tok_pub.dtype == jnp.uint16
     work = lax.bitcast_convert_type(tok_pub, jnp.bfloat16) if is_u16 else tok_pub
     p_arr = jnp.asarray(perm_id, dtype=jnp.int32)
-    lead = work.shape[:-2]
 
     # 1. Permute suited tile rows 0..26 along axis -2.
     out = _permute_tokens39_rows(work, p_arr)
@@ -308,36 +394,103 @@ def permute_tok_pub(
     if preserve_green_mask:
         out = out.at[..., 0:27, GREEN_COL_IDX].set(work[..., 0:27, GREEN_COL_IDX])
 
-    # 3. Trap #2: permute seat rows 34..37, cols 45..47 (man/pin/sou discard fractions).
-    inv3_tbl = jnp.asarray(_S3_INV_PERMS_NP)
-    suit_disc = out[..., 34:38, SUIT_DISC_COL_START : SUIT_DISC_COL_START + 3]  # [*lead, 4, 3]
-    if p_arr.ndim == 0:
-        new_suit_disc = jnp.take(suit_disc, inv3_tbl[p_arr], axis=-1)
-    else:
-        p_lead = jnp.broadcast_to(p_arr, lead)
-        inv3 = inv3_tbl[p_lead]  # [*lead, 3]
-        new_suit_disc = jnp.take_along_axis(suit_disc, inv3[..., None, :], axis=-1)
-    out = out.at[..., 34:38, SUIT_DISC_COL_START : SUIT_DISC_COL_START + 3].set(new_suit_disc)
-
-    # 4. Trap #3: remap seat rows 34..37, meld suit cols 66, 72, 78, 84 (slice 66:90:6)
-    #    gated on meld-present kind cols 65, 71, 77, 83 (slice 65:89:6) > 0.0.
-    meld_kind = out[..., 34:38, 65:89:6]  # [*lead, 4, 4]
-    meld_suit = out[..., 34:38, 66:90:6]  # [*lead, 4, 4]
-    meld_present = meld_kind.astype(jnp.float32) > jnp.float32(0.0)
-    old_suit = jnp.clip(
-        jnp.rint(meld_suit.astype(jnp.float32) * jnp.float32(3.0)).astype(jnp.int32), 0, 3
-    )
-    if p_arr.ndim == 0:
-        p_meld = p_arr
-    else:
-        p_meld = jnp.broadcast_to(p_arr, lead)[..., None, None]  # [*lead, 1, 1]
-    new_suit_idx = jnp.asarray(_S3_MELD_SUIT_IDX_LUT_NP)[p_meld, old_suit]
-    remapped_suit = jnp.asarray(_S3_MELD_SUIT_LUT_NP)[p_meld, old_suit].astype(work.dtype)
-    should_update = meld_present & (old_suit < 3) & (new_suit_idx != old_suit)
-    new_meld_suit = jnp.where(should_update, remapped_suit, meld_suit)
-    out = out.at[..., 34:38, 66:90:6].set(new_meld_suit)
+    # 3 & 4. Traps #2 and #3 on seat rows 34..37.
+    out = out.at[..., 34:38, :].set(_permute_seat_rows_s3(out[..., 34:38, :], p_arr))
 
     return lax.bitcast_convert_type(out, jnp.uint16) if is_u16 else out
+
+
+def permute_tok_pub_packed(
+    tok_tile_u32: jax.Array,
+    tok_meta_bf16: jax.Array,
+    perm_idx: PermId,
+) -> tuple[jax.Array, jax.Array]:
+    """Apply S_3 suit permutation `perm_idx` directly to packed `(tok_tile_u32, tok_meta_bf16)`.
+
+    0-ULP bit-exact to `permute_tok_pub(unpack_tok_pub_packed_jax(tile, meta), perm_idx)`:
+    1. Permutes suited tile rows `0..26` inside word-major `S0` (`[0..127]`) and `S1`
+       (`[128..255]`), leaving honor rows `27..31` and `S2[0..15]` (`32..33`) untouched.
+       Col 95 (`is_green_face`) is derived physically on unpack, matching `preserve_green_mask=True`.
+    2. Branchlessly remaps packed `dama_row_ids[16]` (`S2[96..99]`, 4 little-endian `uint32`
+       holding `u8[16]`) on suited rows `0..26`, preserving honors `27..33` and `0xFF` sentinels.
+    3. Permutes dense `col112_bf16[34]` (`S2[104..120]`, 17 `uint32` pairs) across rows `0..26`
+       while preserving honor rows `27..33` (including row 27 sharing word `117` with row 26).
+    4. Applies Traps #2/#3 on seat rows `0..3` of `tok_meta_bf16` `[..., 5, 128]`, preserving
+       match row `4` and exact input dtype (`uint16` / `bfloat16` / `float32` / `float16`).
+    """
+    if tok_tile_u32.ndim < 1 or tok_tile_u32.shape[-1] != 384:
+        raise ValueError(f"Expected tok_tile_u32 shape [..., 384], got {tok_tile_u32.shape}")
+    if tok_meta_bf16.ndim < 2 or tok_meta_bf16.shape[-2] != 5 or tok_meta_bf16.shape[-1] < 96:
+        raise ValueError(
+            f"Expected tok_meta_bf16 shape [..., 5, C] with C >= 96, got {tok_meta_bf16.shape}"
+        )
+
+    tile = tok_tile_u32.astype(jnp.uint32)
+    lead = tile.shape[:-1]
+    p_arr = jnp.asarray(perm_idx, dtype=jnp.int32)
+    s01_gather = jnp.asarray(_S3_PACKED_S01_GATHER_NP)
+    t34_gather = jnp.asarray(_S3_TILE34_GATHER_NP)
+
+    # 1. Permute suited tile rows 0..26 inside S0 and S1.
+    s0 = tile[..., 0:128]
+    s1 = tile[..., 128:256]
+    s2 = tile[..., 256:384]
+    if p_arr.ndim == 0:
+        s0_p = jnp.take(s0, s01_gather[p_arr], axis=-1)
+        s1_p = jnp.take(s1, s01_gather[p_arr], axis=-1)
+    else:
+        p_lead = jnp.broadcast_to(p_arr, lead)
+        g_s01 = s01_gather[p_lead]  # [*lead, 128]
+        s0_p = jnp.take_along_axis(s0, g_s01, axis=-1)
+        s1_p = jnp.take_along_axis(s1, g_s01, axis=-1)
+
+    # 2. Branchlessly remap dama_row_ids[16] in S2[96..99] (forward old_r -> new_r on 0..26).
+    p_i32 = p_arr if p_arr.ndim == 0 else jnp.broadcast_to(p_arr, lead)[..., None]
+    i0 = jnp.int32(0)
+    i1 = jnp.int32(1)
+    i2 = jnp.int32(2)
+    i9 = jnp.int32(9)
+    i18 = jnp.int32(18)
+    i27 = jnp.int32(27)
+    s0_map = p_i32 >> i1
+    p_odd = (p_i32 & i1) != i0
+    s1_map = jnp.where(p_odd, jnp.where(s0_map == i2, i1, i2), jnp.where(s0_map == i0, i1, i0))
+    s2_map = jnp.int32(3) - s0_map - s1_map
+    d0 = s0_map * i9
+    d1 = s1_map * i9 - i9
+    d2 = s2_map * i9 - i18
+
+    ids_u32 = s2[..., 96:100]  # [*lead, 4] u32
+    u32 = jnp.uint32
+    remapped_ids = u32(0)
+    for byte_i in range(4):
+        sh = u32(byte_i * 8)
+        raw_b = ((ids_u32 >> sh) & u32(0xFF)).astype(jnp.int32)
+        b_delta = jnp.where(raw_b < i9, d0, jnp.where(raw_b < i18, d1, d2))
+        mapped_b = jnp.where(raw_b < i27, raw_b + b_delta, raw_b).astype(u32)
+        remapped_ids = remapped_ids | (mapped_b << sh)
+
+    # 3. Permute dense col112_bf16[34] in S2[104..120] (17 u32 pairs; word 117 shares r=26 & r=27).
+    c112_pairs = s2[..., 104:121]  # [*lead, 17] u32
+    lo_17 = c112_pairs & u32(0xFFFF)
+    hi_17 = c112_pairs >> u32(16)
+    c112_34 = jnp.stack([lo_17, hi_17], axis=-1).reshape((*lead, 34))
+    if p_arr.ndim == 0:
+        c112_34_p = jnp.take(c112_34, t34_gather[p_arr], axis=-1)
+    else:
+        p_lead = jnp.broadcast_to(p_arr, lead)
+        c112_34_p = jnp.take_along_axis(c112_34, t34_gather[p_lead], axis=-1)
+    c112_pairs_p = c112_34_p[..., 0::2] | (c112_34_p[..., 1::2] << u32(16))
+
+    s2_p = s2.at[..., 96:100].set(remapped_ids).at[..., 104:121].set(c112_pairs_p)
+    tile_out = jnp.concatenate([s0_p, s1_p, s2_p], axis=-1)
+
+    # 4. Permute seat rows 0..3 of tok_meta_bf16 (Traps #2/#3); row 4 (match) untouched.
+    is_u16 = tok_meta_bf16.dtype == jnp.uint16
+    meta_work = lax.bitcast_convert_type(tok_meta_bf16, jnp.bfloat16) if is_u16 else tok_meta_bf16
+    meta_out = meta_work.at[..., 0:4, :].set(_permute_seat_rows_s3(meta_work[..., 0:4, :], p_arr))
+    meta_ret = lax.bitcast_convert_type(meta_out, jnp.uint16) if is_u16 else meta_out
+    return tile_out, meta_ret
 
 
 def permute_tok_ext(tok_ext: jax.Array, perm_id: PermId) -> jax.Array:
@@ -638,47 +791,31 @@ def sanitize_tok_pub_s3(tok_pub: jax.Array) -> jax.Array:
     row_idx = jnp.arange(39, dtype=jnp.int32)[:, None]
     col_idx = jnp.arange(cols, dtype=jnp.int32)
     zero = jnp.asarray(0.0, dtype=work.dtype)
-    half = jnp.asarray(0.5, dtype=work.dtype)
 
     # Trap #1: zero col 95 strictly on suited tile rows 0..26 via a static [39, C] VPU mask
     # (never touch honor/seat/match rows 27..38).
     out = jnp.where((row_idx < 27) & (col_idx[None, :] == GREEN_COL_IDX), zero, work)
 
-    # Traps #2 and #3 both operate strictly on seat rows 34..37: slice [..., 4, C] once and
-    # apply both updates with branchless VPU selects (zero XLA sort, zero strided scatter).
-    seats = work[..., 34:38, :]
+    # Traps #2 and #3 both operate strictly on seat rows 34..37.
+    out = out.at[..., 34:38, :].set(_sanitize_seat_rows_s3(work[..., 34:38, :]))
+    return lax.bitcast_convert_type(out, jnp.uint16) if is_u16 else out
 
-    # Trap #2: exact branchless 3-CAS compare-exchange sorting network in FP32
-    # (100% bit-exact to jnp.sort without addition/cancellation error or XLA sort overhead).
-    a = seats[..., SUIT_DISC_COL_START].astype(jnp.float32)
-    b = seats[..., SUIT_DISC_COL_START + 1].astype(jnp.float32)
-    c = seats[..., SUIT_DISC_COL_START + 2].astype(jnp.float32)
-    ab_lo = jnp.minimum(a, b)
-    ab_hi = jnp.maximum(a, b)
-    hi = jnp.maximum(ab_hi, c)
-    t = jnp.minimum(ab_hi, c)
-    lo = jnp.minimum(ab_lo, t)
-    mid = jnp.maximum(ab_lo, t)
 
-    # Trap #3: replace suited meld suit entries (meld_present & old_suit < 3) with 0.5.
-    # Stride-6 slices match MELD_KIND_COLS={65,71,77,83} and MELD_SUIT_COLS={66,72,78,84}.
-    meld_kind = seats[..., 65:89:6].astype(jnp.float32)
-    meld_suit = seats[..., 66:90:6].astype(jnp.float32)
-    meld_rep = (meld_kind > jnp.float32(0.0)) & (
-        jnp.clip(jnp.rint(meld_suit * jnp.float32(3.0)).astype(jnp.int32), 0, 3) < 3
-    )
-    replace_meld = (
-        ((col_idx == MELD_SUIT_COLS[0]) & meld_rep[..., 0:1])
-        | ((col_idx == MELD_SUIT_COLS[1]) & meld_rep[..., 1:2])
-        | ((col_idx == MELD_SUIT_COLS[2]) & meld_rep[..., 2:3])
-        | ((col_idx == MELD_SUIT_COLS[3]) & meld_rep[..., 3:4])
-    )
-    seats = jnp.where(replace_meld, half, seats)
-    seats = jnp.where(col_idx == SUIT_DISC_COL_START, lo.astype(work.dtype)[..., None], seats)
-    seats = jnp.where(col_idx == SUIT_DISC_COL_START + 1, mid.astype(work.dtype)[..., None], seats)
-    seats = jnp.where(col_idx == SUIT_DISC_COL_START + 2, hi.astype(work.dtype)[..., None], seats)
+def sanitize_tok_pub_s3_packed(tok_meta_bf16: jax.Array) -> jax.Array:
+    """Apply S_3 Traps #2 and #3 strictly to packed `tok_meta_bf16` `[..., 5, C]` (`C >= 96`).
 
-    out = out.at[..., 34:38, :].set(seats)
+    Trap #1 (zeroing suited col 95 on rows `0..26`) is fused directly into the packed VMEM/JAX
+    unpacker (`s3_zero_suited_green=True`), avoiding any HBM read-modify-write over tile rows.
+    Preserves `uint16` (bitcast <-> bf16), `bfloat16`, `float32`, and `float16`, and leaves
+    match row `4` (`row 38`) untouched.
+    """
+    if tok_meta_bf16.ndim < 2 or tok_meta_bf16.shape[-2] != 5 or tok_meta_bf16.shape[-1] < 96:
+        raise ValueError(
+            f"Expected tok_meta_bf16 shape [..., 5, C] with C >= 96, got {tok_meta_bf16.shape}"
+        )
+    is_u16 = tok_meta_bf16.dtype == jnp.uint16
+    work = lax.bitcast_convert_type(tok_meta_bf16, jnp.bfloat16) if is_u16 else tok_meta_bf16
+    out = work.at[..., 0:4, :].set(_sanitize_seat_rows_s3(work[..., 0:4, :]))
     return lax.bitcast_convert_type(out, jnp.uint16) if is_u16 else out
 
 
@@ -765,7 +902,9 @@ __all__ = [
     "permute_privq_batch",
     "permute_tok_ext",
     "permute_tok_pub",
+    "permute_tok_pub_packed",
     "project_s3_equiv_grads",
     "project_s3_equiv_params",
     "sanitize_tok_pub_s3",
+    "sanitize_tok_pub_s3_packed",
 ]

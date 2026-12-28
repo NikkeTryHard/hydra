@@ -117,6 +117,12 @@ target_link_libraries(test_v8_wf_swap_rejuv_host PRIVATE Threads::Threads)
 target_compile_options(test_v8_wf_swap_rejuv_host PRIVATE -O3 ${MAHCU_TPU_NATIVE_FLAGS} ${MAHCU_TPU_RELEASE_MATH_FLAGS} -Wall -Wextra -Werror)
 add_test(NAME test_v8_wf_swap_rejuv_host COMMAND test_v8_wf_swap_rejuv_host)
 
+add_executable(test_tok_pub_packed_host test_tok_pub_packed_host.cpp)
+target_include_directories(test_tok_pub_packed_host PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(test_tok_pub_packed_host PRIVATE mahcu_rules pthread)
+target_compile_options(test_tok_pub_packed_host PRIVATE -O3 ${MAHCU_TPU_NATIVE_FLAGS} ${MAHCU_TPU_RELEASE_MATH_FLAGS} -Wall -Wextra -Werror)
+add_test(NAME test_tok_pub_packed_host COMMAND test_tok_pub_packed_host "${REPO_ROOT}/mahcu/assets")
+
 set(HYDRA3_TPU_ENABLE_BC_RUST "AUTO" CACHE STRING
     "Link Rust BC streamer libhydra3_bc.a into _mahcu_tpu_ext (AUTO|ON|OFF)")
 set_property(CACHE HYDRA3_TPU_ENABLE_BC_RUST PROPERTY STRINGS AUTO ON OFF)

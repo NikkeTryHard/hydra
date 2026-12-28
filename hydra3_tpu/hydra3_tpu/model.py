@@ -41,7 +41,8 @@ from .config import (
     supports_vertical_vmem_backbone,
 )
 from .kernels.event_gru_vmem import compute_next_info
-from .s3_symmetry import sanitize_tok_pub_s3
+from .kernels.stem_pack_3g_packed_vmem import unpack_tok_pub_packed_jax
+from .s3_symmetry import sanitize_tok_pub_s3, sanitize_tok_pub_s3_packed
 from .vgrp_h3grp2 import perms24_to_marginals4x4
 
 ParamsDict = dict[str, jax.Array]
@@ -1158,10 +1159,11 @@ def _compute_stem_r0(
 def backbone_forward(
     params: ParamsDict,
     cfg: V72ModelConfig,
-    tokens_bf16: jax.Array,
+    tokens_bf16: jax.Array | None = None,
     events_u32: jax.Array | None = None,
     event_lens: jax.Array | None = None,
     *,
+    tokens_packed: tuple[jax.Array, jax.Array] | None = None,
     tokens_priv_extra_bf16: jax.Array | None = None,
     tokens_ext_bf16: jax.Array | None = None,
     gru_fp32_matmul: bool = False,
@@ -1175,10 +1177,11 @@ def backbone_forward(
 def backbone_forward(
     params: ParamsDict,
     cfg: V72ModelConfig,
-    tokens_bf16: jax.Array,
+    tokens_bf16: jax.Array | None = None,
     events_u32: jax.Array | None = None,
     event_lens: jax.Array | None = None,
     *,
+    tokens_packed: tuple[jax.Array, jax.Array] | None = None,
     tokens_priv_extra_bf16: jax.Array | None = None,
     tokens_ext_bf16: jax.Array | None = None,
     gru_fp32_matmul: bool = False,
@@ -1191,10 +1194,11 @@ def backbone_forward(
 def backbone_forward(
     params: ParamsDict,
     cfg: V72ModelConfig,
-    tokens_bf16: jax.Array,
+    tokens_bf16: jax.Array | None = None,
     events_u32: jax.Array | None = None,
     event_lens: jax.Array | None = None,
     *,
+    tokens_packed: tuple[jax.Array, jax.Array] | None = None,
     tokens_priv_extra_bf16: jax.Array | None = None,
     tokens_ext_bf16: jax.Array | None = None,
     gru_fp32_matmul: bool = False,
@@ -1204,10 +1208,22 @@ def backbone_forward(
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Exact Hydra3 v7.2/v7.3 Spatial+Temporal Stem + Block-AttnRes Transformer -> encoded [B, 39, W] BF16."""
     ops = kernel_ops or {}
-    if tokens_bf16.dtype == jnp.uint16:
-        tokens_bf16 = lax.bitcast_convert_type(tokens_bf16, jnp.bfloat16)
-    if cfg.enable_s3_equiv:
-        tokens_bf16 = sanitize_tok_pub_s3(tokens_bf16)
+    if tokens_packed is not None:
+        tok_tile_u32, tok_meta_bf16 = tokens_packed
+        tok_meta_in = (
+            sanitize_tok_pub_s3_packed(tok_meta_bf16) if cfg.enable_s3_equiv else tok_meta_bf16
+        )
+        tokens_bf16 = unpack_tok_pub_packed_jax(
+            tok_tile_u32,
+            tok_meta_in,
+            s3_zero_suited_green=bool(cfg.enable_s3_equiv),
+        )
+    else:
+        assert tokens_bf16 is not None, "Either tokens_bf16 or tokens_packed must be provided"
+        if tokens_bf16.dtype == jnp.uint16:
+            tokens_bf16 = lax.bitcast_convert_type(tokens_bf16, jnp.bfloat16)
+        if cfg.enable_s3_equiv:
+            tokens_bf16 = sanitize_tok_pub_s3(tokens_bf16)
     if tokens_priv_extra_bf16 is not None and tokens_priv_extra_bf16.dtype == jnp.uint16:
         tokens_priv_extra_bf16 = lax.bitcast_convert_type(tokens_priv_extra_bf16, jnp.bfloat16)
     if tokens_ext_bf16 is not None and tokens_ext_bf16.dtype == jnp.uint16:
@@ -1633,11 +1649,12 @@ def backbone_forward(
 def privq_tql_attn_entropy_probe(
     params: ParamsDict,
     cfg: V72ModelConfig,
-    tokens_bf16: jax.Array,  # [B_sub, 39, 128] bf16 or u16
+    tokens_bf16: jax.Array | None = None,  # [B_sub, 39, 128] bf16 or u16
     tokens_priv_extra_bf16: jax.Array | None = None,  # [B_sub, 39, 16] bf16 or u16
     events_u32: jax.Array | None = None,  # [B_sub, T] u32 (T=72 or 96)
     event_lens: jax.Array | None = None,  # [B_sub] i32
     *,
+    tokens_packed: tuple[jax.Array, jax.Array] | None = None,
     tokens_ext_bf16: jax.Array | None = None,  # [B_sub, 39, 16] bf16 or u16
 ) -> tuple[jax.Array, jax.Array]:
     """Differentiable normalized attention entropy H_l / ln(39) per layer [D] and min-head [D].
@@ -1646,10 +1663,22 @@ def privq_tql_attn_entropy_probe(
     without touching Pallas VMEM kernels, preserving full differentiability to `L0..L{D-1}`
     attention parameters (`w_qgkv`, `gamma_q`, `gamma_k`, `b_graph`).
     """
-    if tokens_bf16.dtype == jnp.uint16:
-        tokens_bf16 = lax.bitcast_convert_type(tokens_bf16, jnp.bfloat16)
-    if cfg.enable_s3_equiv:
-        tokens_bf16 = sanitize_tok_pub_s3(tokens_bf16)
+    if tokens_packed is not None:
+        tok_tile_u32, tok_meta_bf16 = tokens_packed
+        tok_meta_in = (
+            sanitize_tok_pub_s3_packed(tok_meta_bf16) if cfg.enable_s3_equiv else tok_meta_bf16
+        )
+        tokens_bf16 = unpack_tok_pub_packed_jax(
+            tok_tile_u32,
+            tok_meta_in,
+            s3_zero_suited_green=bool(cfg.enable_s3_equiv),
+        )
+    else:
+        assert tokens_bf16 is not None, "Either tokens_bf16 or tokens_packed must be provided"
+        if tokens_bf16.dtype == jnp.uint16:
+            tokens_bf16 = lax.bitcast_convert_type(tokens_bf16, jnp.bfloat16)
+        if cfg.enable_s3_equiv:
+            tokens_bf16 = sanitize_tok_pub_s3(tokens_bf16)
     if tokens_priv_extra_bf16 is not None and tokens_priv_extra_bf16.dtype == jnp.uint16:
         tokens_priv_extra_bf16 = lax.bitcast_convert_type(tokens_priv_extra_bf16, jnp.bfloat16)
     if tokens_ext_bf16 is not None and tokens_ext_bf16.dtype == jnp.uint16:
@@ -4366,8 +4395,9 @@ def _apply_cand_direct_post_vmem(
 def forward_model(
     params: ParamsDict,
     cfg: V72ModelConfig,
-    tokens_bf16: jax.Array,
+    tokens_bf16: jax.Array | None = None,
     *,
+    tokens_packed: tuple[jax.Array, jax.Array] | None = None,
     tokens_priv_extra_bf16: jax.Array | None = None,
     tokens_ext_bf16: jax.Array | None = None,
     events_u32: jax.Array | None = None,
@@ -4402,6 +4432,7 @@ def forward_model(
     rollout_mega = ops.get("rollout_mega_6l")
     backbone_vert = ops.get("backbone_vert_train") or ops.get("backbone_vert_fn")
     stem_pack_3g = ops.get("stem_pack_3g")
+    stem_pack_3g_packed = ops.get("stem_pack_3g_packed")
     eff_tap_stage: int | None = (
         int(tap_stage)
         if tap_stage is not None
@@ -4414,6 +4445,12 @@ def forward_model(
         or ("scorer.w_cand_feat" in params)
     )
     use_boardmix = bool(cfg.enable_boardmix and ("stem.bm_in" in params))
+    use_stem_pack_3g_packed = (
+        (tokens_packed is not None)
+        and (not use_boardmix)
+        and (stem_pack_3g_packed is not None)
+        and ((not needs_v73_stem) or _fn_accepts_kwarg(stem_pack_3g_packed, "tokens_ext_bf16"))
+    )
     use_stem_pack_3g = (
         (not use_boardmix)
         and (stem_pack_3g is not None)
@@ -4431,7 +4468,7 @@ def forward_model(
     )
     can_tiled_sb = (
         bool(ops.get("use_tiled_enc_sb"))
-        and (use_stem_pack_3g or use_boardmix)
+        and (use_stem_pack_3g_packed or use_stem_pack_3g or use_boardmix)
         and supports_vertical_vmem_backbone(cfg)
         and cfg.enable_graph_bias
         and (use_rollout_sb or use_vert_sb)
@@ -4439,13 +4476,34 @@ def forward_model(
     )
 
     if can_tiled_sb:
-        tok_pub = (
-            lax.bitcast_convert_type(tokens_bf16, jnp.bfloat16)
-            if tokens_bf16.dtype == jnp.uint16
-            else tokens_bf16
-        )
-        if cfg.enable_s3_equiv:
-            tok_pub = sanitize_tok_pub_s3(tok_pub)
+        tok_pub: jax.Array | None = None
+        tok_tile_packed: jax.Array | None = None
+        tok_meta_packed: jax.Array | None = None
+        if use_stem_pack_3g_packed:
+            assert tokens_packed is not None
+            tok_tile_packed, tok_meta_raw = tokens_packed
+            tok_meta_packed = (
+                sanitize_tok_pub_s3_packed(tok_meta_raw) if cfg.enable_s3_equiv else tok_meta_raw
+            )
+        elif tokens_packed is not None:
+            tok_tile_u32, tok_meta_raw = tokens_packed
+            tok_meta_in = (
+                sanitize_tok_pub_s3_packed(tok_meta_raw) if cfg.enable_s3_equiv else tok_meta_raw
+            )
+            tok_pub = unpack_tok_pub_packed_jax(
+                tok_tile_u32,
+                tok_meta_in,
+                s3_zero_suited_green=bool(cfg.enable_s3_equiv),
+            )
+        else:
+            assert tokens_bf16 is not None, "Either tokens_bf16 or tokens_packed must be provided"
+            tok_pub = (
+                lax.bitcast_convert_type(tokens_bf16, jnp.bfloat16)
+                if tokens_bf16.dtype == jnp.uint16
+                else tokens_bf16
+            )
+            if cfg.enable_s3_equiv:
+                tok_pub = sanitize_tok_pub_s3(tok_pub)
         tok_priv = (
             lax.bitcast_convert_type(tokens_priv_extra_bf16, jnp.bfloat16)
             if (tokens_priv_extra_bf16 is not None and tokens_priv_extra_bf16.dtype == jnp.uint16)
@@ -4518,9 +4576,33 @@ def forward_model(
         # 2. Fused Stem + 3-Game Pack -> r0_sb [n_sb, 128, W]
         #    When BoardMix is enabled, bypass stem_pack_3g and use XLA stem + pack_games_3.
         use_interpret = bool(ops.get("_interpret", False))
-        if use_stem_pack_3g:
-            assert stem_pack_3g is not None
-            stem_kw: dict[str, Any] = {"tokens_priv_extra_bf16": tok_priv}
+        if use_stem_pack_3g_packed:
+            assert (
+                stem_pack_3g_packed is not None
+                and tok_tile_packed is not None
+                and tok_meta_packed is not None
+            )
+            stem_kw: dict[str, Any] = {
+                "tokens_priv_extra_bf16": tok_priv,
+                "s3_zero_suited_green": bool(cfg.enable_s3_equiv),
+            }
+            if tok_ext is not None and _fn_accepts_kwarg(stem_pack_3g_packed, "tokens_ext_bf16"):
+                stem_kw["tokens_ext_bf16"] = tok_ext
+            if _fn_accepts_kwarg(stem_pack_3g_packed, "interpret") and (
+                "interpret" not in getattr(stem_pack_3g_packed, "keywords", {})
+            ):
+                stem_kw["interpret"] = use_interpret
+            r0_sb, n_sb, orig_B = stem_pack_3g_packed(
+                params,
+                cfg,
+                tok_tile_packed,
+                tok_meta_packed,
+                eg_40,
+                **stem_kw,
+            )
+        elif use_stem_pack_3g:
+            assert stem_pack_3g is not None and tok_pub is not None
+            stem_kw = {"tokens_priv_extra_bf16": tok_priv}
             if tok_ext is not None and _fn_accepts_kwarg(stem_pack_3g, "tokens_ext_bf16"):
                 stem_kw["tokens_ext_bf16"] = tok_ext
             if _fn_accepts_kwarg(stem_pack_3g, "interpret") and (
@@ -4535,6 +4617,7 @@ def forward_model(
                 **stem_kw,
             )
         else:
+            assert tok_pub is not None
             orig_B = tok_pub.shape[0]
             eg_39 = eg_40[:orig_B, :SEQ_LEN, :] if eg_40 is not None else None
             res_0 = _compute_stem_r0(
@@ -5007,6 +5090,7 @@ def forward_model(
             tokens_bf16,
             events_u32=events_u32,
             event_lens=event_lens,
+            tokens_packed=tokens_packed,
             tokens_priv_extra_bf16=tokens_priv_extra_bf16,
             tokens_ext_bf16=tokens_ext_bf16,
             gru_fp32_matmul=gru_fp32_matmul,
@@ -5021,6 +5105,7 @@ def forward_model(
             tokens_bf16,
             events_u32=events_u32,
             event_lens=event_lens,
+            tokens_packed=tokens_packed,
             tokens_priv_extra_bf16=tokens_priv_extra_bf16,
             tokens_ext_bf16=tokens_ext_bf16,
             gru_fp32_matmul=gru_fp32_matmul,
