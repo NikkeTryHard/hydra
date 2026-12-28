@@ -4635,3 +4635,942 @@ def test_wave128e_validate_phi_finite_warnings_and_concurrent_first_import(
         assert import_calls == 1
         assert all(fn is _fake_fn for fn in results)
         assert bc._CPP_RC_TRIED_IMPORT is False
+
+
+def _make_wave148f_mahjong_fixture(
+    g_sz: int = 10,
+    k_prop: int = 96,
+    seed: int = 14801,
+) -> dict[str, object]:
+    """Build realistic bf16-u16 `tok_h`, `phys_u32`, `sl_faces`, `desc_hard`, `h_cands` fixture."""
+    import hydra3_v8._runtime as rt
+
+    rng = np.random.default_rng(seed)
+    worlds = np.zeros((g_sz, k_prop, 4, 37), dtype=np.uint8)
+    for g in range(g_sz):
+        for k in range(k_prop):
+            worlds[g, k, 0, 0] = np.uint8(k)
+            worlds[g, k, 0, 1] = np.uint8(g)
+            worlds[g, k, 3, (g + k) % 34] = np.uint8(1 + (k % 3))
+    wv = np.ones((g_sz, k_prop), dtype=np.uint8)
+    lw = rng.standard_normal((g_sz, k_prop)) * 1.4
+    phys = np.zeros((g_sz, k_prop, 3, 4), dtype=np.uint32)
+    tok = np.zeros((g_sz, 39, 128), dtype=np.uint16)
+
+    sl_faces = np.full((g_sz, 4), -1, dtype=np.int32)
+    hnd = np.zeros((g_sz,), dtype=bool)
+    desc_hard = np.full((g_sz, 8, 16), -1, dtype=np.int32)
+    h_cands: list[np.ndarray] = []
+
+    for g in range(g_sz):
+        sc = (
+            22000.0 + 1300.0 * float(g % 5),
+            29000.0 - 800.0 * float(g % 4),
+            25000.0 + 600.0 * float(g % 3),
+            24000.0 - 1100.0 * float(g % 5),
+        )
+        for s_i, sv in enumerate(sc):
+            tok[g, 34 + s_i, 12] = _f32_to_bf16_u16(sv / 100000.0)
+        if g % 4 != 0:
+            tok[g, 35 + (g % 4) - 1, 4] = _f32_to_bf16_u16(1.0)
+        tok[g, 38, 7] = _f32_to_bf16_u16(0.15 + 0.08 * float(g))
+        tok[g, 38, 12] = _f32_to_bf16_u16(float(g % 5) / 8.0)
+        tok[g, 38, 13] = _f32_to_bf16_u16(float((g + 1) % 4) / 4.0)
+
+        fset = [
+            g % 7,
+            32 if g == 6 else (10 + (g % 7)),
+            33 if g == 6 else (20 + (g % 7)),
+            -1 if g == 5 else (33 if g != 6 else 28),
+        ]
+        sl_faces[g] = fset
+        hnd[g] = g in (2, 5)  # g=2 unpadded mixed root, g=5 padded mixed root
+
+        cand_slots: list[int] = []
+        for c_i, face in enumerate(fset):
+            if face >= 0:
+                desc_hard[g, c_i, rt.DESC_COL_KIND] = (
+                    rt.KIND_RIICHI_DISCARD if c_i == 1 else rt.KIND_DISCARD
+                )
+                desc_hard[g, c_i, rt.DESC_COL_PRIMARY_FACE] = face
+                cand_slots.append(c_i)
+        if hnd[g]:
+            desc_hard[g, 4, rt.DESC_COL_KIND] = rt.KIND_PON
+            desc_hard[g, 4, rt.DESC_COL_PRIMARY_FACE] = fset[0]
+            cand_slots.append(4)
+        h_cands.append(np.asarray(cand_slots, dtype=np.int32))
+
+        if g == g_sz - 2:
+            wv[g, :] = 0  # all-invalid wv root
+        elif g == g_sz - 1:
+            lw[g, :] = np.nan  # all-nonfinite lw root
+        else:
+            if g == 3:
+                wv[g, k_prop - 14 :] = 0
+                lw[g, k_prop - 14 :] = np.nan
+            for k in range(k_prop):
+                if g == 1 and k < 6:
+                    # Explicit single, double, and triple Ron with turn-order atamahane.
+                    for o_i in range(3):
+                        if (
+                            (k == 0 and o_i == 0)
+                            or (k == 1 and o_i == 1)
+                            or (k == 2 and o_i == 2)
+                            or (k == 3 and o_i in (0, 2))
+                            or (k == 4 and o_i in (1, 2))
+                            or k == 5
+                        ):
+                            mask = (1 << fset[0]) | (1 << fset[1]) | (1 << fset[2])
+                            phys[g, k, o_i, 1] = np.uint32(mask & 0xFFFFFFFF)
+                            phys[g, k, o_i, 2] = np.uint32(((mask >> 32) & 3) << 2)
+                            phys[g, k, o_i, 3] = np.uint32(((64 + 40 * (k + o_i)) & 0x3FF) << 14)
+                    continue
+                p_hit = 0.45 if (g % 2 == 0) else 0.04
+                for o_i in range(3):
+                    mask = 0
+                    for f_v in fset:
+                        if 0 <= f_v < 34 and float(rng.random()) < p_hit:
+                            mask |= 1 << f_v
+                    if mask != 0:
+                        phys[g, k, o_i, 1] = np.uint32(mask & 0xFFFFFFFF)
+                        phys[g, k, o_i, 2] = np.uint32(((mask >> 32) & 3) << 2)
+                        bp10 = int(rng.integers(24, 320))
+                        phys[g, k, o_i, 3] = np.uint32((bp10 & 0x3FF) << 14)
+
+    root_uids = np.array([1000 + 17 * g for g in range(g_sz)], dtype=np.uint64)
+    return {
+        "worlds": worlds,
+        "wv": wv,
+        "lw": lw,
+        "phys": phys,
+        "tok": tok,
+        "sl_faces": sl_faces,
+        "hnd": hnd,
+        "desc_hard": desc_hard,
+        "h_cands": h_cands,
+        "root_uids": root_uids,
+    }
+
+
+def test_wave148f_fused_rank_cube_runtime_wiring_and_fallbacks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Wave-148F Stage-0/Stage-2 thin Python glue contract, telemetry, CV, and fallbacks."""
+    from types import SimpleNamespace
+
+    import hydra3_v8._runtime as rt
+    import hydra3_v8.search_v8_tpu as sv8
+
+    monkeypatch.delenv("HYDRA3_DISABLE_CPP_RANK_CUBE", raising=False)
+    fx = _make_wave148f_mahjong_fixture(g_sz=8, k_prop=64, seed=14802)
+    worlds = fx["worlds"]
+    wv = fx["wv"]
+    lw = fx["lw"]
+    phys = fx["phys"]
+    tok = fx["tok"]
+    sl_faces = fx["sl_faces"]
+    hnd = fx["hnd"]
+    desc_hard = fx["desc_hard"]
+    h_cands = fx["h_cands"]
+    root_uids = fx["root_uids"]
+    assert isinstance(worlds, np.ndarray)
+    assert isinstance(wv, np.ndarray)
+    assert isinstance(lw, np.ndarray)
+    assert isinstance(phys, np.ndarray)
+    assert isinstance(tok, np.ndarray)
+    assert isinstance(sl_faces, np.ndarray)
+    assert isinstance(hnd, np.ndarray)
+    assert isinstance(desc_hard, np.ndarray)
+    assert isinstance(h_cands, list)
+    assert isinstance(root_uids, np.ndarray)
+
+    s0_calls: list[dict[str, object]] = []
+    s2_calls: list[dict[str, object]] = []
+
+    class _MockFusedMext:
+        def rank_cube_action_diff_stage0_batch(
+            self,
+            w_raw: np.ndarray,
+            wv_raw: np.ndarray,
+            lw_final: np.ndarray,
+            phys_u32: np.ndarray,
+            tok_h: np.ndarray,
+            sl_f: np.ndarray,
+            payoff: np.ndarray,
+            k0: int,
+            k1: int,
+            seed: int,
+            *,
+            has_non_discard: np.ndarray | None = None,
+            root_uids: np.ndarray | None = None,
+            temp: float = 1.0,
+            tol: float = 1.0e-12,
+            prefix_k: int = 16,
+            rank_cap_mode: bool = True,
+            stage0_only: bool = True,
+            return_idx: bool = False,
+            num_threads: int = 0,
+        ) -> dict[str, np.ndarray]:
+            s0_calls.append(
+                {
+                    "w_raw": w_raw,
+                    "wv_raw": wv_raw,
+                    "lw_final": lw_final,
+                    "phys_u32": phys_u32,
+                    "tok_h": tok_h,
+                    "sl_faces": sl_f,
+                    "payoff": payoff,
+                    "k0": k0,
+                    "k1": k1,
+                    "seed": seed,
+                    "has_non_discard": has_non_discard,
+                    "root_uids": root_uids,
+                    "temp": temp,
+                    "tol": tol,
+                    "prefix_k": prefix_k,
+                    "rank_cap_mode": rank_cap_mode,
+                    "stage0_only": stage0_only,
+                    "return_idx": return_idx,
+                    "num_threads": num_threads,
+                }
+            )
+            g_n, k_p = int(w_raw.shape[0]), int(w_raw.shape[1])
+            m_s = int(sl_f.shape[1])
+            p_n, hm, _ = rt._softmax_valid_p_norm_np(wv_raw, lw_final, temp)
+            ctrl_a = compute_per_action_settlement_control_np(phys_u32, tok_h, sl_f, payoff=payoff)
+            tot = k0 + k1
+            idx_a = np.broadcast_to(np.arange(tot, dtype=np.int32) % k_p, (g_n, tot)).copy()
+            wt_a = np.where(
+                hm[:, None], np.full((g_n, tot), 1.0 / float(tot), dtype=np.float64), 0.0
+            )
+            g_ar = np.arange(g_n, dtype=np.intp)[:, None]
+            w_o = np.ascontiguousarray(w_raw[g_ar, idx_a], dtype=np.uint8)
+            wv_o = np.ascontiguousarray((wv_raw[g_ar, idx_a] > 0) & (wt_a > 0.0), dtype=np.uint8)
+            w_o[~hm] = 0
+            wv_o[~hm] = 0
+            es0, eh0 = compute_compression_ess_stats(idx_a[:, :k0], 2.0 * wt_a[:, :k0])
+            ess_f = np.where(hm, 0.5, 0.0).astype(np.float64)
+            out: dict[str, np.ndarray] = {
+                "worlds": w_o,
+                "wv": wv_o,
+                "weights": np.ascontiguousarray(wt_a, dtype=np.float64),
+                "p_norm": np.ascontiguousarray(p_n, dtype=np.float64),
+                "ctrl_all": np.ascontiguousarray(ctrl_a, dtype=np.float64).reshape(g_n, k_p, m_s),
+                "ess_frac": ess_f,
+                "ess_slot0": es0,
+                "ess_hid0": eh0,
+            }
+            if return_idx:
+                out["idx"] = idx_a
+            return out
+
+        def rank_cube_recompress_stage2_batch(
+            self,
+            w_raw: np.ndarray,
+            wv_raw: np.ndarray,
+            p_norm: np.ndarray,
+            ctrl_all: np.ndarray,
+            global_roots: np.ndarray,
+            local_roots: np.ndarray,
+            surv_cols: np.ndarray,
+            worlds_inout: np.ndarray,
+            wv_inout: np.ndarray,
+            weights_inout: np.ndarray,
+            k0: int,
+            k1: int,
+            *,
+            root_seeds: np.ndarray | None = None,
+            seed: int = 0,
+            valid_mask: np.ndarray | None = None,
+            tol: float = 1.0e-12,
+            return_idx1: bool = False,
+            num_threads: int = 0,
+        ) -> dict[str, np.ndarray]:
+            s2_calls.append(
+                {
+                    "w_raw": w_raw,
+                    "wv_raw": wv_raw,
+                    "p_norm": p_norm,
+                    "ctrl_all": ctrl_all,
+                    "global_roots": global_roots.copy(),
+                    "local_roots": local_roots.copy(),
+                    "surv_cols": surv_cols.copy(),
+                    "k0": k0,
+                    "k1": k1,
+                    "root_seeds": None if root_seeds is None else root_seeds.copy(),
+                    "seed": seed,
+                    "valid_mask": valid_mask,
+                    "tol": tol,
+                    "return_idx1": return_idx1,
+                    "num_threads": num_threads,
+                }
+            )
+            n_sel = int(global_roots.shape[0])
+            k_p = int(w_raw.shape[1])
+            idx1 = np.empty((n_sel, k1), dtype=np.int32)
+            es1 = np.zeros((n_sel,), dtype=np.float64)
+            eh1 = np.zeros((n_sel,), dtype=np.float64)
+            for i in range(n_sel):
+                gi = int(global_roots[i])
+                li = int(local_roots[i])
+                has_p = bool(np.sum(p_norm[li]) > 0.0)
+                if not has_p:
+                    worlds_inout[gi, k0 : k0 + k1] = 0
+                    wv_inout[gi, k0 : k0 + k1] = 0
+                    weights_inout[gi, k0 : k0 + k1] = 0.0
+                    idx1[i] = 0
+                else:
+                    row_i = (np.arange(k1, dtype=np.int32) + li) % k_p
+                    idx1[i] = row_i
+                    worlds_inout[gi, k0 : k0 + k1] = w_raw[li, row_i]
+                    weights_inout[gi, k0 : k0 + k1] = 0.5 / float(k1)
+                    wv_inout[gi, k0 : k0 + k1] = (wv_raw[li, row_i] > 0).astype(np.uint8)
+                    es1[i] = float(k1)
+                    eh1[i] = float(k1)
+            res: dict[str, np.ndarray] = {"ess_slot1": es1, "ess_hid1": eh1}
+            if return_idx1:
+                res["idx1"] = idx1
+            return res
+
+        def sample_conserved_worlds_b1_b2_batch(
+            self, _sp: object, sb_list: list[bytes], *_a: object, **kw: object
+        ) -> dict[str, object]:
+            gn = len(sb_list)
+            kk = int(kw["K"])  # type: ignore[arg-type]
+            return {
+                "worlds_4x37": worlds[:gn, :kk].copy(),
+                "world_valid": wv[:gn, :kk].copy(),
+                "log_lik_delta": lw[:gn, :kk].copy(),
+            }
+
+        def compute_world_physics_batch(
+            self, _sp: object, sb_list: list[bytes], w_in: np.ndarray, *_a: object
+        ) -> np.ndarray:
+            return phys[: len(sb_list), : int(w_in.shape[1])].copy()
+
+    mock_mext = _MockFusedMext()
+    assert rt._mext_has_fused_rank_cube(mock_mext)
+    assert rt._mext_has_fused_rank_cube_stage2(mock_mext)
+    assert not rt._mext_has_fused_rank_cube(None)
+    assert not rt._mext_has_fused_rank_cube(SimpleNamespace())
+
+    # 1. Stage-0 fused call with residual_cv=True, stage0_only=True, root_uids, has_non_discard.
+    s2_ctx: dict[str, object] = {}
+    cv_ctx: dict[str, object] = {}
+    tel = sv8.V8SearchTelemetry()
+    seed_u64 = 0x148F001122334455
+    pay_custom = np.array([1.2, 0.5, -0.1, -1.6], dtype=np.float32)
+    w_o, wv_o, wt_o, ess_o = rt.cube_compress_two_stage_packed_np(
+        worlds,
+        wv,
+        lw,
+        phys,
+        tok,
+        k_w=32,
+        seed_u64=seed_u64,
+        temp=0.9,
+        shortlist_tile_faces=sl_faces,
+        shortlist_has_non_discard=hnd,
+        rank_cap_mode=True,
+        use_action_diff_features=True,
+        payoff=pay_custom,
+        telemetry=tel,
+        stage2_ctx_out=s2_ctx,
+        residual_cv_ctx_out=cv_ctx,
+        stage0_only=True,
+        root_uids=root_uids,
+        mext=mock_mext,
+    )
+    assert len(s0_calls) == 1
+    c0 = s0_calls[0]
+    assert c0["seed"] == ((seed_u64 ^ 0x43554245) & ((1 << 64) - 1))
+    assert c0["k0"] == 16 and c0["k1"] == 16
+    assert c0["return_idx"] is True and c0["stage0_only"] is True
+    assert c0["rank_cap_mode"] is True and c0["temp"] == 0.9
+    assert np.asarray(c0["has_non_discard"]).dtype == np.uint8
+    assert np.array_equal(np.asarray(c0["has_non_discard"]), hnd.astype(np.uint8))
+    assert np.array_equal(np.asarray(c0["root_uids"]), root_uids)
+    assert ess_o.dtype == np.float32 and ess_o.shape == (8,)
+    assert w_o.shape == (8, 32, 4, 37) and wv_o.shape == (8, 32) and wt_o.shape == (8, 32)
+    assert tel.cube_ess_roots == 6  # 2 invalid roots excluded
+    assert s2_ctx["mext"] is mock_mext
+    assert s2_ctx["stage1_deferred"] is True and "phi_stage1" not in s2_ctx
+    assert "ctrl_bank_mean" in cv_ctx and "ctrl_sel" in cv_ctx
+
+    # 2. Deferred Stage-1 materialization works lazily on Stage-0 fast-path s2_ctx (incl. mixed root 2).
+    w_def, wv_def, wt_def = w_o.copy(), wv_o.copy(), wt_o.copy()
+    es_d, eh_d = rt.complete_deferred_rank_cube_stage1_np(
+        s2_ctx, w_def, wv_def, wt_def, global_roots=[2, 5], local_roots=[2, 5]
+    )
+    assert es_d.shape == (2,) and eh_d.shape == (2,)
+    assert bool(np.all(es_d > 0.0))
+    ctrl_all_ref = np.asarray(s2_ctx["ctrl_all"], dtype=np.float64)
+    p_norm_ref = np.asarray(s2_ctx["p_norm"], dtype=np.float64)
+    w_s1_r2 = 2.0 * wt_def[2, 16:32]
+    idx_s1_r2 = w_def[2, 16:32, 0, 0].astype(np.intp)
+    assert (
+        abs(
+            float(w_s1_r2 @ (-ctrl_all_ref[2, idx_s1_r2, 0]))
+            - float(p_norm_ref[2] @ (-ctrl_all_ref[2, :, 0]))
+        )
+        < 1.0e-11
+    )
+
+    # 3. Stage-2 fused recompression picks up mext from s2_ctx, supports (surv, h_cands, desc_hard) & CV.
+    aligned = rt.align_residual_cv_to_candidates_np(cv_ctx, desc_hard, h_cands)
+    assert aligned is not None
+    _, cv_sel_list = aligned
+    ctrl_sel = np.asarray(cv_ctx["ctrl_sel"], dtype=np.float64).copy()
+    surv = [np.array([0, 1], dtype=np.int32) for _ in range(8)]
+    es1, eh1 = rt.recompress_rank_cube_stage2_survivors_np(
+        s2_ctx,
+        w_o,
+        wv_o,
+        wt_o,
+        global_roots=[0, 2, 6],
+        local_roots=[0, 2, 6],
+        surv=surv,
+        h_cands=h_cands,
+        desc_hard=desc_hard,
+        ctrl_sel=ctrl_sel,
+        cv_sel_list=cv_sel_list,
+    )
+    assert len(s2_calls) == 1
+    c2 = s2_calls[0]
+    assert c2["return_idx1"] is True
+    assert np.array_equal(np.asarray(c2["global_roots"]), np.array([0, 2, 6], dtype=np.int32))
+    assert np.array_equal(np.asarray(c2["surv_cols"]), np.array([[0, 1], [0, 1], [0, 1]]))
+    assert c2["root_seeds"] is not None
+    # Root 6 == g_sz - 2 is the all-invalid wv==0 root -> 0.0 ESS and zeroed Stage-1 CV slices.
+    assert es1.tolist() == [16.0, 16.0, 0.0] and eh1.tolist() == [16.0, 16.0, 0.0]
+    assert bool(np.all(ctrl_sel[6, 16:32] == 0.0))
+    assert bool(np.all(cv_sel_list[6][:, 16:32] == 0.0))
+    # Calling Stage-2 without ctrl_sel / cv_sel_list passes return_idx1=False.
+    rt.recompress_rank_cube_stage2_survivors_np(
+        s2_ctx,
+        w_o,
+        wv_o,
+        wt_o,
+        global_roots=[1],
+        local_roots=[1],
+        survivor_cols=np.array([[1, 2]], dtype=np.int32),
+    )
+    assert len(s2_calls) == 2 and s2_calls[1]["return_idx1"] is False
+
+    # 4. sample_hard_worlds threads mext -> cube_compress on BOTH InfoNCE and non-InfoNCE branches.
+    s0_calls.clear()
+    cfg_noic = sv8.V8SearchConfig(
+        cand_ckpt="a.st", opp_ckpt="b.st", k_worlds=32, k_prop=64, resampler="rank_cube"
+    )
+    rt.sample_hard_worlds(
+        cfg=cfg_noic,
+        mext=mock_mext,
+        sp=SimpleNamespace(num_slots=2),
+        telemetry=sv8.V8SearchTelemetry(),
+        b2_logit_bias=0.0,
+        infonce_score_fn=None,
+        infonce_params=None,
+        infonce_use_physics=False,
+        sharding=None,
+        sb_list=[f"R{i}".encode() for i in range(4)],
+        tok_h=tok[:4],
+        b1_h=None,
+        b2_h=None,
+        enc_h=None,
+        seed_u64=14803,
+        shortlist_tile_faces=sl_faces[:4],
+    )
+    assert len(s0_calls) == 1 and s0_calls[0]["return_idx"] is False
+    cfg_ic = sv8.V8SearchConfig(
+        cand_ckpt="a.st",
+        opp_ckpt="b.st",
+        k_worlds=32,
+        k_prop=64,
+        resampler="rank_cube",
+        infonce_ckpt="ic.st",
+    )
+    rt.sample_hard_worlds(
+        cfg=cfg_ic,
+        mext=mock_mext,
+        sp=SimpleNamespace(num_slots=2),
+        telemetry=sv8.V8SearchTelemetry(),
+        b2_logit_bias=0.0,
+        infonce_score_fn=lambda _p, _e, w_in, *_a: np.zeros(w_in.shape[:2], dtype=np.float32),
+        infonce_params="P",
+        infonce_use_physics=False,
+        sharding=None,
+        sb_list=[f"R{i}".encode() for i in range(4)],
+        tok_h=tok[:4],
+        b1_h=None,
+        b2_h=None,
+        enc_h=np.zeros((4, 39, 8), dtype=np.float32),
+        seed_u64=14804,
+        shortlist_tile_faces=sl_faces[:4],
+    )
+    assert len(s0_calls) == 2
+
+    # 5. Fallback gates: mock MUST NOT be called on ineligible inputs or when disabled.
+    s0_calls.clear()
+    s2_calls.clear()
+    # (a) mext=None
+    rt.cube_compress_two_stage_packed_np(
+        worlds[:2],
+        wv[:2],
+        lw[:2],
+        phys[:2],
+        tok[:2],
+        32,
+        14805,
+        shortlist_tile_faces=sl_faces[:2],
+        rank_cap_mode=True,
+        use_action_diff_features=True,
+    )
+    # (b) HYDRA3_DISABLE_CPP_RANK_CUBE=1
+    with monkeypatch.context() as mp_dis:
+        mp_dis.setenv("HYDRA3_DISABLE_CPP_RANK_CUBE", "1")
+        rt.cube_compress_two_stage_packed_np(
+            worlds[:2],
+            wv[:2],
+            lw[:2],
+            phys[:2],
+            tok[:2],
+            32,
+            14806,
+            shortlist_tile_faces=sl_faces[:2],
+            rank_cap_mode=True,
+            use_action_diff_features=True,
+            mext=mock_mext,
+        )
+        rt.recompress_rank_cube_stage2_survivors_np(
+            s2_ctx,
+            w_o,
+            wv_o,
+            wt_o,
+            global_roots=[0],
+            local_roots=[0],
+            survivor_cols=np.array([[0, 1]], dtype=np.int32),
+        )
+    # (c) use_action_diff_features=False (box_split_cube)
+    rt.cube_compress_two_stage_packed_np(
+        worlds[:2],
+        wv[:2],
+        lw[:2],
+        phys[:2],
+        tok[:2],
+        32,
+        14807,
+        shortlist_tile_faces=sl_faces[:2],
+        rank_cap_mode=False,
+        use_action_diff_features=False,
+        mext=mock_mext,
+    )
+    # (d) float32 tok_h (not uint16 bf16 bits)
+    rt.cube_compress_two_stage_packed_np(
+        worlds[:2],
+        wv[:2],
+        lw[:2],
+        phys[:2],
+        np.zeros((2, 39, 128), dtype=np.float32),
+        32,
+        14808,
+        shortlist_tile_faces=sl_faces[:2],
+        rank_cap_mode=True,
+        use_action_diff_features=True,
+        mext=mock_mext,
+    )
+    # (e) Stage-2 non-contiguous weights array must fall back without mutating a temporary copy.
+    wt_nc = np.asfortranarray(wt_o)
+    rt.recompress_rank_cube_stage2_survivors_np(
+        s2_ctx,
+        w_o,
+        wv_o,
+        wt_nc,
+        global_roots=[0],
+        local_roots=[0],
+        survivor_cols=np.array([[0, 1]], dtype=np.int32),
+    )
+    assert not s0_calls
+    assert not s2_calls
+
+
+def test_wave148f_cpp_fused_rank_cube_stage0_and_stage2_parity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Live C++23 Wave-148F fused Stage-0 & Stage-2 Rank-Cube vs Python parity (`<= 1e-11`)."""
+    import importlib
+
+    import hydra3_v8._runtime as rt
+    import hydra3_v8.search_v8_tpu as sv8
+
+    monkeypatch.delenv("HYDRA3_DISABLE_CPP_RANK_CUBE", raising=False)
+    repo_root = Path(__file__).resolve().parents[2]
+    for cand in (
+        repo_root / "hydra3_tpu",
+        repo_root / "build" / "hydra3-tpu",
+        repo_root / "hydra3_tpu" / "cpp" / "build",
+    ):
+        if cand.is_dir() and str(cand) not in sys.path:
+            sys.path.append(str(cand))
+    try:
+        mext = importlib.import_module("_mahcu_tpu_ext")
+    except ImportError:
+        mext = None
+    if mext is None or not hasattr(mext, "rank_cube_action_diff_stage0_batch"):
+        pytest.skip("_mahcu_tpu_ext.rank_cube_action_diff_stage0_batch not available")
+    assert hasattr(mext, "rank_cube_recompress_stage2_batch")
+
+    g_sz, k_prop, k_w = 10, 96, 64
+    k0, k1 = 32, 32
+    fx = _make_wave148f_mahjong_fixture(g_sz=g_sz, k_prop=k_prop, seed=14811)
+    worlds = fx["worlds"]
+    wv = fx["wv"]
+    lw = fx["lw"]
+    phys = fx["phys"]
+    tok = fx["tok"]
+    sl_faces = fx["sl_faces"]
+    hnd = fx["hnd"]
+    desc_hard = fx["desc_hard"]
+    h_cands = fx["h_cands"]
+    root_uids = fx["root_uids"]
+    assert isinstance(worlds, np.ndarray)
+    assert isinstance(wv, np.ndarray)
+    assert isinstance(lw, np.ndarray)
+    assert isinstance(phys, np.ndarray)
+    assert isinstance(tok, np.ndarray)
+    assert isinstance(sl_faces, np.ndarray)
+    assert isinstance(hnd, np.ndarray)
+    assert isinstance(desc_hard, np.ndarray)
+    assert isinstance(h_cands, list)
+    assert isinstance(root_uids, np.ndarray)
+
+    pay_custom = np.array([1.25, 0.55, -0.05, -1.75], dtype=np.float64)
+    seed_u64 = 0x148F2026CAFEBABE
+    temp_val = 0.85
+
+    # 1. Exact parity across stage0_only in {True, False} x use_residual_cv in {True, False}
+    #    with root_uids and has_non_discard enabled (0-ULP shared Xoshiro256PP RNG stream).
+    for stage0_only in (True, False):
+        for use_cv in (False, True):
+            s2_cpp: dict[str, object] = {}
+            s2_py: dict[str, object] = {}
+            cv_cpp: dict[str, object] | None = {} if use_cv else None
+            cv_py: dict[str, object] | None = {} if use_cv else None
+            tel_cpp = sv8.V8SearchTelemetry()
+            tel_py = sv8.V8SearchTelemetry()
+
+            w_c, wv_c, wt_c, ef_c = rt.cube_compress_two_stage_packed_np(
+                worlds,
+                wv,
+                lw,
+                phys,
+                tok,
+                k_w,
+                seed_u64,
+                temp=temp_val,
+                shortlist_tile_faces=sl_faces,
+                shortlist_has_non_discard=hnd,
+                rank_cap_mode=True,
+                use_action_diff_features=True,
+                payoff=pay_custom,
+                telemetry=tel_cpp,
+                stage2_ctx_out=s2_cpp,
+                residual_cv_ctx_out=cv_cpp,
+                stage0_only=stage0_only,
+                root_uids=root_uids,
+                mext=mext,
+            )
+            w_p, wv_p, wt_p, ef_p = rt.cube_compress_two_stage_packed_np(
+                worlds,
+                wv,
+                lw,
+                phys,
+                tok,
+                k_w,
+                seed_u64,
+                temp=temp_val,
+                shortlist_tile_faces=sl_faces,
+                shortlist_has_non_discard=hnd,
+                rank_cap_mode=True,
+                use_action_diff_features=True,
+                payoff=pay_custom,
+                telemetry=tel_py,
+                stage2_ctx_out=s2_py,
+                residual_cv_ctx_out=cv_py,
+                stage0_only=stage0_only,
+                root_uids=root_uids,
+                mext=None,
+            )
+
+            assert np.array_equal(w_c, w_p)
+            assert np.array_equal(wv_c, wv_p)
+            assert float(np.max(np.abs(wt_c - wt_p))) <= 1.0e-11
+            assert ef_c.dtype == np.float32 and ef_p.dtype == np.float32
+            assert float(np.max(np.abs(ef_c - ef_p))) <= 1.0e-6
+
+            pn_c = np.asarray(s2_cpp["p_norm"], dtype=np.float64)
+            pn_p = np.asarray(s2_py["p_norm"], dtype=np.float64)
+            ca_c = np.asarray(s2_cpp["ctrl_all"], dtype=np.float64)
+            ca_p = np.asarray(s2_py["ctrl_all"], dtype=np.float64)
+            assert float(np.max(np.abs(pn_c - pn_p))) <= 1.0e-11
+            assert float(np.max(np.abs(ca_c - ca_p))) <= 1.0e-11
+            assert tel_cpp.cube_ess_roots == tel_py.cube_ess_roots
+            assert abs(tel_cpp.cube_ess_slot_sum - tel_py.cube_ess_slot_sum) <= 1.0e-11
+            assert abs(tel_cpp.cube_ess_hidden_sum - tel_py.cube_ess_hidden_sum) <= 1.0e-11
+
+            # Verify direct C++ ess_frac (f64), ess_slot0, ess_hid0 <= 1e-11 vs reference.
+            seed_cube = (seed_u64 ^ 0x43554245) & ((1 << 64) - 1)
+            raw_c = mext.rank_cube_action_diff_stage0_batch(
+                worlds,
+                wv,
+                lw,
+                phys,
+                tok,
+                sl_faces,
+                pay_custom,
+                k0,
+                k1,
+                seed_cube,
+                has_non_discard=hnd.astype(np.uint8),
+                root_uids=root_uids,
+                temp=temp_val,
+                rank_cap_mode=True,
+                stage0_only=stage0_only,
+                return_idx=True,
+            )
+            valid_m = (wv > 0) & np.isfinite(lw)
+            n_v = np.sum(valid_m, axis=1)
+            ef_ref_f64 = np.where(
+                n_v > 0,
+                (1.0 / np.maximum(np.sum(pn_p * pn_p, axis=1), 1.0e-300)) / np.maximum(n_v, 1),
+                0.0,
+            )
+            assert float(np.max(np.abs(raw_c["ess_frac"] - ef_ref_f64))) <= 1.0e-11
+            es0_ref, eh0_ref = compute_compression_ess_stats(
+                raw_c["idx"][:, :k0], 2.0 * wt_p[:, :k0]
+            )
+            assert float(np.max(np.abs(raw_c["ess_slot0"] - es0_ref))) <= 1.0e-11
+            assert float(np.max(np.abs(raw_c["ess_hid0"] - eh0_ref))) <= 1.0e-11
+
+            if use_cv:
+                assert cv_cpp is not None and cv_py is not None
+                assert (
+                    float(
+                        np.max(
+                            np.abs(
+                                np.asarray(cv_cpp["ctrl_bank_mean"])
+                                - np.asarray(cv_py["ctrl_bank_mean"])
+                            )
+                        )
+                    )
+                    <= 1.0e-11
+                )
+                assert (
+                    float(
+                        np.max(
+                            np.abs(np.asarray(cv_cpp["ctrl_sel"]) - np.asarray(cv_py["ctrl_sel"]))
+                        )
+                    )
+                    <= 1.0e-11
+                )
+
+            # Stage-2 survivor recompression parity (both survivor_cols & surv/h_cands/desc_hard).
+            sel_roots = [0, 1, 2, 5, 6, 8]
+            surv_cols = np.array([[0, 1], [1, 2], [0, 2], [0, 3], [1, 2], [0, 1]], dtype=np.int32)
+            csel_c = (
+                np.asarray(cv_cpp["ctrl_sel"], dtype=np.float64).copy()
+                if use_cv and cv_cpp
+                else None
+            )
+            csel_p = (
+                np.asarray(cv_py["ctrl_sel"], dtype=np.float64).copy() if use_cv and cv_py else None
+            )
+            aligned_c = (
+                rt.align_residual_cv_to_candidates_np(cv_cpp, desc_hard, h_cands)
+                if use_cv
+                else None
+            )
+            aligned_p = (
+                rt.align_residual_cv_to_candidates_np(cv_py, desc_hard, h_cands) if use_cv else None
+            )
+            cvl_c = None if aligned_c is None else [a.copy() for a in aligned_c[1]]
+            cvl_p = None if aligned_p is None else [a.copy() for a in aligned_p[1]]
+
+            w_c2, wv_c2, wt_c2 = w_c.copy(), wv_c.copy(), wt_c.copy()
+            w_p2, wv_p2, wt_p2 = w_p.copy(), wv_p.copy(), wt_p.copy()
+            es1_c, eh1_c = rt.recompress_rank_cube_stage2_survivors_np(
+                s2_cpp,
+                w_c2,
+                wv_c2,
+                wt_c2,
+                global_roots=sel_roots,
+                local_roots=sel_roots,
+                survivor_cols=surv_cols,
+                ctrl_sel=csel_c,
+                cv_sel_list=cvl_c,
+                h_cands=h_cands if use_cv else None,
+                desc_hard=desc_hard if use_cv else None,
+            )
+            es1_p, eh1_p = rt.recompress_rank_cube_stage2_survivors_np(
+                s2_py,
+                w_p2,
+                wv_p2,
+                wt_p2,
+                global_roots=sel_roots,
+                local_roots=sel_roots,
+                survivor_cols=surv_cols,
+                ctrl_sel=csel_p,
+                cv_sel_list=cvl_p,
+                h_cands=h_cands if use_cv else None,
+                desc_hard=desc_hard if use_cv else None,
+            )
+            assert np.array_equal(w_c2, w_p2)
+            assert np.array_equal(wv_c2, wv_p2)
+            assert float(np.max(np.abs(wt_c2 - wt_p2))) <= 1.0e-11
+            assert float(np.max(np.abs(es1_c - es1_p))) <= 1.0e-11
+            assert float(np.max(np.abs(eh1_c - eh1_p))) <= 1.0e-11
+            # Stage-0 prefix [0:k0] and unselected roots untouched.
+            assert np.array_equal(w_c2[:, :k0], w_c[:, :k0])
+            assert np.array_equal(wt_c2[:, :k0], wt_c[:, :k0])
+            if use_cv:
+                assert csel_c is not None and csel_p is not None
+                assert float(np.max(np.abs(csel_c - csel_p))) <= 1.0e-11
+                assert cvl_c is not None and cvl_p is not None
+                for g_i in sel_roots:
+                    assert float(np.max(np.abs(cvl_c[g_i] - cvl_p[g_i]))) <= 1.0e-11
+
+            # Also verify Stage-2 via (surv, h_cands, desc_hard) including non-discard Pon survivor!
+            surv_mix = [np.array([0, min(1, int(hc.size) - 1)], dtype=np.int32) for hc in h_cands]
+            surv_mix[2] = np.array([0, int(h_cands[2].size) - 1], dtype=np.int32)  # DISCARD vs PON
+            w_cm, wv_cm, wt_cm = w_c.copy(), wv_c.copy(), wt_c.copy()
+            w_pm, wv_pm, wt_pm = w_p.copy(), wv_p.copy(), wt_p.copy()
+            esm_c, ehm_c = rt.recompress_rank_cube_stage2_survivors_np(
+                s2_cpp,
+                w_cm,
+                wv_cm,
+                wt_cm,
+                global_roots=[1, 2, 5],
+                local_roots=[1, 2, 5],
+                surv=surv_mix,
+                h_cands=h_cands,
+                desc_hard=desc_hard,
+            )
+            esm_p, ehm_p = rt.recompress_rank_cube_stage2_survivors_np(
+                s2_py,
+                w_pm,
+                wv_pm,
+                wt_pm,
+                global_roots=[1, 2, 5],
+                local_roots=[1, 2, 5],
+                surv=surv_mix,
+                h_cands=h_cands,
+                desc_hard=desc_hard,
+            )
+            assert np.array_equal(w_cm, w_pm) and np.array_equal(wv_cm, wv_pm)
+            assert float(np.max(np.abs(wt_cm - wt_pm))) <= 1.0e-11
+            assert float(np.max(np.abs(esm_c - esm_p))) <= 1.0e-11
+            assert float(np.max(np.abs(ehm_c - ehm_p))) <= 1.0e-11
+
+            # Deferred Stage-1 materialization parity on remaining roots when stage0_only=True.
+            if stage0_only:
+                rem = [3, 4, 7, 9]
+                esd_c, ehd_c = rt.complete_deferred_rank_cube_stage1_np(
+                    s2_cpp, w_c2, wv_c2, wt_c2, global_roots=rem, local_roots=rem
+                )
+                esd_p, ehd_p = rt.complete_deferred_rank_cube_stage1_np(
+                    s2_py, w_p2, wv_p2, wt_p2, global_roots=rem, local_roots=rem
+                )
+                assert np.array_equal(w_c2, w_p2) and np.array_equal(wv_c2, wv_p2)
+                assert float(np.max(np.abs(wt_c2 - wt_p2))) <= 1.0e-11
+                assert float(np.max(np.abs(esd_c - esd_p))) <= 1.0e-11
+                assert float(np.max(np.abs(ehd_c - ehd_p))) <= 1.0e-11
+
+    # 2. root_uids=None parity + pure-Python (HYDRA3_DISABLE_CPP_RANK_CUBE=1) reference cross-check.
+    s2_nru_c: dict[str, object] = {}
+    s2_nru_p: dict[str, object] = {}
+    w_nc, wv_nc, wt_nc, ef_nc = rt.cube_compress_two_stage_packed_np(
+        worlds,
+        wv,
+        lw,
+        phys,
+        tok,
+        k_w,
+        seed_u64,
+        temp=temp_val,
+        shortlist_tile_faces=sl_faces,
+        shortlist_has_non_discard=hnd,
+        rank_cap_mode=True,
+        use_action_diff_features=True,
+        payoff=pay_custom,
+        stage2_ctx_out=s2_nru_c,
+        stage0_only=False,
+        root_uids=None,
+        mext=mext,
+    )
+    with monkeypatch.context() as mp_pure:
+        mp_pure.setenv("HYDRA3_DISABLE_CPP_RANK_CUBE", "1")
+        _, _, _, ef_pure = rt.cube_compress_two_stage_packed_np(
+            worlds,
+            wv,
+            lw,
+            phys,
+            tok,
+            k_w,
+            seed_u64,
+            temp=temp_val,
+            shortlist_tile_faces=sl_faces,
+            shortlist_has_non_discard=hnd,
+            rank_cap_mode=True,
+            use_action_diff_features=True,
+            payoff=pay_custom,
+            stage2_ctx_out=s2_nru_p,
+            stage0_only=False,
+            root_uids=None,
+            mext=None,
+        )
+    assert float(np.max(np.abs(ef_nc - ef_pure))) <= 1.0e-6
+    pn_nru = np.asarray(s2_nru_c["p_norm"], dtype=np.float64)
+    ca_nru = np.asarray(s2_nru_c["ctrl_all"], dtype=np.float64)
+    assert float(np.max(np.abs(pn_nru - np.asarray(s2_nru_p["p_norm"])))) <= 1.0e-11
+    assert float(np.max(np.abs(ca_nru - np.asarray(s2_nru_p["ctrl_all"])))) <= 1.0e-11
+    # Pathwise moment conservation on both Stage-0 and Stage-1 (incl. unpadded mixed root 2 -C_0).
+    for g_i in range(g_sz - 2):
+        idx_s0 = w_nc[g_i, :k0, 0, 0].astype(np.intp)
+        idx_s1 = w_nc[g_i, k0:, 0, 0].astype(np.intp)
+        w_s0 = 2.0 * wt_nc[g_i, :k0]
+        w_s1 = 2.0 * wt_nc[g_i, k0:]
+        for col in (1, 2, 3):
+            diff_v = ca_nru[g_i, :, col] - ca_nru[g_i, :, 0]
+            ex = float(pn_nru[g_i] @ diff_v)
+            assert abs(float(w_s0 @ diff_v[idx_s0]) - ex) <= 1.0e-11
+            assert abs(float(w_s1 @ diff_v[idx_s1]) - ex) <= 1.0e-11
+        if g_i == 2:
+            ex0 = float(pn_nru[2] @ (-ca_nru[2, :, 0]))
+            assert abs(float(w_s0 @ (-ca_nru[2, idx_s0, 0])) - ex0) <= 1.0e-11
+            assert abs(float(w_s1 @ (-ca_nru[2, idx_s1, 0])) - ex0) <= 1.0e-11
+    # Stage-2 without root_uids still matches C++ vs Python (via rank_cube_compress_batch) <= 1e-11.
+    s2_nru_py = {k: v for k, v in s2_nru_c.items() if k != "mext"}
+    w_s2c, wv_s2c, wt_s2c = w_nc.copy(), wv_nc.copy(), wt_nc.copy()
+    w_s2p, wv_s2p, wt_s2p = w_nc.copy(), wv_nc.copy(), wt_nc.copy()
+    sc_nru = np.array([[0, 1], [2, 3], [0, 2]], dtype=np.int32)
+    es_nc, eh_nc = rt.recompress_rank_cube_stage2_survivors_np(
+        s2_nru_c,
+        w_s2c,
+        wv_s2c,
+        wt_s2c,
+        global_roots=[0, 1, 2],
+        local_roots=[0, 1, 2],
+        survivor_cols=sc_nru,
+    )
+    es_np, eh_np = rt.recompress_rank_cube_stage2_survivors_np(
+        s2_nru_py,
+        w_s2p,
+        wv_s2p,
+        wt_s2p,
+        global_roots=[0, 1, 2],
+        local_roots=[0, 1, 2],
+        survivor_cols=sc_nru,
+    )
+    assert np.array_equal(w_s2c, w_s2p) and np.array_equal(wv_s2c, wv_s2p)
+    assert float(np.max(np.abs(wt_s2c - wt_s2p))) <= 1.0e-11
+    assert float(np.max(np.abs(es_nc - es_np))) <= 1.0e-11
+    assert float(np.max(np.abs(eh_nc - eh_np))) <= 1.0e-11
