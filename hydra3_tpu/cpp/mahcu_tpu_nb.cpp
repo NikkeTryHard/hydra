@@ -6509,6 +6509,469 @@ nb::dict rank_cube_compress_batch_py(
     return out;
 }
 
+inline const std::uint8_t* parse_rank_cube_u8_or_bool_1d_opt(
+    const nb::object& obj,
+    std::size_t expected_len,
+    const char* fn_name,
+    const char* arg_name,
+    nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>& hold
+) {
+    if (obj.is_none()) {
+        return nullptr;
+    }
+    hold = nb::cast<nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>>(obj);
+    if (hold.ndim() != 1U || hold.shape(0) != expected_len) {
+        throw std::invalid_argument(
+            std::string(fn_name) + ": " + arg_name + " must have 1D shape matching batch length"
+        );
+    }
+    const auto dt = hold.dtype();
+    const bool ok_u8_or_bool = (dt.lanes == 1U) && (dt.bits == 8U) &&
+        (dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::UInt) ||
+         dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Bool));
+    if (!ok_u8_or_bool) {
+        throw std::invalid_argument(
+            std::string(fn_name) + ": " + arg_name + " must have scalar uint8 or bool dtype"
+        );
+    }
+    return (expected_len > 0U) ? static_cast<const std::uint8_t*>(hold.data()) : nullptr;
+}
+
+inline const std::uint8_t* require_rank_cube_u8_or_bool_2d(
+    const RankCubeMaskNd& arr,
+    std::size_t d0,
+    std::size_t d1,
+    const char* fn_name,
+    const char* arg_name
+) {
+    if (arr.shape(0) != d0 || arr.shape(1) != d1) {
+        throw std::invalid_argument(std::string(fn_name) + ": " + arg_name + " shape mismatch");
+    }
+    const auto dt = arr.dtype();
+    const bool ok_u8_or_bool = (dt.lanes == 1U) && (dt.bits == 8U) &&
+        (dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::UInt) ||
+         dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Bool));
+    if (!ok_u8_or_bool) {
+        throw std::invalid_argument(
+            std::string(fn_name) + ": " + arg_name + " must have scalar uint8 or bool dtype"
+        );
+    }
+    return (d0 > 0U && d1 > 0U) ? static_cast<const std::uint8_t*>(arr.data()) : nullptr;
+}
+
+nb::dict rank_cube_action_diff_stage0_batch_py(
+    nb::ndarray<const std::uint8_t, nb::shape<-1, -1, 4, 37>, nb::c_contig, nb::device::cpu> w_raw,
+    RankCubeMaskNd wv_raw,
+    nb::ndarray<const double, nb::shape<-1, -1>, nb::c_contig, nb::device::cpu> lw_final,
+    nb::ndarray<const std::uint32_t, nb::shape<-1, -1, 3, 4>, nb::c_contig, nb::device::cpu>
+        phys_u32,
+    nb::ndarray<const std::uint16_t, nb::shape<-1, 39, 128>, nb::c_contig, nb::device::cpu> tok_h,
+    nb::ndarray<const std::int32_t, nb::shape<-1, -1>, nb::c_contig, nb::device::cpu> sl_faces,
+    nb::ndarray<nb::ro, nb::shape<4>, nb::c_contig, nb::device::cpu> payoff,
+    std::int32_t k0,
+    std::int32_t k1,
+    std::uint64_t seed,
+    const nb::object& has_non_discard,
+    const nb::object& root_uids,
+    double temp,
+    double tol,
+    std::int32_t prefix_k,
+    bool rank_cap_mode,
+    bool stage0_only,
+    bool return_idx,
+    std::int32_t num_threads
+) {
+    constexpr auto kMaxInt = static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
+    const std::size_t gu = w_raw.shape(0);
+    const std::size_t ku = w_raw.shape(1);
+    const std::size_t mu = sl_faces.shape(1);
+    if (gu > kMaxInt || mu > kMaxInt) {
+        throw std::invalid_argument("rank_cube_action_diff_stage0_batch: G or M_sl exceeds int32");
+    }
+    if (ku > static_cast<std::size_t>(hydra3::tpu::v8::kMaxRankCubeWorlds)) {
+        throw std::invalid_argument(
+            "rank_cube_action_diff_stage0_batch: K_prop must satisfy 0 <= K_prop <= 256"
+        );
+    }
+    if (lw_final.shape(0) != gu || lw_final.shape(1) != ku) {
+        throw std::invalid_argument(
+            "rank_cube_action_diff_stage0_batch: lw_final must have shape (G, K_prop)"
+        );
+    }
+    if (phys_u32.shape(0) != gu || phys_u32.shape(1) != ku) {
+        throw std::invalid_argument(
+            "rank_cube_action_diff_stage0_batch: phys_u32 must have shape (G, K_prop, 3, 4)"
+        );
+    }
+    if (tok_h.shape(0) != gu) {
+        throw std::invalid_argument(
+            "rank_cube_action_diff_stage0_batch: tok_h must have shape (G, 39, 128)"
+        );
+    }
+    if (sl_faces.shape(0) != gu) {
+        throw std::invalid_argument(
+            "rank_cube_action_diff_stage0_batch: sl_faces must have shape (G, M_sl)"
+        );
+    }
+    if (k0 < 1 || k0 > hydra3::tpu::v8::kMaxRankCubeTarget) {
+        throw std::invalid_argument(
+            "rank_cube_action_diff_stage0_batch: k0 must satisfy 1 <= k0 <= 128"
+        );
+    }
+    if (k1 < 0 || k1 > hydra3::tpu::v8::kMaxRankCubeTarget) {
+        throw std::invalid_argument(
+            "rank_cube_action_diff_stage0_batch: k1 must satisfy 0 <= k1 <= 128"
+        );
+    }
+    if (!std::isfinite(temp)) {
+        throw std::invalid_argument("rank_cube_action_diff_stage0_batch: temp must be finite");
+    }
+    if (!std::isfinite(tol) || tol <= 0.0) {
+        throw std::invalid_argument(
+            "rank_cube_action_diff_stage0_batch: tol must be finite and > 0"
+        );
+    }
+    if (prefix_k < 1) {
+        throw std::invalid_argument("rank_cube_action_diff_stage0_batch: prefix_k must be >= 1");
+    }
+    if (num_threads < 0) {
+        throw std::invalid_argument("rank_cube_action_diff_stage0_batch: num_threads must be >= 0");
+    }
+
+    const std::uint8_t* wv_ptr = require_rank_cube_u8_or_bool_2d(
+        wv_raw,
+        gu,
+        ku,
+        "rank_cube_action_diff_stage0_batch",
+        "wv_raw"
+    );
+    nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> h_hnd;
+    const std::uint8_t* hnd_ptr = parse_rank_cube_u8_or_bool_1d_opt(
+        has_non_discard,
+        gu,
+        "rank_cube_action_diff_stage0_batch",
+        "has_non_discard",
+        h_hnd
+    );
+    nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> h_ruids;
+    const std::uint64_t* ruids_ptr =
+        parse_opt_root_seeds_u64(root_uids, gu, "rank_cube_action_diff_stage0_batch", h_ruids);
+
+    hydra3::tpu::v8::RankCubeStage0Config cfg{};
+    cfg.temp = temp;
+    cfg.tol = tol;
+    const auto pdt = payoff.dtype();
+    if (pdt.lanes == 1U && pdt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Float) &&
+        pdt.bits == 32U) {
+        const auto* pf = static_cast<const float*>(payoff.data());
+        for (int i = 0; i < 4; ++i) {
+            cfg.payoff[i] = static_cast<double>(pf[i]);
+        }
+    } else if (
+        pdt.lanes == 1U && pdt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Float) &&
+        pdt.bits == 64U
+    ) {
+        const auto* pd = static_cast<const double*>(payoff.data());
+        for (int i = 0; i < 4; ++i) {
+            cfg.payoff[i] = pd[i];
+        }
+    } else {
+        throw std::invalid_argument(
+            "rank_cube_action_diff_stage0_batch: payoff must have float32 or float64 dtype"
+        );
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (!std::isfinite(cfg.payoff[i])) {
+            throw std::invalid_argument(
+                "rank_cube_action_diff_stage0_batch: payoff entries must be finite"
+            );
+        }
+    }
+    cfg.k0 = k0;
+    cfg.k1 = k1;
+    cfg.prefix_k = prefix_k;
+    cfg.seed = seed;
+    cfg.rank_cap_mode = rank_cap_mode;
+    cfg.stage0_only = stage0_only;
+
+    const auto tot_u = static_cast<std::size_t>(k0) + static_cast<std::size_t>(k1);
+    auto worlds_buf =
+        std::make_unique<std::uint8_t[]>(std::max<std::size_t>(1U, gu * tot_u * 148U));
+    auto wv_buf = std::make_unique<std::uint8_t[]>(std::max<std::size_t>(1U, gu * tot_u));
+    auto weights_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu * tot_u));
+    auto p_norm_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu * ku));
+    auto ctrl_all_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu * ku * mu));
+    auto ess_frac_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu));
+    auto ess_slot0_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu));
+    auto ess_hid0_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu));
+    std::unique_ptr<std::int32_t[]> idx_buf;
+    if (return_idx) {
+        idx_buf = std::make_unique<std::int32_t[]>(std::max<std::size_t>(1U, gu * tot_u));
+    }
+
+    if (gu > 0U) {
+        hydra3::tpu::v8::RankCubeStage0Inputs in{};
+        in.w_raw = (ku > 0U) ? w_raw.data() : nullptr;
+        in.wv_raw = wv_ptr;
+        in.lw_final = (ku > 0U) ? lw_final.data() : nullptr;
+        in.phys_u32 = (ku > 0U) ? phys_u32.data() : nullptr;
+        in.tok_h = tok_h.data();
+        in.sl_faces = (mu > 0U) ? sl_faces.data() : nullptr;
+        in.has_non_discard = hnd_ptr;
+        in.root_uids = ruids_ptr;
+        in.G = static_cast<std::int32_t>(gu);
+        in.K_prop = static_cast<std::int32_t>(ku);
+        in.M_sl = static_cast<std::int32_t>(mu);
+
+        hydra3::tpu::v8::RankCubeStage0Outputs out{};
+        out.worlds_out = worlds_buf.get();
+        out.wv_out = wv_buf.get();
+        out.weights_out = weights_buf.get();
+        out.p_norm_out = (ku > 0U) ? p_norm_buf.get() : nullptr;
+        out.ctrl_all_out = (ku > 0U && mu > 0U) ? ctrl_all_buf.get() : nullptr;
+        out.ess_frac_out = ess_frac_buf.get();
+        out.ess_slot0_out = ess_slot0_buf.get();
+        out.ess_hid0_out = ess_hid0_buf.get();
+        out.idx_out = return_idx ? idx_buf.get() : nullptr;
+
+        nb::gil_scoped_release release;
+        hydra3::tpu::v8::rank_cube_action_diff_stage0_batch(in, cfg, out, num_threads);
+    }
+
+    nb::dict res;
+    res["worlds"] = wrap_owned_nd(worlds_buf, {gu, tot_u, 4U, 37U});
+    res["wv"] = wrap_owned_nd(wv_buf, {gu, tot_u});
+    res["weights"] = wrap_owned_nd(weights_buf, {gu, tot_u});
+    res["p_norm"] = wrap_owned_nd(p_norm_buf, {gu, ku});
+    res["ctrl_all"] = wrap_owned_nd(ctrl_all_buf, {gu, ku, mu});
+    res["ess_frac"] = wrap_owned_nd(ess_frac_buf, {gu});
+    res["ess_slot0"] = wrap_owned_nd(ess_slot0_buf, {gu});
+    res["ess_hid0"] = wrap_owned_nd(ess_hid0_buf, {gu});
+    if (return_idx) {
+        res["idx"] = wrap_owned_nd(idx_buf, {gu, tot_u});
+    }
+    return res;
+}
+
+nb::dict rank_cube_recompress_stage2_batch_py(
+    nb::ndarray<const std::uint8_t, nb::shape<-1, -1, 4, 37>, nb::c_contig, nb::device::cpu> w_raw,
+    RankCubeMaskNd wv_raw,
+    nb::ndarray<const double, nb::shape<-1, -1>, nb::c_contig, nb::device::cpu> p_norm,
+    nb::ndarray<const double, nb::shape<-1, -1, -1>, nb::c_contig, nb::device::cpu> ctrl_all,
+    nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> global_roots,
+    nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu> local_roots,
+    nb::ndarray<const std::int32_t, nb::shape<-1, 2>, nb::c_contig, nb::device::cpu> surv_cols,
+    nb::ndarray<std::uint8_t, nb::shape<-1, -1, 4, 37>, nb::c_contig, nb::device::cpu> worlds_inout,
+    nb::ndarray<nb::shape<-1, -1>, nb::c_contig, nb::device::cpu> wv_inout,
+    nb::ndarray<double, nb::shape<-1, -1>, nb::c_contig, nb::device::cpu> weights_inout,
+    std::int32_t k0,
+    std::int32_t k1,
+    const nb::object& root_seeds,
+    std::uint64_t seed,
+    const nb::object& valid_mask,
+    double tol,
+    bool return_idx1,
+    std::int32_t num_threads
+) {
+    constexpr auto kMaxInt = static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
+    const std::size_t g_loc_u = w_raw.shape(0);
+    const std::size_t ku = w_raw.shape(1);
+    const std::size_t mu = ctrl_all.shape(2);
+    const std::size_t n_sel_u = global_roots.shape(0);
+    const std::size_t g_glob_u = worlds_inout.shape(0);
+    if (g_loc_u > kMaxInt || g_glob_u > kMaxInt || mu > kMaxInt || n_sel_u > kMaxInt) {
+        throw std::invalid_argument(
+            "rank_cube_recompress_stage2_batch: dimension exceeds int32 range"
+        );
+    }
+    if (ku > static_cast<std::size_t>(hydra3::tpu::v8::kMaxRankCubeWorlds)) {
+        throw std::invalid_argument(
+            "rank_cube_recompress_stage2_batch: K_prop must satisfy 0 <= K_prop <= 256"
+        );
+    }
+    if (n_sel_u > 0U && ku == 0U) {
+        throw std::invalid_argument(
+            "rank_cube_recompress_stage2_batch: K_prop must be >= 1 when n_sel > 0"
+        );
+    }
+    if (k0 < 0 || k1 < 1 || k1 > hydra3::tpu::v8::kMaxRankCubeTarget) {
+        throw std::invalid_argument(
+            "rank_cube_recompress_stage2_batch: require k0 >= 0 and 1 <= k1 <= 128"
+        );
+    }
+    const auto tot_u = static_cast<std::size_t>(k0) + static_cast<std::size_t>(k1);
+    if (p_norm.shape(0) != g_loc_u || p_norm.shape(1) != ku) {
+        throw std::invalid_argument(
+            "rank_cube_recompress_stage2_batch: p_norm must have shape (G_ctx, K_prop)"
+        );
+    }
+    if (ctrl_all.shape(0) != g_loc_u || ctrl_all.shape(1) != ku) {
+        throw std::invalid_argument(
+            "rank_cube_recompress_stage2_batch: ctrl_all must have shape (G_ctx, K_prop, M_sl)"
+        );
+    }
+    if (local_roots.shape(0) != n_sel_u || surv_cols.shape(0) != n_sel_u) {
+        throw std::invalid_argument(
+            "rank_cube_recompress_stage2_batch: local_roots and surv_cols must match n_sel"
+        );
+    }
+    if (worlds_inout.shape(1) != tot_u || wv_inout.shape(0) != g_glob_u ||
+        wv_inout.shape(1) != tot_u || weights_inout.shape(0) != g_glob_u ||
+        weights_inout.shape(1) != tot_u) {
+        throw std::invalid_argument(
+            "rank_cube_recompress_stage2_batch: inout arrays must have shape (G_all, k0 + k1, ...)"
+        );
+    }
+    const auto wv_io_dt = wv_inout.dtype();
+    const bool ok_wv_io = (wv_io_dt.lanes == 1U) && (wv_io_dt.bits == 8U) &&
+        (wv_io_dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::UInt) ||
+         wv_io_dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Bool));
+    if (!ok_wv_io) {
+        throw std::invalid_argument(
+            "rank_cube_recompress_stage2_batch: wv_inout must have writable uint8 or bool dtype"
+        );
+    }
+    if (!std::isfinite(tol) || tol <= 0.0) {
+        throw std::invalid_argument(
+            "rank_cube_recompress_stage2_batch: tol must be finite and > 0"
+        );
+    }
+    if (num_threads < 0) {
+        throw std::invalid_argument("rank_cube_recompress_stage2_batch: num_threads must be >= 0");
+    }
+
+    const std::uint8_t* wv_raw_ptr = require_rank_cube_u8_or_bool_2d(
+        wv_raw,
+        g_loc_u,
+        ku,
+        "rank_cube_recompress_stage2_batch",
+        "wv_raw"
+    );
+    nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> h_rseeds;
+    const std::uint64_t* rseeds_ptr = parse_opt_root_seeds_u64(
+        root_seeds,
+        n_sel_u,
+        "rank_cube_recompress_stage2_batch",
+        h_rseeds
+    );
+
+    nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> h_vm;
+    std::vector<std::uint8_t> expanded_vm;
+    const std::uint8_t* vm_ptr = nullptr;
+    if (!valid_mask.is_none()) {
+        h_vm = nb::cast<nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu>>(valid_mask);
+        const auto vdt = h_vm.dtype();
+        const bool ok_vm = (vdt.lanes == 1U) && (vdt.bits == 8U) &&
+            (vdt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::UInt) ||
+             vdt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Bool));
+        if (!ok_vm) {
+            throw std::invalid_argument(
+                "rank_cube_recompress_stage2_batch: valid_mask must have scalar uint8 or bool dtype"
+            );
+        }
+        if (h_vm.ndim() == 2U && h_vm.shape(0) == g_loc_u && h_vm.shape(1) == ku) {
+            vm_ptr =
+                (g_loc_u > 0U && ku > 0U) ? static_cast<const std::uint8_t*>(h_vm.data()) : nullptr;
+        } else if (h_vm.ndim() == 1U && h_vm.shape(0) == g_loc_u) {
+            if (g_loc_u > 0U && ku > 0U) {
+                const auto* vm1 = static_cast<const std::uint8_t*>(h_vm.data());
+                expanded_vm.resize(g_loc_u * ku);
+                for (std::size_t g = 0U; g < g_loc_u; ++g) {
+                    const bool g_ok = vm1[g] != 0U;
+                    for (std::size_t k = 0U; k < ku; ++k) {
+                        const std::size_t idx = g * ku + k;
+                        expanded_vm[idx] =
+                            (g_ok && (wv_raw_ptr == nullptr || wv_raw_ptr[idx] != 0U))
+                            ? std::uint8_t{1}
+                            : std::uint8_t{0};
+                    }
+                }
+                vm_ptr = expanded_vm.data();
+            }
+        } else {
+            throw std::invalid_argument(
+                "rank_cube_recompress_stage2_batch: valid_mask must have shape (G_ctx, K_prop) or "
+                "(G_ctx,)"
+            );
+        }
+    }
+
+    if (n_sel_u > 0U) {
+        const auto* gr = global_roots.data();
+        std::vector<std::uint8_t> seen;
+        if (n_sel_u > 1U) {
+            seen.assign(g_glob_u, std::uint8_t{0});
+        }
+        for (std::size_t i = 0U; i < n_sel_u; ++i) {
+            const std::int32_t gi = gr[i];
+            if (gi < 0 || static_cast<std::size_t>(gi) >= g_glob_u) {
+                throw std::out_of_range(
+                    "rank_cube_recompress_stage2_batch: global_roots entry out of [0, G_all)"
+                );
+            }
+            if (n_sel_u > 1U && seen[static_cast<std::size_t>(gi)]++ != 0U) {
+                throw std::invalid_argument(
+                    "rank_cube_recompress_stage2_batch: duplicate global_roots entry"
+                );
+            }
+        }
+    }
+
+    const auto k1u = static_cast<std::size_t>(k1);
+    auto ess_slot1_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, n_sel_u));
+    auto ess_hid1_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, n_sel_u));
+    std::unique_ptr<std::int32_t[]> idx1_buf;
+    if (return_idx1) {
+        idx1_buf = std::make_unique<std::int32_t[]>(std::max<std::size_t>(1U, n_sel_u * k1u));
+    }
+
+    if (n_sel_u > 0U) {
+        hydra3::tpu::v8::RankCubeStage2RecompInput in{};
+        in.w_raw = (g_loc_u > 0U) ? w_raw.data() : nullptr;
+        in.wv_raw = wv_raw_ptr;
+        in.p_norm = (g_loc_u > 0U) ? p_norm.data() : nullptr;
+        in.ctrl_all = (g_loc_u > 0U && mu > 0U) ? ctrl_all.data() : nullptr;
+        in.global_roots = global_roots.data();
+        in.local_roots = local_roots.data();
+        in.surv_cols = surv_cols.data();
+        in.root_seeds = rseeds_ptr;
+        in.n_sel = static_cast<std::int32_t>(n_sel_u);
+        in.K_prop = static_cast<std::int32_t>(ku);
+        in.M_sl = static_cast<std::int32_t>(mu);
+        in.k0 = k0;
+        in.k1 = k1;
+        in.G_global = static_cast<std::int32_t>(g_glob_u);
+        in.G_local = static_cast<std::int32_t>(g_loc_u);
+        in.seed = seed;
+        in.valid_mask = vm_ptr;
+
+        auto* w_io = (g_glob_u > 0U) ? worlds_inout.data() : nullptr;
+        auto* wv_io = (g_glob_u > 0U) ? static_cast<std::uint8_t*>(wv_inout.data()) : nullptr;
+        auto* wt_io = (g_glob_u > 0U) ? weights_inout.data() : nullptr;
+
+        nb::gil_scoped_release release;
+        hydra3::tpu::v8::rank_cube_recompress_stage2_batch(
+            in,
+            w_io,
+            wv_io,
+            wt_io,
+            tol,
+            num_threads,
+            ess_slot1_buf.get(),
+            ess_hid1_buf.get(),
+            return_idx1 ? idx1_buf.get() : nullptr
+        );
+    }
+
+    nb::dict res;
+    res["ess_slot1"] = wrap_owned_nd(ess_slot1_buf, {n_sel_u});
+    res["ess_hid1"] = wrap_owned_nd(ess_hid1_buf, {n_sel_u});
+    if (return_idx1) {
+        res["idx1"] = wrap_owned_nd(idx1_buf, {n_sel_u, k1u});
+    }
+    return res;
+}
+
 using WfSwapInitNd = nb::ndarray<nb::ro, nb::shape<-1, -1, -1, -1>, nb::c_contig, nb::device::cpu>;
 using WfSwapRootNd = nb::ndarray<nb::ro, nb::shape<-1, -1, -1>, nb::c_contig, nb::device::cpu>;
 
@@ -11021,6 +11484,59 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         "Compress [G, K] world distributions to [G, k_target] using C++23 AVX-512 batched "
         "Rank-Cap Box-Split Tille Cube compression (Deep Report #6 s14.2, Lean #113 & #169) "
         "with GIL released."
+    );
+
+    m.def(
+        "rank_cube_action_diff_stage0_batch",
+        &rank_cube_action_diff_stage0_batch_py,
+        nb::arg("w_raw"),
+        nb::arg("wv_raw"),
+        nb::arg("lw_final"),
+        nb::arg("phys_u32"),
+        nb::arg("tok_h"),
+        nb::arg("sl_faces"),
+        nb::arg("payoff"),
+        nb::arg("k0"),
+        nb::arg("k1"),
+        nb::arg("seed"),
+        nb::kw_only(),
+        nb::arg("has_non_discard") = nb::none(),
+        nb::arg("root_uids") = nb::none(),
+        nb::arg("temp") = 1.0,
+        nb::arg("tol") = 1.0e-12,
+        nb::arg("prefix_k") = 16,
+        nb::arg("rank_cap_mode") = true,
+        nb::arg("stage0_only") = true,
+        nb::arg("return_idx") = false,
+        nb::arg("num_threads") = 0,
+        "Fused C++23 masked softmax + sparse action-diff settlement controls + Stage-0 (and "
+        "optional Stage-1) Rank-Cube compression across G roots with GIL released."
+    );
+
+    m.def(
+        "rank_cube_recompress_stage2_batch",
+        &rank_cube_recompress_stage2_batch_py,
+        nb::arg("w_raw"),
+        nb::arg("wv_raw"),
+        nb::arg("p_norm"),
+        nb::arg("ctrl_all"),
+        nb::arg("global_roots"),
+        nb::arg("local_roots"),
+        nb::arg("surv_cols"),
+        nb::arg("worlds_inout").noconvert(),
+        nb::arg("wv_inout").noconvert(),
+        nb::arg("weights_inout").noconvert(),
+        nb::arg("k0"),
+        nb::arg("k1"),
+        nb::kw_only(),
+        nb::arg("root_seeds") = nb::none(),
+        nb::arg("seed") = 0ULL,
+        nb::arg("valid_mask") = nb::none(),
+        nb::arg("tol") = 1.0e-12,
+        nb::arg("return_idx1") = false,
+        nb::arg("num_threads") = 0,
+        "In-place C++23 Stage-2 pair-contrast Rank-Cube recompression into [k0..k0+k1) across "
+        "n_sel surviving roots with GIL released."
     );
 
     m.def(
