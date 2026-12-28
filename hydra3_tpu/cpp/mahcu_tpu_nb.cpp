@@ -33,6 +33,7 @@
 #include "v8_bernoulli_ep_batch.hpp"
 #include "v8_defensive_mis_sampler.hpp"
 #include "v8_rank_cube_batch.hpp"
+#include "v8_search_select_batch.hpp"
 #include "v8_wf_swap_rejuv.hpp"
 #ifdef HYDRA3_HAS_BC_RUST
 #include "mahcu_tpu_bc.hpp"
@@ -6972,6 +6973,333 @@ nb::dict rank_cube_recompress_stage2_batch_py(
     return res;
 }
 
+using SearchSelF64_2D = nb::ndarray<const double, nb::shape<-1, -1>, nb::c_contig, nb::device::cpu>;
+using SearchSelF64_3D =
+    nb::ndarray<const double, nb::shape<-1, -1, -1>, nb::c_contig, nb::device::cpu>;
+using SearchSelF64_4D =
+    nb::ndarray<const double, nb::shape<-1, 3, -1, -1>, nb::c_contig, nb::device::cpu>;
+using SearchSelI32_1D =
+    nb::ndarray<const std::int32_t, nb::shape<-1>, nb::c_contig, nb::device::cpu>;
+using SearchSelI32_2D =
+    nb::ndarray<const std::int32_t, nb::shape<-1, -1>, nb::c_contig, nb::device::cpu>;
+
+struct ParsedSearchSelectHolders {
+    SearchSelF64_4D q_opps;
+    SearchSelF64_2D cv_mean;
+    SearchSelF64_3D cv_worlds;
+    nb::ndarray<nb::ro, nb::c_contig, nb::device::cpu> root_seeds;
+};
+
+inline hydra3::tpu::v8::SearchSelectBatchView parse_search_select_view(
+    const SearchSelF64_2D& log_pi,
+    const SearchSelF64_3D& q_acc,
+    const SearchSelF64_2D& weights,
+    const SearchSelI32_2D& surv_in,
+    const SearchSelI32_1D& surv_cnt,
+    const SearchSelI32_1D& k_used,
+    const nb::object& q_opps_acc,
+    const nb::object& cv_mean,
+    const nb::object& cv_worlds,
+    const nb::object& root_seeds,
+    bool require_q_opps,
+    const char* fn_name,
+    ParsedSearchSelectHolders& hold
+) {
+    constexpr auto kMaxInt = static_cast<std::size_t>(std::numeric_limits<int>::max());
+    const std::size_t gu = log_pi.shape(0);
+    const std::size_t mu = log_pi.shape(1);
+    const std::size_t ku = q_acc.shape(2);
+    if (gu > kMaxInt || mu > kMaxInt || ku > kMaxInt) {
+        throw std::invalid_argument(std::string(fn_name) + ": tensor dimensions exceed int32");
+    }
+    if (q_acc.shape(0) != gu || q_acc.shape(1) != mu) {
+        throw std::invalid_argument(
+            std::string(fn_name) + ": q_acc must have shape (G, M_max, K_tot)"
+        );
+    }
+    if (weights.shape(0) != gu || weights.shape(1) != ku) {
+        throw std::invalid_argument(std::string(fn_name) + ": weights must have shape (G, K_tot)");
+    }
+    if (surv_in.shape(0) != gu || surv_in.shape(1) != mu) {
+        throw std::invalid_argument(std::string(fn_name) + ": surv_in must have shape (G, M_max)");
+    }
+    if (surv_cnt.shape(0) != gu || k_used.shape(0) != gu) {
+        throw std::invalid_argument(
+            std::string(fn_name) + ": surv_cnt and k_used must have shape (G,)"
+        );
+    }
+    if (cv_mean.is_none() != cv_worlds.is_none()) {
+        throw std::invalid_argument(
+            std::string(fn_name) + ": cv_mean and cv_worlds must both be provided or both be None"
+        );
+    }
+    if (require_q_opps && q_opps_acc.is_none()) {
+        throw std::invalid_argument(
+            std::string(fn_name) +
+            ": q_opps_acc is required when mp_pikl_leak_weight > 0 or margin_gate_tau_m >= 0"
+        );
+    }
+
+    const double* q_opps_ptr = nullptr;
+    if (!q_opps_acc.is_none()) {
+        hold.q_opps = nb::cast<SearchSelF64_4D>(q_opps_acc);
+        if (hold.q_opps.shape(0) != gu || hold.q_opps.shape(2) != mu ||
+            hold.q_opps.shape(3) != ku) {
+            throw std::invalid_argument(
+                std::string(fn_name) + ": q_opps_acc must have shape (G, 3, M_max, K_tot)"
+            );
+        }
+        q_opps_ptr = (gu > 0U && mu > 0U && ku > 0U) ? hold.q_opps.data() : nullptr;
+    }
+
+    const double* cv_mean_ptr = nullptr;
+    const double* cv_worlds_ptr = nullptr;
+    if (!cv_mean.is_none()) {
+        hold.cv_mean = nb::cast<SearchSelF64_2D>(cv_mean);
+        hold.cv_worlds = nb::cast<SearchSelF64_3D>(cv_worlds);
+        if (hold.cv_mean.shape(0) != gu || hold.cv_mean.shape(1) != mu ||
+            hold.cv_worlds.shape(0) != gu || hold.cv_worlds.shape(1) != mu ||
+            hold.cv_worlds.shape(2) != ku) {
+            throw std::invalid_argument(
+                std::string(fn_name) +
+                ": cv_mean must have shape (G, M_max) and cv_worlds (G, M_max, K_tot)"
+            );
+        }
+        cv_mean_ptr = (gu > 0U && mu > 0U) ? hold.cv_mean.data() : nullptr;
+        cv_worlds_ptr = (gu > 0U && mu > 0U && ku > 0U) ? hold.cv_worlds.data() : nullptr;
+    }
+
+    const std::uint64_t* rseeds_ptr =
+        parse_opt_root_seeds_u64(root_seeds, gu, fn_name, hold.root_seeds);
+
+    hydra3::tpu::v8::SearchSelectBatchView view{};
+    view.log_pi = (gu > 0U && mu > 0U) ? log_pi.data() : nullptr;
+    view.q_acc = (gu > 0U && mu > 0U && ku > 0U) ? q_acc.data() : nullptr;
+    view.q_opps_acc = q_opps_ptr;
+    view.weights = (gu > 0U && ku > 0U) ? weights.data() : nullptr;
+    view.cv_mean = cv_mean_ptr;
+    view.cv_worlds = cv_worlds_ptr;
+    view.surv_in = (gu > 0U && mu > 0U) ? surv_in.data() : nullptr;
+    view.surv_cnt = (gu > 0U) ? surv_cnt.data() : nullptr;
+    view.k_used = (gu > 0U) ? k_used.data() : nullptr;
+    view.root_seeds = rseeds_ptr;
+    view.G = static_cast<int>(gu);
+    view.M_max = static_cast<int>(mu);
+    view.K_tot = static_cast<int>(ku);
+    return view;
+}
+
+nb::tuple select_halving_survivors_batch_f64_py(
+    SearchSelF64_2D log_pi,
+    SearchSelF64_3D q_acc,
+    SearchSelF64_2D weights,
+    SearchSelI32_2D surv_in,
+    SearchSelI32_1D surv_cnt,
+    SearchSelI32_1D k_used,
+    const nb::object& q_opps_acc,
+    const nb::object& cv_mean,
+    const nb::object& cv_worlds,
+    double tau,
+    double prior_kl_floor,
+    double mp_pikl_leak_weight,
+    double margin_gate_tau_m,
+    int keep_k,
+    bool pin_incumbent,
+    int num_threads
+) {
+    static constexpr const char* kFn = "select_halving_survivors_batch_f64";
+    if (!std::isfinite(tau) || tau < 0.0) {
+        throw std::invalid_argument(std::string(kFn) + ": tau must be finite and >= 0");
+    }
+    if (!std::isfinite(prior_kl_floor) || prior_kl_floor > 0.0) {
+        throw std::invalid_argument(std::string(kFn) + ": prior_kl_floor must be finite and <= 0");
+    }
+    if (!std::isfinite(mp_pikl_leak_weight) || mp_pikl_leak_weight < 0.0) {
+        throw std::invalid_argument(
+            std::string(kFn) + ": mp_pikl_leak_weight must be finite and >= 0"
+        );
+    }
+    if (!std::isfinite(margin_gate_tau_m)) {
+        throw std::invalid_argument(std::string(kFn) + ": margin_gate_tau_m must be finite");
+    }
+    if (mp_pikl_leak_weight > 0.0 && margin_gate_tau_m >= 0.0) {
+        throw std::invalid_argument(
+            std::string(kFn) +
+            ": mp_pikl_leak_weight (> 0) and margin_gate_tau_m (>= 0) are mutually exclusive"
+        );
+    }
+    if (keep_k < 1) {
+        throw std::invalid_argument(std::string(kFn) + ": keep_k must be >= 1");
+    }
+    if (num_threads < 0) {
+        throw std::invalid_argument(std::string(kFn) + ": num_threads must be >= 0");
+    }
+
+    ParsedSearchSelectHolders hold{};
+    const bool need_opps = (mp_pikl_leak_weight > 0.0) || (margin_gate_tau_m >= 0.0);
+    const auto view = parse_search_select_view(
+        log_pi,
+        q_acc,
+        weights,
+        surv_in,
+        surv_cnt,
+        k_used,
+        q_opps_acc,
+        cv_mean,
+        cv_worlds,
+        nb::none(),
+        need_opps,
+        kFn,
+        hold
+    );
+
+    const std::size_t gu = log_pi.shape(0);
+    const std::size_t mu = log_pi.shape(1);
+    auto surv_out_buf = std::make_unique<std::int32_t[]>(std::max<std::size_t>(1U, gu * mu));
+    auto surv_cnt_buf = std::make_unique<std::int32_t[]>(std::max<std::size_t>(1U, gu));
+    if (gu > 0U && mu == 0U) {
+        std::fill_n(surv_cnt_buf.get(), gu, std::int32_t{0});
+    } else if (gu > 0U) {
+        hydra3::tpu::v8::SearchSelectConfig cfg{};
+        cfg.tau = tau;
+        cfg.prior_kl_floor = prior_kl_floor;
+        cfg.mp_pikl_leak_weight = mp_pikl_leak_weight;
+        cfg.margin_gate_tau_m = margin_gate_tau_m;
+        cfg.keep_k = keep_k;
+        cfg.pin_incumbent = pin_incumbent;
+
+        nb::gil_scoped_release release;
+        hydra3::tpu::v8::select_halving_survivors_batch_f64(
+            view,
+            cfg,
+            surv_out_buf.get(),
+            surv_cnt_buf.get(),
+            num_threads
+        );
+    }
+    return nb::make_tuple(wrap_owned_nd(surv_out_buf, {gu, mu}), wrap_owned_nd(surv_cnt_buf, {gu}));
+}
+
+nb::dict select_final_actions_batch_f64_py(
+    SearchSelF64_2D log_pi,
+    SearchSelF64_3D q_acc,
+    SearchSelF64_2D weights,
+    SearchSelI32_2D surv_in,
+    SearchSelI32_1D surv_cnt,
+    SearchSelI32_1D k_used,
+    const nb::object& q_opps_acc,
+    const nb::object& cv_mean,
+    const nb::object& cv_worlds,
+    const nb::object& root_seeds,
+    double tau,
+    double prior_kl_floor,
+    double mp_pikl_tau,
+    double mp_pikl_leak_weight,
+    double margin_gate_tau_m,
+    double ggse_eps,
+    bool mp_pikl_deterministic,
+    int num_threads
+) {
+    static constexpr const char* kFn = "select_final_actions_batch_f64";
+    if (!std::isfinite(tau) || tau < 0.0) {
+        throw std::invalid_argument(std::string(kFn) + ": tau must be finite and >= 0");
+    }
+    if (!std::isfinite(prior_kl_floor) || prior_kl_floor > 0.0) {
+        throw std::invalid_argument(std::string(kFn) + ": prior_kl_floor must be finite and <= 0");
+    }
+    if (!std::isfinite(mp_pikl_tau) || mp_pikl_tau < 0.0) {
+        throw std::invalid_argument(std::string(kFn) + ": mp_pikl_tau must be finite and >= 0");
+    }
+    if (!std::isfinite(mp_pikl_leak_weight) || mp_pikl_leak_weight < 0.0) {
+        throw std::invalid_argument(
+            std::string(kFn) + ": mp_pikl_leak_weight must be finite and >= 0"
+        );
+    }
+    if (!std::isfinite(margin_gate_tau_m)) {
+        throw std::invalid_argument(std::string(kFn) + ": margin_gate_tau_m must be finite");
+    }
+    if (!std::isfinite(ggse_eps) || ggse_eps < 0.0 || ggse_eps > 1.0) {
+        throw std::invalid_argument(std::string(kFn) + ": ggse_eps must be finite in [0, 1]");
+    }
+    if (mp_pikl_tau > 0.0 && margin_gate_tau_m >= 0.0) {
+        throw std::invalid_argument(
+            std::string(kFn) +
+            ": mp_pikl_tau (> 0) and margin_gate_tau_m (>= 0) are mutually exclusive"
+        );
+    }
+    if (mp_pikl_leak_weight > 0.0 && mp_pikl_tau <= 0.0) {
+        throw std::invalid_argument(
+            std::string(kFn) + ": mp_pikl_leak_weight > 0 requires mp_pikl_tau > 0"
+        );
+    }
+    if (num_threads < 0) {
+        throw std::invalid_argument(std::string(kFn) + ": num_threads must be >= 0");
+    }
+
+    ParsedSearchSelectHolders hold{};
+    const bool need_opps = (mp_pikl_leak_weight > 0.0) || (margin_gate_tau_m >= 0.0);
+    const auto view = parse_search_select_view(
+        log_pi,
+        q_acc,
+        weights,
+        surv_in,
+        surv_cnt,
+        k_used,
+        q_opps_acc,
+        cv_mean,
+        cv_worlds,
+        root_seeds,
+        need_opps,
+        kFn,
+        hold
+    );
+
+    const std::size_t gu = log_pi.shape(0);
+    auto pos_buf = std::make_unique<std::int32_t[]>(std::max<std::size_t>(1U, gu));
+    auto ess_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu));
+    auto jensen_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu));
+    auto se_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu));
+    auto kl_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu));
+    auto leak_buf = std::make_unique<double[]>(std::max<std::size_t>(1U, gu));
+    auto blk_buf = std::make_unique<std::uint8_t[]>(std::max<std::size_t>(1U, gu));
+    auto flip_buf = std::make_unique<std::uint8_t[]>(std::max<std::size_t>(1U, gu));
+
+    if (gu > 0U) {
+        hydra3::tpu::v8::SearchSelectConfig cfg{};
+        cfg.tau = tau;
+        cfg.prior_kl_floor = prior_kl_floor;
+        cfg.mp_pikl_tau = mp_pikl_tau;
+        cfg.mp_pikl_leak_weight = mp_pikl_leak_weight;
+        cfg.margin_gate_tau_m = margin_gate_tau_m;
+        cfg.ggse_eps = ggse_eps;
+        cfg.mp_pikl_deterministic = mp_pikl_deterministic;
+
+        hydra3::tpu::v8::SearchFinalSelectOut out{};
+        out.chosen_cand_pos = pos_buf.get();
+        out.ess_ratio = ess_buf.get();
+        out.jensen_gap = jensen_buf.get();
+        out.crn_se = se_buf.get();
+        out.kl_div = kl_buf.get();
+        out.chosen_leakage = leak_buf.get();
+        out.margin_blocked = blk_buf.get();
+        out.stoch_flipped = flip_buf.get();
+
+        nb::gil_scoped_release release;
+        hydra3::tpu::v8::select_final_actions_batch_f64(view, cfg, out, num_threads);
+    }
+
+    nb::dict res;
+    res["chosen_cand_pos"] = wrap_owned_nd(pos_buf, {gu});
+    res["ess_ratio"] = wrap_owned_nd(ess_buf, {gu});
+    res["jensen_gap"] = wrap_owned_nd(jensen_buf, {gu});
+    res["crn_se"] = wrap_owned_nd(se_buf, {gu});
+    res["kl_div"] = wrap_owned_nd(kl_buf, {gu});
+    res["chosen_leakage"] = wrap_owned_nd(leak_buf, {gu});
+    res["margin_blocked"] = wrap_owned_nd(blk_buf, {gu});
+    res["stoch_flipped"] = wrap_owned_nd(flip_buf, {gu});
+    return res;
+}
+
 using WfSwapInitNd = nb::ndarray<nb::ro, nb::shape<-1, -1, -1, -1>, nb::c_contig, nb::device::cpu>;
 using WfSwapRootNd = nb::ndarray<nb::ro, nb::shape<-1, -1, -1>, nb::c_contig, nb::device::cpu>;
 
@@ -11537,6 +11865,56 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         nb::arg("num_threads") = 0,
         "In-place C++23 Stage-2 pair-contrast Rank-Cube recompression into [k0..k0+k1) across "
         "n_sel surviving roots with GIL released."
+    );
+
+    m.def(
+        "select_halving_survivors_batch_f64",
+        &select_halving_survivors_batch_f64_py,
+        nb::arg("log_pi"),
+        nb::arg("q_acc"),
+        nb::arg("weights"),
+        nb::arg("surv_in"),
+        nb::arg("surv_cnt"),
+        nb::arg("k_used"),
+        nb::kw_only(),
+        nb::arg("q_opps_acc") = nb::none(),
+        nb::arg("cv_mean") = nb::none(),
+        nb::arg("cv_worlds") = nb::none(),
+        nb::arg("tau") = 0.025,
+        nb::arg("prior_kl_floor") = 0.0,
+        nb::arg("mp_pikl_leak_weight") = 0.0,
+        nb::arg("margin_gate_tau_m") = -1.0,
+        nb::arg("keep_k") = 2,
+        nb::arg("pin_incumbent") = false,
+        nb::arg("num_threads") = 0,
+        "Batched C++23 FP64 Stage-1 sequential halving survivor selector (with optional residual "
+        "CV, leakage/margin-gate ranking, and incumbent pin) with GIL released."
+    );
+
+    m.def(
+        "select_final_actions_batch_f64",
+        &select_final_actions_batch_f64_py,
+        nb::arg("log_pi"),
+        nb::arg("q_acc"),
+        nb::arg("weights"),
+        nb::arg("surv_in"),
+        nb::arg("surv_cnt"),
+        nb::arg("k_used"),
+        nb::kw_only(),
+        nb::arg("q_opps_acc") = nb::none(),
+        nb::arg("cv_mean") = nb::none(),
+        nb::arg("cv_worlds") = nb::none(),
+        nb::arg("root_seeds") = nb::none(),
+        nb::arg("tau") = 0.025,
+        nb::arg("prior_kl_floor") = 0.0,
+        nb::arg("mp_pikl_tau") = 0.0,
+        nb::arg("mp_pikl_leak_weight") = 0.0,
+        nb::arg("margin_gate_tau_m") = -1.0,
+        nb::arg("ggse_eps") = 0.0,
+        nb::arg("mp_pikl_deterministic") = false,
+        nb::arg("num_threads") = 0,
+        "Batched C++23 FP64 final action selector (God-Equation / MP-Leakage piKL / Margin Gate "
+        "/ GGSE + residual CV + paired CRN SE) with GIL released."
     );
 
     m.def(
