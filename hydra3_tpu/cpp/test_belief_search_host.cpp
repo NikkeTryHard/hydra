@@ -12494,6 +12494,928 @@ bool test_wave143a_rank_cube_root_seeds_parity() {
     return true;
 }
 
+bool test_wave148e_fused_group_step_and_coalesce(const std::string& tables_dir) {
+    constexpr int kCap = 192;
+    constexpr int kG = 4;
+    constexpr int kM = 3;
+    const std::array<int, 3> k_worlds = {11, 11, 10};  // (132, 132, 120) asymmetric P=3 splits
+    const std::vector<int> buckets = {16, 32, 48, 64, 96, 128, 160};
+    const int kMaxInitBucket = 160;
+
+    std::vector<float> flat_w(kH3Grp2PayloadFloats, 0.0F);
+    for (std::size_t i = 0U; i < flat_w.size(); ++i) {
+        const u64 h = splitmix64(0x148E0001ULL + static_cast<u64>(i));
+        flat_w[i] = (static_cast<float>(h >> 40U) * (1.0F / 16777216.0F) - 0.5F) * 0.14F;
+    }
+    H3Grp2Mlp vgrp;
+    vgrp.set_flat_weights(flat_w.data(), flat_w.size());
+
+    // Gather 4 real mid-round roots with >= 3 legal discard candidates and 32 worlds each.
+    MahCuTpuPool seed_p(tables_dir, 24, 1, 2, 0x148E1000ULL, 0, 16);
+    seed_p.reset_cohort(0, false, true);
+    std::vector<i32> s_acts(24, 0);
+    for (int stp = 0; stp < 18; ++stp) {
+        const auto& bf = seed_p.buffers(0);
+        for (int g = 0; g < 24; ++g) {
+            const int lc = bf.legal_counts.ptr[g];
+            s_acts[static_cast<std::size_t>(g)] =
+                (lc > 0) ? bf.cand_action_id_bk.ptr[g * 32 + ((stp + g) % std::min(lc, 32))] : 0;
+        }
+        seed_p.step_and_encode(0, s_acts.data(), false, true, true);
+    }
+    std::vector<State> roots(kG);
+    std::vector<i32> pair_roots;
+    std::vector<i32> pair_cands;
+    std::vector<u8> worlds32(static_cast<std::size_t>(kG * 32) * 148U, 0U);
+    int found_g = 0;
+    for (int g = 0; g < 24 && found_g < kG; ++g) {
+        const State& st = seed_p.state(0, g);
+        if (st.terminated) {
+            continue;
+        }
+        std::vector<i32> legal_d;
+        for (int a = 0; a < 34; ++a) {
+            if (st.legal_action_mask[a] != 0U) {
+                legal_d.push_back(a);
+            }
+        }
+        if (static_cast<int>(legal_d.size()) < kM) {
+            continue;
+        }
+        roots[static_cast<std::size_t>(found_g)] = st;
+        for (int mi = 0; mi < kM; ++mi) {
+            pair_roots.push_back(found_g);
+            pair_cands.push_back(legal_d[static_cast<std::size_t>(mi)]);
+        }
+        const auto sw = sample_conserved_worlds_b1_b2(
+            seed_p.tables(),
+            st,
+            nullptr,
+            nullptr,
+            32,
+            0x148E2000ULL + static_cast<u64>(found_g),
+            1.35F,
+            0,
+            seed_p.rules()
+        );
+        std::memcpy(
+            worlds32.data() + static_cast<std::size_t>(found_g * 32) * 148U,
+            sw.worlds_4x37.data(),
+            32U * 148U
+        );
+        ++found_g;
+    }
+    if (found_g != kG) {
+        std::fprintf(stderr, "FAIL[TEST 32]: failed to gather %d roots\n", kG);
+        return false;
+    }
+
+    // Slice worlds32 into 3 disjoint contiguous subsets of sizes (11, 11, 10).
+    std::array<std::vector<u8>, 3> sub_worlds;
+    std::array<std::vector<u8>, 3> sub_wvalid;
+    std::array<std::vector<i32>, 3> sub_src_kw;
+    std::array<std::vector<i32>, 3> sub_copy_idx;
+    int w_off = 0;
+    for (int k = 0; k < 3; ++k) {
+        const int kw = k_worlds[static_cast<std::size_t>(k)];
+        sub_worlds[static_cast<std::size_t>(k)].resize(static_cast<std::size_t>(kG * kw) * 148U);
+        sub_wvalid[static_cast<std::size_t>(k)].assign(static_cast<std::size_t>(kG * kw), 1U);
+        sub_src_kw[static_cast<std::size_t>(k)].resize(static_cast<std::size_t>(kG * kw));
+        sub_copy_idx[static_cast<std::size_t>(k)].resize(static_cast<std::size_t>(kG * kw));
+        for (int g = 0; g < kG; ++g) {
+            std::memcpy(
+                sub_worlds[static_cast<std::size_t>(k)].data() +
+                    static_cast<std::size_t>(g * kw) * 148U,
+                worlds32.data() + static_cast<std::size_t>(g * 32 + w_off) * 148U,
+                static_cast<std::size_t>(kw) * 148U
+            );
+            for (int wi = 0; wi < kw; ++wi) {
+                sub_src_kw[static_cast<std::size_t>(k)][static_cast<std::size_t>(g * kw + wi)] =
+                    w_off + wi;
+                sub_copy_idx[static_cast<std::size_t>(k)][static_cast<std::size_t>(g * kw + wi)] =
+                    g;
+            }
+        }
+        w_off += kw;
+    }
+
+    auto load_slot_k =
+        [&](BeliefSearchPool& sp, int sid, int k_idx, int active_b, int min_b, u64 wseed) -> int {
+        const auto ku = static_cast<std::size_t>(k_idx);
+        Stage2WaveRaggedInput rin{};
+        rin.root_states = roots.data();
+        rin.G = kG;
+        rin.K = k_worlds[ku];
+        rin.n_pairs = static_cast<int>(pair_roots.size());
+        rin.worlds_g_k_4x37 = sub_worlds[ku].data();
+        rin.pair_root_idx = pair_roots.data();
+        rin.pair_cand_actions = pair_cands.data();
+        rin.world_valid_g_k = sub_wvalid[ku].data();
+        rin.src_kw_g_k = sub_src_kw[ku].data();
+        rin.copy_idx_g_k = sub_copy_idx[ku].data();
+        rin.wave_seed = wseed;
+        rin.payoff = kDefaultPayoffPl120;
+        return sp.load_stage2_wave_ragged(sid, rin, active_b, true, min_b);
+    };
+
+    auto expect_throws_ex = []<typename Ex>(auto&& fn, const char* label) -> bool {
+        try {
+            fn();
+        } catch (const Ex&) {
+            return true;
+        } catch (const std::exception& e) {
+            std::fprintf(
+                stderr,
+                "FAIL[TEST 32]: %s threw unexpected exception: %s\n",
+                label,
+                e.what()
+            );
+            return false;
+        }
+        std::fprintf(stderr, "FAIL[TEST 32]: %s did not throw expected exception\n", label);
+        return false;
+    };
+
+    // 1. Negative guards (unconfigured, n_slots bounds, duplicate slot_ids, unloaded slot,
+    //    action_stride too small, dst_bucket too small, min_bucket OOB).
+    {
+        BeliefSearchPool sp_g(tables_dir, kCap, 2, RuleConfig::tenhou_houou(), kWireVersionV72, 4);
+        const std::array<int, 3> sids = {0, 1, 2};
+        const std::array<int, 3> dup_sids = {0, 1, 0};
+        std::vector<i32> acts_g(3U * static_cast<std::size_t>(kCap), 0);
+        if (!expect_throws_ex.template operator()<std::logic_error>(
+                [&]() {
+                    (void)sp_g
+                        .step_fused_group_and_pack_pub_fast(sids.data(), 3, acts_g.data(), kCap);
+                },
+                "unconfigured step_fused_group_and_pack_pub_fast"
+            )) {
+            return false;
+        }
+        sp_g.configure_step_defaults(buckets, kDefaultPayoffPl120);
+        if (!expect_throws_ex.template operator()<std::out_of_range>(
+                [&]() {
+                    (void)load_slot_k(sp_g, 0, 0, 160, -1, 0x148E3000ULL);
+                },
+                "load_stage2_wave_ragged min_bucket < 0"
+            ) ||
+            !expect_throws_ex.template operator()<std::out_of_range>(
+                [&]() {
+                    (void)load_slot_k(sp_g, 0, 0, 160, kCap + 1, 0x148E3000ULL);
+                },
+                "load_stage2_wave_ragged min_bucket > cap"
+            )) {
+            return false;
+        }
+        (void)load_slot_k(sp_g, 0, 0, 160, 0, 0x148E3000ULL);
+        (void)load_slot_k(sp_g, 1, 1, 160, 0, 0x148E3000ULL);
+        // Slot 2 intentionally left unloaded.
+        if (!expect_throws_ex.template operator()<std::invalid_argument>(
+                [&]() {
+                    (void)sp_g
+                        .step_fused_group_and_pack_pub_fast(sids.data(), 0, acts_g.data(), kCap);
+                },
+                "n_slots == 0"
+            ) ||
+            !expect_throws_ex.template operator()<std::invalid_argument>(
+                [&]() {
+                    (void)sp_g
+                        .step_fused_group_and_pack_pub_fast(sids.data(), 4, acts_g.data(), kCap);
+                },
+                "n_slots == 4"
+            ) ||
+            !expect_throws_ex.template operator()<std::invalid_argument>(
+                [&]() {
+                    (void)sp_g.step_fused_group_and_pack_pub_fast(
+                        dup_sids.data(),
+                        3,
+                        acts_g.data(),
+                        kCap
+                    );
+                },
+                "duplicate slot_ids"
+            ) ||
+            !expect_throws_ex.template operator()<std::logic_error>(
+                [&]() {
+                    (void)sp_g
+                        .step_fused_group_and_pack_pub_fast(sids.data(), 3, acts_g.data(), kCap);
+                },
+                "unloaded slot 2"
+            ) ||
+            !expect_throws_ex.template operator()<std::invalid_argument>(
+                [&]() {
+                    (void)
+                        sp_g.step_fused_group_and_pack_pub_fast(sids.data(), 2, acts_g.data(), 10);
+                },
+                "action_stride too small"
+            ) ||
+            !expect_throws_ex.template operator()<std::invalid_argument>(
+                [&]() {
+                    (void)sp_g.coalesce_slots_flat_pub_u32(sids.data(), 0, 64);
+                },
+                "coalesce n_slots == 0"
+            ) ||
+            !expect_throws_ex.template operator()<std::invalid_argument>(
+                [&]() {
+                    (void)sp_g.coalesce_slots_flat_pub_u32(dup_sids.data(), 3, 256);
+                },
+                "coalesce duplicate slot_ids"
+            ) ||
+            !expect_throws_ex.template operator()<std::logic_error>(
+                [&]() {
+                    (void)sp_g.coalesce_slots_flat_pub_u32(sids.data(), 3, 512);
+                },
+                "coalesce unloaded slot 2"
+            ) ||
+            !expect_throws_ex.template operator()<std::out_of_range>(
+                [&]() {
+                    (void)sp_g.coalesce_slots_flat_pub_u32(sids.data(), 2, 16);
+                },
+                "coalesce dst_bucket too small"
+            )) {
+            return false;
+        }
+    }
+
+    auto verify_slot_pub_active_and_tail = [](const SearchSlotBank& ref_bk,
+                                              const SearchSlotBank& got_bk,
+                                              int ply,
+                                              int k,
+                                              const char* tag) -> bool {
+        if (ref_bk.n_active != got_bk.n_active ||
+            std::memcmp(ref_bk.active.ptr, got_bk.active.ptr, static_cast<std::size_t>(kCap)) !=
+                0 ||
+            std::memcmp(ref_bk.latched.ptr, got_bk.latched.ptr, static_cast<std::size_t>(kCap)) !=
+                0 ||
+            std::memcmp(
+                ref_bk.leaf_util.ptr,
+                got_bk.leaf_util.ptr,
+                static_cast<std::size_t>(kCap) * sizeof(float)
+            ) != 0 ||
+            std::memcmp(
+                ref_bk.leaf_util4.ptr,
+                got_bk.leaf_util4.ptr,
+                static_cast<std::size_t>(kCap) * 4U * sizeof(float)
+            ) != 0 ||
+            std::memcmp(
+                ref_bk.leaf_rank4.ptr,
+                got_bk.leaf_rank4.ptr,
+                static_cast<std::size_t>(kCap) * 4U * sizeof(float)
+            ) != 0) {
+            std::fprintf(
+                stderr,
+                "FAIL[TEST 32 %s ply=%d slot=%d]: active/latched/leaf_util mismatch\n",
+                tag,
+                ply,
+                k
+            );
+            return false;
+        }
+        if (ref_bk.n_active <= 0) {
+            return true;
+        }
+        const FlatPartBuffer& fr =
+            *(ref_bk.cur_pub_buf != nullptr ? ref_bk.cur_pub_buf : &ref_bk.flat_pub);
+        const FlatPartBuffer& fg =
+            *(got_bk.cur_pub_buf != nullptr ? got_bk.cur_pub_buf : &got_bk.flat_pub);
+        const auto& Lr = fr.layout;
+        const auto& Lg = fg.layout;
+        const u32* br = fr.flat_u32.ptr;
+        const u32* bg = fg.flat_u32.ptr;
+        const bool packed = Lg.packed_tok_pub;
+        const bool has_ext = wire_has_tok_ext(Lg.wire_version);
+        const bool has_cf = wire_has_cand_feat(Lg.wire_version);
+        const std::size_t evu = static_cast<std::size_t>(Lg.max_events);
+
+        // Map orig_lane -> pub_slot for ref and got, compare every active lane 0-bit.
+        std::array<int, kCap> ref_pos{};
+        std::array<int, kCap> got_pos{};
+        ref_pos.fill(-1);
+        got_pos.fill(-1);
+        for (int i = 0; i < ref_bk.n_compacted; ++i) {
+            const int orig = ref_bk.compact_mode ? ref_bk.active_orig_idx.ptr[i] : i;
+            if (ref_bk.active.ptr[orig] != 0U) {
+                ref_pos[static_cast<std::size_t>(orig)] = i;
+            }
+        }
+        for (int i = 0; i < got_bk.n_compacted; ++i) {
+            const int orig = got_bk.compact_mode ? got_bk.active_orig_idx.ptr[i] : i;
+            if (got_bk.active.ptr[orig] != 0U) {
+                got_pos[static_cast<std::size_t>(orig)] = i;
+            }
+        }
+        for (int orig = 0; orig < ref_bk.n_lanes; ++orig) {
+            const int rp = ref_pos[static_cast<std::size_t>(orig)];
+            const int gp = got_pos[static_cast<std::size_t>(orig)];
+            if ((rp >= 0) != (gp >= 0)) {
+                std::fprintf(
+                    stderr,
+                    "FAIL[TEST 32 %s ply=%d slot=%d]: orig=%d active map mismatch (%d vs %d)\n",
+                    tag,
+                    ply,
+                    k,
+                    orig,
+                    rp,
+                    gp
+                );
+                return false;
+            }
+            if (rp < 0) {
+                continue;
+            }
+            const auto ru = static_cast<std::size_t>(rp);
+            const auto gu = static_cast<std::size_t>(gp);
+            if (packed) {
+                if (std::memcmp(
+                        bg + Lg.maj_tok_meta_u16.start +
+                            gu * static_cast<std::size_t>(kTokMetaU32Words),
+                        br + Lr.maj_tok_meta_u16.start +
+                            ru * static_cast<std::size_t>(kTokMetaU32Words),
+                        static_cast<std::size_t>(kTokMetaU16Elems) * sizeof(u16)
+                    ) != 0 ||
+                    std::memcmp(
+                        bg + Lg.maj_tok_tile_u32.start +
+                            gu * static_cast<std::size_t>(kTokTileU32Words),
+                        br + Lr.maj_tok_tile_u32.start +
+                            ru * static_cast<std::size_t>(kTokTileU32Words),
+                        static_cast<std::size_t>(kTokTileU32Words) * sizeof(u32)
+                    ) != 0) {
+                    std::fprintf(
+                        stderr,
+                        "FAIL[TEST 32 %s ply=%d slot=%d]: packed tok mismatch orig=%d\n",
+                        tag,
+                        ply,
+                        k,
+                        orig
+                    );
+                    return false;
+                }
+            } else if (
+                std::memcmp(
+                    bg + Lg.maj_tok_u16.start + gu * 39U * 64U,
+                    br + Lr.maj_tok_u16.start + ru * 39U * 64U,
+                    39U * 128U * sizeof(u16)
+                ) != 0
+            ) {
+                std::fprintf(
+                    stderr,
+                    "FAIL[TEST 32 %s ply=%d slot=%d]: tok_pub mismatch orig=%d\n",
+                    tag,
+                    ply,
+                    k,
+                    orig
+                );
+                return false;
+            }
+            if (has_ext &&
+                std::memcmp(
+                    bg + Lg.maj_tok_ext_u16.start +
+                        gu * 39U * static_cast<std::size_t>(kTpuTokExtColsV73 / 2),
+                    br + Lr.maj_tok_ext_u16.start +
+                        ru * 39U * static_cast<std::size_t>(kTpuTokExtColsV73 / 2),
+                    static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(u16)
+                ) != 0) {
+                std::fprintf(
+                    stderr,
+                    "FAIL[TEST 32 %s ply=%d slot=%d]: tok_ext mismatch orig=%d\n",
+                    tag,
+                    ply,
+                    k,
+                    orig
+                );
+                return false;
+            }
+            if (has_cf &&
+                std::memcmp(
+                    bg + Lg.maj_cand_feat_u16.start +
+                        gu * 32U * static_cast<std::size_t>(kTpuCandFeatColsV73 / 2),
+                    br + Lr.maj_cand_feat_u16.start +
+                        ru * 32U * static_cast<std::size_t>(kTpuCandFeatColsV73 / 2),
+                    static_cast<std::size_t>(kTpuCandFeatFloatsV73) * sizeof(u16)
+                ) != 0) {
+                std::fprintf(
+                    stderr,
+                    "FAIL[TEST 32 %s ply=%d slot=%d]: cand_feat mismatch orig=%d\n",
+                    tag,
+                    ply,
+                    k,
+                    orig
+                );
+                return false;
+            }
+            if (std::memcmp(
+                    bg + Lg.maj_ev_u32.start + gu * evu,
+                    br + Lr.maj_ev_u32.start + ru * evu,
+                    evu * sizeof(u32)
+                ) != 0 ||
+                std::memcmp(
+                    bg + Lg.maj_desc_bk_i8.start + gu * 32U * 4U,
+                    br + Lr.maj_desc_bk_i8.start + ru * 32U * 4U,
+                    32U * 16U
+                ) != 0 ||
+                bg[Lg.meta_i32.start + gu] != br[Lr.meta_i32.start + ru] ||
+                bg[Lg.meta_i32.start + static_cast<std::size_t>(Lg.b_maj) + gu] !=
+                    br[Lr.meta_i32.start + static_cast<std::size_t>(Lr.b_maj) + ru]) {
+                std::fprintf(
+                    stderr,
+                    "FAIL[TEST 32 %s ply=%d slot=%d]: ev/desc/meta mismatch orig=%d\n",
+                    tag,
+                    ply,
+                    k,
+                    orig
+                );
+                return false;
+            }
+        }
+        // Verify padded tail [got_bk.n_compacted .. Lg.b_maj) is strictly zeroed with lc == 1.
+        for (int p = got_bk.n_compacted; p < Lg.b_maj; ++p) {
+            const auto pu = static_cast<std::size_t>(p);
+            const auto* el_p = reinterpret_cast<const i32*>(bg + Lg.meta_i32.start);
+            const auto* lc_p = reinterpret_cast<const i32*>(
+                bg + Lg.meta_i32.start + static_cast<std::size_t>(Lg.b_maj)
+            );
+            if (el_p[pu] != 0 || lc_p[pu] != 1) {
+                std::fprintf(
+                    stderr,
+                    "FAIL[TEST 32 %s ply=%d slot=%d]: tail meta bad at p=%d (el=%d lc=%d)\n",
+                    tag,
+                    ply,
+                    k,
+                    p,
+                    el_p[pu],
+                    lc_p[pu]
+                );
+                return false;
+            }
+            if (packed) {
+                for (int w = 0; w < kTokTileU32Words; ++w) {
+                    if (bg[Lg.maj_tok_tile_u32.start +
+                           pu * static_cast<std::size_t>(kTokTileU32Words) +
+                           static_cast<std::size_t>(w)] != 0U) {
+                        std::fprintf(
+                            stderr,
+                            "FAIL[TEST 32 %s ply=%d slot=%d]: dirty tail tok_tile at p=%d\n",
+                            tag,
+                            ply,
+                            k,
+                            p
+                        );
+                        return false;
+                    }
+                }
+            } else {
+                for (std::size_t w = 0U; w < 39U * 64U; ++w) {
+                    if (bg[Lg.maj_tok_u16.start + pu * 39U * 64U + w] != 0U) {
+                        std::fprintf(
+                            stderr,
+                            "FAIL[TEST 32 %s ply=%d slot=%d]: dirty tail tok_pub at p=%d\n",
+                            tag,
+                            ply,
+                            k,
+                            p
+                        );
+                        return false;
+                    }
+                }
+            }
+        }
+        return true;
+    };
+
+    // Helper: manual SoA reference coalesce for verifying coalesce_slots_flat_pub_u32 0-bit.
+    auto verify_coalesce_parity = [](BeliefSearchPool& sp,
+                                     const int* sids,
+                                     int n_sl,
+                                     int dst_bucket,
+                                     const char* tag) -> bool {
+        const FlatPartBuffer& got = sp.coalesce_slots_flat_pub_u32(sids, n_sl, dst_bucket);
+        const FlatPartLayout L =
+            compute_flat_part_layout(dst_bucket, 0, sp.wire_version(), sp.packed_tok_pub());
+        std::vector<u32> ref(L.total_words, 0U);
+        const bool packed = L.packed_tok_pub;
+        const bool has_ext = wire_has_tok_ext(L.wire_version);
+        const bool has_cf = wire_has_cand_feat(L.wire_version);
+        const std::size_t evu = static_cast<std::size_t>(L.max_events);
+        const auto dbu = static_cast<std::size_t>(dst_bucket);
+        int off = 0;
+        for (int k = 0; k < n_sl; ++k) {
+            const auto& bk = sp.slot_bank(sids[k]);
+            const int nr = (bk.n_active > 0) ? bk.n_compacted : 0;
+            if (nr <= 0) {
+                continue;
+            }
+            const FlatPartBuffer& sfb =
+                *(bk.cur_pub_buf != nullptr ? bk.cur_pub_buf : &bk.flat_pub);
+            const auto& Ls = sfb.layout;
+            const u32* bs = sfb.flat_u32.ptr;
+            const auto du = static_cast<std::size_t>(off);
+            const auto nu = static_cast<std::size_t>(nr);
+            if (packed) {
+                std::memcpy(
+                    ref.data() + L.maj_tok_meta_u16.start +
+                        du * static_cast<std::size_t>(kTokMetaU32Words),
+                    bs + Ls.maj_tok_meta_u16.start,
+                    nu * static_cast<std::size_t>(kTokMetaU16Elems) * sizeof(u16)
+                );
+                std::memcpy(
+                    ref.data() + L.maj_tok_tile_u32.start +
+                        du * static_cast<std::size_t>(kTokTileU32Words),
+                    bs + Ls.maj_tok_tile_u32.start,
+                    nu * static_cast<std::size_t>(kTokTileU32Words) * sizeof(u32)
+                );
+            } else {
+                std::memcpy(
+                    ref.data() + L.maj_tok_u16.start + du * 39U * 64U,
+                    bs + Ls.maj_tok_u16.start,
+                    nu * 39U * 128U * sizeof(u16)
+                );
+            }
+            if (has_ext) {
+                std::memcpy(
+                    ref.data() + L.maj_tok_ext_u16.start +
+                        du * 39U * static_cast<std::size_t>(kTpuTokExtColsV73 / 2),
+                    bs + Ls.maj_tok_ext_u16.start,
+                    nu * static_cast<std::size_t>(kTpuTokExtFloatsV73) * sizeof(u16)
+                );
+            }
+            if (has_cf) {
+                std::memcpy(
+                    ref.data() + L.maj_cand_feat_u16.start +
+                        du * 32U * static_cast<std::size_t>(kTpuCandFeatColsV73 / 2),
+                    bs + Ls.maj_cand_feat_u16.start,
+                    nu * static_cast<std::size_t>(kTpuCandFeatFloatsV73) * sizeof(u16)
+                );
+            }
+            std::memcpy(
+                ref.data() + L.maj_ev_u32.start + du * evu,
+                bs + Ls.maj_ev_u32.start,
+                nu * evu * sizeof(u32)
+            );
+            std::memcpy(
+                ref.data() + L.maj_desc_bk_i8.start + du * 32U * 4U,
+                bs + Ls.maj_desc_bk_i8.start,
+                nu * 32U * 16U
+            );
+            std::memcpy(ref.data() + L.meta_i32.start + du, bs + Ls.meta_i32.start, nu * 4U);
+            const auto* src_lc = reinterpret_cast<const i32*>(
+                bs + Ls.meta_i32.start + static_cast<std::size_t>(Ls.b_maj)
+            );
+            auto* dst_lc = reinterpret_cast<i32*>(ref.data() + L.meta_i32.start + dbu);
+            for (int i = 0; i < nr; ++i) {
+                dst_lc[du + static_cast<std::size_t>(i)] =
+                    std::max(src_lc[static_cast<std::size_t>(i)], 1);
+            }
+            off += nr;
+        }
+        auto* dst_lc = reinterpret_cast<i32*>(ref.data() + L.meta_i32.start + dbu);
+        for (int i = off; i < dst_bucket; ++i) {
+            dst_lc[static_cast<std::size_t>(i)] = 1;
+        }
+        if (got.layout.total_words != L.total_words ||
+            std::memcmp(got.flat_u32.ptr, ref.data(), L.total_words * sizeof(u32)) != 0) {
+            std::fprintf(
+                stderr,
+                "FAIL[TEST 32 %s]: coalesce_slots_flat_pub_u32 0-bit mismatch\n",
+                tag
+            );
+            return false;
+        }
+        return true;
+    };
+
+    // 2. Full 40+ ply matrix across (wv=6, wv=8) x (packed=false, packed=true), plus v7 check.
+    struct ConfigCase {
+        int wv;
+        bool packed;
+        int n_plies;
+        const char* name;
+    };
+
+    const std::array<ConfigCase, 5> cases = {{
+        {kWireVersionV72, false, 44, "v6_unpacked"},
+        {kWireVersionV72, true, 44, "v6_packed"},
+        {kTpuWireVersionV8, false, 44, "v8_unpacked"},
+        {kTpuWireVersionV8, true, 44, "v8_packed"},
+        {kWireVersionV73, false, 6, "v7_unpacked"},
+    }};
+
+    int total_asym_prevented = 0;
+    int total_s4w_parallel_plies = 0;
+    int total_coalesce_checks = 0;
+    const std::array<int, 3> sids3 = {0, 1, 2};
+
+    for (const ConfigCase& cc : cases) {
+        BeliefSearchPool
+            sp_ref(tables_dir, kCap, 4, RuleConfig::tenhou_houou(), cc.wv, 3, cc.packed);
+        BeliefSearchPool
+            sp_unlk(tables_dir, kCap, 4, RuleConfig::tenhou_houou(), cc.wv, 3, cc.packed);
+        BeliefSearchPool
+            sp_lock(tables_dir, kCap, 4, RuleConfig::tenhou_houou(), cc.wv, 3, cc.packed);
+        for (BeliefSearchPool* sp : {&sp_ref, &sp_unlk, &sp_lock}) {
+            sp->set_vgrp(vgrp);
+            sp->configure_step_defaults(buckets, kDefaultPayoffPl120);
+        }
+
+        auto reload_all = [&](u64 wseed) -> bool {
+            for (int k = 0; k < 3; ++k) {
+                const int b0 = (k < 2) ? 160 : 128;  // Slot 2 naturally fits in 128 (< 160)!
+                const int nr = load_slot_k(sp_ref, k, k, b0, 0, wseed);
+                const int nu = load_slot_k(sp_unlk, k, k, b0, 0, wseed);
+                const int nl = load_slot_k(sp_lock, k, k, b0, kMaxInitBucket, wseed);
+                if (nr != nu || nr != nl || nr <= 0 ||
+                    sp_lock.slot_bank(k).active_pub_bucket != kMaxInitBucket) {
+                    std::fprintf(
+                        stderr,
+                        "FAIL[TEST 32 %s]: reload_all mismatch k=%d (%d,%d,%d) b=%d\n",
+                        cc.name,
+                        k,
+                        nr,
+                        nu,
+                        nl,
+                        sp_lock.slot_bank(k).active_pub_bucket
+                    );
+                    return false;
+                }
+                (void)sp_ref.pop_finished_roots(k);
+                (void)sp_unlk.pop_finished_roots(k);
+                (void)sp_lock.pop_finished_roots(k);
+            }
+            return true;
+        };
+
+        int reload_idx = 0;
+        if (!reload_all(0x148E4000ULL + static_cast<u64>(cc.wv) * 31ULL)) {
+            return false;
+        }
+
+        // Verify zero-malloc reuse + dirty_maj tail zeroing on coalesce_slots_flat_pub_u32!
+        {
+            const std::array<int, 2> sids2 = {0, 2};
+            const u32* ptr1 =
+                sp_lock.coalesce_slots_flat_pub_u32(sids2.data(), 2, 288).flat_u32.ptr;
+            if (!verify_coalesce_parity(sp_lock, sids2.data(), 2, 288, cc.name)) {
+                return false;
+            }
+            const u32* ptr2 =
+                sp_lock.coalesce_slots_flat_pub_u32(sids2.data(), 1, 288).flat_u32.ptr;
+            if (ptr1 != ptr2 || !verify_coalesce_parity(sp_lock, sids2.data(), 1, 288, cc.name)) {
+                std::fprintf(
+                    stderr,
+                    "FAIL[TEST 32 %s]: coalesce_slots_flat_pub_u32 reallocated or dirty tail\n",
+                    cc.name
+                );
+                return false;
+            }
+            total_coalesce_checks += 2;
+        }
+
+        std::vector<i32> acts_ref(static_cast<std::size_t>(kCap), 0);
+        std::vector<i32> acts_unlk_2d(3U * static_cast<std::size_t>(kCap), 0);
+        std::vector<i32> acts_lock_2d(3U * static_cast<std::size_t>(kCap), 0);
+
+        for (int ply = 0; ply < cc.n_plies; ++ply) {
+            int max_act_now = 0;
+            int sum_act_now = 0;
+            bool all_le48 = true;
+            for (int k = 0; k < 3; ++k) {
+                const int na = sp_ref.slot_bank(k).n_active;
+                max_act_now = std::max(max_act_now, na);
+                sum_act_now += na;
+                if (na > BeliefSearchPool::kStepSerialMaxWork) {
+                    all_le48 = false;
+                }
+            }
+            if (max_act_now <= 0) {
+                ++reload_idx;
+                if (!reload_all(
+                        0x148E4000ULL + static_cast<u64>(cc.wv) * 31ULL +
+                        static_cast<u64>(reload_idx) * 101ULL
+                    )) {
+                    return false;
+                }
+                continue;
+            }
+            if (all_le48 && sum_act_now > BeliefSearchPool::kStepSerialMaxWork) {
+                ++total_s4w_parallel_plies;
+            }
+
+            // Pick deterministic actions keyed by orig lane so ref, unlk, and lock take the EXACT
+            // same candidate action per orig lane even when pub_slot indices differ across buckets!
+            auto fill_slot_acts = [&](const SearchSlotBank& bk, i32* dst) {
+                const int nc = bk.n_compacted;
+                const FlatPartBuffer& fb =
+                    *(bk.cur_pub_buf != nullptr ? bk.cur_pub_buf : &bk.flat_pub);
+                const auto* lc_p = reinterpret_cast<const i32*>(
+                    fb.flat_u32.ptr + fb.layout.meta_i32.start +
+                    static_cast<std::size_t>(fb.layout.b_maj)
+                );
+                for (int i = 0; i < nc; ++i) {
+                    const int orig = bk.compact_mode ? bk.active_orig_idx.ptr[i] : i;
+                    const int lc = lc_p[static_cast<std::size_t>(i)];
+                    dst[i] = (lc > 0) ? ((ply * 5 + orig) % lc) : 0;
+                }
+            };
+
+            std::array<StepAndPackResult, 3> r_seq{};
+            std::array<std::vector<i32>, 3> done_seq;
+            for (int k = 0; k < 3; ++k) {
+                const auto& bk_r = sp_ref.slot_bank(k);
+                fill_slot_acts(bk_r, acts_ref.data());
+                fill_slot_acts(
+                    sp_unlk.slot_bank(k),
+                    acts_unlk_2d.data() +
+                        static_cast<std::size_t>(k) * static_cast<std::size_t>(kCap)
+                );
+                fill_slot_acts(
+                    sp_lock.slot_bank(k),
+                    acts_lock_2d.data() +
+                        static_cast<std::size_t>(k) * static_cast<std::size_t>(kCap)
+                );
+                if (bk_r.n_active > 0) {
+                    r_seq[static_cast<std::size_t>(k)] = sp_ref.step_wave_and_pack_pub_fast(
+                        k,
+                        acts_ref.data(),
+                        bk_r.n_compacted,
+                        true,
+                        true,
+                        true
+                    );
+                    done_seq[static_cast<std::size_t>(k)] = sp_ref.pop_finished_roots(k);
+                }
+            }
+
+            const FusedStepGroupResult r_unlk = sp_unlk.step_fused_group_and_pack_pub_fast(
+                sids3.data(),
+                3,
+                acts_unlk_2d.data(),
+                kCap,
+                true,
+                true,
+                false
+            );
+            const FusedStepGroupResult r_lock = sp_lock.step_fused_group_and_pack_pub_fast(
+                sids3.data(),
+                3,
+                acts_lock_2d.data(),
+                kCap,
+                true,
+                true,
+                true
+            );
+
+            bool seq_asym = false;
+            int seq_b_first = -1;
+            int any_nonempty = 0;
+            for (int k = 0; k < 3; ++k) {
+                const auto ku = static_cast<std::size_t>(k);
+                const int exp_act = r_seq[ku].n_active;
+                const int exp_bkt = (exp_act > 0) ? r_seq[ku].bucket : 0;
+                if (exp_act > 0) {
+                    ++any_nonempty;
+                    if (seq_b_first < 0) {
+                        seq_b_first = exp_bkt;
+                    } else if (exp_bkt != seq_b_first) {
+                        seq_asym = true;
+                    }
+                }
+                const auto d_unlk = sp_unlk.pop_finished_roots(k);
+                const auto d_lock = sp_lock.pop_finished_roots(k);
+                if (r_unlk.n_active[k] != exp_act || r_unlk.slot_bucket[k] != exp_bkt ||
+                    r_unlk.n_newly_done_roots[k] != static_cast<int>(done_seq[ku].size()) ||
+                    d_unlk != done_seq[ku]) {
+                    std::fprintf(
+                        stderr,
+                        "FAIL[TEST 32 %s ply=%d k=%d]: unlocked mismatch (%d,%d) vs (%d,%d)\n",
+                        cc.name,
+                        ply,
+                        k,
+                        r_unlk.n_active[k],
+                        r_unlk.slot_bucket[k],
+                        exp_act,
+                        exp_bkt
+                    );
+                    return false;
+                }
+                if (r_lock.n_active[k] != exp_act ||
+                    r_lock.n_newly_done_roots[k] != static_cast<int>(done_seq[ku].size()) ||
+                    d_lock != done_seq[ku]) {
+                    std::fprintf(
+                        stderr,
+                        "FAIL[TEST 32 %s ply=%d k=%d]: locked n_active/done mismatch\n",
+                        cc.name,
+                        ply,
+                        k
+                    );
+                    return false;
+                }
+                if (exp_act > 0 && r_lock.slot_bucket[k] != r_lock.fused_bucket) {
+                    std::fprintf(
+                        stderr,
+                        "FAIL[TEST 32 %s ply=%d k=%d]: locked bucket %d != fused_bucket %d\n",
+                        cc.name,
+                        ply,
+                        k,
+                        r_lock.slot_bucket[k],
+                        r_lock.fused_bucket
+                    );
+                    return false;
+                }
+                if (exp_act == 0 && r_lock.slot_bucket[k] != 0) {
+                    std::fprintf(
+                        stderr,
+                        "FAIL[TEST 32 %s ply=%d k=%d]: empty slot had non-zero bucket %d\n",
+                        cc.name,
+                        ply,
+                        k,
+                        r_lock.slot_bucket[k]
+                    );
+                    return false;
+                }
+                if (!verify_slot_pub_active_and_tail(
+                        sp_ref.slot_bank(k),
+                        sp_unlk.slot_bank(k),
+                        ply,
+                        k,
+                        "unlocked"
+                    ) ||
+                    !verify_slot_pub_active_and_tail(
+                        sp_ref.slot_bank(k),
+                        sp_lock.slot_bank(k),
+                        ply,
+                        k,
+                        "locked"
+                    )) {
+                    return false;
+                }
+                // Full flat_u32 0-bit check for unlocked mode (identical bucket & slot ordering).
+                if (exp_act > 0) {
+                    const FlatPartBuffer& f_r = sp_ref.pack_slot_flat_pub_u32(k, exp_bkt);
+                    const FlatPartBuffer& f_u = sp_unlk.pack_slot_flat_pub_u32(k, exp_bkt);
+                    if (f_r.layout.total_words != f_u.layout.total_words ||
+                        std::memcmp(
+                            f_r.flat_u32.ptr,
+                            f_u.flat_u32.ptr,
+                            f_r.layout.total_words * sizeof(u32)
+                        ) != 0) {
+                        std::fprintf(
+                            stderr,
+                            "FAIL[TEST 32 %s ply=%d k=%d]: unlocked full flat_u32 mismatch\n",
+                            cc.name,
+                            ply,
+                            k
+                        );
+                        return false;
+                    }
+                }
+            }
+            if (r_lock.fused_ok != (any_nonempty > 0)) {
+                std::fprintf(stderr, "FAIL[TEST 32 %s ply=%d]: fused_ok mismatch\n", cc.name, ply);
+                return false;
+            }
+            if (seq_asym && r_lock.fused_ok) {
+                ++total_asym_prevented;
+            }
+            // Spot-check coalesce_slots_flat_pub_u32 whenever 3-slot tail fits <= 160.
+            int sum_pub = 0;
+            for (int k = 0; k < 3; ++k) {
+                const auto& bkl = sp_lock.slot_bank(k);
+                sum_pub += (bkl.n_active > 0) ? bkl.n_compacted : 0;
+            }
+            if (sum_pub > 0 && sum_pub <= 160 && (ply % 7) == 0) {
+                int dst_b = 160;
+                for (const int bi : buckets) {
+                    if (bi >= sum_pub) {
+                        dst_b = bi;
+                        break;
+                    }
+                }
+                if (!verify_coalesce_parity(sp_lock, sids3.data(), 3, dst_b, cc.name)) {
+                    return false;
+                }
+                ++total_coalesce_checks;
+            }
+        }
+    }
+
+    if (total_asym_prevented <= 0) {
+        std::fprintf(
+            stderr,
+            "FAIL[TEST 32]: expected >=1 asymmetric bucket split prevented across (11,11,10) runs\n"
+        );
+        return false;
+    }
+
+    std::printf(
+        "[TEST 32] Wave-148E step_fused_group_and_pack_pub_fast + coalesce_slots_flat_pub_u32 OK: "
+        "v6/v7/v8 packed+unpacked 0-bit parity, asym_splits_prevented=%d, "
+        "s4w_parallel_plies=%d, coalesce_checks=%d, guards=OK\n",
+        total_asym_prevented,
+        total_s4w_parallel_plies,
+        total_coalesce_checks
+    );
+    return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) try {
@@ -12523,7 +13445,8 @@ int main(int argc, char** argv) try {
         !test_wave18_open_yaku_constructive_tenpai_and_red5_b1(tables_dir) ||
         !test_wave27_omote_word3_and_true_ron_settlement(tables_dir) ||
         !test_wave30_open_atodzuke_coverage_no_argmax_pruning(tables_dir) ||
-        !test_wave143a_rank_cube_root_seeds_parity()) {
+        !test_wave143a_rank_cube_root_seeds_parity() ||
+        !test_wave148e_fused_group_step_and_coalesce(tables_dir)) {
         return 1;
     }
     std::printf("ALL BELIEF/SEARCH HOST TESTS PASSED\n");

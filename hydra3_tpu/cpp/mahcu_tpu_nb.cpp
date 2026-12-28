@@ -83,6 +83,7 @@ using hydra3::tpu_host::FlatPartBuffer;
 using hydra3::tpu_host::FlatPartLayout;
 using hydra3::tpu_host::FlatPartSplitView;
 using hydra3::tpu_host::FlatRawKLayout;
+using hydra3::tpu_host::FusedStepGroupResult;
 using hydra3::tpu_host::GrpEvalResult;
 using hydra3::tpu_host::H3Grp2Mlp;
 using hydra3::tpu_host::ImagDealBatch;
@@ -9460,7 +9461,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                std::uint64_t wave_seed,
                const nb::object& payoff,
                int active_bucket,
-               bool auto_step_forced) {
+               bool auto_step_forced,
+               int min_bucket) {
                 const std::vector<mahcu::State> roots = parse_state_bytes_list(
                     state_bytes_list,
                     "BeliefSearchPool::load_stage2_wave_ragged"
@@ -9545,7 +9547,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                 in.wave_seed = wave_seed;
                 in.payoff = pf;
                 nb::gil_scoped_release release;
-                return self.load_stage2_wave_ragged(slot, in, active_bucket, auto_step_forced);
+                return self
+                    .load_stage2_wave_ragged(slot, in, active_bucket, auto_step_forced, min_bucket);
             },
             nb::arg("slot"),
             nb::arg("state_bytes_list"),
@@ -9559,7 +9562,8 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("wave_seed") = 1ULL,
             nb::arg("payoff") = nb::none(),
             nb::arg("active_bucket") = 0,
-            nb::arg("auto_step_forced") = false
+            nb::arg("auto_step_forced") = false,
+            nb::arg("min_bucket") = 0
         )
         .def(
             "load_stage2_wave_from_pool",
@@ -9866,6 +9870,113 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("return_done_roots") = false
         )
         .def(
+            "step_fused_group_and_pack_pub_fast",
+            [](BeliefSearchPool& self,
+               const nb::object& slot_ids_obj,
+               nb::ndarray<nb::ro, nb::shape<-1, -1>, nb::c_contig, nb::device::cpu> actions_2d,
+               bool actions_are_cand_idx,
+               bool auto_step_forced,
+               bool lock_unified_bucket) {
+                if (self.cached_step_buckets().empty()) {
+                    throw nb::value_error(
+                        "step_fused_group_and_pack_pub_fast: call configure_step_defaults() first"
+                    );
+                }
+                const std::vector<int> sids = parse_bucket_seq(slot_ids_obj, "slot_ids");
+                const int n_slots = static_cast<int>(sids.size());
+                if (n_slots < 1 || n_slots > 3) {
+                    throw nb::value_error(
+                        "step_fused_group_and_pack_pub_fast: len(slot_ids) must be in [1, 3]"
+                    );
+                }
+                const auto dt = actions_2d.dtype();
+                const bool ok_i32 = (dt.lanes == 1U) && (dt.bits == 32U) &&
+                    (dt.code == static_cast<std::uint8_t>(nb::dlpack::dtype_code::Int));
+                if (!ok_i32) {
+                    throw nb::value_error(
+                        "step_fused_group_and_pack_pub_fast: actions_2d must be contiguous 2D "
+                        "scalar int32"
+                    );
+                }
+                if (static_cast<int>(actions_2d.shape(0)) != n_slots) {
+                    throw nb::value_error(
+                        "step_fused_group_and_pack_pub_fast: actions_2d.shape[0] != len(slot_ids)"
+                    );
+                }
+                const std::size_t stride_u = actions_2d.shape(1);
+                if (stride_u > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+                    throw nb::value_error(
+                        "step_fused_group_and_pack_pub_fast: actions_2d stride exceeds int32 range"
+                    );
+                }
+                const int action_stride = static_cast<int>(stride_u);
+                const auto* act_ptr = static_cast<const std::int32_t*>(actions_2d.data());
+                if (action_stride > 0 && act_ptr == nullptr) {
+                    throw nb::value_error(
+                        "step_fused_group_and_pack_pub_fast: null actions_2d data"
+                    );
+                }
+                static constexpr std::int32_t kZeroAct = 0;
+                const std::int32_t* safe_act_ptr = (act_ptr != nullptr) ? act_ptr : &kZeroAct;
+                FusedStepGroupResult res{};
+                {
+                    nb::gil_scoped_release release;
+                    res = self.step_fused_group_and_pack_pub_fast(
+                        sids.data(),
+                        n_slots,
+                        safe_act_ptr,
+                        action_stride,
+                        actions_are_cand_idx,
+                        auto_step_forced,
+                        lock_unified_bucket
+                    );
+                }
+                nb::list n_act_list;
+                nb::list bkt_list;
+                nb::list done_list;
+                nb::list comp_list;
+                for (int k = 0; k < n_slots; ++k) {
+                    n_act_list.append(nb::int_(res.n_active[k]));
+                    bkt_list.append(nb::int_(res.slot_bucket[k]));
+                    done_list.append(nb::int_(res.n_newly_done_roots[k]));
+                    comp_list.append(
+                        nb::int_(self.slot_bank(sids[static_cast<std::size_t>(k)]).n_compacted)
+                    );
+                }
+                nb::dict out;
+                out["n_active"] = std::move(n_act_list);
+                out["slot_bucket"] = std::move(bkt_list);
+                out["n_newly_done_roots"] = std::move(done_list);
+                out["n_compacted"] = std::move(comp_list);
+                out["fused_bucket"] = nb::int_(res.fused_bucket);
+                out["fused_ok"] = nb::bool_(res.fused_ok);
+                return out;
+            },
+            nb::arg("slot_ids"),
+            nb::arg("actions_2d"),
+            nb::arg("actions_are_cand_idx") = true,
+            nb::arg("auto_step_forced") = true,
+            nb::arg("lock_unified_bucket") = true
+        )
+        .def(
+            "coalesce_slots_flat_pub_u32",
+            [](BeliefSearchPool& self, const nb::object& slot_ids_obj, int dst_bucket) {
+                const std::vector<int> sids = parse_bucket_seq(slot_ids_obj, "slot_ids");
+                FlatPartBuffer* fb_ptr = nullptr;
+                {
+                    nb::gil_scoped_release release;
+                    fb_ptr = &self.coalesce_slots_flat_pub_u32(
+                        sids.data(),
+                        static_cast<int>(sids.size()),
+                        dst_bucket
+                    );
+                }
+                return view_nd(fb_ptr->flat_u32, {fb_ptr->layout.total_words});
+            },
+            nb::arg("slot_ids"),
+            nb::arg("dst_bucket")
+        )
+        .def(
             "pop_finished_roots",
             [](BeliefSearchPool& self, int slot) {
                 std::vector<std::int32_t> done = self.pop_finished_roots(slot);
@@ -9998,7 +10109,10 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         .def_prop_ro("num_threads", &BeliefSearchPool::num_threads)
         .def_prop_ro("wire_version", &BeliefSearchPool::wire_version)
         .def_prop_ro("max_events", &BeliefSearchPool::max_events)
-        .def_prop_ro("packed_tok_pub", &BeliefSearchPool::packed_tok_pub);
+        .def_prop_ro("packed_tok_pub", &BeliefSearchPool::packed_tok_pub)
+        .def_prop_ro("has_fused_group_step", [](const BeliefSearchPool&) {
+            return true;
+        });
 
     m.def(
         "sample_conserved_worlds_b1_b2",
