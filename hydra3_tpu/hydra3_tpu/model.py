@@ -4435,6 +4435,7 @@ def forward_model(
     backbone_vert = ops.get("backbone_vert_train") or ops.get("backbone_vert_fn")
     stem_pack_3g = ops.get("stem_pack_3g")
     stem_pack_3g_packed = ops.get("stem_pack_3g_packed")
+    event_gru_stem_packed = ops.get("event_gru_stem_packed")
     eff_tap_stage: int | None = (
         int(tap_stage)
         if tap_stage is not None
@@ -4527,116 +4528,187 @@ def forward_model(
             else chosen_cand_feat_bf16
         )
 
-        # 1. Event-GRU directly in [B_pad, 40, W] (ZERO 40->39 slice in Fwd, ZERO 39->40 pad in Bwd!)
-        eg_40 = None
-        if cfg.enable_event_gru and events_u32 is not None and event_lens is not None:
-            want_res = bool(cfg.retro_event_residual)
-            want_retro = bool(cfg.retro_event_pool) and (not want_res)
-            eg_args: tuple[Any, ...] = (
-                events_u32,
-                event_lens,
-                params["event_gru.emb_table"],
-                params["event_gru.dw1_w"],
-                params["event_gru.dw1_b"],
-                params["event_gru.dw2_w"],
-                params["event_gru.dw2_b"],
-                params["event_gru.gru_wx"],
-                params["event_gru.gru_wh"],
-                params["event_gru.gru_bx"],
-                params["event_gru.gru_bh"],
-                params["event_gru.w_out_proj"],
-            )
-            if want_res:
-                eg_args = (
-                    *eg_args,
-                    params["event_gru.retro_alpha"],
-                    params["event_gru.w_censor"],
-                )
-            eg_op_40 = (
-                None
-                if gru_fp32_matmul
-                else _select_event_gru_fused_40_op(
-                    ops, want_retro=want_retro, want_retro_residual=want_res
-                )
-            )
-            if eg_op_40 is not None:
-                eg_40 = eg_op_40(*eg_args)
-            else:
-                from .kernels.event_gru_vmem import event_gru_fused_vmem
-
-                eg_40 = event_gru_fused_vmem(
-                    params,
-                    events_u32,
-                    event_lens,
-                    fp32_matmul=gru_fp32_matmul,
-                    interpret=bool(ops.get("_interpret", False)),
-                    return_padded_40=True,
-                    retro_event_pool=want_retro,
-                    retro_residual=want_res,
-                )
-
-        # 2. Fused Stem + 3-Game Pack -> r0_sb [n_sb, 128, W]
-        #    When BoardMix is enabled, bypass stem_pack_3g and use XLA stem + pack_games_3.
+        # 1+2. Optional Wave-148D Option 2C single-kernel Event-GRU + Bit-Packed Stem fusion
+        #      (0 GB eg_40 HBM round-trip; auto-enabled at B==512 where sort_lens is a no-op,
+        #       or at all B%512==0 when HYDRA3_FUSE_GRU_STEM=1).
         use_interpret = bool(ops.get("_interpret", False))
-        if use_stem_pack_3g_packed:
+        fuse_eg_env = os.environ.get("HYDRA3_FUSE_GRU_STEM", "auto").strip().lower()
+        use_fused_eg_stem = False
+        if (
+            use_stem_pack_3g_packed
+            and (event_gru_stem_packed is not None)
+            and cfg.enable_event_gru
+            and (events_u32 is not None)
+            and (event_lens is not None)
+            and (tok_tile_packed is not None)
+            and (tok_meta_packed is not None)
+            and (fuse_eg_env not in ("0", "false", "no", "off"))
+        ):
+            b_pk = int(tok_tile_packed.shape[0])
+            want_fuse_b = (fuse_eg_env in ("1", "true", "yes", "on")) or (
+                fuse_eg_env == "auto" and b_pk == 512
+            )
+            if want_fuse_b:
+                from .kernels.event_gru_stem_packed_vmem import supports_event_gru_stem_packed
+
+                k_priv_in = int(tok_priv.shape[-1]) if tok_priv is not None else 0
+                has_ext_in = (tok_ext is not None) and ("stem.w_ext" in params)
+                use_fused_eg_stem = supports_event_gru_stem_packed(
+                    B=b_pk,
+                    W=int(cfg.width),
+                    t_total=int(events_u32.shape[1]),
+                    k_pub=int(params["stem.w"].shape[1]) - k_priv_in,
+                    has_priv=(tok_priv is not None),
+                    k_priv=k_priv_in,
+                    has_ext=has_ext_in,
+                    k_ext=int(tok_ext.shape[-1]) if has_ext_in and tok_ext is not None else 0,
+                    retro_residual=bool(cfg.retro_event_residual),
+                    fp32_matmul=bool(gru_fp32_matmul),
+                )
+
+        if use_fused_eg_stem:
             assert (
-                stem_pack_3g_packed is not None
+                event_gru_stem_packed is not None
+                and events_u32 is not None
+                and event_lens is not None
                 and tok_tile_packed is not None
                 and tok_meta_packed is not None
             )
-            stem_kw: dict[str, Any] = {
+            want_res = bool(cfg.retro_event_residual)
+            want_retro = bool(cfg.retro_event_pool) and (not want_res)
+            eg_stem_kw: dict[str, Any] = {
                 "tokens_priv_extra_bf16": tok_priv,
+                "tokens_ext_bf16": tok_ext,
                 "s3_zero_suited_green": bool(cfg.enable_s3_equiv),
+                "fp32_matmul": bool(gru_fp32_matmul),
+                "retro_event_pool": want_retro,
+                "retro_residual": want_res,
             }
-            if tok_ext is not None and _fn_accepts_kwarg(stem_pack_3g_packed, "tokens_ext_bf16"):
-                stem_kw["tokens_ext_bf16"] = tok_ext
-            if _fn_accepts_kwarg(stem_pack_3g_packed, "interpret") and (
-                "interpret" not in getattr(stem_pack_3g_packed, "keywords", {})
+            if _fn_accepts_kwarg(event_gru_stem_packed, "interpret") and (
+                "interpret" not in getattr(event_gru_stem_packed, "keywords", {})
             ):
-                stem_kw["interpret"] = use_interpret
-            r0_sb, n_sb, orig_B = stem_pack_3g_packed(
+                eg_stem_kw["interpret"] = use_interpret
+            r0_sb, n_sb, orig_B = event_gru_stem_packed(
                 params,
                 cfg,
+                events_u32,
+                event_lens,
                 tok_tile_packed,
                 tok_meta_packed,
-                eg_40,
-                **stem_kw,
-            )
-        elif use_stem_pack_3g:
-            assert stem_pack_3g is not None and tok_pub is not None
-            stem_kw = {"tokens_priv_extra_bf16": tok_priv}
-            if tok_ext is not None and _fn_accepts_kwarg(stem_pack_3g, "tokens_ext_bf16"):
-                stem_kw["tokens_ext_bf16"] = tok_ext
-            if _fn_accepts_kwarg(stem_pack_3g, "interpret") and (
-                "interpret" not in getattr(stem_pack_3g, "keywords", {})
-            ):
-                stem_kw["interpret"] = use_interpret
-            r0_sb, n_sb, orig_B = stem_pack_3g(
-                params,
-                cfg,
-                tok_pub,
-                eg_40,
-                **stem_kw,
+                **eg_stem_kw,
             )
         else:
-            assert tok_pub is not None
-            orig_B = tok_pub.shape[0]
-            eg_39 = eg_40[:orig_B, :SEQ_LEN, :] if eg_40 is not None else None
-            res_0 = _compute_stem_r0(
-                params,
-                cfg,
-                tok_pub,
-                eg_39,
-                tokens_priv_extra_bf16=tok_priv,
-                tokens_ext_bf16=tok_ext,
-            )
-            align_sb = 8 if orig_B >= 24 else (4 if orig_B >= 12 else 2)
-            pack_fn = ops.get("pack_games_3")
-            if pack_fn is None:
-                from .kernels.attn_s39_packed import pack_games_3_3d
+            # 1. Event-GRU directly in [B_pad, 40, W] (ZERO 40->39 slice in Fwd, ZERO 39->40 pad in Bwd!)
+            eg_40 = None
+            if cfg.enable_event_gru and events_u32 is not None and event_lens is not None:
+                want_res = bool(cfg.retro_event_residual)
+                want_retro = bool(cfg.retro_event_pool) and (not want_res)
+                eg_args: tuple[Any, ...] = (
+                    events_u32,
+                    event_lens,
+                    params["event_gru.emb_table"],
+                    params["event_gru.dw1_w"],
+                    params["event_gru.dw1_b"],
+                    params["event_gru.dw2_w"],
+                    params["event_gru.dw2_b"],
+                    params["event_gru.gru_wx"],
+                    params["event_gru.gru_wh"],
+                    params["event_gru.gru_bx"],
+                    params["event_gru.gru_bh"],
+                    params["event_gru.w_out_proj"],
+                )
+                if want_res:
+                    eg_args = (
+                        *eg_args,
+                        params["event_gru.retro_alpha"],
+                        params["event_gru.w_censor"],
+                    )
+                eg_op_40 = (
+                    None
+                    if gru_fp32_matmul
+                    else _select_event_gru_fused_40_op(
+                        ops, want_retro=want_retro, want_retro_residual=want_res
+                    )
+                )
+                if eg_op_40 is not None:
+                    eg_40 = eg_op_40(*eg_args)
+                else:
+                    from .kernels.event_gru_vmem import event_gru_fused_vmem
 
-                pack_fn = pack_games_3_3d
-            r0_sb, n_sb, orig_B = pack_fn(res_0, align_sb)
+                    eg_40 = event_gru_fused_vmem(
+                        params,
+                        events_u32,
+                        event_lens,
+                        fp32_matmul=gru_fp32_matmul,
+                        interpret=bool(ops.get("_interpret", False)),
+                        return_padded_40=True,
+                        retro_event_pool=want_retro,
+                        retro_residual=want_res,
+                    )
+
+            # 2. Fused Stem + 3-Game Pack -> r0_sb [n_sb, 128, W]
+            #    When BoardMix is enabled, bypass stem_pack_3g and use XLA stem + pack_games_3.
+            if use_stem_pack_3g_packed:
+                assert (
+                    stem_pack_3g_packed is not None
+                    and tok_tile_packed is not None
+                    and tok_meta_packed is not None
+                )
+                stem_kw: dict[str, Any] = {
+                    "tokens_priv_extra_bf16": tok_priv,
+                    "s3_zero_suited_green": bool(cfg.enable_s3_equiv),
+                }
+                if tok_ext is not None and _fn_accepts_kwarg(
+                    stem_pack_3g_packed, "tokens_ext_bf16"
+                ):
+                    stem_kw["tokens_ext_bf16"] = tok_ext
+                if _fn_accepts_kwarg(stem_pack_3g_packed, "interpret") and (
+                    "interpret" not in getattr(stem_pack_3g_packed, "keywords", {})
+                ):
+                    stem_kw["interpret"] = use_interpret
+                r0_sb, n_sb, orig_B = stem_pack_3g_packed(
+                    params,
+                    cfg,
+                    tok_tile_packed,
+                    tok_meta_packed,
+                    eg_40,
+                    **stem_kw,
+                )
+            elif use_stem_pack_3g:
+                assert stem_pack_3g is not None and tok_pub is not None
+                stem_kw = {"tokens_priv_extra_bf16": tok_priv}
+                if tok_ext is not None and _fn_accepts_kwarg(stem_pack_3g, "tokens_ext_bf16"):
+                    stem_kw["tokens_ext_bf16"] = tok_ext
+                if _fn_accepts_kwarg(stem_pack_3g, "interpret") and (
+                    "interpret" not in getattr(stem_pack_3g, "keywords", {})
+                ):
+                    stem_kw["interpret"] = use_interpret
+                r0_sb, n_sb, orig_B = stem_pack_3g(
+                    params,
+                    cfg,
+                    tok_pub,
+                    eg_40,
+                    **stem_kw,
+                )
+            else:
+                assert tok_pub is not None
+                orig_B = tok_pub.shape[0]
+                eg_39 = eg_40[:orig_B, :SEQ_LEN, :] if eg_40 is not None else None
+                res_0 = _compute_stem_r0(
+                    params,
+                    cfg,
+                    tok_pub,
+                    eg_39,
+                    tokens_priv_extra_bf16=tok_priv,
+                    tokens_ext_bf16=tok_ext,
+                )
+                align_sb = 8 if orig_B >= 24 else (4 if orig_B >= 12 else 2)
+                pack_fn = ops.get("pack_games_3")
+                if pack_fn is None:
+                    from .kernels.attn_s39_packed import pack_games_3_3d
+
+                    pack_fn = pack_games_3_3d
+                r0_sb, n_sb, orig_B = pack_fn(res_0, align_sb)
 
         # 3. Backbone staying natively in [n_sb, 128, W] (ZERO pack/unpack!)
         use_fused_rollout_vh = (
