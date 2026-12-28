@@ -1,20 +1,25 @@
-"""Wave-144B fast unit, parity, early-exit & TPU v6e Mosaic/VMEM tests for Dual-256 Event-GRU.
+"""Wave-144B / Wave-147D unit, parity, early-exit, length-sort & TPU v6e Mosaic/VMEM tests.
 
 Verifies:
-1. Tile selection, `_CACHED_FUSED_OPS` cache-key isolation across `HYDRA3_EVENT_GRU_DUAL256`
-   `1 <-> 0` toggles (without clearing the cache), and factory-time `dual256` pinning across
-   rollout/train/search shapes, preserving `_choose_bt <= 256` and `W=512, T=96` VMEM lock.
+1. Tile selection, `_CACHED_FUSED_OPS` cache-key isolation across `HYDRA3_EVENT_GRU_DUAL256` and
+   `HYDRA3_EVENT_GRU_SORT_LENS` `1 <-> 0` toggles (without clearing the cache), and factory-time
+   `dual256`/`sort_lens` pinning across rollout/train/search shapes, preserving `_choose_bt <= 256`
+   and the `W=512, T=96` VMEM lock.
 2. Exact VMEM budgets & offline `TPU v6 lite` Mosaic MLIR lowering (zero scatter, zero mixed
-   F32xBF16 matmul, zero illegal i1 ops, `W=256/384/512, T=72` Dual-256 BWD `<= 55 MiB / 92 MiB`).
+   F32xBF16 matmul, zero illegal i1 ops, `B=2048, W=256, T=72` FWD `-19.06 MiB` VMEM drop
+   `43.18 -> 24.12 MiB` rollout / `52.18 -> 33.12 MiB` train, BWD `<= 52 MiB / 92 MiB`).
 3. Numerical FWD + BWD parity across `tile_max_len in {0, 1, 17, 72}` and `B in {256, 512}`:
    - Part A standalone time-major GRU (`make_event_gru_vmem_tb_op`: `dX`, `dW`, `db` vs pure-JAX scan)
    - Part B fused Event-GRU (`event_gru_fused_vmem`: all 10 standard + 12 `retro_residual` param grads
      vs `model.event_gru_forward`), including exact `0.0` output/grads at `tile_max_len == 0` and
      Dual-256 vs Single-256 bit-exact FWD toggle equivalence without clearing `_CACHED_FUSED_OPS`.
+4. Wave-147D intra-Event-GRU local length sort + direct indexed HBM DMA + `t_chunks` scatter skip
+   on `B=1024` (`n_b=2`) across empty (`0`), short (`1..24`), medium (`25..48`), and full (`49..72`)
+   skewed Mahjong `event_lens`, verifying `0.0` (`0-ULP`) FWD parity, `<= 1e-5` BWD `dW/db` parity,
+   and `0` races under `detect_races=True`.
 
-Defaults to `detect_races=False` for fast CPU runs; set `WAVE144B_DETECT_RACES=1` to enable
-vector-clock race detection and `WAVE144B_FULL_CPU=1` to include full `B=256/512, max_len=72`
-plus `retro_residual` sweeps.
+Set `WAVE144B_DETECT_RACES=1` to force `detect_races=True` in Tests 3-4 as well, and
+`WAVE144B_FULL_CPU=1` to include extra `B=256`/`max_len=72`/`retro_residual`/`retro_event_pool` sweeps.
 """
 
 from __future__ import annotations
@@ -250,8 +255,10 @@ def _assert_clean_mosaic_mlir(name: str, mlir_text: str) -> None:
 
 def test_1_tile_selection_and_env_toggle() -> None:
     old = os.environ.get("HYDRA3_EVENT_GRU_DUAL256")
+    old_sort = os.environ.get("HYDRA3_EVENT_GRU_SORT_LENS")
     try:
         os.environ["HYDRA3_EVENT_GRU_DUAL256"] = "1"
+        os.environ["HYDRA3_EVENT_GRU_SORT_LENS"] = "1"
         assert _choose_fused_bt(256, 256) == (256, 256)
         assert _choose_fused_bt(512, 256) == (512, 512)
         assert _choose_fused_bt(2048, 256) == (512, 2048)
@@ -293,6 +300,7 @@ def test_1_tile_selection_and_env_toggle() -> None:
         dy_s = jax.ShapeDtypeStruct((B, 39, W), jnp.bfloat16)
 
         os.environ["HYDRA3_EVENT_GRU_DUAL256"] = "1"
+        os.environ["HYDRA3_EVENT_GRU_SORT_LENS"] = "1"
         j_on = jax.make_jaxpr(
             jax.jit(
                 lambda p, e, l, d: jax.grad(
@@ -300,9 +308,9 @@ def test_1_tile_selection_and_env_toggle() -> None:
                 )(p)
             )
         )(specs, ev_s, el_s, dy_s)
-        op_on = egv._CACHED_FUSED_OPS[(False, False, None, False, False, False, True)]
+        op_on = egv._CACHED_FUSED_OPS[(False, False, None, False, False, False, True, True)]
 
-        # Toggle env 1 -> 0 WITHOUT calling _CACHED_FUSED_OPS.clear()!
+        # Toggle DUAL256 1 -> 0 WITHOUT calling _CACHED_FUSED_OPS.clear()!
         os.environ["HYDRA3_EVENT_GRU_DUAL256"] = "0"
         j_off = jax.make_jaxpr(
             jax.jit(
@@ -311,7 +319,7 @@ def test_1_tile_selection_and_env_toggle() -> None:
                 )(p)
             )
         )(specs, ev_s, el_s, dy_s)
-        op_off = egv._CACHED_FUSED_OPS[(False, False, None, False, False, False, False)]
+        op_off = egv._CACHED_FUSED_OPS[(False, False, None, False, False, False, False, True)]
         assert op_on is not op_off, "HYDRA3_EVENT_GRU_DUAL256 toggle returned same cached op!"
         assert getattr(op_on, "dual256", None) is True
         assert getattr(op_off, "dual256", None) is False
@@ -321,7 +329,40 @@ def test_1_tile_selection_and_env_toggle() -> None:
         assert abs(v_on[1]["physical_mib"] - 49.719) < 0.05
         assert abs(v_off[1]["physical_mib"] - 55.906) < 0.05
 
-        # Verify factory-pinned dual256=True stays Dual-256 in both Fwd & Bwd even if env="0"!
+        # Toggle SORT_LENS 1 -> 0 on B=1024 WITHOUT calling _CACHED_FUSED_OPS.clear()!
+        os.environ["HYDRA3_EVENT_GRU_DUAL256"] = "1"
+        ev1k = jax.ShapeDtypeStruct((1024, T), jnp.uint32)
+        el1k = jax.ShapeDtypeStruct((1024,), jnp.int32)
+        dy1k = jax.ShapeDtypeStruct((1024, 39, W), jnp.bfloat16)
+        os.environ["HYDRA3_EVENT_GRU_SORT_LENS"] = "1"
+        j_s1 = jax.make_jaxpr(
+            jax.jit(
+                lambda p, e, l, d: jax.grad(
+                    lambda pp: jnp.sum(_f32(event_gru_fused_vmem(pp, e, l)) * _f32(d))
+                )(p)
+            )
+        )(specs, ev1k, el1k, dy1k)
+        os.environ["HYDRA3_EVENT_GRU_SORT_LENS"] = "0"
+        j_s0 = jax.make_jaxpr(
+            jax.jit(
+                lambda p, e, l, d: jax.grad(
+                    lambda pp: jnp.sum(_f32(event_gru_fused_vmem(pp, e, l)) * _f32(d))
+                )(p)
+            )
+        )(specs, ev1k, el1k, dy1k)
+        op_s1 = egv._CACHED_FUSED_OPS[(False, False, None, False, False, False, True, True)]
+        op_s0 = egv._CACHED_FUSED_OPS[(False, False, None, False, False, False, True, False)]
+        assert op_s1 is not op_s0, "HYDRA3_EVENT_GRU_SORT_LENS toggle returned same cached op!"
+        assert getattr(op_s1, "sort_lens", None) is True
+        assert getattr(op_s0, "sort_lens", None) is False
+        v_s1 = [_compute_vmem_mib(eq) for eq in _walk_pallas_calls(j_s1)]
+        v_s0 = [_compute_vmem_mib(eq) for eq in _walk_pallas_calls(j_s0)]
+        assert abs(v_s1[0]["physical_mib"] - 33.117) < 0.05
+        assert abs(v_s0[0]["physical_mib"] - 52.180) < 0.05
+
+        # Verify factory-pinned op_on stays Dual-256 + sort_lens=True even if env flips to "0"!
+        os.environ["HYDRA3_EVENT_GRU_DUAL256"] = "0"
+        os.environ["HYDRA3_EVENT_GRU_SORT_LENS"] = "0"
         j_pinned = jax.make_jaxpr(
             jax.jit(
                 lambda p, e, l, d: jax.grad(
@@ -343,23 +384,29 @@ def test_1_tile_selection_and_env_toggle() -> None:
             os.environ.pop("HYDRA3_EVENT_GRU_DUAL256", None)
         else:
             os.environ["HYDRA3_EVENT_GRU_DUAL256"] = old
+        if old_sort is None:
+            os.environ.pop("HYDRA3_EVENT_GRU_SORT_LENS", None)
+        else:
+            os.environ["HYDRA3_EVENT_GRU_SORT_LENS"] = old_sort
     print(
-        "[PASS] Test 1: Dual-256 tile selection, cache-key isolation (no clear) & factory-pinned VJP"
+        "[PASS] Test 1: Dual-256 & sort_lens tile selection, cache-key isolation (no clear) & pinned VJP"
     )
 
 
 def test_2_vmem_budget_and_tpu_v6e_mosaic_lowering() -> None:
     old = os.environ.get("HYDRA3_EVENT_GRU_DUAL256")
+    old_sort = os.environ.get("HYDRA3_EVENT_GRU_SORT_LENS")
     dev = jax_mesh.AbstractDevice(device_kind="TPU v6 lite", num_cores=1, platform="tpu")
     mesh = AbstractMesh((1,), ("x",), axis_types=(AxisType.Auto,), abstract_device=dev)
     try:
         os.environ["HYDRA3_EVENT_GRU_DUAL256"] = "1"
+        os.environ["HYDRA3_EVENT_GRU_SORT_LENS"] = "1"
         for B, W, T, retro_res, bwd_cap in (
-            (512, 256, 72, False, 55.0),
-            (2048, 256, 72, False, 55.0),
-            (2048, 256, 72, True, 55.0),
-            (2048, 384, 72, False, 55.0),
-            (2048, 512, 72, False, 55.0),
+            (512, 256, 72, False, 52.0),
+            (2048, 256, 72, False, 52.0),
+            (2048, 256, 72, True, 52.0),
+            (2048, 384, 72, False, 52.0),
+            (2048, 512, 72, False, 52.0),
             (2048, 512, 96, False, 78.0),
         ):
             specs: dict[str, Any] = {
@@ -391,7 +438,6 @@ def test_2_vmem_budget_and_tpu_v6e_mosaic_lowering() -> None:
                     )
                 )(p)
 
-            egv._CACHED_FUSED_OPS.clear()
             ro_v = [
                 _compute_vmem_mib(eq)
                 for eq in _walk_pallas_calls(jax.make_jaxpr(jax.jit(_ro))(specs, ev_s, el_s))
@@ -406,6 +452,11 @@ def test_2_vmem_budget_and_tpu_v6e_mosaic_lowering() -> None:
             assert tr_v[1]["physical_mib"] <= bwd_cap, (
                 f"B={B} W={W} T={T} rr={retro_res}: bwd={tr_v[1]['physical_mib']:.3f} > {bwd_cap}"
             )
+            if (B, W, T, retro_res) == (2048, 256, 72, False):
+                # Wave-147D indexed HBM scatter drops FWD VMEM by 19.06 MiB (43.18 -> 24.12 MiB)
+                assert abs(ro_v[0]["physical_mib"] - 24.117) < 0.05
+                assert abs(tr_v[0]["physical_mib"] - 33.117) < 0.05
+                assert abs(tr_v[1]["physical_mib"] - 49.719) < 0.05
             if (W, T) == (512, 72):
                 assert abs(tr_v[1]["physical_mib"] - 51.031) < 0.05
             if (W, T) == (512, 96):
@@ -413,7 +464,7 @@ def test_2_vmem_budget_and_tpu_v6e_mosaic_lowering() -> None:
                 assert abs(tr_v[0]["physical_mib"] - 41.445) < 0.05
                 assert abs(tr_v[1]["physical_mib"] - 77.250) < 0.05
 
-            if (B, W, T, retro_res) == (2048, 256, 72, False):
+            if (B, W, T) == (2048, 256, 72):
                 orig_pc = pl.pallas_call
                 buf = io.StringIO()
                 try:
@@ -423,14 +474,12 @@ def test_2_vmem_budget_and_tpu_v6e_mosaic_lowering() -> None:
                         return _orig(*a, **kw)
 
                     pl.pallas_call = _dbg
-                    egv._CACHED_FUSED_OPS.clear()
                     with contextlib.redirect_stdout(buf), jax.sharding.use_abstract_mesh(mesh):
                         hlo = export.export(jax.jit(_tr), platforms=("tpu",))(
                             specs, ev_s, el_s, dy_s
                         ).mlir_module()
                 finally:
                     pl.pallas_call = orig_pc
-                    egv._CACHED_FUSED_OPS.clear()
                 assert "stablehlo.scatter" not in hlo
                 mods: dict[str, str] = {}
                 for part in buf.getvalue().split("The Mosaic module for pallas_call ")[1:]:
@@ -443,7 +492,7 @@ def test_2_vmem_budget_and_tpu_v6e_mosaic_lowering() -> None:
                     mods[hdr] = "\n".join(mlines)
                 assert set(mods) == {"hydra_event_gru_fwd", "hydra_event_gru_bwd"}
                 for mn, mt in mods.items():
-                    _assert_clean_mosaic_mlir(f"dual256_{mn}", mt)
+                    _assert_clean_mosaic_mlir(f"dual256_sort_rr{int(retro_res)}_{mn}", mt)
 
             print(
                 f"  [VMEM] B={B:4d} W={W:3d} T={T:2d} rr={int(retro_res)} | "
@@ -455,7 +504,13 @@ def test_2_vmem_budget_and_tpu_v6e_mosaic_lowering() -> None:
             os.environ.pop("HYDRA3_EVENT_GRU_DUAL256", None)
         else:
             os.environ["HYDRA3_EVENT_GRU_DUAL256"] = old
-    print("[PASS] Test 2: Exact VMEM budgets (W=256 BWD 49.72 MiB <= 55 MiB) & TPU v6e Mosaic MLIR")
+        if old_sort is None:
+            os.environ.pop("HYDRA3_EVENT_GRU_SORT_LENS", None)
+        else:
+            os.environ["HYDRA3_EVENT_GRU_SORT_LENS"] = old_sort
+    print(
+        "[PASS] Test 2: Exact VMEM budgets (FWD -19.06 MiB to 24.12/33.12 MiB, BWD 49.72 <= 52 MiB) & TPU v6e Mosaic MLIR"
+    )
 
 
 def test_3_tb_gru_fwd_bwd_parity_early_exit_and_dual256() -> None:
@@ -621,11 +676,16 @@ def test_4_fused_event_gru_dual256_and_early_exit_parity() -> None:
         ev512 = _make_rich_events(rng, 512, 72)
         el512 = _make_lens_with_max(rng, 512, 1)
         os.environ["HYDRA3_EVENT_GRU_DUAL256"] = "1"
+        os.environ["HYDRA3_EVENT_GRU_SORT_LENS"] = "1"
         y_dual = event_gru_fused_vmem(eg_params, ev512, el512, interpret=interp_arg)
-        op_dual_i = egv._CACHED_FUSED_OPS[(interp_arg, False, None, False, False, False, True)]
+        op_dual_i = egv._CACHED_FUSED_OPS[
+            (interp_arg, False, None, False, False, False, True, True)
+        ]
         os.environ["HYDRA3_EVENT_GRU_DUAL256"] = "0"
         y_single = event_gru_fused_vmem(eg_params, ev512, el512, interpret=interp_arg)
-        op_single_i = egv._CACHED_FUSED_OPS[(interp_arg, False, None, False, False, False, False)]
+        op_single_i = egv._CACHED_FUSED_OPS[
+            (interp_arg, False, None, False, False, False, False, True)
+        ]
         assert op_dual_i is not op_single_i
         assert _max_abs(y_dual, y_single) == 0.0, (
             f"Dual-256 vs Single-256 fwd diff: {_max_abs(y_dual, y_single)}"
@@ -680,10 +740,154 @@ def test_4_fused_event_gru_dual256_and_early_exit_parity() -> None:
             os.environ["HYDRA3_EVENT_GRU_DUAL256"] = old
 
 
+def test_5_wave147d_local_length_sort_indexed_hbm_and_tchunks_skip() -> None:
+    """Verify Wave-147D `HYDRA3_EVENT_GRU_SORT_LENS=1` vs `0` on `B=1024` (`n_b=2`) skewed lengths.
+
+    Exercises:
+    - All-zero empty tile (`Tile 0 max_len == 0` -> `_zero_empty_tile` indexed HBM DMA scatter)
+      + short (`1..24`) tile with `detect_races=True` (`0` races, `0.0` FWD, `<= 1e-5` BWD).
+    - Short (`0..22`), medium (`25..45`), and full (`49..72`) skewed tiles covering all `t_chunks`.
+    - `retro_event_pool=True` & `retro_residual=True` under `WAVE144B_FULL_CPU=1`.
+    """
+    old_dual = os.environ.get("HYDRA3_EVENT_GRU_DUAL256")
+    old_sort = os.environ.get("HYDRA3_EVENT_GRU_SORT_LENS")
+    full_cpu = os.environ.get("WAVE144B_FULL_CPU") == "1"
+    rng = np.random.default_rng(14705)
+    try:
+        os.environ["HYDRA3_EVENT_GRU_DUAL256"] = "1"
+        cfg = V72ModelConfig.from_preset("5m_clean", is_priv_qcritic=False)
+        full_p = init_model_params(cfg, seed=147)
+        eg_keys = sorted(k for k in full_p if k.startswith("event_gru."))
+        eg_p = {k: full_p[k] for k in eg_keys}
+        for k in eg_keys:
+            if float(jnp.linalg.norm(_f32(eg_p[k]))) == 0.0:
+                eg_p[k] = jnp.asarray(rng.normal(0.0, 0.08, eg_p[k].shape).astype(np.float32))
+
+        B = 1024
+        ev = _make_rich_events(rng, B, 72)
+        dy = jnp.asarray(rng.normal(0.0, 0.2, (B, 39, 256)).astype(np.float32), dtype=jnp.bfloat16)
+
+        # Case 1 (detect_races=True): 512 zeros + 512 short [1..4], shuffled -> Tile 0 empty, Tile 1 short!
+        el_empty_short = np.concatenate(
+            [np.zeros(512, dtype=np.int32), rng.integers(1, 5, size=512, dtype=np.int32)]
+        )
+        rng.shuffle(el_empty_short)
+        el_empty_short_j = jnp.asarray(el_empty_short)
+
+        # Case 2: 512 short [0..22] + 256 medium [25..45] + 256 full [49..72], shuffled!
+        el_skewed_full = np.concatenate(
+            [
+                rng.integers(0, 23, size=512, dtype=np.int32),
+                rng.integers(25, 46, size=256, dtype=np.int32),
+                rng.integers(49, 73, size=256, dtype=np.int32),
+            ]
+        )
+        rng.shuffle(el_skewed_full)
+        el_skewed_full_j = jnp.asarray(el_skewed_full)
+
+        def _verify_pair(
+            label: str,
+            p_dict: dict[str, jax.Array],
+            el: jax.Array,
+            *,
+            detect_races: bool,
+            retro_event_pool: bool = False,
+            retro_residual: bool = False,
+        ) -> None:
+            ip = pltpu.InterpretParams(detect_races=detect_races)
+
+            @jax.jit
+            def _run_s1(p, e, l_in, g):
+                os.environ["HYDRA3_EVENT_GRU_SORT_LENS"] = "1"
+
+                def _loss(pp):
+                    y = event_gru_fused_vmem(
+                        pp,
+                        e,
+                        l_in,
+                        interpret=ip,
+                        retro_event_pool=retro_event_pool,
+                        retro_residual=retro_residual,
+                    )
+                    return jnp.sum(_f32(y) * _f32(g)), y
+
+                (_, y), gr = jax.value_and_grad(_loss, has_aux=True)(p)
+                return y, gr
+
+            @jax.jit
+            def _run_s0(p, e, l_in, g):
+                os.environ["HYDRA3_EVENT_GRU_SORT_LENS"] = "0"
+
+                def _loss(pp):
+                    y = event_gru_fused_vmem(
+                        pp,
+                        e,
+                        l_in,
+                        interpret=ip,
+                        retro_event_pool=retro_event_pool,
+                        retro_residual=retro_residual,
+                    )
+                    return jnp.sum(_f32(y) * _f32(g)), y
+
+                (_, y), gr = jax.value_and_grad(_loss, has_aux=True)(p)
+                return y, gr
+
+            y1, g1 = _run_s1(p_dict, ev, el, dy)
+            y0, g0 = _run_s0(p_dict, ev, el, dy)
+            f_abs = _max_abs(y0, y1)
+            worst_k, worst_rel = "", 0.0
+            for k in p_dict:
+                rl = _rel(g0[k], g1[k])
+                if rl > worst_rel:
+                    worst_rel, worst_k = rl, k
+            assert f_abs == 0.0, f"Wave-147D {label} FWD not bit-exact: {f_abs}"
+            assert worst_rel <= 1e-5, f"Wave-147D {label} BWD {worst_k} rel={worst_rel} > 1e-5"
+            print(
+                f"  [PASS Wave-147D {label}] B=1024 races={detect_races}: "
+                f"fwd_abs={f_abs:.3e} | worst_grad={worst_k}:{worst_rel:.3e}"
+            )
+
+        _verify_pair("empty0_short4", eg_p, el_empty_short_j, detect_races=True)
+        _verify_pair("short22_med45_full72", eg_p, el_skewed_full_j, detect_races=False)
+
+        if full_cpu:
+            _verify_pair(
+                "retro_pool_empty0_short4",
+                eg_p,
+                el_empty_short_j,
+                detect_races=False,
+                retro_event_pool=True,
+            )
+            eg_res = dict(eg_p)
+            eg_res["event_gru.retro_alpha"] = jnp.asarray(
+                rng.normal(0.0, 0.15, (128,)).astype(np.float32)
+            )
+            eg_res["event_gru.w_censor"] = jnp.asarray(
+                rng.normal(0.0, 0.15, (256,)).astype(np.float32)
+            )
+            _verify_pair(
+                "retro_res_empty0_short4",
+                eg_res,
+                el_empty_short_j,
+                detect_races=True,
+                retro_residual=True,
+            )
+    finally:
+        if old_dual is None:
+            os.environ.pop("HYDRA3_EVENT_GRU_DUAL256", None)
+        else:
+            os.environ["HYDRA3_EVENT_GRU_DUAL256"] = old_dual
+        if old_sort is None:
+            os.environ.pop("HYDRA3_EVENT_GRU_SORT_LENS", None)
+        else:
+            os.environ["HYDRA3_EVENT_GRU_SORT_LENS"] = old_sort
+
+
 if __name__ == "__main__":
     t0 = time.perf_counter()
     test_1_tile_selection_and_env_toggle()
     test_2_vmem_budget_and_tpu_v6e_mosaic_lowering()
     test_3_tb_gru_fwd_bwd_parity_early_exit_and_dual256()
     test_4_fused_event_gru_dual256_and_early_exit_parity()
+    test_5_wave147d_local_length_sort_indexed_hbm_and_tchunks_skip()
     print(f"\n[ALL PASS] test_wave144b_event_gru_dual256 ({time.perf_counter() - t0:.2f}s)")
