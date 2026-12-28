@@ -191,7 +191,7 @@ def _sample_categorical_f64(pi: np.ndarray, seed: int) -> int:
     last = int(pos[-1])
     cdf = np.cumsum(p)
     cdf[last:] = 1.0
-    u_r = float(np.random.default_rng(int(seed)).random())
+    u_r = float((_splitmix64(int(seed) & _MASK64) >> 11) * (1.0 / 9007199254740992.0))
     return min(int(np.searchsorted(cdf, u_r, side="right")), last)
 
 
@@ -902,6 +902,85 @@ def select_v8_final_action_with_anti_gridlock(
     )
 
 
+def _cpp_search_select_enabled(mext: Any, attr: str) -> bool:
+    """Return True when compiled C++23 batched search selector `attr` is active on `mext`."""
+    return (
+        os.environ.get("HYDRA3_DISABLE_CPP_SEARCH_SELECT", "0") != "1"
+        and mext is not None
+        and hasattr(mext, attr)
+    )
+
+
+def _pack_search_select_batch(
+    g_list: Sequence[int],
+    h_lps: Sequence[np.ndarray],
+    q_acc: Sequence[np.ndarray],
+    weights: np.ndarray,
+    surv_list: Sequence[np.ndarray],
+    k_used_list: Sequence[int],
+    k_max: int,
+    *,
+    q_opps_acc: Sequence[np.ndarray] | None = None,
+    cv_bank_mean: Sequence[np.ndarray | None] | None = None,
+    cv_sel: Sequence[np.ndarray | None] | None = None,
+    check_q_opps_finite: bool = False,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+]:
+    """Pack ragged per-root search arrays into C-contiguous FP64/int32 C++ batch inputs."""
+    g_cnt = len(g_list)
+    m_max = max(int(h_lps[g].size) for g in g_list)
+    log_pi_b = np.zeros((g_cnt, m_max), dtype=np.float64)
+    q_b = np.zeros((g_cnt, m_max, k_max), dtype=np.float64)
+    w_b = np.ascontiguousarray(weights[list(g_list), :k_max], dtype=np.float64)
+    surv_b = np.full((g_cnt, m_max), -1, dtype=np.int32)
+    cnt_b = np.empty((g_cnt,), dtype=np.int32)
+    ku_b = np.empty((g_cnt,), dtype=np.int32)
+    qo_b = np.zeros((g_cnt, 3, m_max, k_max), dtype=np.float64) if q_opps_acc is not None else None
+    has_cv = (cv_bank_mean is not None) and (cv_sel is not None)
+    cvm_b = np.zeros((g_cnt, m_max), dtype=np.float64) if has_cv else None
+    cvw_b = np.zeros((g_cnt, m_max, k_max), dtype=np.float64) if has_cv else None
+    for i, g in enumerate(g_list):
+        lp_g = h_lps[g]
+        m_g = int(lp_g.size)
+        ku_g = int(k_used_list[i])
+        s_g = surv_list[g]
+        ns = int(s_g.size)
+        log_pi_b[i, :m_g] = lp_g
+        q_b[i, :m_g, :ku_g] = q_acc[g][:, :ku_g]
+        surv_b[i, :ns] = s_g
+        cnt_b[i] = ns
+        ku_b[i] = ku_g
+        if qo_b is not None and q_opps_acc is not None:
+            qog = q_opps_acc[g]
+            if check_q_opps_finite and ns > 0 and not bool(np.all(np.isfinite(qog[:, s_g, :ku_g]))):
+                raise RuntimeError(
+                    "Stage-1 q_opps_w contains non-finite values "
+                    "(missing or unpopulated leaf_util4)."
+                )
+            qo_b[i, :, :m_g, :ku_g] = qog[:, :, :ku_g]
+        if (
+            cvm_b is not None
+            and cvw_b is not None
+            and cv_bank_mean is not None
+            and cv_sel is not None
+        ):
+            cvm_g = cv_bank_mean[g]
+            cvs_g = cv_sel[g]
+            assert cvm_g is not None and cvs_g is not None
+            cvm_b[i, :m_g] = cvm_g
+            cvw_b[i, :m_g, :ku_g] = cvs_g[:, :ku_g]
+    return log_pi_b, q_b, w_b, surv_b, cnt_b, ku_b, qo_b, cvm_b, cvw_b
+
+
 def plan_seq_halving_stages(
     num_cands: int,
     k_worlds: int,
@@ -1109,6 +1188,8 @@ class V8SearchEngine:
     _fused_group_step_calls: int = field(default=0, init=False)
     _cpp_coalesce_calls: int = field(default=0, init=False)
     _cpp_coalesce_busy_fallbacks: int = field(default=0, init=False)
+    _cpp_halving_batch_calls: int = field(default=0, init=False)
+    _cpp_final_select_batch_calls: int = field(default=0, init=False)
     _lift_flat_calls: int = field(default=0, init=False)
     _fast_step_accepts_done_roots: bool = field(default=True, init=False)
     _mis_accepts_root_seeds: bool = field(default=True, init=False)
@@ -2790,6 +2871,99 @@ class V8SearchEngine:
                 margin_gate_tau_m=float(getattr(cfg_g, "margin_gate_tau_m", -1.0)),
             )
 
+        def _halve_roots_batch(root_indices: Sequence[int], r_i: int, w_e: int) -> None:
+            r0_of_3 = len(stages) == 3 and r_i == 0
+            elig: list[tuple[int, int]] = []
+            for g in root_indices:
+                m0 = int(h_cands[g].size)
+                keep = math.ceil(m0 / 2) if r0_of_3 else 2
+                if (r0_of_3 and m0 < 5) or ((not r0_of_3) and m0 < 4) or surv[g].size <= keep:
+                    continue
+                elig.append((int(g), keep))
+            if not elig:
+                return
+            if not _cpp_search_select_enabled(self.mext, "select_halving_survivors_batch_f64"):
+                for g, _ in elig:
+                    _halve_root_with_cfg(g, r_i, w_e)
+                return
+            groups: dict[tuple[float, float, float, int, bool, bool, bool], list[int]] = {}
+            for g, keep in elig:
+                cfg_g = eff_cfgs[g]
+                want_q_g = _cfg_want_q_opps(cfg_g)
+                has_opps = want_q_g and (q_opps_acc is not None)
+                mg_tau_g = float(getattr(cfg_g, "margin_gate_tau_m", -1.0)) if has_opps else -1.0
+                mp_leak_g = (
+                    0.0
+                    if (not has_opps or mg_tau_g >= 0.0)
+                    else max(0.0, float(getattr(cfg_g, "mp_pikl_leak_weight", 0.0)))
+                )
+                need_q_g = has_opps and (mp_leak_g > 0.0 or mg_tau_g >= 0.0)
+                has_cv = (
+                    cv_bank_mean is not None
+                    and cv_sel is not None
+                    and cv_bank_mean[g] is not None
+                    and cv_sel[g] is not None
+                )
+                key = (
+                    float(cfg_g.tau),
+                    mp_leak_g,
+                    mg_tau_g,
+                    int(keep),
+                    bool(want_q_g),
+                    bool(need_q_g),
+                    bool(has_cv),
+                )
+                groups.setdefault(key, []).append(g)
+            cfg_nt = max(0, int(getattr(self.cfg, "num_threads", 0)))
+            for (
+                tau_k,
+                mp_leak_k,
+                mg_tau_k,
+                keep_k,
+                pin_k,
+                need_q_k,
+                has_cv_k,
+            ), g_list in groups.items():
+                log_pi_b, q_b, w_b, surv_b, cnt_b, ku_b, qo_b, cvm_b, cvw_b = (
+                    _pack_search_select_batch(
+                        g_list,
+                        h_lps,
+                        q_acc,
+                        weights,
+                        surv,
+                        [w_e] * len(g_list),
+                        w_e,
+                        q_opps_acc=q_opps_acc if need_q_k else None,
+                        cv_bank_mean=cv_bank_mean if has_cv_k else None,
+                        cv_sel=cv_sel if has_cv_k else None,
+                        check_q_opps_finite=need_q_k,
+                    )
+                )
+                eff_nt = 1 if len(g_list) <= 256 else cfg_nt
+                surv_out, surv_out_cnt = self.mext.select_halving_survivors_batch_f64(
+                    log_pi_b,
+                    q_b,
+                    w_b,
+                    surv_b,
+                    cnt_b,
+                    ku_b,
+                    q_opps_acc=qo_b,
+                    cv_mean=cvm_b,
+                    cv_worlds=cvw_b,
+                    tau=tau_k,
+                    prior_kl_floor=0.0,
+                    mp_pikl_leak_weight=mp_leak_k,
+                    margin_gate_tau_m=mg_tau_k,
+                    keep_k=keep_k,
+                    pin_incumbent=pin_k,
+                    num_threads=eff_nt,
+                )
+                self._cpp_halving_batch_calls += 1
+                s_out_np = np.asarray(surv_out, dtype=np.int32)
+                c_out_np = np.asarray(surv_out_cnt, dtype=np.int32)
+                for i, g in enumerate(g_list):
+                    surv[g] = np.ascontiguousarray(s_out_np[i, : int(c_out_np[i])], dtype=np.int32)
+
         if (
             sched_seq_halving
             and (not sched_adaptive_k)
@@ -2862,6 +3036,7 @@ class V8SearchEngine:
                 batch_roots = sorted(q_roots)
                 ready_next[(grp, next_r_i)] = []
                 _, prev_we = stages[prev_r_i]
+                _halve_roots_batch(batch_roots, prev_r_i, prev_we)
                 _maybe_recompress_stage2(batch_roots, prev_we, prev_r_i)
                 return _plan_roots_for_stage(grp, next_r_i, batch_roots)
 
@@ -2880,7 +3055,6 @@ class V8SearchEngine:
                     if root_stage_waves_rem[rg] == 0:
                         stage_roots_rem[(grp, r_i)] = stage_roots_rem.get((grp, r_i), 1) - 1
                         if has_next:
-                            _halve_root_with_cfg(rg, r_i, w_e)
                             ready_next.setdefault((grp, r_i + 1), []).append(rg)
                             newly_ready = True
                 if has_next and (newly_ready or stage_roots_rem.get((grp, r_i), 0) <= 0):
@@ -3012,11 +3186,150 @@ class V8SearchEngine:
                                 next_s = np.sort(np.append(next_s, np.int32(0))).astype(np.int32)
                             surv[g] = next_s
                 else:
-                    for g in range(n_hard):
-                        _halve_root_with_cfg(g, r_i, w_e)
+                    _halve_roots_batch(range(n_hard), r_i, w_e)
                     _maybe_recompress_stage2(range(n_hard), w_e, r_i)
 
         selected: list[int | None] = [None] * n_hard
+        if _cpp_search_select_enabled(self.mext, "select_final_actions_batch_f64"):
+            surv_fin = eval_surv if sched_adaptive_k else surv
+            fin_groups: dict[tuple[float, float, float, float, float, bool, bool], list[int]] = {}
+            for g in range(n_hard):
+                cfg_g = eff_cfgs[g]
+                tel_g = self._telemetry_for_job(eff_job_ids[g])
+                ku = k_used[g]
+                wg = weights[g, :ku]
+                if ku <= 0 or float(np.sum(wg)) <= 0.0:
+                    tel_g.world_fallback_roots += 1
+                    continue
+                if _cfg_anti_gridlock_active(cfg_g):
+                    mp_tau_g, mp_leak_g, mg_tau_g, eps_g = _validate_anti_gridlock_params(
+                        mp_pikl_tau=float(getattr(cfg_g, "mp_pikl_tau", 0.0)),
+                        mp_pikl_leak_weight=float(getattr(cfg_g, "mp_pikl_leak_weight", 0.0)),
+                        margin_gate_tau_m=float(getattr(cfg_g, "margin_gate_tau_m", -1.0)),
+                        ggse_eps=float(getattr(cfg_g, "ggse_eps", 0.0)),
+                    )
+                    mp_det_g = bool(getattr(cfg_g, "mp_pikl_deterministic", False))
+                else:
+                    mp_tau_g, mp_leak_g, mg_tau_g, eps_g, mp_det_g = 0.0, 0.0, -1.0, 0.0, False
+                has_cv = (
+                    cv_bank_mean is not None
+                    and cv_sel is not None
+                    and cv_bank_mean[g] is not None
+                    and cv_sel[g] is not None
+                )
+                f_key = (
+                    float(cfg_g.tau),
+                    mp_tau_g,
+                    mp_leak_g,
+                    mg_tau_g,
+                    eps_g,
+                    mp_det_g,
+                    bool(has_cv),
+                )
+                fin_groups.setdefault(f_key, []).append(g)
+            cfg_nt = max(0, int(getattr(self.cfg, "num_threads", 0)))
+            for (
+                tau_k,
+                mp_tau_k,
+                mp_leak_k,
+                mg_tau_k,
+                eps_k,
+                mp_det_k,
+                has_cv_k,
+            ), g_list in fin_groups.items():
+                need_q_k = (mp_leak_k > 0.0) or (mg_tau_k >= 0.0)
+                ku_list = [int(k_used[g]) for g in g_list]
+                k_max = max(ku_list)
+                log_pi_b, q_b, w_b, surv_b, cnt_b, ku_b, qo_b, cvm_b, cvw_b = (
+                    _pack_search_select_batch(
+                        g_list,
+                        h_lps,
+                        q_acc,
+                        weights,
+                        surv_fin,
+                        ku_list,
+                        k_max,
+                        q_opps_acc=q_opps_acc if need_q_k else None,
+                        cv_bank_mean=cv_bank_mean if has_cv_k else None,
+                        cv_sel=cv_sel if has_cv_k else None,
+                    )
+                )
+                need_seeds = (mp_tau_k > 0.0 and (not mp_det_k)) or (
+                    mp_tau_k == 0.0 and eps_k > 0.0
+                )
+                root_seeds_b: np.ndarray | None = None
+                if need_seeds:
+                    root_seeds_b = np.array(
+                        [
+                            derive_anti_gridlock_root_seed(
+                                int(eff_seeds[g]),
+                                int(root_copy_ids[g]),
+                                int(resolved_seats[g]) if resolved_seats is not None else 0,
+                                int(resolved_steps[g]) if resolved_steps is not None else 0,
+                            )
+                            for g in g_list
+                        ],
+                        dtype=np.uint64,
+                    )
+                eff_nt = 1 if len(g_list) <= 256 else cfg_nt
+                res_cpp = self.mext.select_final_actions_batch_f64(
+                    log_pi_b,
+                    q_b,
+                    w_b,
+                    surv_b,
+                    cnt_b,
+                    ku_b,
+                    q_opps_acc=qo_b,
+                    cv_mean=cvm_b,
+                    cv_worlds=cvw_b,
+                    root_seeds=root_seeds_b,
+                    tau=tau_k,
+                    prior_kl_floor=0.0,
+                    mp_pikl_tau=mp_tau_k,
+                    mp_pikl_leak_weight=mp_leak_k,
+                    margin_gate_tau_m=mg_tau_k,
+                    ggse_eps=eps_k,
+                    mp_pikl_deterministic=mp_det_k,
+                    num_threads=eff_nt,
+                )
+                self._cpp_final_select_batch_calls += 1
+                pos_arr = np.asarray(res_cpp["chosen_cand_pos"], dtype=np.int32)
+                ess_arr = np.asarray(res_cpp["ess_ratio"], dtype=np.float64)
+                jen_arr = np.asarray(res_cpp["jensen_gap"], dtype=np.float64)
+                se_arr = np.asarray(res_cpp["crn_se"], dtype=np.float64)
+                kl_arr = np.asarray(res_cpp["kl_div"], dtype=np.float64)
+                lk_arr = np.asarray(res_cpp["chosen_leakage"], dtype=np.float64)
+                blk_arr = np.asarray(res_cpp["margin_blocked"], dtype=np.uint8)
+                flp_arr = np.asarray(res_cpp["stoch_flipped"], dtype=np.uint8)
+                for i, g in enumerate(g_list):
+                    tel_g = self._telemetry_for_job(eff_job_ids[g])
+                    best_g = int(pos_arr[i])
+                    if best_g < 0:
+                        tel_g.world_fallback_roots += 1
+                        continue
+                    if mp_tau_k > 0.0:
+                        tel_g.mp_pikl_roots += 1
+                        tel_g.mp_pikl_kl_sum += float(kl_arr[i])
+                        tel_g.mp_pikl_leak_sum += float(lk_arr[i])
+                        if int(flp_arr[i]):
+                            tel_g.mp_pikl_stoch_flips += 1
+                    elif mg_tau_k >= 0.0:
+                        tel_g.margin_gate_roots += 1
+                        if int(blk_arr[i]):
+                            tel_g.margin_gate_blocks += 1
+                        if int(flp_arr[i]):
+                            tel_g.margin_gate_stoch_flips += 1
+                    elif eps_k > 0.0:
+                        tel_g.ggse_roots += 1
+                        if int(flp_arr[i]):
+                            tel_g.ggse_stoch_flips += 1
+                    selected[g] = int(h_cands[g][best_g])
+                    tel_g.ess_ratio_sum += float(ess_arr[i])
+                    tel_g.jensen_gap_sum += float(jen_arr[i])
+                    tel_g.crn_se_sum += float(se_arr[i])
+                    tel_g.adaptive_k_worlds_used_sum += ku_list[i]
+            return selected
+
         for g in range(n_hard):
             cfg_g = eff_cfgs[g]
             tel_g = self._telemetry_for_job(eff_job_ids[g])
