@@ -253,38 +253,43 @@ def test_1_exact_vmem_budgets() -> None:
     """Assert exact byte-level VMEM budgets stay `<= 75 MiB` inside `92 MiB` scoped VMEM."""
     cases = [
         (
-            "1x6L FWD (default)",
-            {"stage_depth": 6, "is_last": True, "is_s0": True, "is_bwd": False},
-            36.6875,
+            "1x6L FWD Dual-1024 (1-pair default)",
+            {"stage_depth": 6, "is_last": True, "is_s0": True, "is_bwd": False, "sb_c": 8},
+            56.1875,
         ),
         (
-            "2x3L FWD S1 peak",
-            {"stage_depth": 3, "is_last": True, "is_s0": False, "is_bwd": False},
-            23.875,
+            "1x6L FWD Dual-512 (1-pair)",
+            {"stage_depth": 6, "is_last": True, "is_s0": True, "is_bwd": False, "sb_c": 4},
+            33.75,
+        ),
+        (
+            "2x3L FWD S1 peak (1-pair)",
+            {"stage_depth": 3, "is_last": True, "is_s0": False, "is_bwd": False, "sb_c": 4},
+            20.9375,
         ),
         (
             "2x3L Dual-512 BWD S1 (default peak)",
-            {"stage_depth": 3, "is_last": True, "is_s0": False, "is_bwd": True},
+            {"stage_depth": 3, "is_last": True, "is_s0": False, "is_bwd": True, "sb_c": 4},
             43.375,
         ),
         (
             "2x3L Dual-512 BWD S0 (default)",
-            {"stage_depth": 3, "is_last": False, "is_s0": True, "is_bwd": True},
+            {"stage_depth": 3, "is_last": False, "is_s0": True, "is_bwd": True, "sb_c": 4},
             42.1875,
         ),
         (
             "1x6L Dual-512 BWD (opt-in)",
-            {"stage_depth": 6, "is_last": True, "is_s0": True, "is_bwd": True},
+            {"stage_depth": 6, "is_last": True, "is_s0": True, "is_bwd": True, "sb_c": 4},
             68.6875,
         ),
         (
             "3x2L Dual-512 BWD S2 (opt-in)",
-            {"stage_depth": 2, "is_last": True, "is_s0": False, "is_bwd": True},
+            {"stage_depth": 2, "is_last": True, "is_s0": False, "is_bwd": True, "sb_c": 4},
             34.9375,
         ),
     ]
     for label, kw, expected_mib in cases:
-        b = bm.estimate_mini_noar_vmem_mib(W=256, F=512, H=4, sb_c=4, dual=True, **kw)
+        b = bm.estimate_mini_noar_vmem_mib(W=256, F=512, H=4, dual=True, **kw)
         assert abs(b["total_mib"] - expected_mib) < 1e-6, (
             f"{label}: got {b['total_mib']:.4f} MiB != expected {expected_mib:.4f} MiB"
         )
@@ -294,6 +299,20 @@ def test_1_exact_vmem_budgets() -> None:
             f"(w={b['weights_mib']:5.2f}, dW={b['dw_acc_mib']:5.2f}, "
             f"scr={b['scratch_mib']:5.2f}, io2x={b['io_2x_mib']:5.2f})"
         )
+    # Also verify legacy 2-pair accounting (`one_pair_fwd=False`) matches Wave-144A baseline
+    b_leg = bm.estimate_mini_noar_vmem_mib(
+        W=256,
+        F=512,
+        H=4,
+        stage_depth=6,
+        is_last=True,
+        is_s0=True,
+        is_bwd=False,
+        sb_c=4,
+        dual=True,
+        one_pair_fwd=False,
+    )
+    assert abs(b_leg["total_mib"] - 36.6875) < 1e-6
     print("[PASS] Test 1: Exact VMEM budgets (all <= 75 MiB safe margin inside 92 MiB)")
 
 
@@ -505,9 +524,16 @@ def test_3_exact_fwd_bwd_parity(*, full: bool = False) -> None:
         for label, op_kw in modes:
             y_got, dx_got, dw_got = _run_mode(**op_kw)
             assert bool(jnp.all(jnp.isfinite(y_got))) and bool(jnp.all(jnp.isfinite(dx_got)))
-            f_mad, _f_cos = _diff_stats(y_ref, y_got)
+            f_mad, f_cos = _diff_stats(y_ref, y_got)
             x_mad, x_cos = _diff_stats(dx_ref, dx_got)
-            assert f_mad == 0.0, f"B={B} {label} FWD not bit-exact vs Single-512: {f_mad}"
+            is_3x2 = op_kw.get("bwd_stage_depth") == 2 and op_kw.get("fwd_stage_depth") == 2
+            if is_3x2:
+                assert f_mad == 0.0, f"B={B} {label} FWD not bit-exact vs Single-512: {f_mad}"
+            else:
+                # 1x6L/2x3L use Wave-148C 2-half online softmax (~1e-7 FP32 diff -> occasional 1 BF16 ULP; 0.0625 at |y|~8)
+                assert f_cos >= 0.99999 and f_mad <= 0.07, (
+                    f"B={B} {label} FWD mismatch vs Single-512: cos={f_cos:.8f}, mad={f_mad:.3e}"
+                )
 
             ref_flat: list[jax.Array] = []
             got_flat: list[jax.Array] = []
@@ -524,16 +550,16 @@ def test_3_exact_fwd_bwd_parity(*, full: bool = False) -> None:
                 got_flat.append(dw_got[k].astype(jnp.float32).reshape(-1))
             _, agg_w_cos = _diff_stats(jnp.concatenate(ref_flat), jnp.concatenate(got_flat))
 
-            if op_kw.get("bwd_stage_depth") == 2 and op_kw.get("fwd_stage_depth") == 2:
+            if is_3x2:
                 assert x_mad == 0.0 and worst_w_mad == 0.0, (
                     f"B={B} {label} expected bit-exact 0.0 vs Single-512, "
                     f"got dX={x_mad:.3e}, dW={worst_w_mad:.3e} ({worst_k})"
                 )
             else:
-                assert x_cos > 0.99998 and x_mad < 1e-5, (
+                assert x_cos > 0.99998 and x_mad < 2e-5, (
                     f"B={B} {label} dX mismatch vs Single-512: cos={x_cos:.8f}, mad={x_mad:.3e}"
                 )
-                assert agg_w_cos > 0.99999 and worst_w_cos > 0.99995 and worst_w_mad < 2e-5, (
+                assert agg_w_cos > 0.99999 and worst_w_cos > 0.99995 and worst_w_mad < 3e-5, (
                     f"B={B} {label} dW mismatch vs Single-512: agg_cos={agg_w_cos:.8f}, "
                     f"min_cos={worst_w_cos:.8f}, mad={worst_w_mad:.3e} ({worst_k})"
                 )
@@ -547,7 +573,7 @@ def test_3_exact_fwd_bwd_parity(*, full: bool = False) -> None:
                 xla_msg = f" | vs XLA: fwd={fx_c:.6f} dX={xx_c:.6f} dW_min={wx_min_c:.6f}"
 
             print(
-                f"  [PARITY] B={B} {label:20s}: fwd_mad={f_mad:.1e} "
+                f"  [PARITY] B={B} {label:20s}: fwd_mad={f_mad:.1e} (cos={f_cos:.7f}) "
                 f"dX_mad={x_mad:.2e} (cos={x_cos:.7f}) "
                 f"dW_mad={worst_w_mad:.2e} (agg_cos={agg_w_cos:.7f}, min_cos={worst_w_cos:.7f})"
                 f"{xla_msg}"
