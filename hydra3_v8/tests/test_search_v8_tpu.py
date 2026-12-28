@@ -14502,6 +14502,1283 @@ def test_wave145e_packed_tok_pub_rollout_and_p3_fused_0ulp_parity() -> None:
         )
 
 
+def test_wave148e_fused_group_step_cpp_coalesce_and_dead_work_parity() -> None:
+    """Verify Wave-148E-Py: fused-group C++ step, C++ tail coalesce, ply-0 min_bucket, & dead-work kills."""
+    buckets = (24, 48, 96, 128, 256)
+    wv = 8
+
+    class _SlicesMext:
+        @staticmethod
+        def flat_part_slices(
+            b: int, b_min: int = 0, wire_version: int = 6
+        ) -> dict[str, tuple[int, int]]:
+            return _mock_soa_flat_part_slices(b, b_min, wire_version)
+
+        def sample_conserved_worlds_b1_b2_batch(
+            self, _sp: Any, sb_list: list[bytes], *_a: Any, K: int, **_kw: Any
+        ) -> dict[str, Any]:
+            g = len(sb_list)
+            worlds = np.zeros((g, K, 4, 37), dtype=np.uint8)
+            for r in range(g):
+                for k in range(K):
+                    worlds[r, k, 0, 0] = (r * 37 + k * 19 + 5) % 251
+            return {
+                "worlds_4x37": worlds,
+                "world_valid": np.ones((g, K), dtype=np.uint8),
+                "log_lik_delta": np.zeros((g, K), dtype=np.float32),
+                "raw_riichi_invalid": 0,
+            }
+
+    layouts = {b: resolve_flat_pub_layout(_SlicesMext(), b, wv) for b in buckets}
+    pub_splits = {b: (layouts[b].s_ev, layouts[b].tot_w) for b in buckets if layouts[b] is not None}
+
+    class _ExtPool:
+        def get_hero_state_bytes_and_actions(
+            self, _c: int, slots: np.ndarray
+        ) -> tuple[list[bytes], np.ndarray]:
+            n = int(slots.size)
+            return [f"W148E_{i:03d}".encode() for i in range(n)], np.tile(
+                np.arange(32, dtype=np.int32)[None, :], (n, 1)
+            )
+
+    class _BaseCompactPool:
+        """Faithful 9-slot compact-mode BeliefSearchPool simulator (legacy path)."""
+
+        def __init__(self) -> None:
+            self.num_slots = 9
+            self.slots: list[dict[str, Any]] = [{} for _ in range(9)]
+            self._flat_pub: list[dict[int, np.ndarray]] = [{} for _ in range(9)]
+            self._bucket_cache: list[dict[int, np.ndarray]] = [{} for _ in range(9)]
+            self._cfg_buckets: tuple[int, ...] = ()
+
+        def configure_step_defaults(self, bkts: Any, payoff: Any = None) -> None:
+            del payoff
+            self._cfg_buckets = tuple(int(b) for b in bkts)
+
+        def _get_buf(self, sid: int, b: int, *, compact: bool) -> np.ndarray:
+            lay = layouts[b]
+            assert lay is not None
+            store = self._bucket_cache[sid] if compact else self._flat_pub[sid]
+            buf = store.get(b)
+            if buf is None:
+                buf = np.zeros((lay.tot_w,), dtype=np.uint32)
+                store[b] = buf
+            return buf
+
+        def _write_rows(self, sid: int, st: dict[str, Any], b: int, *, compact: bool) -> np.ndarray:
+            lay = layouts[b]
+            assert lay is not None
+            buf = self._get_buf(sid, b, compact=compact)
+            buf.fill(0)
+            n = int(st["n_comp"])
+            orig_ids = st["orig_map"][:n]
+            for i in range(n):
+                o = int(orig_ids[i])
+                sig = (
+                    int(st["lane_kw"][o]) * 29
+                    + int(st["lane_root"][o]) * 13
+                    + int(st["lane_cand"][o]) * 5
+                    + int(st["ply"]) * 7
+                    + 1
+                )
+                buf[lay.s_tok + i * 2496] = np.uint32(sig & 0xFFFF)
+                if lay.s_ext >= 0:
+                    buf[lay.s_ext + i * 312] = np.uint32((sig * 3) & 0xFFFF)
+                buf[lay.s_ev + i * lay.w_ev] = np.uint32(sig)
+                buf[lay.s_db + i * 128] = np.uint32((sig ^ 0xA5A5) & 0xFFFFFFFF)
+                buf[lay.s_meta + i] = np.uint32((sig % 17) + 1)
+                buf[lay.s_meta + b + i] = np.uint32((sig % 5) + 2)
+            if n < b:
+                buf[lay.s_meta + b + n : lay.s_meta + 2 * b] = np.uint32(1)
+            st["cur_buf"] = buf
+            st["cur_b"] = b
+            return buf
+
+        def _load_impl(
+            self,
+            sid: int,
+            sb_w: list[bytes],
+            w_arr: np.ndarray,
+            pair_root_local: np.ndarray,
+            pair_cand_act_id: np.ndarray,
+            *,
+            min_bucket: int = 0,
+            **kw: Any,
+        ) -> int:
+            src_kw = np.asarray(kw["src_kw"], dtype=np.int32)
+            copy_idx = np.asarray(kw["copy_idx"], dtype=np.int32)
+            k_w = int(w_arr.shape[1])
+            n_p = int(pair_cand_act_id.size)
+            n_l = n_p * k_w
+            lane_sig = np.empty((n_l,), dtype=np.int32)
+            lane_kw = np.empty((n_l,), dtype=np.int32)
+            lane_root = np.empty((n_l,), dtype=np.int32)
+            lane_cand = np.empty((n_l,), dtype=np.int32)
+            lane_rl = np.empty((n_l,), dtype=np.int32)
+            for p_i in range(n_p):
+                rl = int(pair_root_local[p_i])
+                sl = slice(p_i * k_w, (p_i + 1) * k_w)
+                lane_sig[sl] = w_arr[rl, :, 0, 0].astype(np.int32)
+                lane_kw[sl] = src_kw[rl]
+                lane_root[sl] = (copy_idx[rl] >> 18) & 0xFFF
+                lane_cand[sl] = int(pair_cand_act_id[p_i])
+                lane_rl[sl] = rl
+            # Deliberately stagger latch depths across models so buckets diverge without locking!
+            m_tag = int(lane_kw[0] % 3) if n_l > 0 else 0
+            tgt_ply = np.where(
+                m_tag == 0,
+                1 + ((lane_kw + lane_root) % 3),
+                np.where(m_tag == 1, 2 + ((lane_kw + lane_cand) % 3), 3 + (lane_root % 3)),
+            ).astype(np.int32)
+            eff_b = max(int(kw.get("active_bucket", pick_bucket(n_l, buckets))), int(min_bucket))
+            st: dict[str, Any] = {
+                "active": np.ones((n_l,), dtype=np.uint8),
+                "latched": np.zeros((n_l,), dtype=np.uint8),
+                "leaf_util": np.zeros((n_l,), dtype=np.float32),
+                "n_lanes": n_l,
+                "n_comp": n_l,
+                "orig_map": np.arange(n_l, dtype=np.int32),
+                "lane_sig": lane_sig,
+                "lane_kw": lane_kw,
+                "lane_root": lane_root,
+                "lane_cand": lane_cand,
+                "lane_rl": lane_rl,
+                "n_roots": len(sb_w),
+                "done_roots_emitted": set(),
+                "newly_done": [],
+                "tgt_ply": tgt_ply,
+                "act_acc": np.zeros((n_l,), dtype=np.int64),
+                "ply": 0,
+                "cur_b": eff_b,
+            }
+            self.slots[sid] = st
+            self._write_rows(sid, st, eff_b, compact=False)
+            return n_l
+
+        def load_stage2_wave_ragged(
+            self,
+            sid: int,
+            sb_w: list[bytes],
+            w_arr: np.ndarray,
+            pair_root_local: np.ndarray,
+            pair_cand_act_id: np.ndarray,
+            **kw: Any,
+        ) -> int:
+            return self._load_impl(sid, sb_w, w_arr, pair_root_local, pair_cand_act_id, **kw)
+
+        def pack_slot_flat_pub_u32(self, sid: int, bucket: int) -> np.ndarray:
+            st = self.slots[sid]
+            if int(bucket) == int(st["cur_b"]):
+                return st["cur_buf"]
+            return self._write_rows(sid, st, int(bucket), compact=True)
+
+        def pop_finished_roots(self, sid: int) -> np.ndarray:
+            st = self.slots[sid]
+            out = np.asarray(st["newly_done"], dtype=np.int32)
+            st["newly_done"] = []
+            return out
+
+        def _advance_slot_only(self, sid: int, acts: np.ndarray) -> tuple[int, int]:
+            st = self.slots[sid]
+            n_comp = int(st["n_comp"])
+            st["ply"] += 1
+            ply = int(st["ply"])
+            for i in range(n_comp):
+                o = int(st["orig_map"][i])
+                if st["active"][o] == 0:
+                    continue
+                st["act_acc"][o] += int(acts[i]) * (ply + 1)
+                if ply >= int(st["tgt_ply"][o]):
+                    st["active"][o] = 0
+                    st["latched"][o] = 1
+                    st["leaf_util"][o] = np.float32(
+                        0.05 * int(st["lane_cand"][o])
+                        + 0.001 * float(st["act_acc"][o] % 97)
+                        + 0.002 * float(st["lane_sig"][o] % 31)
+                    )
+            n_act = int(np.sum(st["active"] > 0))
+            n_new_done = 0
+            for rl in range(int(st["n_roots"])):
+                if rl in st["done_roots_emitted"]:
+                    continue
+                if not bool(np.any(st["active"][st["lane_rl"] == rl] > 0)):
+                    st["done_roots_emitted"].add(rl)
+                    st["newly_done"].append(rl)
+                    n_new_done += 1
+            return n_act, n_new_done
+
+        def _pack_slot_after_advance(self, sid: int, n_act: int, target_b: int) -> int:
+            st = self.slots[sid]
+            if n_act <= 0:
+                return 0
+            prev_b = int(st["cur_b"])
+            if target_b != prev_b:
+                act_orig = np.flatnonzero(st["active"] > 0).astype(np.int32)
+                st["orig_map"] = act_orig
+                st["n_comp"] = int(act_orig.size)
+                self._write_rows(sid, st, target_b, compact=True)
+            else:
+                self._write_rows(
+                    sid, st, prev_b, compact=(st["cur_buf"] is self._bucket_cache[sid].get(prev_b))
+                )
+            return target_b
+
+        def step_wave_and_pack_pub_fast(
+            self,
+            sid: int,
+            acts: np.ndarray,
+            compact_mode: bool = True,
+            actions_are_cand_idx: bool = True,
+            auto_step_forced: bool = True,
+            return_done_roots: bool = False,
+        ) -> tuple[int, ...]:
+            del compact_mode, actions_are_cand_idx, auto_step_forced
+            n_act, n_done = self._advance_slot_only(sid, acts)
+            b_next = pick_bucket(n_act, self._cfg_buckets) if n_act > 0 else 0
+            b_out = self._pack_slot_after_advance(sid, n_act, b_next)
+            return (n_act, b_out, n_done) if return_done_roots else (n_act, b_out)
+
+        def get_slot_views(self, sid: int) -> dict[str, Any]:
+            return self.slots[sid]
+
+    class _Hit1Pool(_BaseCompactPool):
+        """Extended mock implementing Wave-145D Hit #1 methods."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.min_bucket_seen: list[int] = []
+            self.fused_group_calls = 0
+            self.coalesce_calls = 0
+            self._coal_cache: dict[int, np.ndarray] = {}
+
+        def load_stage2_wave_ragged(
+            self,
+            sid: int,
+            sb_w: list[bytes],
+            w_arr: np.ndarray,
+            pair_root_local: np.ndarray,
+            pair_cand_act_id: np.ndarray,
+            *,
+            min_bucket: int = 0,
+            **kw: Any,
+        ) -> int:
+            self.min_bucket_seen.append(int(min_bucket))
+            return self._load_impl(
+                sid, sb_w, w_arr, pair_root_local, pair_cand_act_id, min_bucket=min_bucket, **kw
+            )
+
+        def step_fused_group_and_pack_pub_fast(
+            self,
+            slot_ids: Any,
+            actions_2d: np.ndarray,
+            actions_are_cand_idx: bool = True,
+            auto_step_forced: bool = True,
+            lock_unified_bucket: bool = True,
+        ) -> dict[str, Any]:
+            del actions_are_cand_idx, auto_step_forced
+            self.fused_group_calls += 1
+            sids = [int(s) for s in slot_ids]
+            assert 1 <= len(sids) <= 3
+            assert (
+                actions_2d.ndim == 2
+                and actions_2d.dtype == np.int32
+                and actions_2d.flags.c_contiguous
+            )
+            n_acts: list[int] = []
+            n_dones: list[int] = []
+            raw_bs: list[int] = []
+            for k, sid in enumerate(sids):
+                na, nd = self._advance_slot_only(sid, actions_2d[k])
+                n_acts.append(na)
+                n_dones.append(nd)
+                raw_bs.append(pick_bucket(na, self._cfg_buckets) if na > 0 else 0)
+            fused_b = max(raw_bs) if any(na > 0 for na in n_acts) else 0
+            fused_ok = bool(lock_unified_bucket and fused_b > 0 and all(na > 0 for na in n_acts))
+            slot_bs: list[int] = []
+            for sid, na, rb in zip(sids, n_acts, raw_bs):
+                tgt_b = fused_b if (fused_ok and na > 0) else rb
+                slot_bs.append(self._pack_slot_after_advance(sid, na, tgt_b))
+            return {
+                "n_active": n_acts,
+                "slot_bucket": slot_bs,
+                "n_newly_done_roots": n_dones,
+                "fused_bucket": fused_b,
+                "fused_ok": fused_ok,
+            }
+
+        def coalesce_slots_flat_pub_u32(self, slot_ids: Any, dst_bucket: int) -> np.ndarray:
+            self.coalesce_calls += 1
+            dst_lay = layouts[int(dst_bucket)]
+            assert dst_lay is not None
+            items = []
+            for sid in slot_ids:
+                st = self.slots[int(sid)]
+                src_lay = layouts[int(st["cur_b"])]
+                assert src_lay is not None
+                items.append((st["cur_buf"], src_lay, int(st["n_comp"])))
+            packed = pack_coalesced_flat_pub_u32(items, dst_lay)
+            buf = self._coal_cache.get(int(dst_bucket))
+            if buf is None or buf.size != packed.size:
+                buf = np.empty_like(packed)
+                self._coal_cache[int(dst_bucket)] = buf
+            buf[:] = packed
+            return buf
+
+    def _eval_flat_det(flat_u32: np.ndarray, b_i: int, m_tag: int) -> np.ndarray:
+        lay = layouts[b_i]
+        assert lay is not None
+        tok0 = flat_u32[lay.s_tok : lay.s_tok + b_i * 2496 : 2496].astype(np.int64)
+        ev0 = flat_u32[lay.s_ev : lay.s_ev + b_i * lay.w_ev : lay.w_ev].astype(np.int64)
+        lc = flat_u32[lay.s_meta + b_i : lay.s_meta + 2 * b_i].astype(np.int64)
+        return ((tok0 + ev0 + m_tag * 7) % np.maximum(lc, 1)).astype(np.int32)
+
+    def _mk_single_jits(m_tag: int) -> dict[int, Any]:
+        return {b: (lambda _p, fl, _b=b, _m=m_tag: _eval_flat_det(fl, _b, _m)) for b in buckets}
+
+    def _mk_bound_jits(m_tag: int) -> dict[int, Any]:
+        return {b: (lambda fl, _b=b, _m=m_tag: _eval_flat_det(fl, _b, _m)) for b in buckets}
+
+    fused_jits_mock = {
+        b: (
+            lambda f0, f1, f2, _b=b: np.stack(
+                [_eval_flat_det(f0, _b, 0), _eval_flat_det(f1, _b, 1), _eval_flat_det(f2, _b, 2)],
+                axis=0,
+            )
+        )
+        for b in buckets
+    }
+
+    # 1) Fused P=3 group step + ply-0 min_bucket: 0 lifts & bit-exact parity vs legacy _step_slot!
+    n_roots = 3
+    prep_p3 = {
+        "n_hero": n_roots,
+        "hero_tok_pad128_u16": np.zeros((n_roots, 39, 128), dtype=np.uint16),
+        "hero_events_u32": np.zeros((n_roots, 72), dtype=np.uint32),
+        "hero_event_lens": np.zeros((n_roots,), dtype=np.int32),
+        "hero_desc_bk": np.zeros((n_roots, 32, 16), dtype=np.int8),
+        "hero_legal_counts": np.full((n_roots,), 4, dtype=np.int32),
+    }
+
+    def _run_p3_case(sp_obj: Any) -> tuple[np.ndarray, V8SearchEngine]:
+        cfg_c = V8SearchConfig(
+            cand_ckpt="a.st",
+            opp_ckpt="b.st",
+            rollout_ckpts="m0.st,m1.st,m2.st",
+            wire_version=wv,
+            k_worlds=32,
+            shortlist_m=4,
+            tau=0.025,
+            margin_thr=2.0,
+            seq_halving=True,
+            max_rollout_ply=8,
+            fuse_portfolio_waves=True,
+        )
+        eng = V8SearchEngine(
+            cfg=cfg_c,
+            mext=_SlicesMext(),
+            eval_pool=_ExtPool(),
+            sp=sp_obj,
+            root_actor_fn=lambda *_a: {
+                "action_logits": np.tile(
+                    np.array([[1.1, 1.0, 0.9, 0.8] + [-9.0] * 28], dtype=np.float32),
+                    (n_roots, 1),
+                ),
+                "b1_probs": np.full((n_roots, 4, 37), 0.25, dtype=np.float32),
+                "b2_wait_probs": np.full((n_roots, 3, 34), 0.1, dtype=np.float32),
+            },
+            portfolio_infer_params=("p0", "p1", "p2"),
+            portfolio_rollout_jits=(_mk_single_jits(0), _mk_single_jits(1), _mk_single_jits(2)),
+            pub_splits=pub_splits,
+            rollout_buckets=buckets,
+            wave_cap=256,
+            u4_payoff=np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32),
+            sharding=None,
+            b2_logit_bias=0.0,
+            is_cpu=True,
+            num_slots=9,
+            portfolio_bound_jits=(_mk_bound_jits(0), _mk_bound_jits(1), _mk_bound_jits(2)),
+            fused_portfolio_jits=fused_jits_mock,
+            fuse_portfolio_waves=True,
+        )
+        try:
+            chosen = eng.select_cohort_actions(0, prep_p3)
+        finally:
+            eng.close()
+        return chosen, eng
+
+    sp_hit1 = _Hit1Pool()
+    sp_legacy = _BaseCompactPool()
+    ch_hit1, eng_hit1 = _run_p3_case(sp_hit1)
+    ch_leg, eng_leg = _run_p3_case(sp_legacy)
+    np.testing.assert_array_equal(ch_hit1, ch_leg)
+    assert eng_hit1._fused_group_step_calls > 0
+    assert eng_hit1._fused_group_step_calls == sp_hit1.fused_group_calls
+    assert eng_hit1._lift_flat_calls == 0
+    assert any(mb > 0 for mb in sp_hit1.min_bucket_seen)
+    assert eng_hit1.telemetry.to_dict() == eng_leg.telemetry.to_dict()
+
+    # 2) Tail coalescing uses zero-malloc C++ `coalesce_slots_flat_pub_u32` (0 Python pack calls!).
+    def _run_p1_coalesce(sp_obj: Any, *, forbid_py_pack: bool) -> tuple[np.ndarray, V8SearchEngine]:
+        cfg_1 = V8SearchConfig(
+            cand_ckpt="a.st",
+            opp_ckpt="b.st",
+            wire_version=wv,
+            k_worlds=16,
+            shortlist_m=4,
+            tau=0.025,
+            margin_thr=2.0,
+            seq_halving=False,
+            max_rollout_ply=8,
+            fuse_portfolio_waves=False,
+        )
+        eng = V8SearchEngine(
+            cfg=cfg_1,
+            mext=_SlicesMext(),
+            eval_pool=_ExtPool(),
+            sp=sp_obj,
+            root_actor_fn=lambda *_a: {
+                "action_logits": np.tile(
+                    np.array([[1.1, 1.0, 0.9, 0.8] + [-9.0] * 28], dtype=np.float32),
+                    (n_roots, 1),
+                ),
+                "b1_probs": np.full((n_roots, 4, 37), 0.25, dtype=np.float32),
+                "b2_wait_probs": np.full((n_roots, 3, 34), 0.1, dtype=np.float32),
+            },
+            portfolio_infer_params=("p0",),
+            portfolio_rollout_jits=(_mk_single_jits(0),),
+            pub_splits=pub_splits,
+            rollout_buckets=buckets,
+            wave_cap=96,
+            u4_payoff=np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32),
+            sharding=None,
+            b2_logit_bias=0.0,
+            is_cpu=True,
+            num_slots=6,
+            portfolio_bound_jits=(_mk_bound_jits(0),),
+            fuse_portfolio_waves=False,
+        )
+        try:
+            if forbid_py_pack:
+                with patch(
+                    "hydra3_v8.search_v8_tpu.pack_coalesced_flat_pub_u32",
+                    side_effect=AssertionError("Python pack_coalesced_flat_pub_u32 must not run"),
+                ):
+                    chosen = eng.select_cohort_actions(0, prep_p3)
+            else:
+                chosen = eng.select_cohort_actions(0, prep_p3)
+        finally:
+            eng.close()
+        return chosen, eng
+
+    sp_c1 = _Hit1Pool()
+    sp_c0 = _BaseCompactPool()
+    ch_c1, eng_c1 = _run_p1_coalesce(sp_c1, forbid_py_pack=True)
+    ch_c0, eng_c0 = _run_p1_coalesce(sp_c0, forbid_py_pack=False)
+    np.testing.assert_array_equal(ch_c1, ch_c0)
+    assert eng_c1._cpp_coalesce_calls > 0 and eng_c1._cpp_coalesce_calls == sp_c1.coalesce_calls
+    assert eng_c1._tail_coalesced_launches == eng_c0._tail_coalesced_launches > 0
+
+    # 3) Dead-work removal #1: `_gate_cohort_hard_roots` passes `zero_risk_3x34=None` so
+    #    `extract_zero_risk_np` runs ONLY on the 2 hard rows instead of all 16 rows (0-bit identical).
+    n_h16 = 16
+    bf1 = np.uint16(0x3F80)
+    tok16 = np.zeros((n_h16, 39, 128), dtype=np.uint16)
+    tok16[:, 35, TOK_SEAT_COL_RIICHI] = bf1
+    tok16[:, 0, 28] = bf1
+    desc16 = np.zeros((n_h16, 32, 16), dtype=np.int8)
+    for k_i in range(4):
+        desc16[:, k_i, DESC_COL_KIND] = KIND_DISCARD
+        desc16[:, k_i, DESC_COL_PRIMARY_FACE] = k_i
+    lc16 = np.full((n_h16,), 4, dtype=np.int32)
+    lg16 = np.full((n_h16, 32), -9.0, dtype=np.float32)
+    lg16[:, 0] = 6.0
+    lg16[:, 1] = 0.0
+    # Only rows 3 and 11 are hard turns!
+    lg16[[3, 11], 0] = 1.1
+    lg16[[3, 11], 1] = 1.0
+    lg16[[3, 11], 2] = 0.5
+    lg16[[3, 11], 3] = 0.2
+
+    zr_batch_sizes: list[int] = []
+    orig_ezr = extract_zero_risk_np
+
+    def _spy_ezr(arr: np.ndarray, *a: Any, **kw: Any) -> np.ndarray:
+        zr_batch_sizes.append(int(arr.shape[0]))
+        return orig_ezr(arr, *a, **kw)
+
+    cfg_zr = V8SearchConfig(
+        cand_ckpt="a.st",
+        opp_ckpt="b.st",
+        inject_safe_shortlist=True,
+        stratify_defensive=True,
+        margin_thr=2.0,
+    )
+    eng_zr = V8SearchEngine(
+        cfg=cfg_zr,
+        mext=_SlicesMext(),
+        eval_pool=_ExtPool(),
+        sp=_BaseCompactPool(),
+        root_actor_fn=lambda *_a: {},
+        portfolio_infer_params=("p0",),
+        portfolio_rollout_jits=({},),
+        pub_splits={},
+        rollout_buckets=(),
+        wave_cap=64,
+        u4_payoff=np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32),
+        sharding=None,
+        b2_logit_bias=0.0,
+        is_cpu=True,
+    )
+    try:
+        with patch("hydra3_v8._runtime.extract_zero_risk_np", side_effect=_spy_ezr):
+            ch_zr, gated_zr = eng_zr._gate_cohort_hard_roots(
+                0, n_h16, tok16, desc16, lc16, lg16, None, None, None, None
+            )
+    finally:
+        eng_zr.close()
+    assert zr_batch_sizes == [2], (
+        f"expected extract_zero_risk_np on 2 hard rows, got {zr_batch_sizes}"
+    )
+    assert gated_zr is not None and gated_zr["h_slots_l"] == [3, 11]
+    eff_ref, _, has_ct_ref, cnt_ref = apply_root_agari_and_twin_gate_np(lg16, desc16, lc16, tok16)
+    sl_ref, cands_ref, lps_ref, _ = select_hard_turn_shortlists_np(
+        eff_ref,
+        desc16,
+        lc16,
+        tok16,
+        has_ct_ref,
+        cnt_ref,
+        margin_thr=2.0,
+        shortlist_m=4,
+        min_prior=0.01,
+        inject_safe_shortlist=True,
+        stratify_defensive=True,
+        zero_risk_3x34=orig_ezr(tok16),
+    )
+    assert gated_zr["h_slots_l"] == sl_ref and ch_zr.shape == (n_h16,)
+    for c_got, c_exp, lp_got, lp_exp in zip(
+        gated_zr["h_cands"], cands_ref, gated_zr["h_lps"], lps_ref
+    ):
+        np.testing.assert_array_equal(c_got, c_exp)
+        np.testing.assert_array_equal(lp_got, lp_exp)
+
+    # 4) Dead-work removal #2: `select_v8_final_action_with_anti_gridlock` reuses `res_mp.pi_out`/
+    #    `kl_div` when `override_active=True` and preserves <1e-12 exact Boltzmann tilt across all regimes.
+    from hydra3_v8.safe_adapt_mp_pikl import select_mp_leakage_pikl_action_np as _orig_mp_pikl
+
+    lp_ag = np.log(np.array([0.45, 0.35, 0.20], dtype=np.float64))
+    w_u = np.ones((4,), dtype=np.float64)
+    qo_ag = np.zeros((3, 3, 4), dtype=np.float64)
+    qo_ag[0, 1, :] = 1.2
+    for q_case, eps_v in (
+        (np.array([[0.0] * 4, [0.40] * 4, [0.35] * 4], dtype=np.float64), 0.0),
+        (np.array([[0.0] * 4, [0.40] * 4, [0.35] * 4], dtype=np.float64), 0.15),
+        (np.array([[0.0] * 4, [0.0] * 4, [0.0] * 4], dtype=np.float64), 0.0),
+        (np.array([[0.0] * 4, [-0.50] * 4, [-0.20] * 4], dtype=np.float64), 0.0),
+    ):
+        captured_mp: list[Any] = []
+
+        def _spy_mp(*a: Any, _cap: list[Any] = captured_mp, **kw: Any) -> Any:
+            r = _orig_mp_pikl(*a, **kw)
+            _cap.append(r)
+            return r
+
+        with patch("hydra3_v8.search_v8_tpu.select_mp_leakage_pikl_action_np", side_effect=_spy_mp):
+            out_ag = select_v8_final_action_with_anti_gridlock(
+                lp_ag,
+                q_case,
+                w_u,
+                tau=0.025,
+                q_opps_worlds=qo_ag,
+                incumbent_idx=0,
+                mp_pikl_tau=0.08,
+                mp_pikl_leak_weight=0.20,
+                ggse_eps=eps_v,
+                root_seed=148001,
+            )
+        assert len(captured_mp) == 1
+        rmp = captured_mp[0]
+        if rmp.override_active and eps_v == 0.0:
+            assert out_ag.policy is rmp.pi_out
+            assert math.isclose(out_ag.kl_div, float(rmp.kl_div), rel_tol=0.0, abs_tol=1.0e-15)
+        # Verify exact <1e-12 match to reference continuous FP64 Boltzmann tilt.
+        p0_ref = np.exp(lp_ag)
+        p0_ref /= np.sum(p0_ref)
+        qt = rmp.q_tilde
+        logits_ref = np.log(p0_ref) + (qt - float(np.max(qt))) / 0.08
+        pi_ref = np.exp(logits_ref - float(np.max(logits_ref)))
+        pi_ref /= np.sum(pi_ref)
+        if eps_v > 0.0:
+            pi_ref = (1.0 - eps_v) * pi_ref + eps_v * p0_ref
+            pi_ref /= np.sum(pi_ref)
+        kl_ref = max(0.0, float(np.sum(pi_ref * (np.log(pi_ref) - np.log(p0_ref)))))
+        assert out_ag.policy is not None
+        np.testing.assert_allclose(out_ag.policy, pi_ref, atol=1.0e-12, rtol=1.0e-12)
+        assert math.isclose(out_ag.kl_div, kl_ref, rel_tol=1.0e-11, abs_tol=1.0e-12)
+
+    # 5) Live `_mahcu_tpu_ext` contract smoke check.
+    ensure_tpu_import_path()
+    try:
+        import _mahcu_tpu_ext as mext_live  # type: ignore[import-not-found]
+    except ImportError:
+        return
+    if hasattr(mext_live.BeliefSearchPool, "step_fused_group_and_pack_pub_fast"):
+        assert hasattr(mext_live.BeliefSearchPool, "coalesce_slots_flat_pub_u32")
+
+
+def test_wave148e_cpp_coalesce_async_aliasing_and_live_jax_parity() -> None:
+    """Verify coal_busy prevents async C++ coalesce aliasing, finally awaits JAX, and live parity."""
+    buckets = (32, 64, 128, 256)
+    wv = 6
+
+    class _SlicesMext:
+        @staticmethod
+        def flat_part_slices(
+            b: int, b_min: int = 0, wire_version: int = 6
+        ) -> dict[str, tuple[int, int]]:
+            return _mock_soa_flat_part_slices(b, b_min, wire_version)
+
+        def sample_conserved_worlds_b1_b2_batch(
+            self, _sp: Any, sb_list: list[bytes], *_a: Any, K: int, **_kw: Any
+        ) -> dict[str, Any]:
+            g = len(sb_list)
+            w = np.zeros((g, K, 4, 37), dtype=np.uint8)
+            for i in range(g):
+                for j in range(K):
+                    w[i, j, 0, j % 34] = np.uint8(1)
+            return {
+                "worlds_4x37": w,
+                "world_valid": np.ones((g, K), dtype=np.uint8),
+                "log_lik_delta": np.zeros((g, K), dtype=np.float32),
+                "raw_riichi_invalid": 0,
+            }
+
+    mext_s = _SlicesMext()
+    layouts = {b: resolve_flat_pub_layout(mext_s, b, wv) for b in buckets}
+    pub_splits = {b: (layouts[b].s_ev, layouts[b].tot_w) for b in buckets if layouts[b] is not None}
+
+    class _ExtPool:
+        def get_hero_state_bytes_and_actions(
+            self, cohort: int, slots_arr: np.ndarray
+        ) -> tuple[list[bytes], np.ndarray]:
+            del cohort
+            n = int(slots_arr.size)
+            sb = [bytes([(int(s) + 3) & 0xFF] * 8) for s in slots_arr.tolist()]
+            aids = np.tile(np.arange(32, dtype=np.int32), (n, 1))
+            return sb, aids
+
+        def get_hero_riichi_snaps(self, cohort: int, slots_arr: np.ndarray) -> None:
+            del cohort, slots_arr
+
+    class _AliasDetectPool:
+        """6-slot compact pool whose `coalesce_slots_flat_pub_u32` fails if live buffer aliases."""
+
+        def __init__(self, *, enable_cpp_coalesce: bool, live_ids: set[int]) -> None:
+            self.num_slots = 6
+            self.wire_version = wv
+            self.packed_tok_pub = False
+            self.slots: list[dict[str, Any]] = [{} for _ in range(6)]
+            self._buckets: tuple[int, ...] = buckets
+            self._coal_cache: dict[int, np.ndarray] = {}
+            self._enable_cpp_coalesce = bool(enable_cpp_coalesce)
+            self._live_ids = live_ids
+            self.coalesce_calls = 0
+
+        def configure_step_defaults(self, bkts: Any, payoff: Any = None) -> None:
+            del payoff
+            self._buckets = tuple(int(x) for x in bkts)
+
+        def _write_pub_row(
+            self, buf: np.ndarray, lay: Any, b_i: int, row: int, sig: int, ply: int, lc: int
+        ) -> None:
+            buf[lay.s_tok + row * 2496] = np.uint32((sig * 17 + ply * 13 + 3) & 0xFFFF)
+            buf[lay.s_ev + row * lay.w_ev] = np.uint32((sig * 31 + ply * 7 + 5) & 0xFFFF)
+            buf[lay.s_meta + row] = np.uint32(ply + 1)
+            buf[lay.s_meta + b_i + row] = np.uint32(max(lc, 1))
+
+        def _alloc_zero_buf(self, b_i: int) -> np.ndarray:
+            lay = layouts[b_i]
+            assert lay is not None
+            buf = np.zeros((lay.tot_w,), dtype=np.uint32)
+            buf[lay.s_meta + b_i : lay.s_meta + 2 * b_i] = np.uint32(1)
+            return buf
+
+        def load_stage2_wave_ragged(
+            self,
+            sid: int,
+            sb_w: list[bytes],
+            w_arr: np.ndarray,
+            pair_root_local: np.ndarray,
+            pair_cand_act_id: np.ndarray,
+            **kw: Any,
+        ) -> int:
+            k_w = int(w_arr.shape[1])
+            n_p = int(pair_cand_act_id.size)
+            n_l = n_p * k_w
+            ab = int(kw.get("active_bucket", 0))
+            b_init = ab if ab in layouts else pick_bucket(n_l, self._buckets)
+            lay = layouts[b_init]
+            assert lay is not None
+            sigs = np.empty((n_l,), dtype=np.int32)
+            for p_i in range(n_p):
+                rl = int(pair_root_local[p_i])
+                ca = int(pair_cand_act_id[p_i])
+                sb_tag = int(sb_w[rl][0])
+                for k_i in range(k_w):
+                    sigs[p_i * k_w + k_i] = (
+                        (sb_tag * 37 + ca * 13 + k_i * 5 + int(w_arr[rl, k_i, 0, 0])) & 0x7FFF
+                    ) + 1
+            buf = self._alloc_zero_buf(b_init)
+            for i in range(n_l):
+                self._write_pub_row(buf, lay, b_init, i, int(sigs[i]), 0, 4)
+            self.slots[sid] = {
+                "n_l": n_l,
+                "active": np.ones((n_l,), dtype=np.uint8),
+                "latched": np.zeros((n_l,), dtype=np.uint8),
+                "leaf_util": np.zeros((n_l,), dtype=np.float32),
+                "sigs": sigs,
+                "orig_idx": np.arange(n_l, dtype=np.int32),
+                "n_comp": n_l,
+                "ply": 0,
+                "cur_b": b_init,
+                "cur_buf": buf,
+                "bkt_bufs": {},
+            }
+            return n_l
+
+        def pack_slot_flat_pub_u32(self, sid: int, b: int) -> np.ndarray:
+            st = self.slots[sid]
+            assert int(st["cur_b"]) == int(b)
+            return st["cur_buf"]
+
+        def get_slot_views(self, sid: int) -> dict[str, Any]:
+            st = self.slots[sid]
+            return {
+                "active": st["active"],
+                "latched": st["latched"],
+                "leaf_util": st["leaf_util"],
+            }
+
+        def eval_open_leaves_vgrp(self, sid: int, payoff: Any = None) -> int:
+            del payoff
+            st = self.slots[sid]
+            act_m = st["active"] > 0
+            st["leaf_util"][act_m] = np.float32(0.05) * (st["sigs"][act_m] % 11)
+            return int(np.sum(act_m))
+
+        def step_wave_and_pack_pub_fast(
+            self,
+            sid: int,
+            acts: np.ndarray,
+            compact_mode: bool = True,
+            actions_are_cand_idx: bool = True,
+            auto_step_forced: bool = True,
+            return_done_roots: bool = False,
+        ) -> tuple[int, int, int] | tuple[int, int]:
+            del compact_mode, actions_are_cand_idx, auto_step_forced
+            st = self.slots[sid]
+            n_comp = int(st["n_comp"])
+            st["ply"] += 1
+            ply = int(st["ply"])
+            lay_cur = layouts[int(st["cur_b"])]
+            assert lay_cur is not None
+            na = 0
+            for i in range(n_comp):
+                orig = int(st["orig_idx"][i])
+                if st["active"][orig] == 0:
+                    continue
+                act_i = int(acts[i])
+                st["sigs"][orig] = ((int(st["sigs"][orig]) * 29 + act_i * 19 + ply) & 0x7FFF) + 1
+                # Drop enough lanes on ply 1 so every slot shrinks into tail-coalescing range.
+                if ply >= 5 or (ply == 1 and (orig % 3 == 0)):
+                    st["active"][orig] = 0
+                    st["latched"][orig] = 1
+                    st["leaf_util"][orig] = np.float32(
+                        ((int(st["sigs"][orig]) % 97) - 48) * 0.01 + 0.03 * act_i
+                    )
+                else:
+                    na += 1
+                    self._write_pub_row(
+                        st["cur_buf"], lay_cur, int(st["cur_b"]), i, int(st["sigs"][orig]), ply, 4
+                    )
+            if na <= 0:
+                st["n_comp"] = 0
+                return (0, 0, 0) if return_done_roots else (0, 0)
+            b_next = pick_bucket(na, self._buckets)
+            if b_next != int(st["cur_b"]):
+                buf_d = st["bkt_bufs"].get(b_next)
+                if buf_d is None:
+                    buf_d = self._alloc_zero_buf(b_next)
+                    st["bkt_bufs"][b_next] = buf_d
+                else:
+                    buf_d.fill(0)
+                    buf_d[layouts[b_next].s_meta + b_next : layouts[b_next].s_meta + 2 * b_next] = (
+                        np.uint32(1)
+                    )
+                lay_d = layouts[b_next]
+                assert lay_d is not None
+                new_orig: list[int] = []
+                w_i = 0
+                for i in range(n_comp):
+                    orig = int(st["orig_idx"][i])
+                    if st["active"][orig] != 0:
+                        new_orig.append(orig)
+                        self._write_pub_row(
+                            buf_d, lay_d, b_next, w_i, int(st["sigs"][orig]), ply, 4
+                        )
+                        w_i += 1
+                st["orig_idx"][:w_i] = np.asarray(new_orig, dtype=np.int32)
+                st["n_comp"] = w_i
+                st["cur_b"] = b_next
+                st["cur_buf"] = buf_d
+            return (na, b_next, 0) if return_done_roots else (na, b_next)
+
+        def __getattr__(self, name: str) -> Any:
+            if name == "coalesce_slots_flat_pub_u32" and self._enable_cpp_coalesce:
+                return self._coalesce_impl
+            raise AttributeError(name)
+
+        def _coalesce_impl(self, slot_ids: Any, dst_bucket: int) -> np.ndarray:
+            self.coalesce_calls += 1
+            b_d = int(dst_bucket)
+            buf = self._coal_cache.get(b_d)
+            if buf is not None:
+                assert id(buf) not in self._live_ids, (
+                    f"Async aliasing bug: coalesce_slots_flat_pub_u32 overwrote live "
+                    f"in-flight buffer for dst_bucket={b_d}"
+                )
+            dst_lay = layouts[b_d]
+            assert dst_lay is not None
+            items = []
+            for sid in slot_ids:
+                st = self.slots[int(sid)]
+                src_lay = layouts[int(st["cur_b"])]
+                assert src_lay is not None
+                items.append((st["cur_buf"], src_lay, int(st["n_comp"])))
+            packed = pack_coalesced_flat_pub_u32(items, dst_lay)
+            if buf is None or buf.size != packed.size:
+                buf = np.empty_like(packed)
+                self._coal_cache[b_d] = buf
+            buf[:] = packed
+            return buf
+
+    def _eval_flat_det(flat_u32: np.ndarray, b_i: int, m_tag: int) -> np.ndarray:
+        lay = layouts[b_i]
+        assert lay is not None
+        tok0 = flat_u32[lay.s_tok : lay.s_tok + b_i * 2496 : 2496].astype(np.int64)
+        ev0 = flat_u32[lay.s_ev : lay.s_ev + b_i * lay.w_ev : lay.w_ev].astype(np.int64)
+        lc = flat_u32[lay.s_meta + b_i : lay.s_meta + 2 * b_i].astype(np.int64)
+        return ((tok0 + ev0 + m_tag * 7) % np.maximum(lc, 1)).astype(np.int32)
+
+    class _DeferredFlatArray:
+        """Holds a live zero-copy ref to `flat_u32` until dequeued (`np.asarray`), mirroring async PJRT."""
+
+        def __init__(
+            self,
+            flat_ref: np.ndarray,
+            b_i: int,
+            m_tag: int,
+            live_ids: set[int],
+            *,
+            ready_log: list[int] | None = None,
+        ) -> None:
+            self._ref = flat_ref
+            self._b = b_i
+            self._m = m_tag
+            self._live_ids = live_ids
+            self._buf_id = id(flat_ref)
+            self._live_ids.add(self._buf_id)
+            self._ready_log = ready_log
+            self._done = False
+
+        def block_until_ready(self) -> Any:
+            if self._ready_log is not None:
+                self._ready_log.append(self._buf_id)
+            self._live_ids.discard(self._buf_id)
+            self._done = True
+            return self
+
+        def __array__(self, dtype: Any = None, copy: Any = None) -> np.ndarray:
+            del copy
+            out = _eval_flat_det(self._ref, self._b, self._m)
+            self._live_ids.discard(self._buf_id)
+            self._done = True
+            return out.astype(dtype, copy=False) if dtype is not None else out
+
+    # 1) Deterministic mock async-aliasing test: P=2 models (fuse_portfolio_waves=False) coalesce
+    #    back-to-back into the SAME `b_coal=64` while the first zero-copy unit is still in flight.
+    n_roots_m = 6
+    prep_m = {
+        "n_hero": n_roots_m,
+        "hero_tok_pad128_u16": np.zeros((n_roots_m, 39, 128), dtype=np.uint16),
+        "hero_events_u32": np.zeros((n_roots_m, 72), dtype=np.uint32),
+        "hero_event_lens": np.zeros((n_roots_m,), dtype=np.int32),
+        "hero_desc_bk": np.zeros((n_roots_m, 32, 16), dtype=np.int8),
+        "hero_legal_counts": np.full((n_roots_m,), 4, dtype=np.int32),
+    }
+
+    def _run_alias_mock(enable_cpp_coalesce: bool) -> tuple[np.ndarray, V8SearchEngine]:
+        live_ids: set[int] = set()
+        sp_m = _AliasDetectPool(enable_cpp_coalesce=enable_cpp_coalesce, live_ids=live_ids)
+        bound_jits = tuple(
+            {
+                b: (lambda fl, _b=b, _m=m_t, _li=live_ids: _DeferredFlatArray(fl, _b, _m, _li))
+                for b in buckets
+            }
+            for m_t in range(2)
+        )
+        single_jits = tuple(
+            {
+                b: (lambda _p, fl, _b=b, _m=m_t, _li=live_ids: _DeferredFlatArray(fl, _b, _m, _li))
+                for b in buckets
+            }
+            for m_t in range(2)
+        )
+        cfg_m = V8SearchConfig(
+            cand_ckpt="a.st",
+            opp_ckpt="b.st",
+            rollout_ckpts="m0.st,m1.st",
+            wire_version=wv,
+            k_worlds=16,
+            shortlist_m=4,
+            tau=0.025,
+            margin_thr=2.0,
+            seq_halving=False,
+            max_rollout_ply=6,
+            fuse_portfolio_waves=False,
+        )
+        eng = V8SearchEngine(
+            cfg=cfg_m,
+            mext=_SlicesMext(),
+            eval_pool=_ExtPool(),
+            sp=sp_m,
+            root_actor_fn=lambda *_a: {
+                "action_logits": np.tile(
+                    np.array([[1.1, 1.0, 0.9, 0.8] + [-9.0] * 28], dtype=np.float32),
+                    (n_roots_m, 1),
+                ),
+                "b1_probs": np.full((n_roots_m, 4, 37), 0.25, dtype=np.float32),
+                "b2_wait_probs": np.full((n_roots_m, 3, 34), 0.1, dtype=np.float32),
+            },
+            portfolio_infer_params=("p0", "p1"),
+            portfolio_rollout_jits=single_jits,
+            pub_splits=pub_splits,
+            rollout_buckets=buckets,
+            wave_cap=64,
+            u4_payoff=np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32),
+            sharding=None,
+            b2_logit_bias=0.0,
+            is_cpu=True,
+            num_slots=6,
+            portfolio_bound_jits=bound_jits,
+            fuse_portfolio_waves=False,
+        )
+        try:
+            ch = eng.select_cohort_actions(0, prep_m)
+        finally:
+            eng.close()
+        assert not live_ids, f"deferred futures leaked without collection: {live_ids}"
+        return ch, eng
+
+    ch_cpp, eng_cpp = _run_alias_mock(True)
+    ch_py, eng_py = _run_alias_mock(False)
+    np.testing.assert_array_equal(ch_cpp, ch_py)
+    assert eng_cpp.telemetry.to_dict() == eng_py.telemetry.to_dict()
+    assert eng_cpp._cpp_coalesce_calls > 0
+    assert eng_cpp._cpp_coalesce_busy_fallbacks > 0
+    assert eng_cpp._tail_coalesced_launches == eng_py._tail_coalesced_launches > 0
+
+    # 2) Exception teardown test: `_run_wave_scheduler` `finally:` calls `block_until_ready()` on
+    #    remaining in-flight JAX arrays when a mid-loop error aborts stepping.
+    ready_log: list[int] = []
+    live_abort: set[int] = set()
+    sp_abort = _AliasDetectPool(enable_cpp_coalesce=True, live_ids=live_abort)
+    orig_step_fast = sp_abort.step_wave_and_pack_pub_fast
+    step_cnt = [0]
+
+    def _boom_step(*a: Any, **kw: Any) -> Any:
+        step_cnt[0] += 1
+        if step_cnt[0] == 2:
+            raise RuntimeError("simulated mid-scheduler failure")
+        return orig_step_fast(*a, **kw)
+
+    sp_abort.step_wave_and_pack_pub_fast = _boom_step  # type: ignore[method-assign]
+    bound_abort = tuple(
+        {
+            b: (
+                lambda fl, _b=b, _m=m_t: _DeferredFlatArray(
+                    fl, _b, _m, live_abort, ready_log=ready_log
+                )
+            )
+            for b in buckets
+        }
+        for m_t in range(2)
+    )
+    single_abort = tuple(
+        {
+            b: (
+                lambda _p, fl, _b=b, _m=m_t: _DeferredFlatArray(
+                    fl, _b, _m, live_abort, ready_log=ready_log
+                )
+            )
+            for b in buckets
+        }
+        for m_t in range(2)
+    )
+    cfg_ab = V8SearchConfig(
+        cand_ckpt="a.st",
+        opp_ckpt="b.st",
+        rollout_ckpts="m0.st,m1.st",
+        wire_version=wv,
+        k_worlds=16,
+        shortlist_m=4,
+        tau=0.025,
+        margin_thr=2.0,
+        seq_halving=False,
+        max_rollout_ply=6,
+        fuse_portfolio_waves=False,
+    )
+    eng_ab = V8SearchEngine(
+        cfg=cfg_ab,
+        mext=_SlicesMext(),
+        eval_pool=_ExtPool(),
+        sp=sp_abort,
+        root_actor_fn=lambda *_a: {
+            "action_logits": np.tile(
+                np.array([[1.1, 1.0, 0.9, 0.8] + [-9.0] * 28], dtype=np.float32),
+                (n_roots_m, 1),
+            ),
+            "b1_probs": np.full((n_roots_m, 4, 37), 0.25, dtype=np.float32),
+            "b2_wait_probs": np.full((n_roots_m, 3, 34), 0.1, dtype=np.float32),
+        },
+        portfolio_infer_params=("p0", "p1"),
+        portfolio_rollout_jits=single_abort,
+        pub_splits=pub_splits,
+        rollout_buckets=buckets,
+        wave_cap=64,
+        u4_payoff=np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32),
+        sharding=None,
+        b2_logit_bias=0.0,
+        is_cpu=True,
+        num_slots=6,
+        portfolio_bound_jits=bound_abort,
+        fuse_portfolio_waves=False,
+    )
+    try:
+        try:
+            eng_ab.select_cohort_actions(0, prep_m)
+            raise AssertionError("expected RuntimeError from simulated mid-scheduler failure")
+        except RuntimeError as exc:
+            assert "simulated mid-scheduler failure" in str(exc)
+    finally:
+        eng_ab.close()
+    assert len(ready_log) >= 1, "finally: must call block_until_ready() on remaining in-flight ops"
+    assert not live_abort
+
+    # 3) Live `@jax.jit` + real C++ `BeliefSearchPool` parity test with back-to-back same-bucket
+    #    coalesced launches across BOTH unpacked (wv=6) and packed (wv=8, packed_tok_pub=True).
+    ensure_tpu_import_path()
+    try:
+        import _mahcu_tpu_ext as mext_live  # type: ignore[import-not-found]
+        import jax
+        import jax.numpy as jnp
+    except ImportError:
+        return
+    if (not hasattr(mext_live.BeliefSearchPool, "coalesce_slots_flat_pub_u32")) or (
+        not Path("mahcu/assets").is_dir()
+    ):
+        return
+
+    class _HideCppCoalesceProxy:
+        """Transparent proxy hiding `coalesce_slots_flat_pub_u32` for exact Python reference."""
+
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> Any:
+            if name == "coalesce_slots_flat_pub_u32":
+                raise AttributeError(name)
+            return getattr(self._inner, name)
+
+    class _UnwrapMextProxy:
+        """Forwards `mext_live` calls while unwrapping `_HideCppCoalesceProxy` for C++ samplers."""
+
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def sample_conserved_worlds_b1_b2_batch(self, sp: Any, *a: Any, **kw: Any) -> Any:
+            return self._inner.sample_conserved_worlds_b1_b2_batch(
+                getattr(sp, "_inner", sp), *a, **kw
+            )
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    mext_unwrap = _UnwrapMextProxy(mext_live)
+
+    live_buckets = (32, 64, 128, 256)
+
+    def _run_live_pair(live_wv: int, live_packed: bool) -> None:
+        ep_live = mext_live.ExtEvalPool(
+            tables_dir="mahcu/assets",
+            batch_per_cohort=32,
+            num_cohorts=1,
+            num_threads=4,
+            opp_type="v72",
+            hero_wire_version=live_wv,
+            opp_wire_version=6,
+        )
+        ep_live.reset_ext_eval(
+            seed=91042 + live_wv,
+            total_games=32,
+            bidirectional=True,
+            indep_dir_seeds=False,
+            use_aivat=False,
+            opp_type="v72",
+        )
+        prep_live = ep_live.prepare_cohort_initial(0, (32,), (32,))
+        while int(prep_live["n_hero"]) < 8:
+            nh = int(prep_live["n_hero"])
+            no = int(prep_live["n_opp"])
+            prep_live = ep_live.step_and_prepare_cohort(
+                0,
+                np.zeros((nh,), dtype=np.int32),
+                np.zeros((no,), dtype=np.int32),
+                (32,),
+                (32,),
+            )
+        nh_live = int(prep_live["n_hero"])
+        lc_live = np.asarray(prep_live["hero_legal_counts"][:nh_live], dtype=np.int32)
+        logits_live = np.full((nh_live, 32), -9.0, dtype=np.float32)
+        for i_r in range(nh_live):
+            m_ok = max(1, min(4, int(lc_live[i_r])))
+            for j_c in range(m_ok):
+                logits_live[i_r, j_c] = np.float32(1.1 - 0.04 * j_c)
+
+        sp_ref = create_belief_search_pool(
+            mext_live,
+            "mahcu/assets",
+            batch_size=256,
+            num_threads=4,
+            wire_version=live_wv,
+            num_slots=6,
+            packed_tok_pub=live_packed,
+        )
+        sp_fast = create_belief_search_pool(
+            mext_live,
+            "mahcu/assets",
+            batch_size=256,
+            num_threads=4,
+            wire_version=live_wv,
+            num_slots=6,
+            packed_tok_pub=live_packed,
+        )
+        live_splits: dict[int, tuple[int, int]] = {}
+        live_lays: dict[int, Any] = {}
+        for b_i in live_buckets:
+            lay_i = resolve_flat_pub_layout(
+                mext_live, b_i, live_wv, packed_tok_pub=live_packed, sp=sp_fast
+            )
+            assert lay_i is not None
+            live_lays[b_i] = lay_i
+            live_splits[b_i] = (lay_i.s_ev, lay_i.tot_w)
+
+        def _make_jax_bound_jits(m_tag: int) -> dict[int, Any]:
+            out_d: dict[int, Any] = {}
+            for b_i in live_buckets:
+                lay_i = live_lays[b_i]
+                s_ev = int(lay_i.s_ev)
+                w_ev = int(lay_i.w_ev)
+                s_lc = int(lay_i.s_meta + b_i)
+
+                @jax.jit
+                def _fn(
+                    flat_u32: Any,
+                    _b: int = b_i,
+                    _sev: int = s_ev,
+                    _wev: int = w_ev,
+                    _slc: int = s_lc,
+                    _m: int = m_tag,
+                ) -> Any:
+                    ev_mat = flat_u32[_sev : _sev + _b * _wev].reshape(_b, _wev)
+                    lc_v = jnp.maximum(flat_u32[_slc : _slc + _b].astype(jnp.int32), 1)
+                    # Lightweight loop keeps async CPU PJRT compute busy briefly so back-to-back
+                    # same-bucket coalesced launches overlap in flight.
+                    acc0 = jnp.sum(ev_mat.astype(jnp.uint32), axis=1) + jnp.uint32(_m * 13 + 7)
+                    acc = jax.lax.fori_loop(
+                        0,
+                        16,
+                        lambda k, v: v * jnp.uint32(1664525) + jnp.uint32(1013904223 + k),
+                        acc0,
+                    )
+                    return (acc % lc_v.astype(jnp.uint32)).astype(jnp.int32)
+
+                out_d[b_i] = _fn
+            return out_d
+
+        jax_bound = (_make_jax_bound_jits(0), _make_jax_bound_jits(1))
+        jax_single = tuple(
+            {b_i: (lambda _p, fl, _f=fn: _f(fl)) for b_i, fn in bj.items()} for bj in jax_bound
+        )
+
+        def _run_live(sp_obj: Any) -> tuple[np.ndarray, V8SearchEngine]:
+            cfg_l = V8SearchConfig(
+                cand_ckpt="a.st",
+                opp_ckpt="b.st",
+                rollout_ckpts="m0.st,m1.st",
+                wire_version=live_wv,
+                packed_tok_pub=live_packed,
+                k_worlds=8,
+                shortlist_m=4,
+                tau=0.025,
+                margin_thr=2.0,
+                seq_halving=False,
+                max_rollout_ply=200,
+                fuse_portfolio_waves=False,
+                seed=91042,
+            )
+            eng = V8SearchEngine(
+                cfg=cfg_l,
+                mext=mext_unwrap,
+                eval_pool=ep_live,
+                sp=sp_obj,
+                root_actor_fn=lambda *_a: {
+                    "action_logits": logits_live,
+                    "b1_probs": np.full((nh_live, 4, 37), 0.25, dtype=np.float32),
+                    "b2_wait_probs": np.full((nh_live, 3, 34), 0.1, dtype=np.float32),
+                },
+                portfolio_infer_params=("p0", "p1"),
+                portfolio_rollout_jits=jax_single,
+                pub_splits=live_splits,
+                rollout_buckets=live_buckets,
+                wave_cap=64,
+                u4_payoff=np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32),
+                sharding=None,
+                b2_logit_bias=0.0,
+                is_cpu=True,
+                num_slots=6,
+                portfolio_bound_jits=jax_bound,
+                fuse_portfolio_waves=False,
+                packed_tok_pub=live_packed,
+            )
+            try:
+                ch = eng.select_cohort_actions(0, prep_live)
+            finally:
+                eng.close()
+            return ch, eng
+
+        ch_l_fast, eng_l_fast = _run_live(sp_fast)
+        ch_l_ref, eng_l_ref = _run_live(_HideCppCoalesceProxy(sp_ref))
+        np.testing.assert_array_equal(ch_l_fast, ch_l_ref)
+        assert eng_l_fast.telemetry.to_dict() == eng_l_ref.telemetry.to_dict()
+        assert eng_l_fast._cpp_coalesce_calls > 0
+        assert eng_l_fast._cpp_coalesce_busy_fallbacks > 0
+        assert eng_l_fast._tail_coalesced_launches == eng_l_ref._tail_coalesced_launches > 0
+
+    for live_wv, live_packed in ((6, False), (8, True)):
+        _run_live_pair(live_wv, live_packed)
+
+
 def main() -> int:
     tests = (
         test_god_equation_arithmetic_kl_anchor_crn_and_strategy_fusion,
@@ -14565,6 +15842,8 @@ def main() -> int:
         test_wave143c_per_root_s1_s2_overlap_0ulp_parity,
         test_wave143c_merged_mis_1call_and_hard_root_accum_parity,
         test_wave145e_packed_tok_pub_rollout_and_p3_fused_0ulp_parity,
+        test_wave148e_fused_group_step_cpp_coalesce_and_dead_work_parity,
+        test_wave148e_cpp_coalesce_async_aliasing_and_live_jax_parity,
     )
     for fn in tests:
         fn()

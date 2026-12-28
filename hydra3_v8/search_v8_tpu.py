@@ -12,6 +12,7 @@ partitioned by world (`k % P`) so every candidate faces identical `(world, polic
 from __future__ import annotations
 
 import argparse
+import inspect
 import math
 import os
 import re
@@ -23,6 +24,7 @@ from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import wait as cf_wait
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -51,7 +53,6 @@ from hydra3_v8._runtime import (
     extract_shortlist_has_non_discard_np,
     extract_shortlist_tile_faces_np,
     extract_top2_cand_tile_mask_np,
-    extract_zero_risk_np,
     fetch_hero_riichi_snaps,
     load_ckpt_cfg,
     load_tpu_search_models,
@@ -774,23 +775,67 @@ def select_v8_final_action_with_anti_gridlock(
             kl_budget_step=None,
             seed=None,
         )
-        # Always compute the continuous FP64 Boltzmann piKL distribution from validated `q_tilde`
-        # so negative rollout Qs and leakage penalties actively suppress dominated/kingmaking
-        # actions even when `max_adv <= 0` (where `res_mp.pi_out` short-circuits to `pi_prior`).
-        q_tilt = np.asarray(res_mp.q_tilde, dtype=np.float64)
-        with np.errstate(over="ignore", under="ignore", invalid="ignore"):
-            u_tilt = np.maximum((q_tilt - float(np.max(q_tilt))) / mp_tau, -700.0)
-        log_p0 = np.log(pi_prior_s)
-        pi_tilt = _softmax_strict_pos_f64(log_p0 + u_tilt)
+        if res_mp.override_active:
+            pi_tilt = res_mp.pi_out
+            kl_tilt: float | None = float(res_mp.kl_div)
+            det_tilt: int | None = int(res_mp.chosen_idx)
+        else:
+            # When `max_adv <= 0`, `select_mp_leakage_pikl_action_np` short-circuits to `pi_prior`.
+            # Keep the continuous Boltzmann piKL tilt whenever `q_tilde` varies across survivors
+            # so negative rollout Qs and penalized kingmakers stay suppressed (Defect #1).
+            q_tilt = res_mp.q_tilde
+            q_max = float(np.max(q_tilt))
+            if q_max == float(np.min(q_tilt)):
+                pi_tilt = pi_prior_s
+                kl_tilt = 0.0
+                det_tilt = int(res_mp.chosen_idx)
+            else:
+                with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                    u_tilt = np.maximum((q_tilt - q_max) / mp_tau, -700.0)
+                pi_tilt = _softmax_strict_pos_f64(np.log(pi_prior_s) + u_tilt)
+                kl_tilt = None
+                det_tilt = None
+
         if eps > 0.0:
             pi_final = (1.0 - eps) * pi_tilt + eps * pi_prior_s
             tot_f = float(np.sum(pi_final))
             if tot_f != 1.0:
                 pi_final = np.asarray(pi_final / tot_f, dtype=np.float64)
+            pos_m = pi_final > 0.0
+            kl_out = max(
+                0.0,
+                float(
+                    np.sum(
+                        np.where(
+                            pos_m,
+                            pi_final
+                            * (np.log(np.where(pos_m, pi_final, 1.0)) - np.log(pi_prior_s)),
+                            0.0,
+                        )
+                    )
+                ),
+            )
+            det_mode = int(np.argmax(pi_final))
         else:
             pi_final = pi_tilt
-        kl_out = max(0.0, float(np.sum(pi_final * (np.log(pi_final) - log_p0))))
-        det_mode = int(np.argmax(pi_final))
+            if kl_tilt is not None:
+                kl_out = kl_tilt
+            else:
+                pos_m = pi_final > 0.0
+                kl_out = max(
+                    0.0,
+                    float(
+                        np.sum(
+                            np.where(
+                                pos_m,
+                                pi_final
+                                * (np.log(np.where(pos_m, pi_final, 1.0)) - np.log(pi_prior_s)),
+                                0.0,
+                            )
+                        )
+                    ),
+                )
+            det_mode = det_tilt if det_tilt is not None else int(np.argmax(pi_final))
         chosen_m = (
             _sample_categorical_f64(pi_final, root_seed) if root_seed is not None else det_mode
         )
@@ -1053,6 +1098,7 @@ class V8SearchEngine:
     _fast_step_finalizer: Any = field(default=None, init=False)
     _compact_pub_views: dict[tuple[int, int], np.ndarray] = field(default_factory=dict, init=False)
     _load_accepts_auto_forced: bool = field(default=True, init=False)
+    _load_accepts_min_bucket: bool = field(default=False, init=False)
     _flat_layouts: dict[int, FlatPubLayout | None] = field(default_factory=dict, init=False)
     _enable_tail_coalesce: bool = field(default=True, init=False)
     _tail_coalesced_launches: int = field(default=0, init=False)
@@ -1060,6 +1106,10 @@ class V8SearchEngine:
     _single_device_sharding: bool = field(default=True, init=False)
     _fused_portfolio_launches: int = field(default=0, init=False)
     _fused_portfolio_slots_saved: int = field(default=0, init=False)
+    _fused_group_step_calls: int = field(default=0, init=False)
+    _cpp_coalesce_calls: int = field(default=0, init=False)
+    _cpp_coalesce_busy_fallbacks: int = field(default=0, init=False)
+    _lift_flat_calls: int = field(default=0, init=False)
     _fast_step_accepts_done_roots: bool = field(default=True, init=False)
     _mis_accepts_root_seeds: bool = field(default=True, init=False)
     _per_root_early_harvests: int = field(default=0, init=False)
@@ -1165,6 +1215,15 @@ class V8SearchEngine:
                 )
         buf_cap = max(1, int(self.wave_cap))
         self._acts_bufs = [np.zeros((buf_cap,), dtype=np.int32) for _ in range(self.num_slots)]
+        load_fn = getattr(self.sp, "load_stage2_wave_ragged", None)
+        load_doc = (getattr(load_fn, "__doc__", None) or "") if load_fn is not None else ""
+        has_min_b = "min_bucket" in load_doc
+        if (not has_min_b) and callable(load_fn):
+            try:
+                has_min_b = "min_bucket" in inspect.signature(load_fn).parameters
+            except (TypeError, ValueError):
+                has_min_b = False
+        self._load_accepts_min_bucket = bool(has_min_b)
         self._has_fused_step_pack = hasattr(self.sp, "step_wave_and_pack_pub")
         can_fast_step = (
             hasattr(self.sp, "configure_step_defaults")
@@ -1425,7 +1484,13 @@ class V8SearchEngine:
                         or hasattr(self.mext, "flat_pub_slices")
                     )
                 )
-                or (self.sp is not None and hasattr(self.sp, "flat_pub_slices"))
+                or (
+                    self.sp is not None
+                    and (
+                        hasattr(self.sp, "flat_pub_slices")
+                        or hasattr(self.sp, "coalesce_slots_flat_pub_u32")
+                    )
+                )
             )
         )
         max_coal_sum = (
@@ -1548,7 +1613,7 @@ class V8SearchEngine:
                     pending.extend(more)
 
         def _load_wave_to_slot(
-            sid: int, w: PlannedWave
+            sid: int, w: PlannedWave, *, min_bucket: int = 0
         ) -> tuple[int, np.ndarray | None, int, int, int, np.ndarray] | None:
             w_cols = w.world_cols
             k_w = int(w_cols.size)
@@ -1560,19 +1625,51 @@ class V8SearchEngine:
             sb_w = [sb_list[int(r)] for r in w.root_ids.tolist()]
             w_arr = np.ascontiguousarray(worlds_all[w.root_ids][:, local_cols], dtype=np.uint8)
             wv_arr = np.ascontiguousarray(wv_all[w.root_ids][:, local_cols], dtype=np.uint8)
-            n_act, self._load_accepts_auto_forced = load_wave_ragged_compat(
-                self.sp,
-                sid,
-                sb_w,
-                w_arr,
-                w,
-                wv_arr,
-                src_kw,
-                copy_i,
-                wave_seed,
-                self.u4_payoff,
-                self._load_accepts_auto_forced,
+            eff_min_b = (
+                int(min_bucket) if (int(min_bucket) > 0 and self._load_accepts_min_bucket) else 0
             )
+            eff_init_b = max(int(w.init_bucket), eff_min_b)
+            n_act = 0
+            used_min_b = False
+            if eff_min_b > 0:
+                try:
+                    n_act = int(
+                        self.sp.load_stage2_wave_ragged(
+                            sid,
+                            sb_w,
+                            w_arr,
+                            w.pair_root_local,
+                            w.pair_cand_act_id,
+                            auto_step_forced=bool(getattr(self.cfg, "auto_step_forced", True)),
+                            world_valid=wv_arr,
+                            pair_max_ply=None,
+                            src_kw=src_kw,
+                            copy_idx=copy_i,
+                            wave_seed=wave_seed,
+                            payoff=self.u4_payoff,
+                            active_bucket=eff_init_b,
+                            min_bucket=eff_min_b,
+                        )
+                    )
+                    used_min_b = True
+                except TypeError:
+                    self._load_accepts_min_bucket = False
+                    eff_min_b = 0
+                    eff_init_b = int(w.init_bucket)
+            if not used_min_b:
+                n_act, self._load_accepts_auto_forced = load_wave_ragged_compat(
+                    self.sp,
+                    sid,
+                    sb_w,
+                    w_arr,
+                    w,
+                    wv_arr,
+                    src_kw,
+                    copy_i,
+                    wave_seed,
+                    self.u4_payoff,
+                    self._load_accepts_auto_forced,
+                )
             n_l = int(w.pair_cand_act_id.size) * k_w
             s_buf = self._acts_bufs[sid]
             buf = s_buf[:n_l] if n_l <= s_buf.size else np.zeros((n_l,), dtype=np.int32)
@@ -1592,7 +1689,7 @@ class V8SearchEngine:
                 "m_idx": int(w.model_idx),
                 "ply": 0,
                 "acts_buf": buf,
-                "cur_bucket": int(w.init_bucket),
+                "cur_bucket": eff_init_b,
                 "n_pub": n_l,
                 "n_act": int(n_act),
                 "cur_flat": None,
@@ -1606,11 +1703,11 @@ class V8SearchEngine:
                 done_ply0 = self.sp.pop_finished_roots(sid)
                 if len(done_ply0) > 0:
                     _harvest_roots(sid, st, done_ply0, is_early=True)
-            if pick_bucket(int(n_act), self.rollout_buckets) == int(w.init_bucket):
-                flat0 = np.asarray(self.sp.pack_slot_flat_pub_u32(sid, int(w.init_bucket)))
+            if max(pick_bucket(int(n_act), self.rollout_buckets), eff_min_b) == eff_init_b:
+                flat0 = np.asarray(self.sp.pack_slot_flat_pub_u32(sid, eff_init_b))
                 st["cur_flat"] = flat0
                 slots[sid] = st
-                return (sid, None, int(w.init_bucket), int(n_act), n_l, flat0)
+                return (sid, None, eff_init_b, int(n_act), n_l, flat0)
             sv_act = np.asarray(self.sp.get_slot_views(sid)["active"][:n_l]) > 0
             act = np.flatnonzero(sv_act).astype(np.int32)
             if act.size == 0:
@@ -1623,6 +1720,10 @@ class V8SearchEngine:
 
         use_fast_step = self._has_fast_step_pack
         use_fused = self._has_fused_step_pack
+        use_fused_group_step = use_fast_step and hasattr(
+            self.sp, "step_fused_group_and_pack_pub_fast"
+        )
+        use_cpp_coalesce = hasattr(self.sp, "coalesce_slots_flat_pub_u32")
 
         def _lift_flat_to_bucket(
             sid: int,
@@ -1634,6 +1735,7 @@ class V8SearchEngine:
         ) -> np.ndarray | None:
             if b_src == b_dst:
                 return flat_src
+            self._lift_flat_calls += 1
             src_lay = self._get_flat_layout(b_src)
             dst_lay = self._get_flat_layout(b_dst)
             if src_lay is not None and dst_lay is not None:
@@ -1720,12 +1822,17 @@ class V8SearchEngine:
                     and {int(pending[i].model_idx) for i in range(p_cnt)} == all_models_set
                     and len({bool(pending[i].is_s4w) for i in range(p_cnt)}) == 1
                 ):
+                    p_waves = [pending.popleft() for _ in range(p_cnt)]
+                    grp_min_b = (
+                        max(int(w_i.init_bucket) for w_i in p_waves)
+                        if self._load_accepts_min_bucket
+                        else 0
+                    )
                     loaded: list[
                         tuple[int, tuple[int, np.ndarray | None, int, int, int, np.ndarray]]
                     ] = []
-                    for i in range(p_cnt):
-                        w_i = pending.popleft()
-                        res_i = _load_wave_to_slot(idle_sids[i], w_i)
+                    for i, w_i in enumerate(p_waves):
+                        res_i = _load_wave_to_slot(idle_sids[i], w_i, min_bucket=grp_min_b)
                         if res_i is not None:
                             loaded.append((int(w_i.model_idx), res_i))
                     if len(loaded) == p_cnt:
@@ -1920,17 +2027,81 @@ class V8SearchEngine:
                     tuple[int, tuple[int, np.ndarray | None, int, int, int, np.ndarray]]
                 ] = []
                 finished_sids: list[int] = []
-                for s_sid, s_acts in _collect_unit(unit):
-                    s_st = slots[s_sid]
-                    assert s_st is not None
-                    s_m = int(s_st["m_idx"])
-                    s_res = _step_slot(s_sid, s_acts)
-                    if s_res is None:
-                        finished_sids.append(s_sid)
-                    elif is_fused_p:
-                        ready_m.append((s_m, s_res))
-                    else:
-                        ready.append(s_res)
+                members_u: list[tuple[int, np.ndarray | None, int, int]] = unit["members"]
+                if (
+                    is_fused_p
+                    and use_fused_group_step
+                    and 1 <= len(members_u) <= 3
+                    and all(m_sl is None for _, m_sl, _, _ in members_u)
+                    and [m_row for _, _, m_row, _ in members_u] == list(range(len(members_u)))
+                ):
+                    job_f = unit["fut"]
+                    out_p = job_f.result() if isinstance(job_f, Future) else job_f
+                    arr_p = np.asarray(out_p, dtype=np.int32)
+                    g_slots = [m_sid for m_sid, _, _, _ in members_u]
+                    acts_2d = np.ascontiguousarray(arr_p[: len(g_slots)], dtype=np.int32)
+                    g_res = self.sp.step_fused_group_and_pack_pub_fast(
+                        g_slots,
+                        acts_2d,
+                        actions_are_cand_idx=True,
+                        auto_step_forced=bool(getattr(self.cfg, "auto_step_forced", True)),
+                        lock_unified_bucket=True,
+                    )
+                    self._fused_group_step_calls += 1
+                    n_act_list = g_res["n_active"]
+                    b_list = g_res["slot_bucket"]
+                    n_done_list = g_res["n_newly_done_roots"]
+                    n_comp_list = g_res.get("n_compacted")
+                    for k_i, s_sid in enumerate(g_slots):
+                        s_st = slots[s_sid]
+                        assert s_st is not None
+                        s_m = int(s_st["m_idx"])
+                        n_act_k = int(n_act_list[k_i])
+                        b_k = int(b_list[k_i])
+                        n_done_k = int(n_done_list[k_i])
+                        s_st["ply"] = int(s_st["ply"]) + 1
+                        s_st["n_act"] = n_act_k
+                        if n_act_k > 0 and s_st["ply"] < max_ply:
+                            if has_done_roots and n_done_k != 0:
+                                done_l = self.sp.pop_finished_roots(s_sid)
+                                if len(done_l) > 0:
+                                    _harvest_roots(s_sid, s_st, done_l, is_early=True)
+                            prev_b = int(s_st["cur_bucket"])
+                            if b_k != prev_b:
+                                s_st["cur_bucket"] = b_k
+                                s_st["n_pub"] = (
+                                    int(n_comp_list[k_i]) if n_comp_list is not None else n_act_k
+                                )
+                                key = (s_sid, b_k)
+                                flat_v = self._compact_pub_views.get(key)
+                                if flat_v is None:
+                                    flat_v = np.asarray(self.sp.pack_slot_flat_pub_u32(s_sid, b_k))
+                                    self._compact_pub_views[key] = flat_v
+                                s_st["cur_flat"] = flat_v
+                            else:
+                                if n_comp_list is not None:
+                                    s_st["n_pub"] = int(n_comp_list[k_i])
+                                flat_v = s_st.get("cur_flat")
+                                if flat_v is None or int(s_st["ply"]) == 1:
+                                    flat_v = np.asarray(self.sp.pack_slot_flat_pub_u32(s_sid, b_k))
+                                    s_st["cur_flat"] = flat_v
+                            ready_m.append(
+                                (s_m, (s_sid, None, b_k, n_act_k, int(s_st["n_pub"]), flat_v))
+                            )
+                        else:
+                            finished_sids.append(s_sid)
+                else:
+                    for s_sid, s_acts in _collect_unit(unit):
+                        s_st = slots[s_sid]
+                        assert s_st is not None
+                        s_m = int(s_st["m_idx"])
+                        s_res = _step_slot(s_sid, s_acts)
+                        if s_res is None:
+                            finished_sids.append(s_sid)
+                        elif is_fused_p:
+                            ready_m.append((s_m, s_res))
+                        else:
+                            ready.append(s_res)
                 if is_fused_p:
                     if len(ready_m) == p_cnt:
                         ready_m.sort(key=lambda x: x[0])
@@ -1975,13 +2146,39 @@ class V8SearchEngine:
                     if len(ready) >= 2 and can_coalesce:
                         tot_pub = sum(r[4] for r in ready)
                         b_coal = pick_bucket(tot_pub, self.rollout_buckets)
-                        dst_lay = self._get_flat_layout(b_coal)
-                        src_lays = [self._get_flat_layout(r[2]) for r in ready]
-                        if dst_lay is not None and all(ls is not None for ls in src_lays):
-                            pack_items = [
-                                (r[5], ls, r[4]) for r, ls in zip(ready, src_lays) if ls is not None
-                            ]
-                            flat_coal = pack_coalesced_flat_pub_u32(pack_items, dst_lay)
+                        flat_coal: np.ndarray | None = None
+                        coal_bucket_tag = 0
+                        # `coalesce_slots_flat_pub_u32` writes into one pool-wide cached buffer
+                        # per `b_coal`; never overwrite it while an earlier zero-copy `b_coal`
+                        # submission is still in flight on async JAX/PJRT.
+                        coal_busy = any(int(u.get("coal_bucket", 0)) == b_coal for u in in_flight)
+                        if (
+                            use_cpp_coalesce
+                            and all(r[1] is None for r in ready)
+                            and (not coal_busy)
+                        ):
+                            raw_coal = np.asarray(
+                                self.sp.coalesce_slots_flat_pub_u32([r[0] for r in ready], b_coal)
+                            )
+                            if self._h2d_exec is not None:
+                                flat_coal = np.array(raw_coal, copy=True)
+                            else:
+                                flat_coal = raw_coal
+                                coal_bucket_tag = b_coal
+                            self._cpp_coalesce_calls += 1
+                        else:
+                            if use_cpp_coalesce and all(r[1] is None for r in ready) and coal_busy:
+                                self._cpp_coalesce_busy_fallbacks += 1
+                            dst_lay = self._get_flat_layout(b_coal)
+                            src_lays = [self._get_flat_layout(r[2]) for r in ready]
+                            if dst_lay is not None and all(ls is not None for ls in src_lays):
+                                pack_items = [
+                                    (r[5], ls, r[4])
+                                    for r, ls in zip(ready, src_lays)
+                                    if ls is not None
+                                ]
+                                flat_coal = pack_coalesced_flat_pub_u32(pack_items, dst_lay)
+                        if flat_coal is not None:
                             self._live_slots = len(in_flight) + 1
                             fut_coal = self._submit_flat(flat_coal, b_coal, m_idx)
                             self._tail_coalesced_launches += 1
@@ -2003,6 +2200,7 @@ class V8SearchEngine:
                                         for r in ready
                                     ),
                                     "est_pub": tot_pub,
+                                    "coal_bucket": coal_bucket_tag,
                                 }
                             )
                         else:
@@ -2019,16 +2217,27 @@ class V8SearchEngine:
                     _fill_idle_slots()
         finally:
             rem_futs: list[Future[Any]] = []
+            rem_jax: list[Any] = []
             for entry in in_flight:
                 rem_out = entry["fut"]
                 if isinstance(rem_out, Future):
                     rem_futs.append(rem_out)
+                elif hasattr(rem_out, "block_until_ready"):
+                    rem_jax.append(rem_out)
                 for m_sid, _, _, _ in entry["members"]:
                     rem_st = slots[m_sid]
                     if rem_st is not None:
                         rem_st["job"] = None
             if rem_futs:
                 cf_wait(rem_futs)
+                for fut_r in rem_futs:
+                    with suppress(Exception):
+                        val_r = fut_r.result()
+                        if hasattr(val_r, "block_until_ready"):
+                            val_r.block_until_ready()
+            for j_out in rem_jax:
+                with suppress(Exception):
+                    j_out.block_until_ready()
             self._live_slots = 0
 
     def _run_stage_rollouts(
@@ -2123,11 +2332,6 @@ class V8SearchEngine:
         tel_c.forced_turns += n_forced
         tel_c.decision_turns += n_hero - n_forced
 
-        zero_risk_h = (
-            extract_zero_risk_np(tok_h)
-            if (cfg_c.inject_safe_shortlist or cfg_c.stratify_defensive)
-            else None
-        )
         h_slots_l, h_cands, h_lps, n_inj = select_hard_turn_shortlists_np(
             eff_logits,
             desc_h,
@@ -2141,7 +2345,7 @@ class V8SearchEngine:
             threat_margin_thr=cfg_c.threat_margin_thr,
             inject_safe_shortlist=cfg_c.inject_safe_shortlist,
             stratify_defensive=cfg_c.stratify_defensive,
-            zero_risk_3x34=zero_risk_h,
+            zero_risk_3x34=None,
             b2_danger_3x34=b2_danger_all,
             hard_gate_threat_only=bool(getattr(cfg_c, "hard_gate_threat_only", False)),
             hard_gate_b2_danger_thr=float(getattr(cfg_c, "hard_gate_b2_danger_thr", 0.0)),
