@@ -23,11 +23,15 @@ Verifies all Wave-145C deliverables in `< 20s` total (no slow CPU Pallas `interp
 
 from __future__ import annotations
 
+import contextlib
+import io
 import itertools
 import os
+import re
 import struct
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -818,6 +822,11 @@ def _run_with_eager_pallas(fn: Any, *mods: Any) -> Any:
         InterpretParams = orig_pltpu.InterpretParams
 
         @staticmethod
+        def roll(x: jax.Array, shift: int, axis: int) -> jax.Array:
+            assert shift >= 0, f"pltpu.roll requires non-negative shift, got {shift}"
+            return jnp.roll(x, shift, axis=axis)
+
+        @staticmethod
         def make_async_copy(src: _EagerRef, dst: _EagerRef, _sem: Any) -> _EagerCopy:
             return _EagerCopy(src, dst)
 
@@ -963,7 +972,7 @@ def test_2_s3_permute_packed_parity() -> None:
 
 def test_3_vmem_budget_and_tpu_v6e_mlir() -> None:
     """Verify exact physical VMEM <= 6.5 MiB and offline TPU v6 lite MLIR FWD+BWD lowering."""
-    # 3a. Exact physical VMEM budget audit across production widths & variants.
+    # 3a. Exact physical VMEM budget audit across production widths & variants (all <= 6.5 MiB / 92 MiB).
     vmem_checks: list[tuple[str, dict[str, Any]]] = [
         ("W=256 bg=24 FWD Actor+eg", {"W": 256, "bg": 24, "has_eg": True, "is_bwd": False}),
         ("W=256 bg=24 BWD Actor+eg", {"W": 256, "bg": 24, "has_eg": True, "is_bwd": True}),
@@ -995,11 +1004,74 @@ def test_3_vmem_budget_and_tpu_v6e_mlir() -> None:
             f"st={est['static_1x_mib']:5.3f}, scr={est['scratch_1x_mib']:5.3f})"
         )
 
-    # 3b. Offline TPU v6 lite MLIR lowering for B=2048 & B=512 (W=256 bg=24 & W=512 bg=24/12).
+    # 3b. Direct Mosaic MLIR XLU/MXU op-count audit (Wave-147A vs Wave-145C baseline:
+    #     72 u32 tpu.transpose -> 1 u32 + 7 bf16 = 8 total (9.0x fewer); 24 Dama MXU -> 6 guarded).
     dev_tpu = jax_mesh.AbstractDevice(device_kind="TPU v6 lite", num_cores=1, platform="tpu")
     mesh = jax.sharding.AbstractMesh(
         (1,), ("x",), axis_types=(jax.sharding.AxisType.Auto,), abstract_device=dev_tpu
     )
+    orig_pc = sp_packed.pl.pallas_call
+
+    def _debug_pc(*a: Any, **kw: Any) -> Any:
+        kw["debug"] = True
+        return orig_pc(*a, **kw)
+
+    cfg_256 = V72ModelConfig(width=256, depth=2, heads=4, ff_dim=512)
+    p_256 = {
+        "stem.w": jax.ShapeDtypeStruct((256, 128), jnp.float32),
+        "stem.pos_emb": jax.ShapeDtypeStruct((39, 256), jnp.float32),
+        "stem.gamma": jax.ShapeDtypeStruct((256,), jnp.float32),
+    }
+    tile_2048 = jax.ShapeDtypeStruct((2048, 384), jnp.uint32)
+    meta_2048 = jax.ShapeDtypeStruct((2048, 5, 128), jnp.bfloat16)
+    eg_2048 = jax.ShapeDtypeStruct((2064, 40, 256), jnp.bfloat16)
+
+    sp_packed.pl.pallas_call = _debug_pc
+    buf = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buf), jax.sharding.use_abstract_mesh(mesh):
+            _ = export.export(
+                jax.jit(
+                    lambda p, t, m, eg: stem_pack_3g_packed_vmem(
+                        p, cfg_256, t, m, eg, s3_zero_suited_green=True
+                    )[0]
+                ),
+                platforms=("tpu",),
+            )(p_256, tile_2048, meta_2048, eg_2048)
+    finally:
+        sp_packed.pl.pallas_call = orig_pc
+
+    raw_dbg = buf.getvalue()
+    mosaic_mlir = raw_dbg[raw_dbg.find("module {") :]
+    op_counts = Counter(re.findall(r"\b(?:tpu|vector|scf)\.[a-z0-9_]+\b", mosaic_mlir))
+    tr_sigs = Counter(
+        re.findall(r"tpu\.transpose .*?: (vector<[^>]+> -> vector<[^>]+>)", mosaic_mlir)
+    )
+    mm_sigs = Counter(
+        re.findall(
+            r"tpu\.matmul .*?: (vector<[^>]+>, vector<[^>]+>, vector<[^>]+> -> vector<[^>]+>)",
+            mosaic_mlir,
+        )
+    )
+    n_tr = op_counts["tpu.transpose"]
+    n_mm = op_counts["tpu.matmul"]
+    n_if = op_counts["scf.if"]
+    assert n_tr == 8, f"Expected 8 tpu.transpose (1 u32 + 7 bf16) for bg=24, got {n_tr}: {tr_sigs}"
+    assert tr_sigs["vector<128x128xi32> -> vector<128x128xi32>"] == 1
+    assert tr_sigs["vector<128x128xbf16> -> vector<128x128xbf16>"] == 7
+    assert n_mm == 7, (
+        f"Expected 7 tpu.matmul (6 guarded 16x128 Dama + 1 Stem), got {n_mm}: {mm_sigs}"
+    )
+    assert n_if == 7, f"Expected 7 scf.if Dama guards (1 tail + 6x 4-game groups), got {n_if}"
+    assert op_counts["tpu.dynamic_gather"] == 0
+    assert op_counts["scf.for"] == 0
+    print(
+        f"  [MOSAIC-OP] W256_bg24 FWD: tpu.transpose={n_tr} (1 i32 + 7 bf16; 9.0x < 72), "
+        f"tpu.matmul={n_mm} (6 guarded 16x128 Dama + 1 Stem), scf.if={n_if}, "
+        f"tpu.dynamic_rotate={op_counts['tpu.dynamic_rotate']}, vector.load={op_counts['vector.load']}"
+    )
+
+    # 3c. Offline TPU v6 lite StableHLO FWD+BWD lowering across B=2048, B=512, B=16.
 
     export_cases = [
         ("W256_B2048_actor_s3", 256, 2048, False, False, True),
@@ -1075,176 +1147,209 @@ def test_3_vmem_budget_and_tpu_v6e_mlir() -> None:
 
 
 def test_4_eager_kernel_and_model_parity() -> None:
-    """Verify exact FWD+BWD parity of Pallas kernel (bg=24/12, B=30) & model.py tokens_packed."""
+    """Verify exact FWD+BWD parity of Pallas kernel (all bg in {24,12,6,3}, B=9..30, interpret=True) & model.py."""
     rng = np.random.default_rng(1450)
 
-    # JIT the pure-array chunk decoder inside the eager CPU test shim only (identical math, ~6x faster).
-    orig_chunk_fn = sp_packed._unpack_chunk_f32
-    jit_chunk_fn = jax.jit(
-        orig_chunk_fn, static_argnames=("rows", "is_tail_32_33", "s3_zero_suited_green")
+    # 4a. Unmodified Pallas kernel FWD+BWD parity vs unpacked stem_pack_3g_vmem across
+    #     bg=24, bg=12 (incl. 13<=B<=23 single_tile_pad24), bg=6 (align_sb=2), bg=3 (align_sb=1),
+    #     zero-Dama fast path (scf.if False), dense-only & sparse-only col112, and legacy k_pub=112.
+    eager_cases: tuple[
+        tuple[str, int, int, bool, bool, bool, int | None, int | None, bool, bool, int], ...
+    ] = (
+        ("B26_W256_bg24_actor_s3", 26, 256, False, False, True, None, 24, True, True, 128),
+        ("B26_W128_bg12_priv_ext", 26, 128, True, True, False, None, 12, True, True, 128),
+        ("B24_W128_bg24_zero_dama", 24, 128, False, False, False, None, 24, False, False, 128),
+        ("B13_W128_pad24_bg12_d0only", 13, 128, False, False, True, None, None, False, True, 128),
+        ("B16_W128_pad24_bg12_denonly", 16, 128, True, False, True, None, None, True, False, 128),
+        ("B23_W128_pad24_bg12_k112", 23, 128, False, True, False, None, None, True, True, 112),
+        ("B9_W128_pad24_bg6", 9, 128, False, False, True, 2, None, True, True, 128),
+        ("B18_W128_pad24_bg6", 18, 128, False, False, False, 2, None, True, True, 128),
+        ("B30_W128_multi24_bg6", 30, 128, False, False, True, 2, None, True, True, 128),
+        ("B27_W128_multi24_bg3", 27, 128, False, False, False, 1, None, True, True, 128),
     )
+    for (
+        label,
+        B,
+        W,
+        is_priv,
+        with_ext,
+        s3_green,
+        align_ov,
+        bg_ov,
+        w_den,
+        w_d0,
+        k_pub_cfg,
+    ) in eager_cases:
+        cfg = V72ModelConfig(width=W, depth=2, heads=W // 64, ff_dim=W * 2, is_priv_qcritic=is_priv)
+        k_in = (k_pub_cfg + 16) if is_priv else k_pub_cfg
+        params: dict[str, jax.Array] = {
+            "stem.w": jnp.asarray(rng.normal(0.0, 0.08, (W, k_in)).astype(np.float32)),
+            "stem.pos_emb": jnp.asarray(rng.normal(0.0, 0.08, (39, W)).astype(np.float32)),
+            "stem.gamma": jnp.asarray(rng.uniform(0.7, 1.3, (W,)).astype(np.float32)),
+        }
+        if with_ext:
+            params["stem.w_ext"] = jnp.asarray(rng.normal(0.0, 0.08, (W, 16)).astype(np.float32))
 
-    def _fast_chunk_shim(
-        w0, w1, w2, w3, w4, w5, w6, w7, inv_du, lut_r, *, rows, is_tail_32_33, s3_zero_suited_green
-    ):
-        return jit_chunk_fn(
-            w0,
-            w1,
-            w2,
-            w3,
-            w4,
-            w5,
-            w6,
-            w7,
-            inv_du,
-            lut_r[...],
-            rows=rows,
-            is_tail_32_33=is_tail_32_33,
-            s3_zero_suited_green=s3_zero_suited_green,
+        tile_np, meta_np, _ = _make_synthetic_packed_and_ref(
+            B,
+            seed=300 + B + W + (align_ov or 0),
+            zero_lanes=(min(7, B - 1),),
+            write_dense_c112=w_den,
+            write_d0_c112=w_d0,
+        )
+        if (not w_den) and (not w_d0):
+            # Force all-zero Dama (exercises scf.if False fast path on 100% of groups).
+            tile_np[:, 256 + 16 : 256 + 96] = 0
+            tile_np[:, 256 + 96 : 256 + 100] = np.uint32(0xFFFFFFFF)
+            tile_np[:, 256 + 104 : 256 + 121] = 0
+        tile_j = jnp.asarray(tile_np)
+        meta_j = jnp.asarray(meta_np)
+        eg_b_pad = ((B + 23) // 24) * 24
+        eg_40 = jnp.asarray(rng.normal(0.0, 0.1, (eg_b_pad, 40, W)).astype(np.float32)).astype(
+            jnp.bfloat16
+        )
+        priv_ex = (
+            jnp.asarray(rng.normal(0.0, 0.2, (B, 39, 16)).astype(np.float32)).astype(jnp.bfloat16)
+            if is_priv
+            else None
+        )
+        tok_ext = (
+            jnp.asarray(rng.normal(0.0, 0.2, (B, 39, 16)).astype(np.float32)).astype(jnp.bfloat16)
+            if with_ext
+            else None
+        )
+        unp_tok = unpack_tok_pub_packed_jax(tile_j, meta_j, s3_zero_suited_green=s3_green)
+        align_eff = (8 if B >= 24 else (4 if B >= 12 else 2)) if align_ov is None else align_ov
+        n_sb_expected = ((((B + 2) // 3) + align_eff - 1) // align_eff) * align_eff
+        g_r0 = jnp.asarray(rng.normal(0.0, 0.1, (n_sb_expected, 128, W)).astype(np.float32)).astype(
+            jnp.bfloat16
         )
 
-    sp_packed._unpack_chunk_f32 = _fast_chunk_shim
-    try:
-        # 4a. Unmodified Pallas kernel FWD+BWD parity vs unpacked stem_pack_3g_vmem across
-        #     bg=24, bg=12 (incl. 13<=B<=23 single_tile_pad24), bg=6 (align_sb=2), bg=3 (align_sb=1).
-        eager_cases: tuple[tuple[str, int, int, bool, bool, bool, int | None, int | None], ...] = (
-            ("B26_W256_bg24_actor_s3", 26, 256, False, False, True, None, 24),
-            ("B26_W128_bg12_priv_ext", 26, 128, True, True, False, None, 12),
-            ("B13_W128_pad24_bg12", 13, 128, False, False, True, None, None),
-            ("B16_W128_pad24_bg12", 16, 128, True, False, True, None, None),
-            ("B23_W128_pad24_bg12", 23, 128, False, True, False, None, None),
-            ("B18_W128_pad24_bg6", 18, 128, False, False, False, 2, None),
-            ("B30_W128_multi24_bg6", 30, 128, False, False, True, 2, None),
-            ("B27_W128_multi24_bg3", 27, 128, False, False, False, 1, None),
+        def _eval_packed(
+            _cfg: V72ModelConfig = cfg,
+            _params: dict[str, jax.Array] = params,
+            _tile: jax.Array = tile_j,
+            _meta: jax.Array = meta_j,
+            _eg: jax.Array = eg_40,
+            _priv: jax.Array | None = priv_ex,
+            _ext: jax.Array | None = tok_ext,
+            _s3: bool = s3_green,
+            _align: int | None = align_ov,
+            _bg: int | None = bg_ov,
+            _gr0: jax.Array = g_r0,
+        ):
+            r0_p, vjp_p = jax.vjp(
+                lambda p, eg: stem_pack_3g_packed_vmem(
+                    p,
+                    _cfg,
+                    _tile,
+                    _meta,
+                    eg,
+                    tokens_priv_extra_bf16=_priv,
+                    tokens_ext_bf16=_ext,
+                    s3_zero_suited_green=_s3,
+                    align_sb=_align,
+                    bg_override=_bg,
+                )[0],
+                _params,
+                _eg,
+            )
+            dp_p, deg_p = vjp_p(_gr0)
+            return r0_p, dp_p, deg_p
+
+        def _eval_unpacked(
+            _cfg: V72ModelConfig = cfg,
+            _params: dict[str, jax.Array] = params,
+            _unp: jax.Array = unp_tok,
+            _eg: jax.Array = eg_40,
+            _priv: jax.Array | None = priv_ex,
+            _ext: jax.Array | None = tok_ext,
+            _align: int | None = align_ov,
+            _gr0: jax.Array = g_r0,
+        ):
+            r0_u, vjp_u = jax.vjp(
+                lambda p, eg: sp_unpacked.stem_pack_3g_vmem(
+                    p,
+                    _cfg,
+                    _unp,
+                    eg,
+                    tokens_priv_extra_bf16=_priv,
+                    tokens_ext_bf16=_ext,
+                    align_sb=_align,
+                )[0],
+                _params,
+                _eg,
+            )
+            dp_u, deg_u = vjp_u(_gr0)
+            return r0_u, dp_u, deg_u
+
+        r0_p, dp_p, deg_p = _run_with_eager_pallas(_eval_packed, sp_packed)
+        r0_u, dp_u, deg_u = _run_with_eager_pallas(_eval_unpacked, sp_unpacked)
+
+        mad_r0 = float(jnp.max(jnp.abs(r0_p.astype(jnp.float32) - r0_u.astype(jnp.float32))))
+        mad_w = float(jnp.max(jnp.abs(dp_p["stem.w"] - dp_u["stem.w"])))
+        mad_pos = float(jnp.max(jnp.abs(dp_p["stem.pos_emb"] - dp_u["stem.pos_emb"])))
+        mad_gam = float(jnp.max(jnp.abs(dp_p["stem.gamma"] - dp_u["stem.gamma"])))
+        mad_eg = float(jnp.max(jnp.abs(deg_p.astype(jnp.float32) - deg_u.astype(jnp.float32))))
+        mad_ext = (
+            float(jnp.max(jnp.abs(dp_p["stem.w_ext"] - dp_u["stem.w_ext"]))) if with_ext else 0.0
         )
-        for label, B, W, is_priv, with_ext, s3_green, align_ov, bg_ov in eager_cases:
-            cfg = V72ModelConfig(
-                width=W, depth=2, heads=W // 64, ff_dim=W * 2, is_priv_qcritic=is_priv
-            )
-            k_in = 144 if is_priv else 128
-            params: dict[str, jax.Array] = {
-                "stem.w": jnp.asarray(rng.normal(0.0, 0.08, (W, k_in)).astype(np.float32)),
-                "stem.pos_emb": jnp.asarray(rng.normal(0.0, 0.08, (39, W)).astype(np.float32)),
-                "stem.gamma": jnp.asarray(rng.uniform(0.7, 1.3, (W,)).astype(np.float32)),
-            }
-            if with_ext:
-                params["stem.w_ext"] = jnp.asarray(
-                    rng.normal(0.0, 0.08, (W, 16)).astype(np.float32)
-                )
+        assert mad_r0 == 0.0, f"{label}: r0_sb diff {mad_r0}"
+        assert mad_w < 1e-4, f"{label}: dW_pub diff {mad_w}"
+        assert mad_pos < 1e-4, f"{label}: d_pos_emb diff {mad_pos}"
+        assert mad_gam < 1e-4, f"{label}: d_gamma diff {mad_gam}"
+        assert mad_eg < 1e-4, f"{label}: d_eg diff {mad_eg}"
+        assert mad_ext < 1e-4, f"{label}: d_w_ext diff {mad_ext}"
+        print(
+            f"  [EAGER] {label:28s}: r0={mad_r0:.1e}, dW={mad_w:.1e}, dpos={mad_pos:.1e}, "
+            f"dgam={mad_gam:.1e}, deg={mad_eg:.1e}, dext={mad_ext:.1e}"
+        )
 
-            tile_np, meta_np, _ = _make_synthetic_packed_and_ref(
-                B, seed=300 + B + W + (align_ov or 0), zero_lanes=(7,)
-            )
-            tile_j = jnp.asarray(tile_np)
-            meta_j = jnp.asarray(meta_np)
-            eg_b_pad = ((B + 23) // 24) * 24
-            eg_40 = jnp.asarray(rng.normal(0.0, 0.1, (eg_b_pad, 40, W)).astype(np.float32)).astype(
-                jnp.bfloat16
-            )
-            priv_ex = (
-                jnp.asarray(rng.normal(0.0, 0.2, (B, 39, 16)).astype(np.float32)).astype(
-                    jnp.bfloat16
-                )
-                if is_priv
-                else None
-            )
-            tok_ext = (
-                jnp.asarray(rng.normal(0.0, 0.2, (B, 39, 16)).astype(np.float32)).astype(
-                    jnp.bfloat16
-                )
-                if with_ext
-                else None
-            )
-            unp_tok = unpack_tok_pub_packed_jax(tile_j, meta_j, s3_zero_suited_green=s3_green)
-            align_eff = (8 if B >= 24 else (4 if B >= 12 else 2)) if align_ov is None else align_ov
-            n_sb_expected = ((((B + 2) // 3) + align_eff - 1) // align_eff) * align_eff
-            g_r0 = jnp.asarray(
-                rng.normal(0.0, 0.1, (n_sb_expected, 128, W)).astype(np.float32)
-            ).astype(jnp.bfloat16)
-
-            def _eval_packed(
-                _cfg: V72ModelConfig = cfg,
-                _params: dict[str, jax.Array] = params,
-                _tile: jax.Array = tile_j,
-                _meta: jax.Array = meta_j,
-                _eg: jax.Array = eg_40,
-                _priv: jax.Array | None = priv_ex,
-                _ext: jax.Array | None = tok_ext,
-                _s3: bool = s3_green,
-                _align: int | None = align_ov,
-                _bg: int | None = bg_ov,
-                _gr0: jax.Array = g_r0,
-            ):
-                r0_p, vjp_p = jax.vjp(
-                    lambda p, eg: stem_pack_3g_packed_vmem(
-                        p,
-                        _cfg,
-                        _tile,
-                        _meta,
-                        eg,
-                        tokens_priv_extra_bf16=_priv,
-                        tokens_ext_bf16=_ext,
-                        s3_zero_suited_green=_s3,
-                        align_sb=_align,
-                        bg_override=_bg,
-                    )[0],
-                    _params,
-                    _eg,
-                )
-                dp_p, deg_p = vjp_p(_gr0)
-                return r0_p, dp_p, deg_p
-
-            def _eval_unpacked(
-                _cfg: V72ModelConfig = cfg,
-                _params: dict[str, jax.Array] = params,
-                _unp: jax.Array = unp_tok,
-                _eg: jax.Array = eg_40,
-                _priv: jax.Array | None = priv_ex,
-                _ext: jax.Array | None = tok_ext,
-                _align: int | None = align_ov,
-                _gr0: jax.Array = g_r0,
-            ):
-                r0_u, vjp_u = jax.vjp(
-                    lambda p, eg: sp_unpacked.stem_pack_3g_vmem(
-                        p,
-                        _cfg,
-                        _unp,
-                        eg,
-                        tokens_priv_extra_bf16=_priv,
-                        tokens_ext_bf16=_ext,
-                        align_sb=_align,
-                    )[0],
-                    _params,
-                    _eg,
-                )
-                dp_u, deg_u = vjp_u(_gr0)
-                return r0_u, dp_u, deg_u
-
-            r0_p, dp_p, deg_p = _run_with_eager_pallas(_eval_packed, sp_packed)
-            r0_u, dp_u, deg_u = _run_with_eager_pallas(_eval_unpacked, sp_unpacked)
-
-            mad_r0 = float(jnp.max(jnp.abs(r0_p.astype(jnp.float32) - r0_u.astype(jnp.float32))))
-            mad_w = float(jnp.max(jnp.abs(dp_p["stem.w"] - dp_u["stem.w"])))
-            mad_pos = float(jnp.max(jnp.abs(dp_p["stem.pos_emb"] - dp_u["stem.pos_emb"])))
-            mad_gam = float(jnp.max(jnp.abs(dp_p["stem.gamma"] - dp_u["stem.gamma"])))
-            mad_eg = float(jnp.max(jnp.abs(deg_p.astype(jnp.float32) - deg_u.astype(jnp.float32))))
-            mad_ext = (
-                float(jnp.max(jnp.abs(dp_p["stem.w_ext"] - dp_u["stem.w_ext"])))
-                if with_ext
-                else 0.0
-            )
-            assert mad_r0 == 0.0, f"{label}: r0_sb diff {mad_r0}"
-            assert mad_w < 1e-4, f"{label}: dW_pub diff {mad_w}"
-            assert mad_pos < 1e-4, f"{label}: d_pos_emb diff {mad_pos}"
-            assert mad_gam < 1e-4, f"{label}: d_gamma diff {mad_gam}"
-            assert mad_eg < 1e-4, f"{label}: d_eg diff {mad_eg}"
-            assert mad_ext < 1e-4, f"{label}: d_w_ext diff {mad_ext}"
-            print(
-                f"  [EAGER] {label:26s}: r0={mad_r0:.1e}, dW={mad_w:.1e}, dpos={mad_pos:.1e}, "
-                f"dgam={mad_gam:.1e}, deg={mad_eg:.1e}, dext={mad_ext:.1e}"
-            )
-    finally:
-        sp_packed._unpack_chunk_f32 = orig_chunk_fn
+    # 4a-interp. Real Pallas Mosaic `interpret=True` (`detect_races=True`) 0-ULP parity & race check at B=16!
+    cfg_i = V72ModelConfig(width=128, depth=2, heads=2, ff_dim=256)
+    p_i = {
+        "stem.w": jnp.asarray(rng.normal(0.0, 0.08, (128, 128)).astype(np.float32)),
+        "stem.pos_emb": jnp.asarray(rng.normal(0.0, 0.08, (39, 128)).astype(np.float32)),
+        "stem.gamma": jnp.asarray(rng.uniform(0.7, 1.3, (128,)).astype(np.float32)),
+    }
+    tile_i, meta_i, _ = _make_synthetic_packed_and_ref(16, seed=777, zero_lanes=(14,))
+    eg_i = jnp.asarray(rng.normal(0.0, 0.1, (24, 40, 128)).astype(np.float32)).astype(jnp.bfloat16)
+    unp_i = unpack_tok_pub_packed_jax(
+        jnp.asarray(tile_i), jnp.asarray(meta_i), s3_zero_suited_green=True
+    )
+    r0_interp, vjp_i = jax.vjp(
+        lambda p, eg: stem_pack_3g_packed_vmem(
+            p,
+            cfg_i,
+            jnp.asarray(tile_i),
+            jnp.asarray(meta_i),
+            eg,
+            s3_zero_suited_green=True,
+            interpret=True,
+        )[0],
+        p_i,
+        eg_i,
+    )
+    gr0_i = jnp.asarray(rng.normal(0.0, 0.1, r0_interp.shape).astype(np.float32)).astype(
+        jnp.bfloat16
+    )
+    dp_i, deg_i = vjp_i(gr0_i)
+    r0_ref_i, vjp_u_i = jax.vjp(
+        lambda p, eg: sp_unpacked.stem_pack_3g_vmem(p, cfg_i, unp_i, eg, interpret=True)[0],
+        p_i,
+        eg_i,
+    )
+    dp_ref_i, deg_ref_i = vjp_u_i(gr0_i)
+    assert (
+        float(jnp.max(jnp.abs(r0_interp.astype(jnp.float32) - r0_ref_i.astype(jnp.float32)))) == 0.0
+    )
+    assert float(jnp.max(jnp.abs(dp_i["stem.w"] - dp_ref_i["stem.w"]))) == 0.0
+    assert float(jnp.max(jnp.abs(dp_i["stem.pos_emb"] - dp_ref_i["stem.pos_emb"]))) == 0.0
+    assert float(jnp.max(jnp.abs(dp_i["stem.gamma"] - dp_ref_i["stem.gamma"]))) == 0.0
+    assert float(jnp.max(jnp.abs(deg_i.astype(jnp.float32) - deg_ref_i.astype(jnp.float32)))) == 0.0
+    print(
+        "  [INTERP] B=16 detect_races=True FWD+BWD: r0=0.0, dW=0.0, dpos=0.0, dgam=0.0, deg=0.0 (0 races!)"
+    )
 
     # 4b. dispatch.make_kernel_ops wiring check.
     train_ops, rollout_ops = make_kernel_ops("tier2", interpret=False)

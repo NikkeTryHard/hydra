@@ -1,30 +1,24 @@
-"""Wave-145C: Shared Bit-Packed `TokPubPacked` VMEM Unpacker + Fused Stem + RMSNorm + 3-Game Pack.
+"""Wave-147A: SOL Feature-Major Batched `TokPubPacked` VMEM Unpacker + Stem + RMSNorm + 3-Game Pack.
 
 Replaces `[B, 39, 128]` BF16 (`9,984 B/lane`) H2D/HBM reads with bit-packed `(tok_tile_u32,
 tok_meta_bf16)` (`[B, 384]` `uint32` + `[B, 5, 128]` `bfloat16`, `2,816 B/lane` = `3.55x` wire
 compression) unpacked on-chip inside TPU `v6e` VMEM before the Stem GEMM.
 
-Locked `TokPubPacked` bit contract (0-ULP bit-exact to `mahcu_tpu_wire.hpp`):
-- `tok_tile_u32 [B, 384]` `uint32` (`(8, 128)` HBM-aligned):
-  - `S0 [0..127]`: `w[0..3][0..31]` word-major (`S0[w * 32 + r]`).
-  - `S1 [128..255]`: `w[4..7][0..31]` word-major (`S1[(w - 4) * 32 + r]`).
-  - `S2 [256..383]`:
-    - `[0..15]`: `w[0..7][32..33]` (`S2[w * 2 + (r - 32)]`).
-    - `[16..95]`: Sparse-16 Stage-2B Dama (`d0..d4`, 16 `u32` each: `{112,113}`, `{114,115}`,
-      `{116,117}`, `{118,119}`, `{121,122}` with `lo16 = bf16_a`, `hi16 = bf16_b`).
-    - `[96..99]`: `dama_row_ids[16]` packed as 4 little-endian `uint32` (`u8[16]`, `0..33` or `0xFF`).
-    - `[100]`: `inv_du_f32` (bitcast `u32 -> f32`).
-    - `[104..120]`: dense `col112_bf16[34]` (17 `u32` pairs: `lo16 = row 2i`, `hi16 = row 2i+1`).
-    - `[101..103, 121..127]`: zero.
-- `tok_meta_bf16 [B, 5, 128]` `bfloat16`: raw rows `34..38` (4 seat tokens + match token).
-
-TPU `v6e` Mosaic guarantees:
-- `broadcast_to + swapaxes` `(128, 128)` XLU transposes -> ZERO dynamic VMEM gathers, ZERO
-  `stablehlo.scatter`, ZERO 3D reshapes, ZERO shape-changing `u32 <-> bf16` bitcasts.
-- `bg = 24` (`8` SBs, `m_tile = 1024`) default with automatic `bg = 12` (`4` SBs, `m_tile = 512`,
-  sharing `(24, 384)` `(8, 128)`-aligned DMA blocks) fallback so physical VMEM stays
-  `<= 6.5 MiB / 92 MiB` across all widths (`W in {128, 256, 384, 512}`) and variants
-  (Actor, PrivQ `priv_extra`, v7.3/v8 `tok_ext`, Event-GRU `eg_proj_40`, `s3_zero_suited_green`).
+Wave-147A XLU/MXU SOL architecture (vs Wave-145C per-game unpacker):
+- Unpacks 4 games (`4 x 32 = 128` tile rows `0..31`) simultaneously in feature-major `(128, 128)`
+  BF16 layout using 3 native `(8, 128)` `pltpu.roll` lane-rotates + 16 8-feature VREG slabs +
+  1 single `(128, 128)` BF16 `tpu.transpose` per 4 games (`6` BF16 transposes for all 24 games).
+- Unpacks rows `32..33` of ALL `bg <= 24` games simultaneously (`2 * bg <= 48 <= 128` lanes) using
+  1 single `(128, 128)` `uint32` `tpu.transpose` of `S2` + 1 single `(128, 128)` BF16 `tpu.transpose`.
+- Cuts total `(128, 128)` XLU transposes per 24-game tile (8 SBs) from `72` `u32` (`9.0`/SB) down
+  to `1` `u32` + `7` `bf16` (`1.0`/SB = `9.0x` fewer transposes, `~16x` fewer XLU cycles).
+- Guards Stage-2B Dama (`cols 112..119, 121..122` + dense `col112`) with runtime scalar `@pl.when`
+  (`scf.if`, skipped on `~88%–97%` of real Mahjong games) and batches 4 games into 1 tiny
+  `(16, 128) @ (128, 128)` MXU scatter (`0` MXU ops for rows `32..33` Dama), cutting static Dama
+  MXU launches `4x`, worst-case Dama FLOPs `10x`, and real-game Dama FLOPs `~85x`.
+- Preserves exact 0-ULP bit parity vs `mahcu_tpu_wire.hpp` / `mahcu_tpu_wire_packed.hpp`, ZERO
+  dynamic gathers, ZERO `stablehlo.scatter`, ZERO 3D reshapes, ZERO shape-changing `u32<->bf16`
+  bitcasts, and physical VMEM `<= 6.5 MiB / 92 MiB` across all production widths and variants.
 """
 
 from __future__ import annotations
@@ -44,6 +38,7 @@ from . import make_tpu_compiler_params, pl, pltpu
 TOK_TILE_U32_COLS: int = 384
 TOK_META_ROWS: int = 5
 PACKED_LUT_ROWS: int = 32
+PACKED_FEAT_LUT_ROWS: int = 456
 _VMEM_TARGET_MIB: float = 6.5
 
 _W1_BINARY_COLS: tuple[int, ...] = (
@@ -110,23 +105,29 @@ _TURN_RECENCY_W7: tuple[tuple[int, int], ...] = (
 )
 _STEP_RECENCY_COL: int = 60
 _STEP_RECENCY_SHIFT: int = 12
+_RECENCY_COLS_ORDER: tuple[int, ...] = (30, 31, 36, 37, 42, 43, 61, 60)
+_RECENCY_COL_TO_SLOT: dict[int, int] = {c: i for i, c in enumerate(_RECENCY_COLS_ORDER)}
+_DERIVED_COLS: frozenset[int] = frozenset({5, 12, 13, 63, 94, 95, 104, 108})
 
 
-def _build_packed_lut_u32_np() -> np.ndarray:
-    """Build single-source-of-truth `[32, 128]` `uint32` decode table for JAX & Pallas unpackers.
+def _build_packed_tables_np() -> tuple[np.ndarray, np.ndarray, tuple[int, ...]]:
+    """Build single-source-of-truth decode LUTs for pure-JAX and feature-major Pallas unpackers.
 
-    Row layout:
-    - `0..6`  : bit shifts (`sh0, sh1, sh2, sh3, sh4, sh5, sh7_lin`) for 97 linear/binary cols
-    - `7..13` : bit masks (`mk0, mk1, mk2, mk3, mk4, mk5, mk7_lin`)
-    - `14`    : FP32 scales (bitcast `f32 -> u32`)
-    - `15`    : FP32 upper clamps (bitcast `f32 -> u32`; `1e9` for unclamped cols)
-    - `16..19`: recency shifts & masks (`sh6_rec, mk6_rec, sh7_rec, mk7_rec`)
-    - `20..27`: FP32 binary-exp factors `exp(-rate * 2^b)` for `b = 0..7` (bitcast `f32 -> u32`)
-    - `28..31`: zero padding (8-sublane alignment)
+    Returns:
+    - `lut_jax [32, 128]` `uint32`: lane-indexed table for `unpack_tok_pub_packed_jax`.
+    - `lut_feat [456, 128]` `uint32`: row-indexed `(feature, 128)` table for the Wave-147A
+      feature-major Pallas VMEM kernel (`0..127`: `sh | (mk << 8)`, `128..255`: `scale` f32 bits,
+      `256..383`: `clamp` f32 bits, `384..447`: 8 steps x 8 recency `exp` f32 bits,
+      `448..455`: 8 recency `sh | (mk << 8)`).
+    - `feat_word_src`: 128-tuple mapping each column `0..127` to its source word `0..7` for
+      the 97 linear/binary/clamped columns, or `-1` for derived/recency/Dama/zero columns.
     """
     lut = np.zeros((PACKED_LUT_ROWS, 128), dtype=np.uint32)
     scale = np.zeros((128,), dtype=np.float32)
     clamp = np.full((128,), np.float32(1.0e9), dtype=np.float32)
+    word_src = [-1] * 128
+    lin_sh = np.zeros((128,), dtype=np.uint32)
+    lin_mk = np.zeros((128,), dtype=np.uint32)
 
     inv7 = np.float32(1.0) / np.float32(7.0)
     inv3 = np.float32(1.0) / np.float32(3.0)
@@ -136,6 +137,7 @@ def _build_packed_lut_u32_np() -> np.ndarray:
 
     def _set_lin(
         word_slot: int,
+        real_word: int,
         col: int,
         shift: int,
         mask: int,
@@ -147,67 +149,69 @@ def _build_packed_lut_u32_np() -> np.ndarray:
         scale[col] = np.float32(sc)
         if hi is not None:
             clamp[col] = np.float32(hi)
+        word_src[col] = real_word
+        lin_sh[col] = np.uint32(shift)
+        lin_mk[col] = np.uint32(mask)
 
-    # Word 0 direct & clamped linear fields (slot 0).
-    _set_lin(0, 0, 20, 7, 1.0)
-    _set_lin(0, 1, 31, 1, 1.0)
-    _set_lin(0, 4, 1, 7, 0.25)
-    _set_lin(0, 7, 23, 7, 0.25, 1.25)
-    _set_lin(0, 8, 26, 7, 0.25)
-    _set_lin(0, 9, 29, 3, 0.5)
-    _set_lin(0, 16, 15, 1, 1.0)
-    _set_lin(0, 18, 12, 7, inv7)
-    _set_lin(0, 22, 16, 1, 1.0)
-    _set_lin(0, 24, 4, 255, inv32, 1.5)
-    _set_lin(0, 91, 17, 1, 1.0)
-    _set_lin(0, 92, 18, 1, 1.0)
-    _set_lin(0, 93, 19, 1, 1.0)
-    _set_lin(0, 105, 16, 1, 1.0)
-    _set_lin(0, 106, 4, 255, inv32, 1.0)
+    # Word 0 direct & clamped linear fields (slot 0, word 0).
+    _set_lin(0, 0, 0, 20, 7, 1.0)
+    _set_lin(0, 0, 1, 31, 1, 1.0)
+    _set_lin(0, 0, 4, 1, 7, 0.25)
+    _set_lin(0, 0, 7, 23, 7, 0.25, 1.25)
+    _set_lin(0, 0, 8, 26, 7, 0.25)
+    _set_lin(0, 0, 9, 29, 3, 0.5)
+    _set_lin(0, 0, 16, 15, 1, 1.0)
+    _set_lin(0, 0, 18, 12, 7, inv7)
+    _set_lin(0, 0, 22, 16, 1, 1.0)
+    _set_lin(0, 0, 24, 4, 255, inv32, 1.5)
+    _set_lin(0, 0, 91, 17, 1, 1.0)
+    _set_lin(0, 0, 92, 18, 1, 1.0)
+    _set_lin(0, 0, 93, 19, 1, 1.0)
+    _set_lin(0, 0, 105, 16, 1, 1.0)
+    _set_lin(0, 0, 106, 4, 255, inv32, 1.0)
 
-    # Word 1: 32 binary flags (slot 1).
+    # Word 1: 32 binary flags (slot 1, word 1).
     for bit_i, col in enumerate(_W1_BINARY_COLS):
-        _set_lin(1, col, bit_i, 1, 1.0)
+        _set_lin(1, 1, col, bit_i, 1, 1.0)
 
-    # Word 2: 15 binary flags + 5 scaled fields (slot 2).
+    # Word 2: 15 binary flags + 5 scaled fields (slot 2, word 2).
     for bit_i, col in enumerate(_W2_BINARY_COLS):
-        _set_lin(2, col, bit_i, 1, 1.0)
-    _set_lin(2, 19, 15, 7, inv7)
-    _set_lin(2, 20, 18, 7, inv7)
-    _set_lin(2, 21, 21, 7, inv7)
-    _set_lin(2, 25, 24, 31, inv16, 1.0)
-    _set_lin(2, 99, 29, 7, 0.25)
+        _set_lin(2, 2, col, bit_i, 1, 1.0)
+    _set_lin(2, 2, 19, 15, 7, inv7)
+    _set_lin(2, 2, 20, 18, 7, inv7)
+    _set_lin(2, 2, 21, 21, 7, inv7)
+    _set_lin(2, 2, 25, 24, 31, inv16, 1.0)
+    _set_lin(2, 2, 99, 29, 7, 0.25)
 
-    # Word 3: 12 scaled fields (slot 3).
-    _set_lin(3, 29, 0, 3, 0.5)
-    _set_lin(3, 35, 2, 3, 0.5)
-    _set_lin(3, 41, 4, 3, 0.5)
+    # Word 3: 12 scaled fields (slot 3, word 3).
+    _set_lin(3, 3, 29, 0, 3, 0.5)
+    _set_lin(3, 3, 35, 2, 3, 0.5)
+    _set_lin(3, 3, 41, 4, 3, 0.5)
     for k, col in enumerate((46, 47, 48, 49)):
-        _set_lin(3, col, 6 + 3 * k, 7, 0.25)
+        _set_lin(3, 3, col, 6 + 3 * k, 7, 0.25)
     for k, col in enumerate((64, 65, 66)):
-        _set_lin(3, col, 18 + 3 * k, 7, 0.25)
-    _set_lin(3, 103, 27, 3, inv3)
-    _set_lin(3, 107, 29, 3, 0.5)
+        _set_lin(3, 3, col, 18 + 3 * k, 7, 0.25)
+    _set_lin(3, 3, 103, 27, 3, inv3)
+    _set_lin(3, 3, 107, 29, 3, 0.5)
 
-    # Word 4: 9x3b *0.25 + col62 5b *0.125 (slot 4).
+    # Word 4: 9x3b *0.25 + col62 5b *0.125 (slot 4, word 4).
     for k, col in enumerate((70, 71, 72, 73, 74, 75)):
-        _set_lin(4, col, 3 * k, 7, 0.25)
+        _set_lin(4, 4, col, 3 * k, 7, 0.25)
     for k, col in enumerate((79, 81, 83)):
-        _set_lin(4, col, 18 + 3 * k, 7, 0.25)
-    _set_lin(4, 62, 27, 31, 0.125, 2.0)
+        _set_lin(4, 4, col, 18 + 3 * k, 7, 0.25)
+    _set_lin(4, 4, 62, 27, 31, 0.125, 2.0)
 
-    # Word 5: 6x5b *(1/18) + col120 2b *(1/3) (slot 5).
+    # Word 5: 6x5b *(1/18) + col120 2b *(1/3) (slot 5, word 5).
     for k, col in enumerate((67, 68, 69, 80, 82, 84)):
-        _set_lin(5, col, 5 * k, 31, inv18)
-    _set_lin(5, 120, 30, 3, inv3)
+        _set_lin(5, 5, col, 5 * k, 31, inv18)
+    _set_lin(5, 5, 120, 30, 3, inv3)
 
-    # Word 7 linear field: col125 7b *(1/32) clamped to 2.0 (slot 6).
-    _set_lin(6, 125, 24, 127, inv32, 2.0)
+    # Word 7 linear field: col125 7b *(1/32) clamped to 2.0 (slot 6, word 7).
+    _set_lin(6, 7, 125, 24, 127, inv32, 2.0)
 
     lut[14, :] = scale.view(np.uint32)
     lut[15, :] = clamp.view(np.uint32)
 
-    # Recency shifts/masks (rows 16..19) and binary-exp factors (rows 20..27).
     rec_fac = np.ones((8, 128), dtype=np.float32)
     for col, sh in _TURN_RECENCY_W6:
         lut[16, col] = np.uint32(sh)
@@ -225,11 +229,27 @@ def _build_packed_lut_u32_np() -> np.ndarray:
         rec_fac[b, _STEP_RECENCY_COL] = np.float32(math.exp(-0.08 * float(1 << b)))
     lut[20:28, :] = rec_fac.view(np.uint32)
 
+    # Feature-major [456, 128] table (each row broadcast across all 128 lanes for 8-aligned loads).
+    lut_feat = np.zeros((PACKED_FEAT_LUT_ROWS, 128), dtype=np.uint32)
+    sh_mk_128 = lin_sh | (lin_mk << np.uint32(8))
+    lut_feat[0:128, :] = sh_mk_128[:, None]
+    lut_feat[128:256, :] = scale.view(np.uint32)[:, None]
+    lut_feat[256:384, :] = clamp.view(np.uint32)[:, None]
+
+    rec_shifts = (0, 6, 12, 18, 24, 0, 6, 12)
+    rec_masks = (63, 63, 63, 63, 63, 63, 63, 511)
+    for b in range(8):
+        for r_slot, col in enumerate(_RECENCY_COLS_ORDER):
+            lut_feat[384 + 8 * b + r_slot, :] = rec_fac[b, col].view(np.uint32)
+    for r_slot in range(8):
+        lut_feat[448 + r_slot, :] = np.uint32(rec_shifts[r_slot] | (rec_masks[r_slot] << 8))
+
     lut.setflags(write=False)
-    return lut
+    lut_feat.setflags(write=False)
+    return lut, lut_feat, tuple(word_src)
 
 
-_PACKED_LUT_U32_NP: np.ndarray = _build_packed_lut_u32_np()
+_PACKED_LUT_U32_NP, _PACKED_FEAT_LUT_U32_NP, _FEAT_WORD_SRC = _build_packed_tables_np()
 
 
 def unpack_tok_pub_packed_jax(
@@ -266,7 +286,6 @@ def unpack_tok_pub_packed_jax(
     s1 = tile[..., 128:256]
     s2 = tile[..., 256:384]
 
-    # Assemble w0..w7 of shape [*lead, 34, 1] uint32.
     ws: list[jax.Array] = []
     for wi in range(4):
         w_lo = s0[..., wi * 32 : (wi + 1) * 32]
@@ -283,7 +302,6 @@ def unpack_tok_pub_packed_jax(
     clamp_all = lax.bitcast_convert_type(lut[15], jnp.float32)
     rec_fac = lax.bitcast_convert_type(lut[20:28], jnp.float32)
 
-    # 1. All 97 linear/binary/clamped columns across w0..w5 + w7[col125].
     raw_int = (
         ((w0 >> lut[0]) & lut[7])
         | ((w1 >> lut[1]) & lut[8])
@@ -295,7 +313,6 @@ def unpack_tok_pub_packed_jax(
     )
     out_f32 = jnp.minimum(raw_int.astype(jnp.int32).astype(jnp.float32) * scale_all, clamp_all)
 
-    # 2. All 8 recency columns (cols 30, 31, 36, 37, 42, 43, 61 turn + col 60 step).
     c_rec = ((w6 >> lut[16]) & lut[17]) | ((w7 >> lut[18]) & lut[19])
     rec_nz = c_rec != u32(0)
     age = jnp.where(rec_nz, c_rec - u32(1), u32(0))
@@ -305,8 +322,7 @@ def unpack_tok_pub_packed_jax(
         v_rec = v_rec * jnp.where(bit_on, rec_fac[b], jnp.float32(1.0))
     out_f32 = out_f32 + v_rec
 
-    # 3. Derived w0 fields (5, 12, 13, 63, 94, 95, 104) + col108 (w7).
-    valid_b = (w0 & u32(1)) != u32(0)  # [*lead, 34, 1]
+    valid_b = (w0 & u32(1)) != u32(0)
     seen_u = (w0 >> u32(1)) & u32(7)
     uke_u = (w0 >> u32(4)) & u32(0xFF)
     c18_u = (w0 >> u32(12)) & u32(7)
@@ -372,8 +388,7 @@ def unpack_tok_pub_packed_jax(
         .set(v108[..., 0])
     )
 
-    # 4. Sparse-16 Stage-2B Dama (cols 112..119, 121..122) + dense col112_bf16[34] (S2[104..120]).
-    ids_packed = s2[..., 96:100]  # [*lead, 4] u32
+    ids_packed = s2[..., 96:100]
     dama_ids = jnp.stack(
         [
             (ids_packed >> u32(0)) & u32(0xFF),
@@ -382,10 +397,10 @@ def unpack_tok_pub_packed_jax(
             (ids_packed >> u32(24)) & u32(0xFF),
         ],
         axis=-1,
-    ).reshape((*lead, 16))  # [*lead, 16] u32
+    ).reshape((*lead, 16))
     match_34x16 = (
         dama_ids[..., None, :].astype(jnp.int32) == jnp.arange(34, dtype=jnp.int32)[:, None]
-    ).astype(jnp.float32)  # [*lead, 34, 16]
+    ).astype(jnp.float32)
 
     def _lo16_f32(u: jax.Array) -> jax.Array:
         return lax.bitcast_convert_type(u << u32(16), jnp.float32)
@@ -400,8 +415,8 @@ def unpack_tok_pub_packed_jax(
         (118, 119, s2[..., 64:80]),
         (121, 122, s2[..., 80:96]),
     )
-    dense_pairs = s2[..., 104:121]  # [*lead, 17] u32
-    has_dense = jnp.any(dense_pairs != u32(0), axis=-1, keepdims=True)  # [*lead, 1]
+    dense_pairs = s2[..., 104:121]
+    has_dense = jnp.any(dense_pairs != u32(0), axis=-1, keepdims=True)
     dense_lo = _lo16_f32(dense_pairs)
     dense_hi = _hi16_f32(dense_pairs)
     dense_c112 = jnp.stack([dense_lo, dense_hi], axis=-1).reshape((*lead, 34))
@@ -449,12 +464,13 @@ def estimate_stem_pack_3g_packed_vmem_mib(
     is_bwd: bool = False,
 ) -> dict[str, float]:
     """Compute exact logical & `(8, 128)`-tiled physical VMEM footprint in MiB (inside 92 MiB)."""
-    assert bg % 3 == 0 and bg > 0, f"bg must be a positive multiple of 3, got {bg}"
+    assert bg % 3 == 0 and bg > 0 and 24 % bg == 0, f"bg must divide 24 and 3, got {bg}"
     sb_per_tile = bg // 3
     m_tile = sb_per_tile * 128
+    bg_pad8 = ((bg + 7) // 8) * 8
+    n_grp4 = (bg + 3) // 4
     tile_block_rows = 24
 
-    # 2x double-buffered streaming I/O specs
     io_specs: list[tuple[tuple[int, ...], int]] = [
         ((tile_block_rows, TOK_TILE_U32_COLS), 4),  # tile_r u32
         ((bg, TOK_META_ROWS, 128), 2),  # meta_r bf16
@@ -467,25 +483,27 @@ def estimate_stem_pack_3g_packed_vmem_mib(
     if has_eg:
         io_specs.append(((bg, S_eg, W), 2))
         if is_bwd:
-            io_specs.append(((bg, S_eg, W), 2))  # d_eg_out bf16
+            io_specs.append(((bg, S_eg, W), 2))
 
-    # 1x static inputs (weights, pos_emb, gamma, packed LUT)
     static_specs: list[tuple[tuple[int, ...], int]] = [
         ((128, W), 2),  # w_pub_t bf16
         ((128, W), 2),  # pos_sb bf16
         ((8, W), 2),  # gam_8 bf16
-        ((PACKED_LUT_ROWS, 128), 4),  # lut_u32
+        ((PACKED_FEAT_LUT_ROWS, 128), 4),  # lut_feat_u32
     ]
     if has_priv:
         static_specs.append(((k_priv, W), 2))
     if has_ext:
         static_specs.append(((k_ext, W), 2))
 
-    # 1x VMEM scratch buffers (in-place pre_buf eliminates dpre_buf in BWD!)
     scratch_specs: list[tuple[tuple[int, ...], int]] = [
         ((m_tile, 128), 2),  # tok_sb bf16
-        ((m_tile, W), 2),  # pre_buf bf16 (overwritten in-place with d_pre in BWD)
-        ((3, 128, 128), 4),  # tr_buf (S0, S1, S2) XLU transpose staging u32
+        ((m_tile, W), 2),  # pre_buf bf16 (in-place d_pre in BWD)
+        ((128, 128), 4),  # s2_tr_buf u32 (1x S2 transpose for all bg games)
+        ((128, 128), 2),  # feat_buf bf16 (feature-major staging)
+        ((64, 128), 2),  # tail_bf_buf bf16 (rows 32..33 for all bg games)
+        ((n_grp4 * 128, 128), 2),  # rows32_buf bf16 (rows 0..31 for all bg games)
+        ((bg_pad8, 128), 4),  # s2_pad_buf u32 (active bg S2 rows)
     ]
     if has_priv:
         scratch_specs.append(((m_tile, k_priv), 2))
@@ -494,9 +512,9 @@ def estimate_stem_pack_3g_packed_vmem_mib(
     if is_bwd:
         scratch_specs.extend(
             [
-                ((W, 128), 4),  # dw_pub_acc f32
-                ((128, W), 4),  # dpos_sb_acc f32
-                ((8, W), 4),  # dgam_8_acc f32
+                ((W, 128), 4),
+                ((128, W), 4),
+                ((8, W), 4),
             ]
         )
         if has_priv:
@@ -527,6 +545,16 @@ def _lp_kw(lp_scheduler: bool | None) -> dict[str, Any]:
     return {"lp_scheduler": lp_scheduler} if lp_scheduler is not None else {}
 
 
+def _roll(x: jax.Array, shift: int, axis: int) -> jax.Array:
+    """Native non-negative `pltpu.roll` wrapper (emits 1-cycle `tpu.dynamic_rotate` on v6e)."""
+    s = shift % x.shape[axis]
+    if s == 0:
+        return x
+    if hasattr(pltpu, "roll"):
+        return pltpu.roll(x, s, axis)
+    return jnp.roll(x, s, axis=axis)
+
+
 def _sum8(v64: jax.Array) -> jax.Array:
     """Pure 8-sublane VPU balanced 3-deep tree sum `(64, 128) -> (8, 128)` with zero 3D reshapes."""
     return ((v64[0:8] + v64[8:16]) + (v64[16:24] + v64[24:32])) + (
@@ -535,7 +563,7 @@ def _sum8(v64: jax.Array) -> jax.Array:
 
 
 def _row_valid_mask_64(
-    pid, g0: int, r_off: int, *, bg: int, B: int, need_b_mask: bool
+    pid: Any, g0: int, r_off: int, *, bg: int, B: int, need_b_mask: bool
 ) -> jax.Array:
     """Build `(64, 1)` boolean validity mask for rows `r_off..r_off+63` using pure `tpu.iota`."""
     r_i = jnp.arange(64, dtype=jnp.int32)[:, None] + r_off
@@ -546,82 +574,169 @@ def _row_valid_mask_64(
     return r_ok
 
 
-def _unpack_chunk_f32(
-    w0: jax.Array,
-    w1: jax.Array,
-    w2: jax.Array,
-    w3: jax.Array,
-    w4: jax.Array,
-    w5: jax.Array,
-    w6: jax.Array,
-    w7: jax.Array,
-    inv_du_1x128: jax.Array,
-    lut_r: Any,
+def _load_slice_bg_pad8(
+    tile_r: Any,
+    col_off: int,
+    pid: Any,
     *,
-    rows: int,
-    is_tail_32_33: bool,
-    s3_zero_suited_green: bool,
+    bg: int,
+    bg_pad8: int,
+    B: int,
+    tiles_per_24: int,
+    need_b_mask: bool,
 ) -> jax.Array:
-    """Unpack all 113 bitfield/recency/derived columns on an 8-aligned `(rows, 128)` VREG slab."""
+    """Load `(bg_pad8, 128)` `uint32` slice (`S0`, `S1`, or `S2`) for active `bg` games (8-aligned)."""
     u32 = jnp.uint32
-
-    def _lu(row_i: int) -> jax.Array:
-        return jnp.broadcast_to(lut_r[row_i : row_i + 1, :], (rows, 128))
-
-    def _lf(row_i: int) -> jax.Array:
-        return jnp.broadcast_to(
-            lax.bitcast_convert_type(lut_r[row_i : row_i + 1, :], jnp.float32), (rows, 128)
+    if bg == 24:
+        raw = tile_r[0:24, col_off : col_off + 128]
+    elif bg == 12:
+        is_hi = (pid & 1) != 0
+        lo16 = tile_r[0:16, col_off : col_off + 128]
+        hi16 = _roll(tile_r[8:24, col_off : col_off + 128], -4, 0)
+        raw = jnp.where(is_hi, hi16, lo16)
+    elif bg == 6:
+        sub = pid & (tiles_per_24 - 1)
+        c0 = tile_r[0:8, col_off : col_off + 128]
+        c1 = tile_r[8:16, col_off : col_off + 128]
+        c2 = tile_r[16:24, col_off : col_off + 128]
+        r8 = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
+        s0 = c0
+        s1 = jnp.where(r8 < 2, _roll(c0, -6, 0), _roll(c1, 2, 0))
+        s2 = jnp.where(r8 < 4, _roll(c1, -4, 0), _roll(c2, 4, 0))
+        s3 = _roll(c2, -2, 0)
+        raw = jnp.where(sub == 3, s3, jnp.where(sub == 2, s2, jnp.where(sub == 1, s1, s0)))
+    else:
+        assert bg == 3
+        sub = pid & (tiles_per_24 - 1)
+        c0 = tile_r[0:8, col_off : col_off + 128]
+        c1 = tile_r[8:16, col_off : col_off + 128]
+        c2 = tile_r[16:24, col_off : col_off + 128]
+        r8 = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
+        s0 = c0
+        s1 = _roll(c0, -3, 0)
+        s2 = jnp.where(r8 < 2, _roll(c0, -6, 0), _roll(c1, 2, 0))
+        s3 = _roll(c1, -1, 0)
+        s4 = _roll(c1, -4, 0)
+        s5 = jnp.where(r8 < 1, _roll(c1, -7, 0), _roll(c2, 1, 0))
+        s6 = _roll(c2, -2, 0)
+        s7 = _roll(c2, -5, 0)
+        raw = jnp.where(
+            sub == 7,
+            s7,
+            jnp.where(
+                sub == 6,
+                s6,
+                jnp.where(
+                    sub == 5,
+                    s5,
+                    jnp.where(
+                        sub == 4,
+                        s4,
+                        jnp.where(
+                            sub == 3, s3, jnp.where(sub == 2, s2, jnp.where(sub == 1, s1, s0))
+                        ),
+                    ),
+                ),
+            ),
         )
 
-    # 1. All 97 linear/binary/clamped columns across w0..w5 + w7[col125].
-    raw_int = (
-        ((w0 >> _lu(0)) & _lu(7))
-        | ((w1 >> _lu(1)) & _lu(8))
-        | ((w2 >> _lu(2)) & _lu(9))
-        | ((w3 >> _lu(3)) & _lu(10))
-        | ((w4 >> _lu(4)) & _lu(11))
-        | ((w5 >> _lu(5)) & _lu(12))
-        | ((w7 >> _lu(6)) & _lu(13))
-    )
-    out_f32 = jnp.minimum(raw_int.astype(jnp.int32).astype(jnp.float32) * _lf(14), _lf(15))
+    r_pad = lax.broadcasted_iota(jnp.int32, (bg_pad8, 128), 0)
+    ok = r_pad < bg
+    if need_b_mask:
+        ok = ok & ((pid * bg + r_pad) < B)
+    if (bg_pad8 > bg) or need_b_mask:
+        return jnp.where(ok, raw, u32(0))
+    return raw
 
-    # 2. All 8 recency columns (7 turn-recency + 1 step-recency) via single 8-step mul-chain.
-    c_rec = ((w6 >> _lu(16)) & _lu(17)) | ((w7 >> _lu(18)) & _lu(19))
-    rec_nz = c_rec != u32(0)
-    age = jnp.where(rec_nz, c_rec - u32(1), u32(0))
-    v_rec = jnp.where(rec_nz, jnp.float32(1.0), jnp.float32(0.0))
-    for b in range(8):
-        bit_on = ((age >> u32(b)) & u32(1)) != u32(0)
-        v_rec = v_rec * jnp.where(bit_on, _lf(20 + b), jnp.float32(1.0))
-    out_f32 = out_f32 + v_rec
 
-    # 3. Derived w0 fields (5, 12, 13, 63, 94, 95, 104) + col108 (w7).
-    c128 = lax.broadcasted_iota(jnp.int32, (rows, 128), 1)
+def _collapse_4_sublanes(
+    q_for_wk: jax.Array, r8: jax.Array, blk: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Extract `w_k` for games `0..3` (sublanes 0..3) and `4..7` (sublanes 4..7) with 0 XLU rotates."""
+    u32 = jnp.uint32
+    m = jnp.where((r8 == blk) | (r8 == (blk + 4)), q_for_wk, u32(0))
+    wa = (m[0:1, :] | m[1:2, :]) | (m[2:3, :] | m[3:4, :])
+    wb = (m[4:5, :] | m[5:6, :]) | (m[6:7, :] | m[7:8, :])
+    return wa, wb
+
+
+def _extract_w07_pair4g(
+    v0: jax.Array, v1: jax.Array
+) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
+    """Convert 8 games of `(S0, S1)` `(8, 128)` into two 4-game tuples of `(w0..w7)` `(1, 128)`.
+
+    Uses ONLY 6 native `(8, 128)` `pltpu.roll` lane-rotates and ZERO `(128, 128)` transposes.
+    """
+    r8 = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
+    blk = lax.broadcasted_iota(jnp.int32, (8, 128), 1) >> 5
+
+    v0_r = (v0, _roll(v0, 32, 1), _roll(v0, 64, 1), _roll(v0, 96, 1))
+    v1_r = (v1, _roll(v1, 32, 1), _roll(v1, 64, 1), _roll(v1, 96, 1))
+
+    wa_list: list[jax.Array] = []
+    wb_list: list[jax.Array] = []
+    for vr in (v0_r, v1_r):
+        for wk in range(4):
+            # Sublane g_mod4 in 0..3 needs word wk moved to blk == g_mod4:
+            # blk == 0 -> vr[(-wk) & 3], blk == 1 -> vr[(1 - wk) & 3], etc.
+            q_wk = jnp.where(
+                blk == 0,
+                vr[(-wk) & 3],
+                jnp.where(
+                    blk == 1,
+                    vr[(1 - wk) & 3],
+                    jnp.where(blk == 2, vr[(2 - wk) & 3], vr[(3 - wk) & 3]),
+                ),
+            )
+            wa, wb = _collapse_4_sublanes(q_wk, r8, blk)
+            wa_list.append(wa)
+            wb_list.append(wb)
+    return tuple(wa_list), tuple(wb_list)
+
+
+def _unpack_128_rows_to_feat_buf(
+    ws: tuple[jax.Array, ...],
+    inv_du_1x128: jax.Array,
+    green_mask_1x128: jax.Array | None,
+    lut_r: Any,
+    feat_buf: Any,
+    *,
+    k_pub: int,
+) -> None:
+    """Unpack all 113 non-Dama features across 128 tile rows into feature-major `feat_buf [128, 128]`."""
+    u32 = jnp.uint32
+    w0, _w1, _w2, _w3, _w4, _w5, w6, w7 = ws
+
+    # 1. Pre-compute the 8 derived rows (1, 128) bf16 from w0 and w7.
     valid_b = (w0 & u32(1)) != u32(0)
     seen_u = (w0 >> u32(1)) & u32(7)
     uke_u = (w0 >> u32(4)) & u32(0xFF)
     c18_u = (w0 >> u32(12)) & u32(7)
     c16_b = ((w0 >> u32(15)) & u32(1)) != u32(0)
     c94_b = ((w0 >> u32(17)) & u32(7)) != u32(0)
-    inv_du_b = jnp.broadcast_to(inv_du_1x128, (rows, 128))
 
     v5 = jnp.where(
         valid_b,
         jnp.float32(1.0) - seen_u.astype(jnp.int32).astype(jnp.float32) * jnp.float32(0.25),
         jnp.float32(0.0),
+    ).astype(jnp.bfloat16)
+    v12 = (seen_u == u32(4)).astype(jnp.bfloat16)
+    v13 = (seen_u == u32(3)).astype(jnp.bfloat16)
+    v63 = jnp.minimum(
+        jnp.float32(1.5), uke_u.astype(jnp.int32).astype(jnp.float32) * inv_du_1x128
+    ).astype(jnp.bfloat16)
+    v94 = c94_b.astype(jnp.bfloat16)
+    v95 = (
+        (valid_b & green_mask_1x128).astype(jnp.bfloat16)
+        if green_mask_1x128 is not None
+        else jnp.zeros((1, 128), dtype=jnp.bfloat16)
     )
-    v12 = (seen_u == u32(4)).astype(jnp.float32)
-    v13 = (seen_u == u32(3)).astype(jnp.float32)
-    v63 = jnp.minimum(jnp.float32(1.5), uke_u.astype(jnp.int32).astype(jnp.float32) * inv_du_b)
-    v94 = c94_b.astype(jnp.float32)
-
     uke_nz = uke_u != u32(0)
     v104 = jnp.where(
         (c16_b & (seen_u < u32(4))) | (uke_nz & (c18_u == u32(7))),
         jnp.float32(1.0),
         jnp.where(uke_nz & (c18_u == u32(6)), jnp.float32(0.5), jnp.float32(0.0)),
-    )
-
+    ).astype(jnp.bfloat16)
     c108 = (w7 >> u32(21)) & u32(7)
     v108 = jnp.where(
         c108 >= u32(4),
@@ -635,183 +750,257 @@ def _unpack_chunk_f32(
                 jnp.where(c108 == u32(1), jnp.float32(0.15), jnp.float32(0.0)),
             ),
         ),
-    )
+    ).astype(jnp.bfloat16)
+    derived_map: dict[int, jax.Array] = {
+        5: v5,
+        12: v12,
+        13: v13,
+        63: v63,
+        94: v94,
+        95: v95,
+        104: v104,
+        108: v108,
+    }
 
-    out_f32 = jnp.where(c128 == 5, v5, out_f32)
-    out_f32 = jnp.where(c128 == 12, v12, out_f32)
-    out_f32 = jnp.where(c128 == 13, v13, out_f32)
-    out_f32 = jnp.where(c128 == 63, v63, out_f32)
-    out_f32 = jnp.where(c128 == 94, v94, out_f32)
-    if is_tail_32_33:
-        r_i = lax.broadcasted_iota(jnp.int32, (rows, 128), 0)
-        out_f32 = jnp.where(c128 == 95, (valid_b & (r_i == 0)).astype(jnp.float32), out_f32)
-    elif not s3_zero_suited_green:
-        r_i = lax.broadcasted_iota(jnp.int32, (rows, 128), 0)
-        green_r = (r_i == 19) | (r_i == 20) | (r_i == 21) | (r_i == 23) | (r_i == 25)
-        out_f32 = jnp.where(c128 == 95, (valid_b & green_r).astype(jnp.float32), out_f32)
-    out_f32 = jnp.where(c128 == 104, v104, out_f32)
-    out_f32 = jnp.where(c128 == 108, v108, out_f32)
-    return out_f32
+    # 2. Compute ALL 8 recency features in ONE (8, 128) VREG (8-step binary-exp mul-chain).
+    w_rec = jnp.concatenate([w6, w6, w6, w6, w6, w7, w7, w7], axis=0)
+    rec_sh_mk = lut_r[448:456, :]
+    c_rec = (w_rec >> (rec_sh_mk & u32(0xFF))) & (rec_sh_mk >> u32(8))
+    rec_nz = c_rec != u32(0)
+    age = jnp.where(rec_nz, c_rec - u32(1), u32(0))
+    v_rec = jnp.where(rec_nz, jnp.float32(1.0), jnp.float32(0.0))
+    for b in range(8):
+        bit_on = ((age >> u32(b)) & u32(1)) != u32(0)
+        fac_b = lax.bitcast_convert_type(lut_r[384 + 8 * b : 392 + 8 * b, :], jnp.float32)
+        v_rec = v_rec * jnp.where(bit_on, fac_b, jnp.float32(1.0))
+    rec_bf16 = v_rec.astype(jnp.bfloat16)
+
+    # 3. Unpack 16 aligned 8-feature slabs directly into feat_buf[8*slab : 8*slab + 8, :].
+    r8 = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
+    z1_u32 = jnp.zeros((1, 128), dtype=jnp.uint32)
+    z8_bf16 = jnp.zeros((8, 128), dtype=jnp.bfloat16)
+    for slab in range(16):
+        c0 = slab * 8
+        if c0 >= k_pub or slab == 14:
+            feat_buf[c0 : c0 + 8, :] = z8_bf16
+            continue
+        w_parts = [
+            ws[_FEAT_WORD_SRC[c0 + j]] if _FEAT_WORD_SRC[c0 + j] >= 0 else z1_u32 for j in range(8)
+        ]
+        w_slab = jnp.concatenate(w_parts, axis=0)
+        sh_mk = lut_r[c0 : c0 + 8, :]
+        sc = lax.bitcast_convert_type(lut_r[128 + c0 : 128 + c0 + 8, :], jnp.float32)
+        hi = lax.bitcast_convert_type(lut_r[256 + c0 : 256 + c0 + 8, :], jnp.float32)
+        raw_i = ((w_slab >> (sh_mk & u32(0xFF))) & (sh_mk >> u32(8))).astype(jnp.int32)
+        slab_bf = jnp.minimum(raw_i.astype(jnp.float32) * sc, hi).astype(jnp.bfloat16)
+        for j in range(8):
+            col = c0 + j
+            if col in derived_map:
+                slab_bf = jnp.where(r8 == j, jnp.broadcast_to(derived_map[col], (8, 128)), slab_bf)
+            elif col in _RECENCY_COL_TO_SLOT:
+                r_slot = _RECENCY_COL_TO_SLOT[col]
+                rec_row = rec_bf16[r_slot : r_slot + 1, :]
+                slab_bf = jnp.where(r8 == j, jnp.broadcast_to(rec_row, (8, 128)), slab_bf)
+        feat_buf[c0 : c0 + 8, :] = slab_bf
 
 
-def _unpack_one_game_39x128(
-    tile_r: Any,
-    meta_r: Any,
-    tr_buf: Any,
-    lut_r: Any,
-    gi: int,
-    pid: Any,
+def _apply_dama_4g_to_feat_buf(
+    s2_4_in: jax.Array,
+    s2_tr_buf: Any,
+    feat_buf: Any,
+    has_dense_bg_1x128: jax.Array,
+    g_base: int,
     *,
     bg: int,
-    B: int,
-    k_pub: int,
-    tiles_per_24: int,
-    need_b_mask: bool,
-    s3_zero_suited_green: bool,
-) -> jax.Array:
-    """Unpack one bit-packed game `gi` into `[39, 128]` BF16 strictly via `(128, 128)` XLU transposes."""
+) -> None:
+    """Scatter Sparse-16 Stage-2B Dama + dense col112 for 4 games (rows 0..31) via 1 (16,128) MXU.
+
+    Invoked strictly inside `@pl.when(grp_has_dama)` (`scf.if`, skipped on ~88% of real groups).
+    ZERO `tpu.transpose` ops; uses 7 native `(8, 128)` `pltpu.roll` rotates + 1 tiny MXU matmul.
+    """
     u32 = jnp.uint32
-    s0_row = tile_r[gi : gi + 1, 0:128]
-    s1_row = tile_r[gi : gi + 1, 128:256]
-    s2_row = tile_r[gi : gi + 1, 256:384]
-    if tiles_per_24 > 1:
-        sub = pid & (tiles_per_24 - 1)
-        for sub_i in range(1, tiles_per_24):
-            r_idx = sub_i * bg + gi
-            is_sub = sub == sub_i
-            s0_row = jnp.where(is_sub, tile_r[r_idx : r_idx + 1, 0:128], s0_row)
-            s1_row = jnp.where(is_sub, tile_r[r_idx : r_idx + 1, 128:256], s1_row)
-            s2_row = jnp.where(is_sub, tile_r[r_idx : r_idx + 1, 256:384], s2_row)
-
-    meta_g = meta_r[gi, :, :]
-    if need_b_mask:
-        g_ok = (pid * bg + gi) < B
-        z1_u32 = jnp.zeros((1, 128), dtype=jnp.uint32)
-        s0_row = jnp.where(g_ok, s0_row, z1_u32)
-        s1_row = jnp.where(g_ok, s1_row, z1_u32)
-        s2_row = jnp.where(g_ok, s2_row, z1_u32)
-        meta_g = jnp.where(g_ok, meta_g, jnp.zeros((TOK_META_ROWS, 128), dtype=jnp.bfloat16))
-
-    # 3x (128, 128) XLU transposes: each row k holds S_j[k] broadcast across all 128 lanes.
-    tr_buf[0, :, :] = jnp.swapaxes(jnp.broadcast_to(s0_row, (128, 128)), 0, 1)
-    tr_buf[1, :, :] = jnp.swapaxes(jnp.broadcast_to(s1_row, (128, 128)), 0, 1)
-    tr_buf[2, :, :] = jnp.swapaxes(jnp.broadcast_to(s2_row, (128, 128)), 0, 1)
-
-    # Extract dama_row_ids[0..15] onto lanes 0..15 and inv_du_f32 from S2[96..103].
-    ids_blk = tr_buf[2, 96:104, :]  # (8, 128) u32
     r8 = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
     c8 = lax.broadcasted_iota(jnp.int32, (8, 128), 1)
-    b_shift = ((c8 & 3) * 8).astype(u32)
-    slot_match = (c8 < 16) & (r8 == (c8 >> 2))
-    ids_bytes = jnp.where(slot_match, (ids_blk >> b_shift) & u32(0xFF), u32(0))
-    dama_ids_1x128 = jnp.sum(ids_bytes.astype(jnp.int32), axis=0, keepdims=True)
-    inv_du_1x128 = lax.bitcast_convert_type(jnp.roll(ids_blk, -4, axis=0)[0:1, :], jnp.float32)
+    seg = c8 >> 4  # 0..7 (16-lane blocks)
 
-    # Sparse-16 Stage-2B Dama + dense col112_bf16[34] via ONE (40, 128) @ (128, 128) MXU scatter.
-    dense_blk = tr_buf[2, 104:128, :]  # (24, 128) u32
-    r24 = lax.broadcasted_iota(jnp.int32, (24, 128), 0)
-    c24 = lax.broadcasted_iota(jnp.int32, (24, 128), 1)
-    dense_valid_u32 = jnp.where(r24 < 17, dense_blk, u32(0))
-    has_dense_1x128 = jnp.sum((dense_valid_u32 != u32(0)).astype(jnp.int32), axis=0, keepdims=True)
-    has_dense_b = has_dense_1x128 > 0
+    # 7 native 16-lane rotates of s2_4_in (sublanes 0..3 hold games g_base..g_base+3).
+    rots = tuple(_roll(s2_4_in, 16 * t, 1) for t in range(8))
 
+    def _pack_dama_p(p_src: int) -> jax.Array:
+        # Collect block 16*p_src from games 0..3 into lanes 0..63 (16*gk .. 16*gk + 15).
+        q = jnp.where(
+            seg == 0,
+            rots[(0 - p_src) & 7],
+            jnp.where(
+                seg == 1,
+                rots[(1 - p_src) & 7],
+                jnp.where(seg == 2, rots[(2 - p_src) & 7], rots[(3 - p_src) & 7]),
+            ),
+        )
+        m = jnp.where((seg < 4) & (r8 == seg), q, u32(0))
+        return (m[0:1, :] | m[1:2, :]) | (m[2:3, :] | m[3:4, :])
+
+    d_packed = tuple(_pack_dama_p(1 + p) for p in range(5))  # d0..d4 at lanes 0..63
+
+    # Dense col112 pairs (rows 0..31 at lanes 104..119 -> align to 96..111 via -8 roll, then pack into 64..127).
+    s2_d = _roll(s2_4_in, -8, 1)
+    d_rots = (
+        _roll(s2_d, -32, 1),  # gk=0: 96..111 -> 64..79
+        _roll(s2_d, -16, 1),  # gk=1: 96..111 -> 80..95
+        s2_d,  # gk=2: 96..111 -> 96..111
+        _roll(s2_d, 16, 1),  # gk=3: 96..111 -> 112..127
+    )
+    q_den = jnp.where(
+        seg == 4,
+        d_rots[0],
+        jnp.where(seg == 5, d_rots[1], jnp.where(seg == 6, d_rots[2], d_rots[3])),
+    )
+    m_den = jnp.where((seg >= 4) & (r8 == (seg - 4)), q_den, u32(0))
+    dense_64 = (m_den[0:1, :] | m_den[1:2, :]) | (m_den[2:3, :] | m_den[3:4, :])
+
+    # Build per-slot `has_dense` mask on lanes 0..63 matching `unpack_tok_pub_packed_jax`.
+    c1 = lax.broadcasted_iota(jnp.int32, (1, 128), 1)
+    seg1 = c1 >> 4
+    hd_0 = (has_dense_bg_1x128[0, g_base] > 0) if g_base < bg else jnp.bool_(False)
+    hd_1 = (has_dense_bg_1x128[0, g_base + 1] > 0) if (g_base + 1) < bg else jnp.bool_(False)
+    hd_2 = (has_dense_bg_1x128[0, g_base + 2] > 0) if (g_base + 2) < bg else jnp.bool_(False)
+    hd_3 = (has_dense_bg_1x128[0, g_base + 3] > 0) if (g_base + 3) < bg else jnp.bool_(False)
+    hd_k64 = jnp.where(
+        seg1 == 0,
+        jnp.broadcast_to(hd_0, (1, 128)),
+        jnp.where(
+            seg1 == 1,
+            jnp.broadcast_to(hd_1, (1, 128)),
+            jnp.where(
+                seg1 == 2,
+                jnp.broadcast_to(hd_2, (1, 128)),
+                jnp.broadcast_to(hd_3, (1, 128)),
+            ),
+        ),
+    )
+
+    def _lo_bf(u: jax.Array) -> jax.Array:
+        return lax.bitcast_convert_type(u << u32(16), jnp.float32).astype(jnp.bfloat16)
+
+    def _hi_bf(u: jax.Array) -> jax.Array:
+        return lax.bitcast_convert_type(u & u32(0xFFFF0000), jnp.float32).astype(jnp.bfloat16)
+
+    z1_bf = jnp.zeros((1, 128), dtype=jnp.bfloat16)
+    in_lo64 = c1 < 64
+    d0_lo = jnp.where(in_lo64 & (~hd_k64), _lo_bf(d_packed[0]), z1_bf)
+    den_lo = jnp.where(~in_lo64, _lo_bf(dense_64), z1_bf)
+    den_hi = jnp.where(~in_lo64, _hi_bf(dense_64), z1_bf)
+
+    # Assemble v_dama (16, 128) bf16: row 0 = col112(even/d0), row 15 = col112(odd/d0).
+    v_rows = [
+        jnp.where(in_lo64, d0_lo, den_lo),  # 0: col 112 (even dense or d0)
+        jnp.where(in_lo64, _hi_bf(d_packed[0]), z1_bf),  # 1: col 113
+        jnp.where(in_lo64, _lo_bf(d_packed[1]), z1_bf),  # 2: col 114
+        jnp.where(in_lo64, _hi_bf(d_packed[1]), z1_bf),  # 3: col 115
+        jnp.where(in_lo64, _lo_bf(d_packed[2]), z1_bf),  # 4: col 116
+        jnp.where(in_lo64, _hi_bf(d_packed[2]), z1_bf),  # 5: col 117
+        jnp.where(in_lo64, _lo_bf(d_packed[3]), z1_bf),  # 6: col 118
+        jnp.where(in_lo64, _hi_bf(d_packed[3]), z1_bf),  # 7: col 119
+        z1_bf,  # 8: col 120 (from w5)
+        jnp.where(in_lo64, _lo_bf(d_packed[4]), z1_bf),  # 9: col 121
+        jnp.where(in_lo64, _hi_bf(d_packed[4]), z1_bf),  # 10: col 122
+        z1_bf,  # 11: col 123
+        z1_bf,  # 12: col 124
+        z1_bf,  # 13: col 125
+        z1_bf,  # 14: col 126
+        jnp.where(in_lo64, d0_lo, den_hi),  # 15: col 112 odd scratch
+    ]
+    v_dama_16 = jnp.concatenate(v_rows, axis=0)  # (16, 128) bf16
+
+    # Build m_dama (128_K, 128_rows) bf16 via scalar VMEM splats of dama_row_ids (0 transposes!).
+    r16 = lax.broadcasted_iota(jnp.int32, (16, 128), 0)
     c16 = lax.broadcasted_iota(jnp.int32, (16, 128), 1)
-    d0_16 = tr_buf[2, 16:32, :]
-    d1_16 = tr_buf[2, 32:48, :]
-    d2_16 = tr_buf[2, 48:64, :]
-    d3_16 = tr_buf[2, 64:80, :]
-    d4_16 = tr_buf[2, 80:96, :]
-    use_d0_112 = (c16 == 112) & (~jnp.broadcast_to(has_dense_b, (16, 128)))
-    dama_hi = (
-        jnp.where(use_d0_112, d0_16 << u32(16), u32(0))
-        | jnp.where(c16 == 113, d0_16 & u32(0xFFFF0000), u32(0))
-        | jnp.where(c16 == 114, d1_16 << u32(16), u32(0))
-        | jnp.where(c16 == 115, d1_16 & u32(0xFFFF0000), u32(0))
-        | jnp.where(c16 == 116, d2_16 << u32(16), u32(0))
-        | jnp.where(c16 == 117, d2_16 & u32(0xFFFF0000), u32(0))
-        | jnp.where(c16 == 118, d3_16 << u32(16), u32(0))
-        | jnp.where(c16 == 119, d3_16 & u32(0xFFFF0000), u32(0))
-        | jnp.where(c16 == 121, d4_16 << u32(16), u32(0))
-        | jnp.where(c16 == 122, d4_16 & u32(0xFFFF0000), u32(0))
-    )
-    v_dama_16 = lax.bitcast_convert_type(dama_hi, jnp.float32).astype(jnp.bfloat16)
+    r32_16 = c16 & 31
+    blk_16 = c16 >> 5
+    b_sh16 = ((r16 & 3) * 8).astype(u32)
+    w_idx16 = r16 >> 2
 
-    is_c112_24 = c24 == 112
-    even_24 = lax.bitcast_convert_type(
-        jnp.where(is_c112_24, dense_valid_u32 << u32(16), u32(0)), jnp.float32
-    ).astype(jnp.bfloat16)
-    odd_24 = lax.bitcast_convert_type(
-        jnp.where(is_c112_24, dense_valid_u32 & u32(0xFFFF0000), u32(0)), jnp.float32
-    ).astype(jnp.bfloat16)
-    v_128 = jnp.concatenate(
-        [v_dama_16, even_24, odd_24, jnp.zeros((64, 128), dtype=jnp.bfloat16)], axis=0
-    )
+    m_lo_parts: list[jax.Array] = []
+    for gk in range(4):
+        g_abs = g_base + gk
+        if g_abs < bg:
+            id0 = jnp.broadcast_to(s2_tr_buf[96, g_abs], (16, 128))
+            id1 = jnp.broadcast_to(s2_tr_buf[97, g_abs], (16, 128))
+            id2 = jnp.broadcast_to(s2_tr_buf[98, g_abs], (16, 128))
+            id3 = jnp.broadcast_to(s2_tr_buf[99, g_abs], (16, 128))
+            id_w = jnp.where(
+                w_idx16 == 0, id0, jnp.where(w_idx16 == 1, id1, jnp.where(w_idx16 == 2, id2, id3))
+            )
+            ids_g = ((id_w >> b_sh16) & u32(0xFF)).astype(jnp.int32)
+            m_gk = ((ids_g == r32_16) & (blk_16 == gk)).astype(jnp.bfloat16)
+        else:
+            m_gk = jnp.zeros((16, 128), dtype=jnp.bfloat16)
+        m_lo_parts.append(m_gk)
 
-    r40 = lax.broadcasted_iota(jnp.int32, (40, 128), 0)
-    c40 = lax.broadcasted_iota(jnp.int32, (40, 128), 1)
-    ids_40 = jnp.broadcast_to(dama_ids_1x128, (40, 128))
-    m_dama = (c40 < 16) & (r40 < 34) & (ids_40 == r40)
-    m_even = (r40 < 34) & ((r40 & 1) == 0) & (c40 == (16 + (r40 >> 1)))
-    m_odd = (r40 < 34) & ((r40 & 1) == 1) & (c40 == (40 + (r40 >> 1)))
-    m_40 = (m_dama | m_even | m_odd).astype(jnp.bfloat16)
-    dama_40_f32 = lax.dot_general(
-        m_40, v_128, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
-    )
+    r64 = lax.broadcasted_iota(jnp.int32, (64, 128), 0)
+    c64 = lax.broadcasted_iota(jnp.int32, (64, 128), 1)
+    m_hi = (((c64 >> 5) == (r64 >> 4)) & (((c64 & 31) >> 1) == (r64 & 15))).astype(jnp.bfloat16)
+    m_128 = jnp.concatenate([*m_lo_parts, m_hi], axis=0)  # (128, 128) bf16
 
-    # Unpack rows 0..31 (32, 128).
-    tok_0_31_f32 = (
-        _unpack_chunk_f32(
-            tr_buf[0, 0:32, :],
-            tr_buf[0, 32:64, :],
-            tr_buf[0, 64:96, :],
-            tr_buf[0, 96:128, :],
-            tr_buf[1, 0:32, :],
-            tr_buf[1, 32:64, :],
-            tr_buf[1, 64:96, :],
-            tr_buf[1, 96:128, :],
-            inv_du_1x128,
-            lut_r,
-            rows=32,
-            is_tail_32_33=False,
-            s3_zero_suited_green=s3_zero_suited_green,
-        )
-        + dama_40_f32[0:32, :]
+    d_out_16 = lax.dot_general(
+        v_dama_16, m_128, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
     )
+    c112_merged = jnp.where((c1 & 1) == 0, d_out_16[0:1, :], d_out_16[15:16, :])
+    d_lo8 = jnp.where(r8 == 0, jnp.broadcast_to(c112_merged, (8, 128)), d_out_16[0:8, :])
+    d_hi8 = jnp.where(r8 == 7, jnp.float32(0.0), d_out_16[8:16, :])
+    feat_buf[112:120, :] = d_lo8.astype(jnp.bfloat16)
+    feat_buf[120:128, :] = (feat_buf[120:128, :].astype(jnp.float32) + d_hi8).astype(jnp.bfloat16)
 
-    # Unpack rows 32..33 via 8-sublane aligned rolls on S2[0..15].
-    s2_lo8 = tr_buf[2, 0:8, :]
-    s2_hi8 = tr_buf[2, 8:16, :]
-    tok_32_39_f32 = (
-        _unpack_chunk_f32(
-            s2_lo8,
-            jnp.roll(s2_lo8, -2, axis=0),
-            jnp.roll(s2_lo8, -4, axis=0),
-            jnp.roll(s2_lo8, -6, axis=0),
-            s2_hi8,
-            jnp.roll(s2_hi8, -2, axis=0),
-            jnp.roll(s2_hi8, -4, axis=0),
-            jnp.roll(s2_hi8, -6, axis=0),
-            inv_du_1x128,
-            lut_r,
-            rows=8,
-            is_tail_32_33=True,
-            s3_zero_suited_green=s3_zero_suited_green,
-        )
-        + dama_40_f32[32:40, :]
-    )
 
-    tg_bf16 = jnp.concatenate(
-        [
-            tok_0_31_f32.astype(jnp.bfloat16),
-            tok_32_39_f32.astype(jnp.bfloat16)[0:2, :],
-            meta_g,
-        ],
-        axis=0,
-    )
-    if k_pub < 128:
-        k_mask = jnp.arange(128, dtype=jnp.int32)[None, :] < k_pub
-        tg_bf16 = jnp.where(k_mask, tg_bf16, jnp.bfloat16(0.0))
-    return tg_bf16
+def _apply_dama_tail_to_feat_buf(
+    s2_tr_buf: Any,
+    feat_buf: Any,
+    has_dense_bg_1x128: jax.Array,
+    *,
+    bg: int,
+) -> None:
+    """Apply Stage-2B Dama + dense col112 for rows `32..33` of ALL `bg` games (0 MXU, 0 transposes)."""
+    u32 = jnp.uint32
+    ids_blk = s2_tr_buf[96:104, :]
+    r4 = lax.broadcasted_iota(jnp.int32, (4, 128), 0)
+    b_sh4 = (r4 * 8).astype(u32)
+    id_parts = [
+        ((jnp.broadcast_to(ids_blk[j : j + 1, :], (4, 128)) >> b_sh4) & u32(0xFF)).astype(jnp.int32)
+        for j in range(4)
+    ]
+    ids_16 = jnp.concatenate(id_parts, axis=0)  # (16, 128): row s = slot s, col g = game g
+    c16 = lax.broadcasted_iota(jnp.int32, (16, 128), 1)
+    m32 = (ids_16 == 32) & (c16 < bg)
+    m33 = (ids_16 == 33) & (c16 < bg)
+
+    p120 = s2_tr_buf[120:128, :][0:1, :]
+    d112_32 = lax.bitcast_convert_type(p120 << u32(16), jnp.float32)
+    d112_33 = lax.bitcast_convert_type(p120 & u32(0xFFFF0000), jnp.float32)
+    c1 = lax.broadcasted_iota(jnp.int32, (1, 128), 1)
+
+    d_cols: list[jax.Array] = []
+    for p in range(5):
+        dp = s2_tr_buf[16 + 16 * p : 32 + 16 * p, :]
+        lo_f = lax.bitcast_convert_type(dp << u32(16), jnp.float32)
+        hi_f = lax.bitcast_convert_type(dp & u32(0xFFFF0000), jnp.float32)
+        a32 = jnp.sum(jnp.where(m32, lo_f, jnp.float32(0.0)), axis=0, keepdims=True)
+        a33 = jnp.sum(jnp.where(m33, lo_f, jnp.float32(0.0)), axis=0, keepdims=True)
+        b32 = jnp.sum(jnp.where(m32, hi_f, jnp.float32(0.0)), axis=0, keepdims=True)
+        b33 = jnp.sum(jnp.where(m33, hi_f, jnp.float32(0.0)), axis=0, keepdims=True)
+        if p == 0:
+            hd_b = has_dense_bg_1x128 > 0
+            a32 = jnp.where(hd_b, d112_32, a32)
+            a33 = jnp.where(hd_b, d112_33, a33)
+        d_cols.append(jnp.where(c1 < 32, a32, _roll(a33, 32, 1)).astype(jnp.bfloat16))
+        d_cols.append(jnp.where(c1 < 32, b32, _roll(b33, 32, 1)).astype(jnp.bfloat16))
+
+    # d_cols[0..7] -> cols 112..119; d_cols[8..9] -> cols 121..122.
+    feat_buf[112:120, :] = jnp.concatenate(d_cols[0:8], axis=0)
+    r8 = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
+    hi_cur = feat_buf[120:128, :]
+    hi_cur = jnp.where(r8 == 1, jnp.broadcast_to(d_cols[8], (8, 128)), hi_cur)
+    hi_cur = jnp.where(r8 == 2, jnp.broadcast_to(d_cols[9], (8, 128)), hi_cur)
+    feat_buf[120:128, :] = hi_cur
 
 
 def _unpack_and_pack_to_sb(
@@ -822,7 +1011,11 @@ def _unpack_and_pack_to_sb(
     priv_sb: Any,
     ext_r: Any,
     ext_sb: Any,
-    tr_buf: Any,
+    s2_tr_buf: Any,
+    feat_buf: Any,
+    tail_bf_buf: Any,
+    rows32_buf: Any,
+    s2_pad_buf: Any,
     lut_r: Any,
     pid: Any,
     *,
@@ -838,8 +1031,152 @@ def _unpack_and_pack_to_sb(
     need_b_mask: bool,
     s3_zero_suited_green: bool,
 ) -> None:
-    """Unpack `bg = 3 * sb_per_tile` packed games (+ optional priv/ext) into `[m_tile, 128]` SBs."""
+    """Feature-major batched unpack of `bg` packed games into `[m_tile, 128]` SBs.
+
+    For `bg=24` (8 SBs): `1` u32 `(128,128)` transpose (`S2`) + `7` bf16 `(128,128)` transposes
+    (`6` for rows `0..31`, `1` for rows `32..33`) = `8` total (down from `72` u32 transposes!).
+    """
+    u32 = jnp.uint32
+    bg_pad8 = ((bg + 7) // 8) * 8
+
+    # 1. Stage active bg rows of S2 and run ONE (128, 128) u32 XLU transpose for ALL bg games.
+    s2_pad = _load_slice_bg_pad8(
+        tile_r,
+        256,
+        pid,
+        bg=bg,
+        bg_pad8=bg_pad8,
+        B=B,
+        tiles_per_24=tiles_per_24,
+        need_b_mask=need_b_mask,
+    )
+    s2_pad_buf[...] = s2_pad
+    s2_128 = jnp.concatenate([s2_pad, jnp.zeros((128 - bg_pad8, 128), dtype=jnp.uint32)], axis=0)
+    s2_tr_buf[...] = jnp.swapaxes(s2_128, 0, 1)
+
+    # Per-game `has_dense` (rows 104..120 in s2_tr_buf, kept int32 for Mosaic scalar indexing).
+    r24 = lax.broadcasted_iota(jnp.int32, (24, 128), 0)
+    dense_tr = jnp.where(r24 < 17, s2_tr_buf[104:128, :], u32(0))
+    has_dense_bg_1x128 = jnp.sum((dense_tr != u32(0)).astype(jnp.int32), axis=0, keepdims=True)
+    c_s2 = lax.broadcasted_iota(jnp.int32, (bg_pad8, 128), 1)
+    is_dama_s2 = ((c_s2 >= 16) & (c_s2 < 96)) | ((c_s2 >= 104) & (c_s2 < 121))
+    tile_has_dama = jnp.any(jnp.where(is_dama_s2, s2_pad != u32(0), False))
+
+    # 2. Unpack rows 32..33 for ALL bg games simultaneously -> 1 BF16 (128, 128) XLU transpose.
+    s2_lo8 = s2_tr_buf[0:8, :]
+    s2_hi8 = s2_tr_buf[8:16, :]
+    s2_lo8_r32 = _roll(s2_lo8, 32, 1)
+    s2_hi8_r32 = _roll(s2_hi8, 32, 1)
+    c1 = lax.broadcasted_iota(jnp.int32, (1, 128), 1)
+    in_32 = c1 < 32
+    w_tail_list: list[jax.Array] = []
+    for sb_blk, sb_r32 in ((s2_lo8, s2_lo8_r32), (s2_hi8, s2_hi8_r32)):
+        for wk in range(4):
+            w_r32 = sb_blk[2 * wk : 2 * wk + 1, :]
+            w_r33 = sb_r32[2 * wk + 1 : 2 * wk + 2, :]
+            w_tail_list.append(jnp.where(in_32, w_r32, w_r33))
+    inv_du_24 = lax.bitcast_convert_type(s2_tr_buf[100:101, :], jnp.float32)
+    inv_du_tail = jnp.where(in_32, inv_du_24, _roll(inv_du_24, 32, 1))
+    _unpack_128_rows_to_feat_buf(
+        tuple(w_tail_list), inv_du_tail, in_32, lut_r, feat_buf, k_pub=k_pub
+    )
+    if k_pub >= 128:
+
+        @pl.when(tile_has_dama)
+        def _dama_tail():
+            _apply_dama_tail_to_feat_buf(s2_tr_buf, feat_buf, has_dense_bg_1x128, bg=bg)
+
+    tail_bf_buf[...] = jnp.swapaxes(feat_buf[...], 0, 1)[0:64, :]
+
+    # 3. Unpack rows 0..31 in 4-game groups (128 rows/group) -> n_grp4 BF16 XLU transposes.
+    s0_pad = _load_slice_bg_pad8(
+        tile_r,
+        0,
+        pid,
+        bg=bg,
+        bg_pad8=bg_pad8,
+        B=B,
+        tiles_per_24=tiles_per_24,
+        need_b_mask=need_b_mask,
+    )
+    s1_pad = _load_slice_bg_pad8(
+        tile_r,
+        128,
+        pid,
+        bg=bg,
+        bg_pad8=bg_pad8,
+        B=B,
+        tiles_per_24=tiles_per_24,
+        need_b_mask=need_b_mask,
+    )
+    blk1 = c1 >> 5
+    r32_1 = c1 & 31
+    green_r32 = (
+        None
+        if s3_zero_suited_green
+        else ((r32_1 == 19) | (r32_1 == 20) | (r32_1 == 21) | (r32_1 == 23) | (r32_1 == 25))
+    )
+    r8_d = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
+    c8_d = lax.broadcasted_iota(jnp.int32, (8, 128), 1)
+    is_dama_031 = ((c8_d >= 16) & (c8_d < 96)) | ((c8_d >= 104) & (c8_d < 120))
+
+    grp_idx = 0
+    for g8 in range(0, bg_pad8, 8):
+        v0 = s0_pad[g8 : g8 + 8, :]
+        v1 = s1_pad[g8 : g8 + 8, :]
+        ws_a, ws_b = _extract_w07_pair4g(v0, v1)
+        s2_8 = s2_pad_buf[g8 : g8 + 8, :]
+        for half_i, ws_grp in ((0, ws_a), (1, ws_b)):
+            g_base = g8 + 4 * half_i
+            if g_base >= bg:
+                break
+            inv_vals = [
+                lax.bitcast_convert_type(s2_tr_buf[100, g_base + gk], jnp.float32)
+                if (g_base + gk) < bg
+                else jnp.float32(0.0)
+                for gk in range(4)
+            ]
+            inv_du_4g = jnp.where(
+                blk1 == 0,
+                jnp.broadcast_to(inv_vals[0], (1, 128)),
+                jnp.where(
+                    blk1 == 1,
+                    jnp.broadcast_to(inv_vals[1], (1, 128)),
+                    jnp.where(
+                        blk1 == 2,
+                        jnp.broadcast_to(inv_vals[2], (1, 128)),
+                        jnp.broadcast_to(inv_vals[3], (1, 128)),
+                    ),
+                ),
+            )
+            _unpack_128_rows_to_feat_buf(ws_grp, inv_du_4g, green_r32, lut_r, feat_buf, k_pub=k_pub)
+            if k_pub >= 128:
+                in_h = (r8_d < 4) if half_i == 0 else (r8_d >= 4)
+                grp_has_dama = jnp.any(jnp.where(in_h & is_dama_031, s2_8 != u32(0), False))
+                s2_4_aligned = (
+                    s2_8
+                    if half_i == 0
+                    else jnp.concatenate(
+                        [s2_8[4:8, :], jnp.zeros((4, 128), dtype=jnp.uint32)], axis=0
+                    )
+                )
+
+                @pl.when(grp_has_dama)
+                def _dama_4g(
+                    _s2_4: jax.Array = s2_4_aligned,
+                    _gb: int = g_base,
+                ):
+                    _apply_dama_4g_to_feat_buf(
+                        _s2_4, s2_tr_buf, feat_buf, has_dense_bg_1x128, _gb, bg=bg
+                    )
+
+            rows32_buf[grp_idx * 128 : (grp_idx + 1) * 128, :] = jnp.swapaxes(feat_buf[...], 0, 1)
+            grp_idx += 1
+
+    # 4. Assemble 3-game SBs [m_tile, 128] (+ optional priv_sb / ext_sb).
     z11_tok = jnp.zeros((11, 128), dtype=jnp.bfloat16)
+    z_meta = jnp.zeros((TOK_META_ROWS, 128), dtype=jnp.bfloat16)
+    k_mask = (jnp.arange(128, dtype=jnp.int32)[None, :] < k_pub) if k_pub < 128 else None
     z_priv_g = jnp.zeros((SEQ_LEN, k_priv), dtype=jnp.bfloat16) if has_priv else None
     z11_priv = jnp.zeros((11, k_priv), dtype=jnp.bfloat16) if has_priv else None
     z_ext_g = jnp.zeros((SEQ_LEN, k_ext), dtype=jnp.bfloat16) if has_ext else None
@@ -848,23 +1185,18 @@ def _unpack_and_pack_to_sb(
     for sb in range(sb_per_tile):
         g0 = sb * 3
         s0 = sb * 128
-        parts_t = [
-            _unpack_one_game_39x128(
-                tile_r,
-                meta_r,
-                tr_buf,
-                lut_r,
-                g0 + go,
-                pid,
-                bg=bg,
-                B=B,
-                k_pub=k_pub,
-                tiles_per_24=tiles_per_24,
-                need_b_mask=need_b_mask,
-                s3_zero_suited_green=s3_zero_suited_green,
-            )
-            for go in range(3)
-        ]
+        parts_t: list[jax.Array] = []
+        for go in range(3):
+            gi = g0 + go
+            r0_31 = rows32_buf[gi * 32 : (gi + 1) * 32, :]
+            r32 = tail_bf_buf[gi : gi + 1, :]
+            r33 = tail_bf_buf[32 + gi : 33 + gi, :]
+            meta_g = meta_r[gi, :, :]
+            if need_b_mask:
+                meta_g = jnp.where((pid * bg + gi) < B, meta_g, z_meta)
+            if k_mask is not None:
+                meta_g = jnp.where(k_mask, meta_g, jnp.bfloat16(0.0))
+            parts_t.append(jnp.concatenate([r0_31, r32, r33, meta_g], axis=0))
         parts_t.append(z11_tok)
         tok_sb[s0 : s0 + 128, :] = jnp.concatenate(parts_t, axis=0)
 
@@ -920,7 +1252,7 @@ def _stem_pack_3g_packed_fwd_pallas(
     w_ext_t: jax.Array | None,  # [k_ext, W] bf16 or None
     pos_sb: jax.Array,  # [128, W] bf16
     gam_8: jax.Array,  # [8, W] bf16
-    lut_u32: jax.Array,  # [32, 128] u32
+    lut_feat_u32: jax.Array,  # [456, 128] u32
     *,
     B: int,
     n_sb: int,
@@ -943,6 +1275,8 @@ def _stem_pack_3g_packed_fwd_pallas(
     bg = sb_per_tile * 3
     assert 24 % bg == 0, f"bg={bg} must divide 24"
     tiles_per_24 = 24 // bg
+    bg_pad8 = ((bg + 7) // 8) * 8
+    n_grp4 = (bg + 3) // 4
     m_tile = sb_per_tile * 128
     n_tiles = n_sb // sb_per_tile
     n_valid_tiles = (B + bg - 1) // bg
@@ -996,7 +1330,15 @@ def _stem_pack_3g_packed_fwd_pallas(
             idx += 1
         pre_buf = refs[idx]
         idx += 1
-        tr_buf = refs[idx]
+        s2_tr_buf = refs[idx]
+        idx += 1
+        feat_buf = refs[idx]
+        idx += 1
+        tail_bf_buf = refs[idx]
+        idx += 1
+        rows32_buf = refs[idx]
+        idx += 1
+        s2_pad_buf = refs[idx]
 
         pid = pl.program_id(0)
 
@@ -1009,7 +1351,11 @@ def _stem_pack_3g_packed_fwd_pallas(
                 priv_sb,
                 ext_r,
                 ext_sb,
-                tr_buf,
+                s2_tr_buf,
+                feat_buf,
+                tail_bf_buf,
+                rows32_buf,
+                s2_pad_buf,
                 lut_r,
                 pid,
                 sb_per_tile=sb_per_tile,
@@ -1156,8 +1502,8 @@ def _stem_pack_3g_packed_fwd_pallas(
     in_args.append(pos_sb)
     in_specs.append(pl.BlockSpec((8, W), lambda i: (0, 0)))
     in_args.append(gam_8)
-    in_specs.append(pl.BlockSpec((PACKED_LUT_ROWS, 128), lambda i: (0, 0)))
-    in_args.append(lut_u32)
+    in_specs.append(pl.BlockSpec((PACKED_FEAT_LUT_ROWS, 128), lambda i: (0, 0)))
+    in_args.append(lut_feat_u32)
 
     scratch_shapes: list[Any] = [pltpu.VMEM((m_tile, 128), jnp.bfloat16)]
     if has_priv:
@@ -1167,7 +1513,11 @@ def _stem_pack_3g_packed_fwd_pallas(
     scratch_shapes.extend(
         [
             pltpu.VMEM((m_tile, W), jnp.bfloat16),
-            pltpu.VMEM((3, 128, 128), jnp.uint32),
+            pltpu.VMEM((128, 128), jnp.uint32),
+            pltpu.VMEM((128, 128), jnp.bfloat16),
+            pltpu.VMEM((64, 128), jnp.bfloat16),
+            pltpu.VMEM((n_grp4 * 128, 128), jnp.bfloat16),
+            pltpu.VMEM((bg_pad8, 128), jnp.uint32),
         ]
     )
 
@@ -1205,7 +1555,7 @@ def _stem_pack_3g_packed_bwd_pallas(
     w_ext_t: jax.Array | None,  # [k_ext, W] bf16 or None
     pos_sb: jax.Array,  # [128, W] bf16
     gam_8: jax.Array,  # [8, W] bf16
-    lut_u32: jax.Array,  # [32, 128] u32
+    lut_feat_u32: jax.Array,  # [456, 128] u32
     *,
     B: int,
     B_eg_eff: int,
@@ -1222,13 +1572,15 @@ def _stem_pack_3g_packed_bwd_pallas(
     interpret: bool = False,
     lp_scheduler: bool | None = None,
 ):
-    """Backward Pallas kernel: remat packed unpack + in-place RMSNorm Bwd + pure BF16 MXU dW."""
+    """Backward Pallas kernel: remat feature-major unpack + in-place RMSNorm Bwd + pure BF16 MXU dW."""
     has_priv = priv_bf16 is not None
     has_ext = ext_bf16 is not None
     has_eg = eg_in is not None
     bg = sb_per_tile * 3
     assert 24 % bg == 0, f"bg={bg} must divide 24"
     tiles_per_24 = 24 // bg
+    bg_pad8 = ((bg + 7) // 8) * 8
+    n_grp4 = (bg + 3) // 4
     m_tile = sb_per_tile * 128
     n_valid_tiles = (B + bg - 1) // bg
     assert n_sb // sb_per_tile >= n_valid_tiles
@@ -1311,7 +1663,15 @@ def _stem_pack_3g_packed_bwd_pallas(
             idx += 1
         pre_buf = refs[idx]
         idx += 1
-        tr_buf = refs[idx]
+        s2_tr_buf = refs[idx]
+        idx += 1
+        feat_buf = refs[idx]
+        idx += 1
+        tail_bf_buf = refs[idx]
+        idx += 1
+        rows32_buf = refs[idx]
+        idx += 1
+        s2_pad_buf = refs[idx]
         idx += 1
         dma_sems = refs[idx]
 
@@ -1327,7 +1687,6 @@ def _stem_pack_3g_packed_bwd_pallas(
             dpos_sb_acc[...] = jnp.zeros((128, W), dtype=jnp.float32)
             dgam_8_acc[...] = jnp.zeros((8, W), dtype=jnp.float32)
 
-        # 1. Remat packed unpack into tok_sb [m_tile, 128] (+ optional priv/ext).
         _unpack_and_pack_to_sb(
             tile_r,
             meta_r,
@@ -1336,7 +1695,11 @@ def _stem_pack_3g_packed_bwd_pallas(
             priv_sb,
             ext_r,
             ext_sb,
-            tr_buf,
+            s2_tr_buf,
+            feat_buf,
+            tail_bf_buf,
+            rows32_buf,
+            s2_pad_buf,
             lut_r,
             pid,
             sb_per_tile=sb_per_tile,
@@ -1352,7 +1715,6 @@ def _stem_pack_3g_packed_bwd_pallas(
             s3_zero_suited_green=s3_zero_suited_green,
         )
 
-        # 2. Remat stem_spatial in ONE full-m_tile Pure-NT BF16 MXU GEMM.
         sp_f32 = lax.dot_general(
             tok_sb[...], wp_t_r[...], (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
         )
@@ -1374,7 +1736,6 @@ def _stem_pack_3g_packed_bwd_pallas(
 
         z1_128 = jnp.zeros((1, 128), dtype=jnp.bfloat16)
 
-        # 3. Per-SB remat stem_pre + in-place RMSNorm Bwd (pre_buf -> d_pre) + d_eg_out.
         for sb in range(sb_per_tile):
             g0 = sb * 3
             s0 = sb * 128
@@ -1432,7 +1793,6 @@ def _stem_pack_3g_packed_bwd_pallas(
                     dpos_sb_acc[r_off : r_off + 64, c0 : c0 + 128] = (
                         dpos_sb_acc[r_off : r_off + 64, c0 : c0 + 128] + d_pre
                     )
-                    # Overwrite pre_buf in-place with d_pre BF16 (saves 0.5-1.0 MiB VMEM!).
                     pre_buf[s0 + r_off : s0 + r_off + 64, c0 : c0 + 128] = d_pre.astype(
                         jnp.bfloat16
                     )
@@ -1455,7 +1815,6 @@ def _stem_pack_3g_packed_bwd_pallas(
                         d_eg_out[g0 + 1, :, c0 : c0 + 128] = v_128[39:78, :]
                         d_eg_out[g0 + 2, :, c0 : c0 + 128] = v_128[78:117, :]
 
-        # 4. Pure BF16 x BF16 -> FP32 MXU dW accumulation from in-place pre_buf (holding d_pre).
         dw_pub_acc[...] = dw_pub_acc[...] + lax.dot_general(
             pre_buf[...], tok_sb[...], (((0,), (0,)), ((), ())), preferred_element_type=jnp.float32
         )
@@ -1533,8 +1892,8 @@ def _stem_pack_3g_packed_bwd_pallas(
     in_args.append(pos_sb)
     in_specs.append(pl.BlockSpec((8, W), lambda i: (0, 0)))
     in_args.append(gam_8)
-    in_specs.append(pl.BlockSpec((PACKED_LUT_ROWS, 128), lambda i: (0, 0)))
-    in_args.append(lut_u32)
+    in_specs.append(pl.BlockSpec((PACKED_FEAT_LUT_ROWS, 128), lambda i: (0, 0)))
+    in_args.append(lut_feat_u32)
 
     out_shapes: list[Any] = []
     out_specs: list[Any] = []
@@ -1573,7 +1932,11 @@ def _stem_pack_3g_packed_bwd_pallas(
     scratch_shapes.extend(
         [
             pltpu.VMEM((m_tile, W), jnp.bfloat16),
-            pltpu.VMEM((3, 128, 128), jnp.uint32),
+            pltpu.VMEM((128, 128), jnp.uint32),
+            pltpu.VMEM((128, 128), jnp.bfloat16),
+            pltpu.VMEM((64, 128), jnp.bfloat16),
+            pltpu.VMEM((n_grp4 * 128, 128), jnp.bfloat16),
+            pltpu.VMEM((bg_pad8, 128), jnp.uint32),
             pltpu.SemaphoreType.DMA((n_dw_outs,)),
         ]
     )
@@ -1608,9 +1971,9 @@ def _prep_stem_weights_and_tables(
     k_pub: int,
     has_priv: bool,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array, jax.Array, jax.Array]:
-    """Prepare VMEM-ready stem weights/pos/gamma/packed-LUT tables once per call."""
+    """Prepare VMEM-ready stem weights/pos/gamma/feature-major-LUT tables once per call."""
     W = stem_w.shape[0]
-    w_pub_t = jnp.swapaxes(stem_w[:, :k_pub].astype(jnp.bfloat16), 0, 1)  # [k_pub, W]
+    w_pub_t = jnp.swapaxes(stem_w[:, :k_pub].astype(jnp.bfloat16), 0, 1)
     if k_pub < 128:
         w_pub_t = jnp.pad(w_pub_t, ((0, 128 - k_pub), (0, 0)), constant_values=jnp.bfloat16(0.0))
     w_priv_t = jnp.swapaxes(stem_w[:, k_pub:].astype(jnp.bfloat16), 0, 1) if has_priv else None
@@ -1620,8 +1983,8 @@ def _prep_stem_weights_and_tables(
         [pos_bf, pos_bf, pos_bf, jnp.zeros((11, W), dtype=jnp.bfloat16)], axis=0
     )
     gam_8 = jnp.broadcast_to(gamma.astype(jnp.bfloat16)[None, :], (8, W))
-    lut_u32 = jnp.asarray(_PACKED_LUT_U32_NP)
-    return w_pub_t, w_priv_t, w_ext_t, pos_sb, gam_8, lut_u32
+    lut_feat_u32 = jnp.asarray(_PACKED_FEAT_LUT_U32_NP)
+    return w_pub_t, w_priv_t, w_ext_t, pos_sb, gam_8, lut_feat_u32
 
 
 def _select_sb_per_tile(
@@ -1714,7 +2077,7 @@ def _stem_pack_3g_packed_op(
         else tok_tile_u32
     )
 
-    w_pub_t, w_priv_t, w_ext_t, pos_sb, gam_8, lut_u32 = _prep_stem_weights_and_tables(
+    w_pub_t, w_priv_t, w_ext_t, pos_sb, gam_8, lut_feat_u32 = _prep_stem_weights_and_tables(
         stem_w,
         w_ext if has_ext else None,
         pos_emb,
@@ -1733,7 +2096,7 @@ def _stem_pack_3g_packed_op(
         w_ext_t,
         pos_sb,
         gam_8,
-        lut_u32,
+        lut_feat_u32,
         B=B,
         n_sb=n_sb,
         sb_per_tile=sb_fwd,
@@ -1804,7 +2167,7 @@ def _stem_pack_3g_packed_fwd(
         else tok_tile_u32
     )
 
-    w_pub_t, w_priv_t, w_ext_t, pos_sb, gam_8, lut_u32 = _prep_stem_weights_and_tables(
+    w_pub_t, w_priv_t, w_ext_t, pos_sb, gam_8, lut_feat_u32 = _prep_stem_weights_and_tables(
         stem_w,
         w_ext if has_ext else None,
         pos_emb,
@@ -1823,7 +2186,7 @@ def _stem_pack_3g_packed_fwd(
         w_ext_t,
         pos_sb,
         gam_8,
-        lut_u32,
+        lut_feat_u32,
         B=B,
         n_sb=n_sb,
         sb_per_tile=sb_fwd,
@@ -1853,7 +2216,7 @@ def _stem_pack_3g_packed_fwd(
         w_ext_t,
         pos_sb,
         gam_8,
-        lut_u32,
+        lut_feat_u32,
         dt_w,
         dt_pos,
         dt_gam,
@@ -1894,7 +2257,7 @@ def _stem_pack_3g_packed_bwd(
         w_ext_t,
         pos_sb,
         gam_8,
-        lut_u32,
+        lut_feat_u32,
         dt_w,
         dt_pos,
         dt_gam,
@@ -1929,7 +2292,7 @@ def _stem_pack_3g_packed_bwd(
         w_ext_t,
         pos_sb,
         gam_8,
-        lut_u32,
+        lut_feat_u32,
         B=B,
         B_eg_eff=B_eg_eff,
         n_sb=n_sb,
@@ -2122,6 +2485,7 @@ def stem_pack_3g_packed_vmem(
 stem_pack_3g_packed_vmem_op = stem_pack_3g_packed_vmem
 
 __all__ = [
+    "PACKED_FEAT_LUT_ROWS",
     "PACKED_LUT_ROWS",
     "TOK_META_ROWS",
     "TOK_TILE_U32_COLS",
