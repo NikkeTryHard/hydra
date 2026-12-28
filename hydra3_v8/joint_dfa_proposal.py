@@ -30,6 +30,17 @@ VALID_JOINT_DFA_MODES: tuple[str, ...] = ("scarcity_imh", "scarcity_seq")
 
 _ORPHANS_13: tuple[int, ...] = (0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33)
 _IS_ORPHAN_34: np.ndarray = np.isin(np.arange(34, dtype=np.int32), _ORPHANS_13)
+_MASK64: int = (1 << 64) - 1
+
+
+def derive_joint_root_seed_u64(base_seed: int, root_g: int) -> int:
+    """Bit-exact Python twin of C++ `derive_joint_root_seed(base_seed, root_g)`."""
+    mix = ((int(root_g) & _MASK64) * 0x9E3779B97F4A7C15 + 0xBF58476D1CE4E5B9) & _MASK64
+    s = ((int(base_seed) & _MASK64) ^ mix) & _MASK64
+    s = (s + 0x9E3779B97F4A7C15) & _MASK64
+    z = ((s ^ (s >> 30)) * 0xBF58476D1CE4E5B9) & _MASK64
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & _MASK64
+    return int((z ^ (z >> 31)) & _MASK64)
 
 
 def _normalize_beta_34(raw: Any, *, name: str) -> np.ndarray | None:
@@ -324,6 +335,7 @@ def sample_defensive_mis_worlds(
     k_ordinary: int | None = None,
     k_marked_ron: int | None = None,
     k_marked_hv: int | None = None,
+    root_seeds_u64: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Validate C-contiguous arrays and invoke C++ `mext.sample_defensive_mis_worlds_batch`."""
     if k_ordinary is None and k_marked_ron is None and k_marked_hv is None:
@@ -386,26 +398,37 @@ def sample_defensive_mis_worlds(
         else np.ascontiguousarray(lpl.beta_tenpai_34, dtype=np.float64)
     )
 
+    rs_in: np.ndarray | None = None
+    if root_seeds_u64 is not None:
+        rs_in = np.ascontiguousarray(root_seeds_u64, dtype=np.uint64)
+        if rs_in.ndim != 1 or rs_in.shape[0] != g_cnt:
+            raise ValueError(f"root_seeds_u64 must have shape ({g_cnt},), got {rs_in.shape}")
+
+    mis_kw: dict[str, Any] = {
+        "k_ordinary": k_ord,
+        "k_marked_ron": k_ron,
+        "k_marked_hv": k_hv,
+        "seed": int(seed),
+        "genbutsu_3x34": genb_in,
+        "b2_logit_bias": eff_bias,
+        "b2_is_nwm": eff_nwm,
+        "alpha_bag": float(lpl.alpha_bag),
+        "alpha_tenpai": float(lpl.alpha_tenpai),
+        "beta_bag_34": beta_bag,
+        "beta_tenpai_34": beta_ten,
+        "use_a2_mixture": bool(use_a2_mixture),
+        "scarcity_delta": delta_f,
+        "non_riichi_genbutsu": bool(non_riichi_genbutsu),
+    }
+    if rs_in is not None:
+        mis_kw["root_seeds_u64"] = rs_in
     raw = mext.sample_defensive_mis_worlds_batch(
         sp,
         sb_list,
         b1_in,
         b2_in,
         sl_in,
-        k_ordinary=k_ord,
-        k_marked_ron=k_ron,
-        k_marked_hv=k_hv,
-        seed=int(seed),
-        genbutsu_3x34=genb_in,
-        b2_logit_bias=eff_bias,
-        b2_is_nwm=eff_nwm,
-        alpha_bag=float(lpl.alpha_bag),
-        alpha_tenpai=float(lpl.alpha_tenpai),
-        beta_bag_34=beta_bag,
-        beta_tenpai_34=beta_ten,
-        use_a2_mixture=bool(use_a2_mixture),
-        scarcity_delta=delta_f,
-        non_riichi_genbutsu=bool(non_riichi_genbutsu),
+        **mis_kw,
     )
     worlds = np.ascontiguousarray(raw["worlds_4x37"], dtype=np.uint8)
     wv = np.ascontiguousarray(raw["world_valid"], dtype=np.uint8)

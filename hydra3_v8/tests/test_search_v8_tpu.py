@@ -92,6 +92,7 @@ from hydra3_v8._runtime import (  # noqa: E402
     plan_adaptive_k_stages,
     plan_crn_waves,
     plan_model_grouped_crn_waves,
+    recompress_rank_cube_stage2_survivors_np,
     resolve_b2_danger_logit_bias,
     resolve_flat_pub_layout,
     resolve_sb_buckets,
@@ -263,8 +264,8 @@ def test_cli_cleanliness_zero_legacy_flags_and_portfolio_crn_invariance() -> Non
     non_help_actions = [a for a in parser._actions if a.dest != "help"]
     all_opt_strings = {opt for a in non_help_actions for opt in a.option_strings}
 
-    # Strict zero-bloat CLI: only the 57 explicit Hydra v8 flags, zero legacy bloat flags.
-    assert len(non_help_actions) == 57
+    # Strict zero-bloat CLI: only the 60 explicit Hydra v8 flags, zero legacy bloat flags.
+    assert len(non_help_actions) == 60
     assert "--use-residual-cv" in all_opt_strings
     assert "--hard-gate-threat-only" in all_opt_strings
     assert "--hard-gate-b2-danger-thr" in all_opt_strings
@@ -274,8 +275,11 @@ def test_cli_cleanliness_zero_legacy_flags_and_portfolio_crn_invariance() -> Non
     assert "--bernoulli-ep-include-tenpai" in all_opt_strings
     assert "--mp-pikl-tau" in all_opt_strings
     assert "--mp-pikl-leak-weight" in all_opt_strings
+    assert "--mp-pikl-deterministic" in all_opt_strings
     assert "--margin-gate-tau-m" in all_opt_strings
     assert "--ggse-eps" in all_opt_strings
+    assert "--hard-root-accum-min" in all_opt_strings
+    assert "--hard-root-accum-max-ticks" in all_opt_strings
     assert "--dep-phys-gamma" in all_opt_strings
     legacy_forbidden = (
         "--privq-ckpt",
@@ -9417,14 +9421,16 @@ def test_wave114b_subset_rng_mixing_and_unpadded_mixed_sentinel() -> None:
     worlds = np.zeros((g_cnt, k_w, 4, 37), dtype=np.uint8)
     wv = np.ones((g_cnt, k_w), dtype=np.uint8)
     weights = np.full((g_cnt, k_w), 1.0 / k_w, dtype=np.float64)
-    seen_seeds: list[int] = []
+    seen_root_seeds: list[np.ndarray] = []
 
     def _spy_rmcb(*args: Any, **kw: Any) -> tuple[np.ndarray, np.ndarray]:
-        seen_seeds.append(int(kw["seed"]))
+        rs = kw.get("root_seeds_u64")
+        assert rs is not None, "Wave-143C requires per-root root_seeds_u64 for 0-ULP invariance"
+        seen_root_seeds.append(np.asarray(rs, dtype=np.uint64).copy())
         return randomized_moment_compress_batch(*args, **kw)
 
     with patch("hydra3_v8.balanced_compress.randomized_moment_compress_batch", _spy_rmcb):
-        # Full batch preserves exact seed_s2.
+        # Full batch derives deterministic per-root seeds from `(seed_s2, li)`.
         recompress_rank_cube_stage2_survivors_np(
             s2_ctx,
             worlds,
@@ -9432,7 +9438,8 @@ def test_wave114b_subset_rng_mixing_and_unpadded_mixed_sentinel() -> None:
             weights,
             survivor_cols=np.tile(np.array([[0, 1]], dtype=np.int32), (g_cnt, 1)),
         )
-        # Disjoint equal-length E1-S3 [0, 1] and S4W [2, 3] slices get distinct mixed seeds.
+        # Disjoint equal-length E1-S3 [0, 1] and S4W [2, 3] slices get distinct per-root seeds
+        # that exactly match the corresponding slices of the full batch (0-ULP chunk invariance!).
         recompress_rank_cube_stage2_survivors_np(
             s2_ctx,
             worlds,
@@ -9451,13 +9458,11 @@ def test_wave114b_subset_rng_mixing_and_unpadded_mixed_sentinel() -> None:
             local_roots=[2, 3],
             survivor_cols=np.array([[0, 1], [0, 1]], dtype=np.int32),
         )
-    assert len(seen_seeds) == 3
-    assert seen_seeds[0] == seed_s2
-    assert seen_seeds[1] != seed_s2 and seen_seeds[2] != seed_s2
-    assert seen_seeds[1] != seen_seeds[2]
-    exp_s1 = (seed_s2 ^ (0 * 0x9E3779B97F4A7C15) ^ (2 * 0xBF58476D1CE4E5B9)) & ((1 << 64) - 1)
-    exp_s2 = (seed_s2 ^ (2 * 0x9E3779B97F4A7C15) ^ (2 * 0xBF58476D1CE4E5B9)) & ((1 << 64) - 1)
-    assert seen_seeds[1] == exp_s1 and seen_seeds[2] == exp_s2
+    assert len(seen_root_seeds) == 3
+    assert len(set(seen_root_seeds[0].tolist())) == g_cnt
+    assert set(seen_root_seeds[1].tolist()).isdisjoint(set(seen_root_seeds[2].tolist()))
+    np.testing.assert_array_equal(seen_root_seeds[1], seen_root_seeds[0][:2])
+    np.testing.assert_array_equal(seen_root_seeds[2], seen_root_seeds[0][2:])
 
     # 2) Unpadded mixed discard+non-discard sentinel in build_action_diff_compression_features_np.
     desc_m = np.full((3, 8, 16), -1, dtype=np.int32)
@@ -12469,6 +12474,1108 @@ def test_wave141b_fused_p3_single_jit_and_const_args_parity() -> None:
         eng_d.close()
 
 
+def test_wave143c_mp_pikl_deterministic_mode_vs_sampled() -> None:
+    """Verify --mp-pikl-deterministic picks exact argmax_a log p(a) with zero RNG dependence."""
+    parser = build_arg_parser()
+    cfg_def = V8SearchConfig(
+        **vars(parser.parse_args(["--cand-ckpt", "a.st", "--opp-ckpt", "b.st"]))
+    )
+    assert cfg_def.mp_pikl_deterministic is False
+    cfg_det = V8SearchConfig(
+        **vars(
+            parser.parse_args(
+                [
+                    "--cand-ckpt",
+                    "a.st",
+                    "--opp-ckpt",
+                    "b.st",
+                    "--mp-pikl-tau",
+                    "0.08",
+                    "--mp-pikl-leak-weight",
+                    "0.25",
+                    "--mp-pikl-deterministic",
+                ]
+            )
+        )
+    )
+    cfg_det.validate()
+    assert cfg_det.mp_pikl_deterministic is True
+
+    n_roots = 16
+    k_w = 8
+    logits = np.full((n_roots, 32), -9.0, dtype=np.float32)
+    # Close top-3 logits so stochastic MP-piKL has substantial probability on multiple candidates.
+    logits[:, :3] = np.array([1.05, 1.00, 0.96], dtype=np.float32)
+    prep = {
+        "n_hero": n_roots,
+        "hero_tok_pad128_u16": np.zeros((n_roots, 39, 128), dtype=np.uint16),
+        "hero_events_u32": np.zeros((n_roots, 72), dtype=np.uint32),
+        "hero_event_lens": np.arange(n_roots, dtype=np.int32),
+        "hero_desc_bk": np.zeros((n_roots, 32, 16), dtype=np.int8),
+        "hero_legal_counts": np.full((n_roots,), 3, dtype=np.int32),
+    }
+
+    class _DetExtPool:
+        def get_hero_state_bytes_and_actions(
+            self, _c: int, slots: np.ndarray
+        ) -> tuple[list[bytes], np.ndarray]:
+            n = int(slots.size)
+            return [f"D{i:02d}".encode() for i in range(n)], np.tile(
+                np.arange(32, dtype=np.int32)[None, :], (n, 1)
+            )
+
+    class _DetMext:
+        def sample_conserved_worlds_b1_b2_batch(
+            self, _sp: Any, sb_list: list[bytes], *_a: Any, K: int, **_kw: Any
+        ) -> dict[str, Any]:
+            g = len(sb_list)
+            return {
+                "worlds_4x37": np.zeros((g, K, 4, 37), dtype=np.uint8),
+                "world_valid": np.ones((g, K), dtype=np.uint8),
+                "log_lik_delta": np.zeros((g, K), dtype=np.float32),
+                "raw_riichi_invalid": 0,
+            }
+
+    class _DetPool:
+        def __init__(self) -> None:
+            self.num_slots = 2
+            self.slots: list[dict[str, Any]] = [
+                {
+                    "leaf_util": np.zeros((1,), dtype=np.float32),
+                    "leaf_util4": np.zeros((1, 4), dtype=np.float32),
+                },
+                {},
+            ]
+
+        def load_stage2_wave_ragged(
+            self,
+            sid: int,
+            _sb: list[bytes],
+            w_arr: np.ndarray,
+            _prl: np.ndarray,
+            pca: np.ndarray,
+            **_kw: Any,
+        ) -> int:
+            k_st = int(w_arr.shape[1])
+            n_l = int(pca.size) * k_st
+            cands = np.repeat(pca, k_st)
+            # Candidate 1 has slightly better hero EV (+0.03) and zero opp leakage; candidate 2
+            # has slightly higher hero EV (+0.04) but heavy opp leakage (+0.20) so leakage penalty
+            # makes candidate 1 the exact deterministic argmax mode while pi_final stays soft!
+            lu = np.where(cands == 1, 0.03, np.where(cands == 2, 0.04, 0.0)).astype(np.float32)
+            lu4 = np.zeros((n_l, 4), dtype=np.float32)
+            lu4[:, 0] = lu
+            lu4[cands == 2, 1] = 0.20
+            self.slots[sid] = {
+                "active": np.zeros((n_l,), dtype=np.uint8),
+                "latched": np.ones((n_l,), dtype=np.uint8),
+                "leaf_util": lu,
+                "leaf_util4": lu4,
+                "root_seat": np.zeros((n_l,), dtype=np.int32),
+            }
+            return 0
+
+        def get_slot_views(self, sid: int) -> dict[str, Any]:
+            return self.slots[sid]
+
+    def _run_seed(seed_v: int, *, det: bool) -> tuple[np.ndarray, dict[str, Any]]:
+        cfg = V8SearchConfig(
+            cand_ckpt="a.st",
+            opp_ckpt="b.st",
+            seed=seed_v,
+            k_worlds=k_w,
+            shortlist_m=3,
+            tau=0.025,
+            margin_thr=2.0,
+            mp_pikl_tau=0.08,
+            mp_pikl_leak_weight=0.25,
+            mp_pikl_deterministic=det,
+        )
+        eng = V8SearchEngine(
+            cfg=cfg,
+            mext=_DetMext(),
+            eval_pool=_DetExtPool(),
+            sp=_DetPool(),
+            root_actor_fn=lambda *_a: {
+                "action_logits": logits,
+                "b1_probs": np.full((n_roots, 4, 37), 0.25, dtype=np.float32),
+                "b2_wait_probs": np.full((n_roots, 3, 34), 0.1, dtype=np.float32),
+            },
+            portfolio_infer_params=("p0",),
+            portfolio_rollout_jits=({32: lambda *_a: np.zeros((32,), dtype=np.int32)},),
+            pub_splits={32: (32, 64)},
+            rollout_buckets=(32,),
+            wave_cap=512,
+            u4_payoff=np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32),
+            sharding=None,
+            b2_logit_bias=0.0,
+            is_cpu=True,
+        )
+        return eng.select_cohort_actions(0, prep), eng.telemetry.to_dict()
+
+    # Deterministic mode MUST pick exact argmax_a log p(a) (= candidate 1) identically across seeds!
+    det_acts = []
+    for sd in (101, 202, 303, 404, 505):
+        a_d, td_d = _run_seed(sd, det=True)
+        det_acts.append(a_d.tolist())
+        assert a_d.tolist() == [1] * n_roots
+        assert td_d["mp_pikl_stoch_flips"] == 0
+    assert len({tuple(x) for x in det_acts}) == 1
+
+    # Stochastic default mode preserves sampling variance across seeds!
+    stoch_acts = []
+    total_flips = 0
+    for sd in (101, 202, 303, 404, 505):
+        a_s, td_s = _run_seed(sd, det=False)
+        stoch_acts.append(a_s.tolist())
+        total_flips += int(td_s["mp_pikl_stoch_flips"])
+    assert total_flips > 0
+    assert len({tuple(x) for x in stoch_acts}) >= 2
+
+
+def test_wave143c_per_root_s1_s2_overlap_0ulp_parity() -> None:
+    """Verify per-root S1->S2 overlap (P=1 & P=3, pure-S4W + rank_cube) has 0-ULP parity."""
+    # 1) Direct chunk-invariance proof for `recompress_rank_cube_stage2_survivors_np` with root_seeds_u64.
+    rng = np.random.default_rng(14301)
+    g_cnt, k_prop, k0, k1 = 12, 96, 32, 32
+    w_raw = rng.integers(0, 4, size=(g_cnt, k_prop, 4, 37), dtype=np.uint8)
+    for k_i in range(k_prop):
+        w_raw[:, k_i, 0, 0] = k_i
+    wv_raw = np.ones((g_cnt, k_prop), dtype=np.uint8)
+    p_raw = rng.uniform(0.1, 2.0, size=(g_cnt, k_prop))
+    p_norm = p_raw / np.sum(p_raw, axis=1, keepdims=True)
+    ctrl_all = rng.normal(0.0, 0.4, size=(g_cnt, k_prop, 4))
+    sl_faces = np.tile(np.array([[1, 5, 12, 23]], dtype=np.int32), (g_cnt, 1))
+    surv_cols = np.array([[i % 4, (i + 1) % 4] for i in range(g_cnt)], dtype=np.int32)
+    s2_ctx = {
+        "w_raw": w_raw,
+        "wv_raw": wv_raw,
+        "p_norm": p_norm,
+        "has_mass": np.ones((g_cnt,), dtype=bool),
+        "valid_mask": np.ones((g_cnt, k_prop), dtype=bool),
+        "ctrl_all": ctrl_all,
+        "sl_faces": sl_faces,
+        "k0": k0,
+        "k1": k1,
+        "seed": 0x14301430,
+    }
+    w_full = np.zeros((g_cnt, k0 + k1, 4, 37), dtype=np.uint8)
+    wv_full = np.zeros((g_cnt, k0 + k1), dtype=np.uint8)
+    wt_full = np.zeros((g_cnt, k0 + k1), dtype=np.float64)
+    recompress_rank_cube_stage2_survivors_np(
+        s2_ctx, w_full, wv_full, wt_full, survivor_cols=surv_cols
+    )
+    for chunk_sz in (1, 4):
+        w_ch = np.zeros_like(w_full)
+        wv_ch = np.zeros_like(wv_full)
+        wt_ch = np.zeros_like(wt_full)
+        for off in range(0, g_cnt, chunk_sz):
+            sl_r = list(range(off, min(g_cnt, off + chunk_sz)))
+            recompress_rank_cube_stage2_survivors_np(
+                s2_ctx,
+                w_ch,
+                wv_ch,
+                wt_ch,
+                global_roots=sl_r,
+                local_roots=sl_r,
+                survivor_cols=surv_cols[sl_r],
+            )
+        np.testing.assert_array_equal(w_ch, w_full)
+        np.testing.assert_array_equal(wv_ch, wv_full)
+        np.testing.assert_array_equal(wt_ch, wt_full)
+
+    # 2) End-to-end pure-S4W V8SearchEngine overlap test for BOTH P=1 and P=3 (9-slot fused)
+    #    with `resampler="rank_cube"` + `seq_halving=True`: Stage-2 starts BEFORE Stage-1
+    #    stragglers finish AND produces 0-ULP bit-exact parity vs `per_root_s1_s2_overlap=False`!
+    buckets = (24, 48, 96, 128, 256, 512, 1024, 1536, 2048)
+    wv_e2e = 8
+
+    class _SlicesMext:
+        @staticmethod
+        def flat_part_slices(
+            b: int, b_min: int = 0, wire_version: int = 8
+        ) -> dict[str, tuple[int, int]]:
+            return _mock_soa_flat_part_slices(b, b_min, wire_version)
+
+    layouts = {b: resolve_flat_pub_layout(_SlicesMext(), b, wv_e2e) for b in buckets}
+    pub_splits = {b: (layouts[b].s_ev, layouts[b].tot_w) for b in buckets if layouts[b] is not None}
+
+    n_roots = 10
+    k_prop_e = 96
+    k_w_e = 64
+    bf1 = np.uint16(0x3F80)
+    tok_s4 = np.zeros((n_roots, 39, 128), dtype=np.uint16)
+    tok_s4[:, TOK_MATCH_ROW, TOK_MATCH_COL_IS_SOUTH4_PLUS] = bf1
+    desc_s4 = np.full((n_roots, 32, 16), -1, dtype=np.int8)
+    for r in range(n_roots):
+        for c in range(4):
+            desc_s4[r, c, DESC_COL_KIND] = KIND_DISCARD
+            desc_s4[r, c, DESC_COL_PRIMARY_FACE] = (r * 3 + c) % 34
+            desc_s4[r, c, DESC_COL_PRIMARY_RED] = 0
+    lg_s4 = np.full((n_roots, 32), -9.0, dtype=np.float32)
+    lg_s4[:, :4] = np.array([1.2, 1.0, 0.92, 0.78], dtype=np.float32)
+    prep_s4 = {
+        "n_hero": n_roots,
+        "hero_tok_pad128_u16": tok_s4,
+        "hero_events_u32": np.zeros((n_roots, 72), dtype=np.uint32),
+        "hero_event_lens": np.zeros((n_roots,), dtype=np.int32),
+        "hero_desc_bk": desc_s4,
+        "hero_legal_counts": np.full((n_roots,), 4, dtype=np.int32),
+    }
+
+    rng_p = np.random.default_rng(14302)
+    phys_bank = np.zeros((n_roots, k_prop_e, 3, 4), dtype=np.uint32)
+    for r in range(n_roots):
+        for k_i in range(k_prop_e):
+            if rng_p.random() < 0.35:
+                f_hit = int(desc_s4[r, int(rng_p.integers(0, 4)), DESC_COL_PRIMARY_FACE])
+                if f_hit < 32:
+                    phys_bank[r, k_i, 0, 0] |= np.uint32(1 << f_hit)
+                    phys_bank[r, k_i, 0, 1] |= np.uint32(1 << f_hit)
+                phys_bank[r, k_i, 0, 2] |= np.uint32(1 << 4)
+                phys_bank[r, k_i, 0, 3] = np.uint32(96 << 14)
+
+    class _OverlapExtPool:
+        def get_hero_state_bytes_and_actions(
+            self, _c: int, slots: np.ndarray
+        ) -> tuple[list[bytes], np.ndarray]:
+            n = int(slots.size)
+            return [f"OV{i:02d}".encode() for i in range(n)], np.tile(
+                np.arange(32, dtype=np.int32)[None, :], (n, 1)
+            )
+
+    class _OverlapMext(_SlicesMext):
+        def sample_conserved_worlds_b1_b2_batch(
+            self, _sp: Any, sb_list: list[bytes], *_a: Any, K: int, **_kw: Any
+        ) -> dict[str, Any]:
+            g = len(sb_list)
+            w = np.zeros((g, K, 4, 37), dtype=np.uint8)
+            for r in range(g):
+                for k_i in range(K):
+                    w[r, k_i, 0, 0] = k_i
+                    w[r, k_i, 0, 1] = (r * 17 + k_i * 7) % 251
+            ll = np.sin(np.arange(g * K, dtype=np.float32).reshape(g, K) * 0.37) * 0.4
+            return {
+                "worlds_4x37": w,
+                "world_valid": np.ones((g, K), dtype=np.uint8),
+                "log_lik_delta": ll,
+                "raw_riichi_invalid": 0,
+            }
+
+        def compute_world_physics_batch(
+            self, _sp: Any, sb_in: list[bytes], worlds: np.ndarray, *_a: Any
+        ) -> np.ndarray:
+            gn = len(sb_in)
+            kk = int(worlds.shape[1])
+            out = np.zeros((gn, kk, 3, 4), dtype=np.uint32)
+            for r in range(gn):
+                idx_t = worlds[r, :, 0, 0].astype(np.intp)
+                out[r] = phys_bank[r, idx_t]
+            return out
+
+    class _PerRootDonePool:
+        def __init__(self, n_slots: int) -> None:
+            self.num_slots = n_slots
+            self.slots: list[dict[str, Any]] = [{} for _ in range(n_slots)]
+            self._flat_pub: list[dict[int, np.ndarray]] = [{} for _ in range(n_slots)]
+            self._bucket_cache: list[dict[int, np.ndarray]] = [{} for _ in range(n_slots)]
+            self._cfg_buckets: tuple[int, ...] = ()
+            self.timeline: list[tuple[str, int, int]] = []  # (event, min_kw, n_roots)
+
+        def configure_step_defaults(self, b_in: tuple[int, ...], payoff: Any = None) -> None:
+            del payoff
+            self._cfg_buckets = tuple(int(b) for b in b_in)
+
+        def _write_rows(self, sid: int, st: dict[str, Any], b: int, *, compact: bool) -> np.ndarray:
+            lay = layouts[b]
+            assert lay is not None
+            store = self._bucket_cache[sid] if compact else self._flat_pub[sid]
+            buf = store.get(b)
+            if buf is None:
+                buf = np.zeros((lay.tot_w,), dtype=np.uint32)
+                store[b] = buf
+            buf.fill(0)
+            orig_ids = st["orig_map"][: int(st["n_comp"])]
+            n = int(orig_ids.size)
+            for i in range(n):
+                o = int(orig_ids[i])
+                sig = (
+                    int(st["lane_kw"][o]) * 23
+                    + int(st["lane_root"][o]) * 11
+                    + int(st["lane_cand"][o]) * 5
+                    + int(st["ply"]) * 3
+                    + 1
+                )
+                buf[lay.s_tok + i * 2496] = np.uint32(sig & 0xFFFF)
+                if lay.s_ext >= 0:
+                    buf[lay.s_ext + i * 312] = np.uint32((sig * 3) & 0xFFFF)
+                buf[lay.s_ev + i * lay.w_ev] = np.uint32(sig)
+                buf[lay.s_db + i * 128] = np.uint32(sig)
+                buf[lay.s_meta + i] = np.uint32((sig % 9) + 1)
+                buf[lay.s_meta + b + i] = np.uint32((sig % 4) + 2)
+            if n < b:
+                buf[lay.s_meta + b + n : lay.s_meta + 2 * b] = np.uint32(1)
+            st["cur_buf"] = buf
+            return buf
+
+        def load_stage2_wave_ragged(
+            self,
+            sid: int,
+            sb_w: list[bytes],
+            w_arr: np.ndarray,
+            pair_root_local: np.ndarray,
+            pair_cand_act_id: np.ndarray,
+            **kw: Any,
+        ) -> int:
+            src_kw = np.asarray(kw["src_kw"], dtype=np.int32)
+            copy_idx = np.asarray(kw["copy_idx"], dtype=np.int32)
+            k_w = int(w_arr.shape[1])
+            n_p = int(pair_cand_act_id.size)
+            n_l = n_p * k_w
+            g_w = len(sb_w)
+            min_kw = int(np.min(src_kw)) if src_kw.size > 0 else 0
+            self.timeline.append(("load", min_kw, g_w))
+            lane_sig = np.empty((n_l,), dtype=np.int32)
+            lane_kw = np.empty((n_l,), dtype=np.int32)
+            lane_root = np.empty((n_l,), dtype=np.int32)
+            lane_rl = np.empty((n_l,), dtype=np.int32)
+            lane_cand = np.empty((n_l,), dtype=np.int32)
+            for p_i in range(n_p):
+                rl = int(pair_root_local[p_i])
+                sl = slice(p_i * k_w, (p_i + 1) * k_w)
+                lane_sig[sl] = w_arr[rl, :, 0, 1].astype(np.int32)
+                lane_kw[sl] = src_kw[rl]
+                lane_root[sl] = (copy_idx[rl] >> 18) & 0xFFF
+                lane_rl[sl] = rl
+                lane_cand[sl] = int(pair_cand_act_id[p_i])
+            # Roots 0..7 latch early at ply 2; roots 8..9 are 8-ply S4W stragglers!
+            latch_at = np.where(lane_root < 8, 2, 8).astype(np.int32)
+            root_rem = np.zeros((g_w,), dtype=np.int32)
+            for rl_v in lane_rl.tolist():
+                root_rem[rl_v] += 1
+            init_b = int(kw["active_bucket"])
+            st: dict[str, Any] = {
+                "active": np.ones((n_l,), dtype=np.uint8),
+                "latched": np.zeros((n_l,), dtype=np.uint8),
+                "leaf_util": np.zeros((n_l,), dtype=np.float32),
+                "acc": np.zeros((n_l,), dtype=np.float64),
+                "lane_sig": lane_sig,
+                "lane_kw": lane_kw,
+                "lane_root": lane_root,
+                "lane_rl": lane_rl,
+                "lane_cand": lane_cand,
+                "latch_at": latch_at,
+                "root_rem": root_rem,
+                "done_queue": [],
+                "min_kw": min_kw,
+                "g_w": g_w,
+                "cur_bucket": init_b,
+                "compact_mode": False,
+                "orig_map": np.arange(n_l, dtype=np.int32),
+                "n_comp": n_l,
+                "ply": 0,
+                "cur_buf": None,
+            }
+            self.slots[sid] = st
+            self._write_rows(sid, st, init_b, compact=False)
+            return n_l
+
+        def pack_slot_flat_pub_u32(self, sid: int, bucket: int) -> np.ndarray:
+            st = self.slots[sid]
+            assert int(bucket) == int(st["cur_bucket"])
+            return st["cur_buf"]
+
+        def pop_finished_roots(self, sid: int) -> np.ndarray:
+            st = self.slots[sid]
+            out = np.asarray(st["done_queue"], dtype=np.int32)
+            st["done_queue"] = []
+            return out
+
+        def step_wave_and_pack_pub_fast(
+            self,
+            sid: int,
+            acts: np.ndarray,
+            *,
+            compact_mode: bool = True,
+            actions_are_cand_idx: bool = True,
+            auto_step_forced: bool = True,
+            return_done_roots: bool = False,
+        ) -> tuple[int, int] | tuple[int, int, int]:
+            del compact_mode, actions_are_cand_idx, auto_step_forced
+            st = self.slots[sid]
+            n_comp = int(st["n_comp"])
+            st["ply"] += 1
+            ply = int(st["ply"])
+            newly_done = 0
+            for pub_i in range(n_comp):
+                o = int(st["orig_map"][pub_i])
+                if st["active"][o] == 0:
+                    continue
+                c_b = (
+                    0.45 if st["lane_cand"][o] == 2 else (0.18 if st["lane_cand"][o] == 1 else 0.0)
+                )
+                st["acc"][o] += c_b + 0.001 * float(st["lane_sig"][o]) + 0.01 * float(acts[pub_i])
+                if int(st["latch_at"][o]) <= ply:
+                    st["active"][o] = 0
+                    st["latched"][o] = 1
+                    st["leaf_util"][o] = np.float32(st["acc"][o])
+                    rl = int(st["lane_rl"][o])
+                    st["root_rem"][rl] -= 1
+                    if st["root_rem"][rl] == 0:
+                        st["done_queue"].append(rl)
+                        newly_done += 1
+            n_act = int(np.sum(st["active"] > 0))
+            if n_act <= 0:
+                self.timeline.append(("done", int(st["min_kw"]), int(st["g_w"])))
+                return (0, 0, newly_done) if return_done_roots else (0, 0)
+            b_s = pick_bucket(n_act, self._cfg_buckets)
+            if b_s != int(st["cur_bucket"]):
+                surv_orig = np.array(
+                    [
+                        int(st["orig_map"][i])
+                        for i in range(n_comp)
+                        if st["active"][int(st["orig_map"][i])] > 0
+                    ],
+                    dtype=np.int32,
+                )
+                st["orig_map"] = surv_orig
+                st["n_comp"] = int(surv_orig.size)
+                st["cur_bucket"] = b_s
+                st["compact_mode"] = True
+            self._write_rows(sid, st, b_s, compact=bool(st["compact_mode"]))
+            return (n_act, b_s, newly_done) if return_done_roots else (n_act, b_s)
+
+        def get_slot_views(self, sid: int) -> dict[str, Any]:
+            return self.slots[sid]
+
+    def _eval_soa(m_id: int, fl: np.ndarray, b_i: int) -> np.ndarray:
+        lay = layouts[b_i]
+        assert lay is not None
+        tok0 = fl[lay.s_tok : lay.s_tok + b_i * 2496 : 2496].astype(np.int64)
+        lc = fl[lay.s_meta + b_i : lay.s_meta + 2 * b_i].astype(np.int64)
+        return ((tok0 * 3 + m_id * 11) % np.maximum(lc, 1)).astype(np.int32)
+
+    def _run_ov(
+        n_mod: int, r_ckpts: str, n_sl: int, enable_ov: bool
+    ) -> tuple[np.ndarray, list[np.ndarray], dict[str, Any], _PerRootDonePool, int]:
+        captured_q: list[np.ndarray] = []
+        pool = _PerRootDonePool(n_sl)
+        cfg = V8SearchConfig(
+            cand_ckpt="a.st",
+            opp_ckpt="b.st",
+            rollout_ckpts=r_ckpts,
+            wire_version=wv_e2e,
+            k_worlds=k_w_e,
+            k_prop=k_prop_e,
+            shortlist_m=4,
+            tau=0.025,
+            margin_thr=2.0,
+            max_rollout_ply=12,
+            seq_halving=True,
+            resampler="rank_cube",
+            per_root_s1_s2_overlap=enable_ov,
+            s2_overlap_min_roots_s4w=4,
+            fuse_portfolio_waves=(n_mod > 1),
+        )
+        leg_j = tuple(
+            {b: (lambda _p, f, _m=m, _b=b: _eval_soa(_m, f, _b)) for b in buckets}
+            for m in range(n_mod)
+        )
+        bnd_j = tuple(
+            {b: (lambda f, _m=m, _b=b: _eval_soa(_m, f, _b)) for b in buckets} for m in range(n_mod)
+        )
+        fused_j = (
+            {
+                b: (
+                    lambda u0, u1, u2, _b=b: np.stack(
+                        [_eval_soa(0, u0, _b), _eval_soa(1, u1, _b), _eval_soa(2, u2, _b)],
+                        axis=0,
+                    )
+                )
+                for b in buckets
+            }
+            if n_mod == 3
+            else {}
+        )
+        eng = V8SearchEngine(
+            cfg=cfg,
+            mext=_OverlapMext(),
+            eval_pool=_OverlapExtPool(),
+            sp=pool,
+            root_actor_fn=lambda *_a: {
+                "action_logits": lg_s4,
+                "b1_probs": np.full((n_roots, 4, 37), 0.25, dtype=np.float32),
+                "b2_wait_probs": np.full((n_roots, 3, 34), 0.1, dtype=np.float32),
+            },
+            portfolio_infer_params=tuple(f"p{i}" for i in range(n_mod)),
+            portfolio_rollout_jits=leg_j,
+            portfolio_bound_jits=bnd_j,
+            fused_portfolio_jits=fused_j,
+            pub_splits=pub_splits,
+            rollout_buckets=buckets,
+            wave_cap=2048,
+            u4_payoff=np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32),
+            sharding=None,
+            b2_logit_bias=0.0,
+            is_cpu=True,
+            num_slots=n_sl,
+        )
+        orig_sched = eng._run_wave_scheduler
+
+        def _spy_sched(*a: Any, **kw: Any) -> None:
+            orig_sched(*a, **kw)
+            q_arg = a[6] if len(a) > 6 else kw["q_acc"]
+            captured_q.clear()
+            captured_q.extend(arr.copy() for arr in q_arg)
+
+        eng._run_wave_scheduler = _spy_sched  # type: ignore[method-assign]
+        try:
+            act = eng.select_cohort_actions(0, prep_s4)
+            return act, captured_q, eng.telemetry.to_dict(), pool, eng._per_root_early_harvests
+        finally:
+            eng.close()
+
+    for n_mod, r_ckpts, n_sl in ((1, "", 6), (3, "m0.st,m1.st,m2.st", 9)):
+        act_on, q_on, td_on, pool_on, early_on = _run_ov(n_mod, r_ckpts, n_sl, True)
+        act_off, q_off, td_off, _, early_off = _run_ov(n_mod, r_ckpts, n_sl, False)
+        assert early_on > 0 and early_off == 0
+        s2_loads = [
+            i for i, (ev, mk, _) in enumerate(pool_on.timeline) if ev == "load" and mk >= 32
+        ]
+        s1_dones = [i for i, (ev, mk, _) in enumerate(pool_on.timeline) if ev == "done" and mk < 32]
+        assert s2_loads and s1_dones and min(s2_loads) < min(s1_dones), (
+            f"P={n_mod}: expected S2 overlap before S1 straggler done: {pool_on.timeline}"
+        )
+        np.testing.assert_array_equal(act_on, act_off)
+        assert len(q_on) == len(q_off) == n_roots
+        for qa, qb in zip(q_on, q_off):
+            np.testing.assert_array_equal(qa, qb)
+        for k_int in ("search_overrides", "latched_lanes", "total_lanes", "open_leaf_vgrp_evals"):
+            assert td_on[k_int] == td_off[k_int]
+        for k_flt in ("crn_se", "jensen_gap", "ess_ratio", "latch_frac"):
+            assert td_on[k_flt] == td_off[k_flt]
+
+    # 3) Regression check for active pipeline occupancy (Wave-136A MAJOR #2):
+    #    When 2 waves are active (S4W + E1 concurrently in flight) and only 4 S4W roots finish
+    #    early with s2_overlap_min_roots_s4w=16, active occupancy is 2 (> 1) so Stage-2 MUST NOT
+    #    prematurely flush those 4 roots while E1 is still in flight!
+    n_mix = (
+        12  # roots 0..5 = S4W (4 fast @ ply 2, 2 stragglers @ ply 8); roots 6..11 = E1 (@ ply 5)
+    )
+    tok_mix = np.zeros((n_mix, 39, 128), dtype=np.uint16)
+    tok_mix[:6, TOK_MATCH_ROW, TOK_MATCH_COL_IS_SOUTH4_PLUS] = bf1
+    desc_mix = np.full((n_mix, 32, 16), -1, dtype=np.int8)
+    for r in range(n_mix):
+        for c in range(4):
+            desc_mix[r, c, DESC_COL_KIND] = KIND_DISCARD
+            desc_mix[r, c, DESC_COL_PRIMARY_FACE] = (r * 3 + c) % 34
+            desc_mix[r, c, DESC_COL_PRIMARY_RED] = 0
+    lg_mix = np.full((n_mix, 32), -9.0, dtype=np.float32)
+    lg_mix[:, :4] = np.array([1.2, 1.0, 0.92, 0.78], dtype=np.float32)
+    prep_mix = {
+        "n_hero": n_mix,
+        "hero_tok_pad128_u16": tok_mix,
+        "hero_events_u32": np.zeros((n_mix, 72), dtype=np.uint32),
+        "hero_event_lens": np.zeros((n_mix,), dtype=np.int32),
+        "hero_desc_bk": desc_mix,
+        "hero_legal_counts": np.full((n_mix,), 4, dtype=np.int32),
+    }
+
+    class _OccCheckPool(_PerRootDonePool):
+        def load_stage2_wave_ragged(
+            self,
+            sid: int,
+            sb_w: list[bytes],
+            w_arr: np.ndarray,
+            pair_root_local: np.ndarray,
+            pair_cand_act_id: np.ndarray,
+            **kw: Any,
+        ) -> int:
+            n_l = super().load_stage2_wave_ragged(
+                sid, sb_w, w_arr, pair_root_local, pair_cand_act_id, **kw
+            )
+            st = self.slots[sid]
+            lr = st["lane_root"]
+            # S4W roots 0..3 latch @ ply 2 (4 early roots); S4W 4..5 @ ply 9; E1 6..11 @ ply 5!
+            st["latch_at"] = np.where(lr < 4, 2, np.where(lr < 6, 9, 5)).astype(np.int32)
+            st["is_s4w_tag"] = bool(np.all(lr < 6))
+            self.timeline[-1] = (
+                "load_s4w" if st["is_s4w_tag"] else "load_e1",
+                int(st["min_kw"]),
+                int(st["g_w"]),
+            )
+            return n_l
+
+        def step_wave_and_pack_pub_fast(
+            self,
+            sid: int,
+            acts: np.ndarray,
+            *,
+            compact_mode: bool = True,
+            actions_are_cand_idx: bool = True,
+            auto_step_forced: bool = True,
+            return_done_roots: bool = False,
+        ) -> tuple[int, int] | tuple[int, int, int]:
+            st = self.slots[sid]
+            prev_len = len(self.timeline)
+            res = super().step_wave_and_pack_pub_fast(
+                sid,
+                acts,
+                compact_mode=compact_mode,
+                actions_are_cand_idx=actions_are_cand_idx,
+                auto_step_forced=auto_step_forced,
+                return_done_roots=return_done_roots,
+            )
+            if len(self.timeline) > prev_len and self.timeline[-1][0] == "done":
+                self.timeline[-1] = (
+                    "done_s4w" if st["is_s4w_tag"] else "done_e1",
+                    int(st["min_kw"]),
+                    int(st["g_w"]),
+                )
+            return res
+
+    pool_occ = _OccCheckPool(6)
+    cfg_occ = V8SearchConfig(
+        cand_ckpt="a.st",
+        opp_ckpt="b.st",
+        wire_version=wv_e2e,
+        k_worlds=k_w_e,
+        k_prop=k_prop_e,
+        shortlist_m=4,
+        tau=0.025,
+        margin_thr=2.0,
+        max_rollout_ply=12,
+        seq_halving=True,
+        per_root_s1_s2_overlap=True,
+        s2_overlap_min_roots_s4w=16,
+        s2_overlap_min_roots_e1=32,
+    )
+    eng_occ = V8SearchEngine(
+        cfg=cfg_occ,
+        mext=_OverlapMext(),
+        eval_pool=_OverlapExtPool(),
+        sp=pool_occ,
+        root_actor_fn=lambda *_a: {
+            "action_logits": lg_mix,
+            "b1_probs": np.full((n_mix, 4, 37), 0.25, dtype=np.float32),
+            "b2_wait_probs": np.full((n_mix, 3, 34), 0.1, dtype=np.float32),
+        },
+        portfolio_infer_params=("p0",),
+        portfolio_rollout_jits=({b: (lambda _p, f, _b=b: _eval_soa(0, f, _b)) for b in buckets},),
+        portfolio_bound_jits=({b: (lambda f, _b=b: _eval_soa(0, f, _b)) for b in buckets},),
+        pub_splits=pub_splits,
+        rollout_buckets=buckets,
+        wave_cap=2048,
+        u4_payoff=np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32),
+        sharding=None,
+        b2_logit_bias=0.0,
+        is_cpu=True,
+        num_slots=6,
+    )
+    try:
+        eng_occ.select_cohort_actions(0, prep_mix)
+    finally:
+        eng_occ.close()
+    assert eng_occ._per_root_early_harvests >= 4
+    s4w_s2_loads = [
+        i for i, (ev, mk, _) in enumerate(pool_occ.timeline) if ev == "load_s4w" and mk >= 32
+    ]
+    e1_s1_dones = [
+        i for i, (ev, mk, _) in enumerate(pool_occ.timeline) if ev == "done_e1" and mk < 32
+    ]
+    assert s4w_s2_loads and e1_s1_dones
+    # While E1 Stage 1 is still active (occupancy=2), 4 early S4W roots MUST NOT prematurely flush!
+    assert min(s4w_s2_loads) > min(e1_s1_dones), (
+        f"Premature 4-root S4W flush while E1 was still in flight: {pool_occ.timeline}"
+    )
+
+
+def test_wave143c_merged_mis_1call_and_hard_root_accum_parity() -> None:
+    """Verify 1-call merged Cohort 0+1 MIS (0-ULP) and Hard-Root Accumulator pause/flush parity."""
+    from hydra3_v8.joint_dfa_proposal import derive_joint_root_seed_u64
+
+    # 1) Verify derive_joint_root_seed_u64 exact 64-bit SplitMix64 mixing & distinctness.
+    s_a = derive_joint_root_seed_u64(91000, 0)
+    s_b = derive_joint_root_seed_u64(91000, 1)
+    assert s_a != s_b and 0 <= s_a < (1 << 64) and 0 <= s_b < (1 << 64)
+
+    bf1 = np.uint16(0x3F80)
+
+    def _make_prep(
+        tag: int,
+        n_h: int,
+        hard_rows: tuple[int, ...],
+        s4w_rows: tuple[int, ...],
+        lanes: list[int],
+        *,
+        n_alive: int = 100,
+        n_paused: int = 0,
+    ) -> dict[str, Any]:
+        b_h = 16
+        tok = np.zeros((b_h, 39, 128), dtype=np.uint16)
+        for i in range(n_h):
+            tok[i, 0, 0] = np.uint16(tag * 100 + i + 1)
+            tok[i, 0, 1] = np.uint16(1 if i in hard_rows else 0)
+            if i in s4w_rows:
+                tok[i, TOK_MATCH_ROW, TOK_MATCH_COL_IS_SOUTH4_PLUS] = bf1
+        desc = np.full((b_h, 32, 16), -1, dtype=np.int8)
+        for i in range(n_h):
+            for c in range(4):
+                desc[i, c, DESC_COL_KIND] = KIND_DISCARD
+                desc[i, c, DESC_COL_PRIMARY_FACE] = (tag * 5 + i * 3 + c) % 34
+                desc[i, c, DESC_COL_PRIMARY_RED] = 0
+        lc = np.ones((b_h,), dtype=np.int32)
+        lc[:n_h] = 4
+        return {
+            "n_hero": n_h,
+            "b_hero": b_h,
+            "n_alive": n_alive,
+            "n_paused": n_paused,
+            "hero_nn_lanes": np.asarray(lanes, dtype=np.int32),
+            "hero_tok_pad128_u16": tok,
+            "hero_events_u32": np.zeros((b_h, 72), dtype=np.uint32),
+            "hero_event_lens": np.zeros((b_h,), dtype=np.int32),
+            "hero_desc_bk": desc,
+            "hero_legal_counts": lc,
+        }
+
+    class _MisAccumExtPool:
+        def __init__(self, uid_map: dict[tuple[int, int], int] | None = None) -> None:
+            self.uid_map = uid_map or {}
+
+        def get_hero_state_bytes_and_actions(
+            self, cohort: int, slots: np.ndarray
+        ) -> tuple[list[bytes], np.ndarray]:
+            sb = [f"M{int(cohort)}_{int(s):02d}".encode() for s in slots.tolist()]
+            # Non-trivial cand_idx -> mahcu_action_id map to verify exact unpause action mapping!
+            aids = np.zeros((len(sb), 32), dtype=np.int32)
+            for i, s in enumerate(slots.tolist()):
+                aids[i] = 100 + int(cohort) * 50 + int(s) * 4 + np.arange(32, dtype=np.int32)
+            return sb, aids
+
+        def get_hero_root_uids(self, cohort: int, slots: np.ndarray) -> np.ndarray:
+            return np.asarray(
+                [
+                    self.uid_map.get((int(cohort), int(s)), (int(cohort) + 1) * 1000 + int(s))
+                    for s in slots.tolist()
+                ],
+                dtype=np.uint64,
+            )
+
+    class _MisMext:
+        def __init__(self) -> None:
+            self.mis_calls = 0
+
+        def sample_defensive_mis_worlds_batch(
+            self,
+            _sp: Any,
+            sb_list: list[bytes],
+            _b1: Any,
+            _b2: Any,
+            _sl: Any,
+            *,
+            k_ordinary: int,
+            k_marked_ron: int,
+            k_marked_hv: int,
+            seed: int,
+            root_seeds_u64: np.ndarray | None = None,
+            **_kw: Any,
+        ) -> dict[str, Any]:
+            self.mis_calls += 1
+            g = len(sb_list)
+            k_tot = int(k_ordinary) + int(k_marked_ron) + int(k_marked_hv)
+            worlds = np.zeros((g, k_tot, 4, 37), dtype=np.uint8)
+            lw = np.zeros((g, k_tot), dtype=np.float64)
+            for i in range(g):
+                r_sd = (
+                    int(root_seeds_u64[i])
+                    if root_seeds_u64 is not None
+                    else derive_joint_root_seed_u64(int(seed), i)
+                )
+                rng_r = np.random.default_rng(r_sd)
+                worlds[i] = rng_r.integers(0, 4, size=(k_tot, 4, 37), dtype=np.uint8)
+                lw[i] = rng_r.normal(0.0, 0.3, size=(k_tot,))
+            return {
+                "worlds_4x37": worlds,
+                "world_valid": np.ones((g, k_tot), dtype=np.uint8),
+                "log_w_mis_f64": lw,
+                "log_w_base_f64": lw,
+                "branch_id_u8": np.zeros((g, k_tot), dtype=np.uint8),
+                "in_e_u8": np.zeros((g, k_tot), dtype=np.uint8),
+                "in_v_u8": np.zeros((g, k_tot), dtype=np.uint8),
+                "p_e_f64": np.full((g,), 0.1, dtype=np.float64),
+                "p_v_f64": np.full((g,), 0.02, dtype=np.float64),
+                "target_seat_i32": np.zeros((g,), dtype=np.int32),
+                "dead_end_count": 0,
+                "fallback_count": 0,
+                "raw_riichi_invalid": 0,
+            }
+
+        def compute_world_physics_batch(
+            self, _sp: Any, sb_in: list[bytes], worlds: np.ndarray, *_a: Any
+        ) -> np.ndarray:
+            return np.zeros((len(sb_in), int(worlds.shape[1]), 3, 4), dtype=np.uint32)
+
+    class _MisPool:
+        def __init__(self) -> None:
+            self.num_slots = 4
+            self.slots: list[dict[str, Any]] = [{} for _ in range(4)]
+
+        def load_stage2_wave_ragged(
+            self,
+            sid: int,
+            _sb: list[bytes],
+            w_arr: np.ndarray,
+            pair_root_local: np.ndarray,
+            pair_cand_act_id: np.ndarray,
+            **kw: Any,
+        ) -> int:
+            k_w = int(w_arr.shape[1])
+            n_p = int(pair_cand_act_id.size)
+            n_l = n_p * k_w
+            lu = np.empty((n_l,), dtype=np.float32)
+            src_kw = np.asarray(kw["src_kw"], dtype=np.int32)
+            for p_i in range(n_p):
+                rl = int(pair_root_local[p_i])
+                ca = int(pair_cand_act_id[p_i])
+                for k_i in range(k_w):
+                    w_sig = int(np.sum(w_arr[rl, k_i, 0, :6]))
+                    # Deterministic Q function of (world bytes, cand mahcu action id, src_kw).
+                    lu[p_i * k_w + k_i] = np.float32(
+                        0.15 * math.sin(float((w_sig * 13 + ca * 7 + int(src_kw[rl, k_i])) % 97))
+                        + (0.25 if (ca % 4) == 2 else 0.0)
+                    )
+            self.slots[sid] = {
+                "active": np.zeros((n_l,), dtype=np.uint8),
+                "latched": np.ones((n_l,), dtype=np.uint8),
+                "leaf_util": lu,
+            }
+            return 0
+
+        def get_slot_views(self, sid: int) -> dict[str, Any]:
+            return self.slots[sid]
+
+    def _root_fn(tok: np.ndarray, *_a: Any) -> dict[str, Any]:
+        b = int(tok.shape[0])
+        lg = np.full((b, 32), -9.0, dtype=np.float32)
+        for i in range(b):
+            if int(tok[i, 0, 1]) > 0:
+                lg[i, :4] = [1.05, 1.00, 0.92, 0.80]
+            else:
+                # Easy root: huge margin -> stays on blueprint action 0!
+                lg[i, :4] = [6.0, 0.0, -1.0, -2.0]
+        return {
+            "action_logits": lg,
+            "b1_probs": np.full((b, 4, 37), 0.25, dtype=np.float32),
+            "b2_wait_probs": np.full((b, 3, 34), 0.1, dtype=np.float32),
+        }
+
+    # Part A: 1-call merged Cohort 0+1 defensive_mis matches 2 separate calls 0-ULP!
+    p0 = _make_prep(1, 4, (0, 2), (2,), [10, 11, 12, 13])
+    p1 = _make_prep(2, 4, (1, 3), (3,), [20, 21, 22, 23])
+
+    def _mk_eng(
+        *,
+        accum_min: int = 0,
+        accum_max_t: int = 3,
+        uid_map: dict[tuple[int, int], int] | None = None,
+    ) -> tuple[V8SearchEngine, _MisMext, _MisAccumExtPool]:
+        mx = _MisMext()
+        ep = _MisAccumExtPool(uid_map)
+        cfg = V8SearchConfig(
+            cand_ckpt="a.st",
+            opp_ckpt="b.st",
+            seed=91000,
+            k_worlds=16,
+            k_prop=16,
+            shortlist_m=4,
+            tau=0.025,
+            margin_thr=2.0,
+            proposal_mode="defensive_mis",
+            hard_root_accum_min=accum_min,
+            hard_root_accum_max_ticks=accum_max_t,
+        )
+        eng = V8SearchEngine(
+            cfg=cfg,
+            mext=mx,
+            eval_pool=ep,
+            sp=_MisPool(),
+            root_actor_fn=_root_fn,
+            portfolio_infer_params=("p0",),
+            portfolio_rollout_jits=({64: lambda *_a: np.zeros((64,), dtype=np.int32)},),
+            pub_splits={64: (64, 128)},
+            rollout_buckets=(64,),
+            wave_cap=512,
+            u4_payoff=np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32),
+            sharding=None,
+            b2_logit_bias=0.0,
+            is_cpu=True,
+            hero_buckets=(16, 32),
+            batch_merged_cohort_prep=True,
+        )
+        return eng, mx, ep
+
+    eng_sep, mx_sep, _ = _mk_eng()
+    out_sep = [eng_sep.select_cohort_actions(0, p0), eng_sep.select_cohort_actions(1, p1)]
+    eng_mrg, mx_mrg, _ = _mk_eng()
+    out_mrg = eng_mrg.select_merged_cohort_actions([(0, p0), (1, p1)])
+    assert mx_sep.mis_calls == 2 and mx_mrg.mis_calls == 1
+    assert eng_mrg._mis_1call_merges == 1
+    for a_s, a_m in zip(out_sep, out_mrg):
+        np.testing.assert_array_equal(a_m, a_s)
+    assert eng_sep.hard_root_accum_enabled is False
+
+    # Part B: Hard-Root Accumulator pause/flush + flush_pending_hard_actions + anti-deadlock!
+    # Tick 1: 2 E1 hard roots (c0 slot 0 lane 10, c1 slot 1 lane 21) + 1 S4W (c0 slot 2 lane 12).
+    # Tick 2: 2 E1 hard roots (c0 slot 1 lane 14, c1 slot 0 lane 24) + 1 S4W (c1 slot 2 lane 26).
+    uid_map = {
+        (0, 0): 70001,
+        (1, 1): 70002,
+        (0, 2): 70003,
+        (0, 1): 70004,
+        (1, 0): 70005,
+        (1, 2): 70006,
+    }
+    t1_p0 = _make_prep(1, 4, (0, 2), (2,), [10, 11, 12, 13], n_alive=40, n_paused=0)
+    t1_p1 = _make_prep(2, 4, (1,), (), [20, 21, 22, 23], n_alive=40, n_paused=0)
+    t2_p0 = _make_prep(3, 4, (1,), (), [15, 14, 16, 17], n_alive=40, n_paused=2)
+    t2_p1 = _make_prep(4, 4, (0, 2), (2,), [24, 25, 26, 27], n_alive=40, n_paused=1)
+
+    eng_acc, mx_acc, ep_acc = _mk_eng(accum_min=4, accum_max_t=3, uid_map=uid_map)
+    assert eng_acc.hard_root_accum_enabled is True
+    # Tick 1: < 4 E1 and < 4 S4W -> all 3 hard roots pause (-1), easy roots resolve!
+    acts_t1, unp_t1 = eng_acc.step_or_accumulate_merged([(0, t1_p0), (1, t1_p1)])
+    assert unp_t1 == {}
+    assert int(acts_t1[0][0]) == -1 and int(acts_t1[0][2]) == -1 and int(acts_t1[1][1]) == -1
+    assert int(acts_t1[0][1]) == 0 and int(acts_t1[0][3]) == 0 and int(acts_t1[1][0]) == 0
+    assert mx_acc.mis_calls == 0
+
+    # Tick 2: E1 hits 4 -> E1 flushes (1 unified MIS call); S4W at 2 < 4 -> stays paused!
+    acts_t2, unp_t2 = eng_acc.step_or_accumulate_merged([(0, t2_p0), (1, t2_p1)])
+    assert mx_acc.mis_calls == 1
+    assert int(acts_t2[0][1]) >= 0 and int(acts_t2[1][0]) >= 0  # current-tick E1 resolved inline!
+    assert int(acts_t2[1][2]) == -1  # current-tick S4W stays paused!
+    assert set(unp_t2.keys()) == {0, 1}
+    assert unp_t2[0][0].tolist() == [10] and unp_t2[1][0].tolist() == [21]
+
+    # Final flush empties remaining 2 S4W roots (c0 lane 12, c1 lane 26) and clears buffers!
+    unp_fin = eng_acc.flush_pending_hard_actions()
+    assert mx_acc.mis_calls == 2
+    assert set(unp_fin.keys()) == {0, 1}
+    assert unp_fin[0][0].tolist() == [12] and unp_fin[1][0].tolist() == [26]
+    assert len(eng_acc._accum_buf_e1) == 0 and len(eng_acc._accum_buf_s4w) == 0
+    assert eng_acc.flush_pending_hard_actions() == {}
+
+    # Verify 0-ULP bit-exact parity vs immediate `force_flush=True` on every single root!
+    eng_imm, _, _ = _mk_eng(accum_min=4, accum_max_t=3, uid_map=uid_map)
+    imm_t1, imm_u1 = eng_imm.step_or_accumulate_merged([(0, t1_p0), (1, t1_p1)], force_flush=True)
+    imm_t2, imm_u2 = eng_imm.step_or_accumulate_merged([(0, t2_p0), (1, t2_p1)], force_flush=True)
+    assert imm_u1 == {} and imm_u2 == {}
+    # Inline Tick-2 E1 actions match 0-ULP:
+    assert int(acts_t2[0][1]) == int(imm_t2[0][1])
+    assert int(acts_t2[1][0]) == int(imm_t2[1][0])
+    # Unpaused mahcu action IDs match exact aids[imm_cand] 0-ULP!
+    _, aids_c0 = ep_acc.get_hero_state_bytes_and_actions(0, np.array([0, 2], dtype=np.int32))
+    _, aids_c1 = ep_acc.get_hero_state_bytes_and_actions(1, np.array([1, 2], dtype=np.int32))
+    assert int(unp_t2[0][1][0]) == int(aids_c0[0, int(imm_t1[0][0])])
+    assert int(unp_t2[1][1][0]) == int(aids_c1[0, int(imm_t1[1][1])])
+    assert int(unp_fin[0][1][0]) == int(aids_c0[1, int(imm_t1[0][2])])
+    assert int(unp_fin[1][1][0]) == int(aids_c1[1, int(imm_t2[1][2])])
+
+    # Anti-deadlock check: when `n_unpaused_rem <= 0`, step_or_accumulate_merged flushes immediately!
+    eng_dl, _, _ = _mk_eng(accum_min=48, accum_max_t=8, uid_map=uid_map)
+    dl_prep = _make_prep(5, 2, (0, 1), (), [30, 31], n_alive=2, n_paused=0)
+    dl_acts, dl_unp = eng_dl.step_or_accumulate_merged([(0, dl_prep)])
+    assert dl_unp == {} and bool(np.all(dl_acts[0] >= 0))
+    assert len(eng_dl._accum_buf_e1) == 0 and len(eng_dl._accum_buf_s4w) == 0
+
+    # Part C (Wave-136A MAJOR #1 regression): `rank_cube` + `seq_halving` accumulator flush
+    # MUST use invariant `base_seed_flush = cfg.seed` (NEVER `root_seeds_batch[0]`), so flushing
+    # `[0, 1, 2, 3]` together vs `[0, 1]` + `[2, 3]` separately produces 0-ULP identical worlds
+    # AND actions across both Stage 0 and Stage 2!
+    rc_uids = {(0, 0): 88001, (0, 1): 88002, (1, 0): 88003, (1, 1): 88004}
+    rc_p0 = _make_prep(6, 2, (0, 1), (), [40, 41], n_alive=40, n_paused=0)
+    rc_p1 = _make_prep(7, 2, (0, 1), (), [50, 51], n_alive=40, n_paused=0)
+    rc_recorded_worlds: dict[int, np.ndarray] = {}
+
+    class _RcCapturePool(_MisPool):
+        def load_stage2_wave_ragged(
+            self,
+            sid: int,
+            sb_w: list[bytes],
+            w_arr: np.ndarray,
+            pair_root_local: np.ndarray,
+            pair_cand_act_id: np.ndarray,
+            **kw: Any,
+        ) -> int:
+            src_kw = np.asarray(kw["src_kw"], dtype=np.int32)
+            copy_idx = np.asarray(kw["copy_idx"], dtype=np.int32)
+            min_kw = int(np.min(src_kw)) if src_kw.size > 0 else 0
+            for rl in range(len(sb_w)):
+                key_rc = (int(copy_idx[rl, 0]) << 8) | min_kw
+                rc_recorded_worlds[key_rc] = w_arr[rl].copy()
+            return super().load_stage2_wave_ragged(
+                sid, sb_w, w_arr, pair_root_local, pair_cand_act_id, **kw
+            )
+
+    def _mk_rc_eng(accum_min_v: int) -> V8SearchEngine:
+        cfg_rc = V8SearchConfig(
+            cand_ckpt="a.st",
+            opp_ckpt="b.st",
+            seed=91000,
+            k_worlds=32,
+            k_prop=64,
+            shortlist_m=4,
+            tau=0.025,
+            margin_thr=2.0,
+            seq_halving=True,
+            proposal_mode="defensive_mis",
+            resampler="rank_cube",
+            hard_root_accum_min=accum_min_v,
+            hard_root_accum_max_ticks=8,
+        )
+        return V8SearchEngine(
+            cfg=cfg_rc,
+            mext=_MisMext(),
+            eval_pool=_MisAccumExtPool(rc_uids),
+            sp=_RcCapturePool(),
+            root_actor_fn=_root_fn,
+            portfolio_infer_params=("p0",),
+            portfolio_rollout_jits=({256: lambda *_a: np.zeros((256,), dtype=np.int32)},),
+            pub_splits={256: (256, 512)},
+            rollout_buckets=(256,),
+            wave_cap=512,
+            u4_payoff=np.array([1.0, 0.6, 0.0, -1.2], dtype=np.float32),
+            sharding=None,
+            b2_logit_bias=0.0,
+            is_cpu=True,
+            hero_buckets=(16, 32),
+            batch_merged_cohort_prep=True,
+        )
+
+    rc_recorded_worlds.clear()
+    eng_rc_all = _mk_rc_eng(4)
+    rc_all_acts, rc_all_unp = eng_rc_all.step_or_accumulate_merged(
+        [(0, rc_p0), (1, rc_p1)], force_flush=True
+    )
+    assert rc_all_unp == {}
+    worlds_all_4 = dict(rc_recorded_worlds)
+
+    rc_recorded_worlds.clear()
+    eng_rc_split = _mk_rc_eng(2)
+    rc_s0_acts, rc_s0_unp = eng_rc_split.step_or_accumulate_merged([(0, rc_p0)], force_flush=True)
+    rc_s1_acts, rc_s1_unp = eng_rc_split.step_or_accumulate_merged([(1, rc_p1)], force_flush=True)
+    assert rc_s0_unp == {} and rc_s1_unp == {}
+    worlds_split_2x2 = dict(rc_recorded_worlds)
+
+    np.testing.assert_array_equal(rc_all_acts[0], rc_s0_acts[0])
+    np.testing.assert_array_equal(rc_all_acts[1], rc_s1_acts[0])
+    assert set(worlds_all_4.keys()) == set(worlds_split_2x2.keys())
+    assert len(worlds_all_4) == 8  # 4 roots x 2 SeqHalving stages (Stage 0 + Stage 2)!
+    for k_rc, w_all_rc in worlds_all_4.items():
+        np.testing.assert_array_equal(w_all_rc, worlds_split_2x2[k_rc])
+
+
 def main() -> int:
     tests = (
         test_god_equation_arithmetic_kl_anchor_crn_and_strategy_fusion,
@@ -12528,6 +13635,9 @@ def main() -> int:
         test_wave120a_win3c_single_buffer_u32_rollout_jit_0ulp_parity,
         test_wave136d_3v1_anti_gridlock_mp_pikl_margin_gate_ggse,
         test_wave141b_fused_p3_single_jit_and_const_args_parity,
+        test_wave143c_mp_pikl_deterministic_mode_vs_sampled,
+        test_wave143c_per_root_s1_s2_overlap_0ulp_parity,
+        test_wave143c_merged_mis_1call_and_hard_root_accum_parity,
     )
     for fn in tests:
         fn()

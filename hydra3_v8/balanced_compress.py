@@ -118,6 +118,8 @@ def _try_cpp_rank_cube_batch(
     rank_cap_mode: bool,
     rm: np.ndarray | None,
     p_k: int,
+    *,
+    root_seeds_u64: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray] | None:
     """Dispatch eligible box-split batch compression to C++23 `rank_cube_compress_batch`."""
     d_in = int(phi_arr.shape[2])
@@ -141,6 +143,25 @@ def _try_cpp_rank_cube_batch(
     phi_c = np.ascontiguousarray(phi_arr, dtype=np.float64)
     vm_c = np.ascontiguousarray(vm, dtype=np.bool_) if vm is not None else None
     rm_c = np.ascontiguousarray(rm, dtype=np.bool_) if rm is not None else None
+    if root_seeds_u64 is not None:
+        rs_c = np.ascontiguousarray(root_seeds_u64, dtype=np.uint64)
+        try:
+            out = cpp_fn(
+                p_c,
+                phi_c,
+                vm_c,
+                rm_c,
+                k_tgt,
+                bool(rank_cap_mode),
+                p_k,
+                float(tol),
+                cpp_seed,
+                0,
+                root_seeds_u64=rs_c,
+            )
+            return out["indices"], out["weights"]
+        except TypeError:
+            return None
     out = cpp_fn(
         p_c,
         phi_c,
@@ -3811,6 +3832,7 @@ def randomized_moment_compress_batch(
     rank_cap_mode: bool = False,
     rare_mask: np.ndarray | None = None,
     prefix_k: int = 16,
+    root_seeds_u64: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Batched randomized moment-preserving compression over `[G, K]` distributions.
 
@@ -3860,9 +3882,25 @@ def randomized_moment_compress_batch(
         vm = np.asarray(valid_mask, dtype=bool)
         if vm.shape != (g_sz, k_in):
             raise ValueError(f"valid_mask must have shape ({g_sz}, {k_in}), got {vm.shape}")
+    rs_u64: np.ndarray | None = None
+    if root_seeds_u64 is not None:
+        rs_u64 = np.ascontiguousarray(root_seeds_u64, dtype=np.uint64)
+        if rs_u64.ndim != 1 or int(rs_u64.shape[0]) != g_sz:
+            raise ValueError(f"root_seeds_u64 must have shape ({g_sz},), got {rs_u64.shape}")
 
     cpp_res = _try_cpp_rank_cube_batch(
-        p_arr, phi_arr, k_tgt, gen, ret_m, tol, vm, box_split, rank_cap_mode, rm, p_k
+        p_arr,
+        phi_arr,
+        k_tgt,
+        gen,
+        ret_m,
+        tol,
+        vm,
+        box_split,
+        rank_cap_mode,
+        rm,
+        p_k,
+        root_seeds_u64=rs_u64,
     )
     if cpp_res is not None:
         return cpp_res
@@ -3876,6 +3914,30 @@ def randomized_moment_compress_batch(
     p_norm = np.where(has_mass[:, None], p_pos / np.maximum(row_sums[:, None], 1.0e-300), 0.0)
     n_act = np.sum(p_norm > _ZERO_SNAP_EPS, axis=1)
     phi_eff = _prepare_batch_phi(phi_arr, vm, tol)
+    if rs_u64 is not None:
+        out_idx_r = np.zeros((g_sz, k_tgt), dtype=np.int32)
+        out_w_r = np.zeros((g_sz, k_tgt), dtype=np.float64)
+        for g in range(g_sz):
+            sl_g = slice(g, g + 1)
+            gen_g = np.random.default_rng(int(rs_u64[g]))
+            oi_g, ow_g = _randomized_moment_compress_batch_prepared(
+                p_norm[sl_g],
+                has_mass[sl_g],
+                n_act[sl_g],
+                phi_eff[sl_g],
+                k_tgt,
+                gen_g,
+                ret_m,
+                tol,
+                None if vm is None else vm[sl_g],
+                box_split,
+                rank_cap_mode=rank_cap_mode,
+                rare_mask=None if rm is None else rm[sl_g],
+                prefix_k=p_k,
+            )
+            out_idx_r[g] = oi_g[0]
+            out_w_r[g] = ow_g[0]
+        return out_idx_r, out_w_r
     return _randomized_moment_compress_batch_prepared(
         p_norm,
         has_mass,
@@ -4360,6 +4422,7 @@ def compress_worlds_two_stage_np(
     stage0_only: bool = False,
     rare_mask: np.ndarray | None = None,
     prefix_k: int = 16,
+    root_seeds_u64: np.ndarray | None = None,
 ) -> TwoStageCompressionResult:
     """Produce two independent randomized moment-preserving compressions (`Stage 0` + `Stage 1`).
 
@@ -4481,13 +4544,55 @@ def compress_worlds_two_stage_np(
     p_norm = np.where(has_mass[:, None], p_eff / np.maximum(row_sums[:, None], 1.0e-300), 0.0)
     n_act = np.sum(p_norm > _ZERO_SNAP_EPS, axis=1)
 
+    rs0_u64: np.ndarray | None = None
+    rs1_u64: np.ndarray | None = None
+    if root_seeds_u64 is not None:
+        rs0_u64 = np.ascontiguousarray(root_seeds_u64, dtype=np.uint64)
+        if rs0_u64.ndim != 1 or int(rs0_u64.shape[0]) != g_sz:
+            raise ValueError(f"root_seeds_u64 must have shape ({g_sz},), got {rs0_u64.shape}")
+        rs1_u64 = np.ascontiguousarray(rs0_u64 ^ np.uint64(0x9E3779B97F4A7C15), dtype=np.uint64)
+
     cpp0 = _try_cpp_rank_cube_batch(
-        p_norm, phi_in, k0, rng0, ret_m, tol, valid, box_split, rank_cap_mode, rm, p_k
+        p_norm,
+        phi_in,
+        k0,
+        rng0,
+        ret_m,
+        tol,
+        valid,
+        box_split,
+        rank_cap_mode,
+        rm,
+        p_k,
+        root_seeds_u64=rs0_u64,
     )
     phi_eff0: np.ndarray | None = None
     het_cache0: dict[int, np.ndarray] | None = None
     if cpp0 is not None:
         idx0, w0 = cpp0
+    elif rs0_u64 is not None:
+        phi_eff0 = _prepare_batch_phi(phi_in, valid, tol)
+        idx0 = np.zeros((g_sz, k0), dtype=np.int32)
+        w0 = np.zeros((g_sz, k0), dtype=np.float64)
+        for g in range(g_sz):
+            sl_g = slice(g, g + 1)
+            oi_g, ow_g = _randomized_moment_compress_batch_prepared(
+                p_norm[sl_g],
+                has_mass[sl_g],
+                n_act[sl_g],
+                phi_eff0[sl_g],
+                k0,
+                np.random.default_rng(int(rs0_u64[g])),
+                ret_m,
+                tol,
+                valid[sl_g],
+                box_split,
+                rank_cap_mode=rank_cap_mode,
+                rare_mask=None if rm is None else rm[sl_g],
+                prefix_k=p_k,
+            )
+            idx0[g] = oi_g[0]
+            w0[g] = ow_g[0]
     else:
         phi_eff0 = _prepare_batch_phi(phi_in, valid, tol)
         het_cache0 = None if (stage0_only or phi1_in is not None) else {}
@@ -4533,10 +4638,49 @@ def compress_worlds_two_stage_np(
     else:
         phi1_src = phi1_in if phi1_in is not None else phi_in
         cpp1 = _try_cpp_rank_cube_batch(
-            p_norm, phi1_src, k1, rng1, ret_m, tol, valid, box_split, rank_cap_mode, rm, p_k
+            p_norm,
+            phi1_src,
+            k1,
+            rng1,
+            ret_m,
+            tol,
+            valid,
+            box_split,
+            rank_cap_mode,
+            rm,
+            p_k,
+            root_seeds_u64=rs1_u64,
         )
         if cpp1 is not None:
             idx1, w1 = cpp1
+        elif rs1_u64 is not None:
+            if phi1_in is not None:
+                phi_eff1 = _prepare_batch_phi(phi1_in, valid, tol)
+            else:
+                if phi_eff0 is None:
+                    phi_eff0 = _prepare_batch_phi(phi_in, valid, tol)
+                phi_eff1 = phi_eff0
+            idx1 = np.zeros((g_sz, k1), dtype=np.int32)
+            w1 = np.zeros((g_sz, k1), dtype=np.float64)
+            for g in range(g_sz):
+                sl_g = slice(g, g + 1)
+                oi_g, ow_g = _randomized_moment_compress_batch_prepared(
+                    p_norm[sl_g],
+                    has_mass[sl_g],
+                    n_act[sl_g],
+                    phi_eff1[sl_g],
+                    k1,
+                    np.random.default_rng(int(rs1_u64[g])),
+                    ret_m,
+                    tol,
+                    valid[sl_g],
+                    box_split,
+                    rank_cap_mode=rank_cap_mode,
+                    rare_mask=None if rm is None else rm[sl_g],
+                    prefix_k=p_k,
+                )
+                idx1[g] = oi_g[0]
+                w1[g] = ow_g[0]
         else:
             if phi1_in is not None:
                 phi_eff1 = _prepare_batch_phi(phi1_in, valid, tol)

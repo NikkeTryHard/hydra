@@ -26,6 +26,7 @@ os.environ.setdefault("JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS", "1")
 
 from hydra3_v8.joint_dfa_proposal import (
     VALID_JOINT_DFA_MODES,
+    derive_joint_root_seed_u64,
     load_lpl_calibration_cached,
     resolve_proposal_mode,
     resolve_resampler,
@@ -774,6 +775,7 @@ def cube_compress_two_stage_packed_np(
     stage2_ctx_out: dict[str, Any] | None = None,
     residual_cv_ctx_out: dict[str, Any] | None = None,
     stage0_only: bool = False,
+    root_uids: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Run two-stage `K_prop -> k0 + k1` moment-preserving compression and pack `[G, k_w]`."""
     from hydra3_v8.balanced_compress import (
@@ -813,6 +815,16 @@ def cube_compress_two_stage_packed_np(
                 payoff=payoff,
             )
     seed_cube = (int(seed_u64) ^ 0x43554245) & ((1 << 64) - 1)
+    ruids_arr: np.ndarray | None = None
+    cube_rs0: np.ndarray | None = None
+    if root_uids is not None:
+        ruids_arr = np.ascontiguousarray(root_uids, dtype=np.uint64).reshape(-1)
+        if int(ruids_arr.shape[0]) != g_cnt:
+            raise ValueError(f"root_uids length {int(ruids_arr.shape[0])} != G={g_cnt}")
+        cube_rs0 = np.array(
+            [derive_joint_root_seed_u64(seed_cube, int(u)) for u in ruids_arr.tolist()],
+            dtype=np.uint64,
+        )
     res = compress_worlds_two_stage_np(
         w_raw,
         wv_raw,
@@ -825,6 +837,7 @@ def cube_compress_two_stage_packed_np(
         box_split=True,
         rank_cap_mode=bool(rank_cap_mode),
         stage0_only=bool(stage0_only),
+        root_seeds_u64=cube_rs0,
     )
     if telemetry is not None and hasattr(telemetry, "cube_ess_roots"):
         ess_slot0 = res.ess_slot_stage0
@@ -858,6 +871,8 @@ def cube_compress_two_stage_packed_np(
                 s2_payload["stage1_deferred"] = True
                 s2_payload["phi_stage1"] = phi
                 s2_payload["seed_stage1"] = seed_cube
+            if ruids_arr is not None:
+                s2_payload["root_uids"] = ruids_arr
             stage2_ctx_out.update(s2_payload)
         if need_cv and residual_cv_ctx_out is not None:
             sel_idx = np.concatenate([res.idx_stage0, res.idx_stage1], axis=1)
@@ -990,22 +1005,30 @@ def complete_deferred_rank_cube_stage1_np(
         z = np.zeros((0,), dtype=np.float64)
         return z, z.copy()
 
-    if len(l_idx) == g_ctx and l_idx == list(range(g_ctx)):
-        eff_seed = seed_s1
-    else:
-        eff_seed = (
-            seed_s1 ^ (int(l_idx[0]) * 0x9E3779B97F4A7C15) ^ (len(l_idx) * 0xBF58476D1CE4E5B9)
-        ) & ((1 << 64) - 1)
-    rng1 = np.random.default_rng(np.random.SeedSequence(eff_seed).spawn(2)[1])
+    # Derive per-root Stage-1 seed solely from `(seed_s1, root_uid_or_local_idx)` (never
+    # `len(l_idx)` or chunk offset) for 0-ULP invariance across chunked per-root flushes.
+    ruids_ctx = stage2_ctx.get("root_uids")
+    seed_s1_base = (seed_s1 ^ 0x535441474531) & ((1 << 64) - 1)
+    root_seeds_s1 = np.array(
+        [
+            derive_joint_root_seed_u64(
+                seed_s1_base,
+                int(ruids_ctx[li]) if ruids_ctx is not None else int(li),
+            )
+            for li in l_idx
+        ],
+        dtype=np.uint64,
+    )
     l_arr = np.asarray(l_idx, dtype=np.intp)
     idx1, w1 = randomized_moment_compress_batch(
         p_norm[l_arr],
         phi_s1[l_arr],
         k1,
-        rng=rng1,
+        seed=seed_s1_base,
         valid_mask=valid_mask[l_arr],
         box_split=True,
         rank_cap_mode=True,
+        root_seeds_u64=root_seeds_s1,
     )
     return _write_stage1_compressed_slice_np(
         w_raw=w_raw,
@@ -1113,21 +1136,29 @@ def recompress_rank_cube_stage2_survivors_np(
                     if 0 <= col < m_sl:
                         phi_pair[i, :, 0] += sign * ctrl_all[li, :, col]
 
-    if len(l_idx) == g_ctx and l_idx == list(range(g_ctx)):
-        eff_seed = seed_s2
-    else:
-        eff_seed = (
-            seed_s2 ^ (int(l_idx[0]) * 0x9E3779B97F4A7C15) ^ (len(l_idx) * 0xBF58476D1CE4E5B9)
-        ) & ((1 << 64) - 1)
+    # Derive per-root Stage-2 seed solely from `(seed_s2, root_uid_or_local_idx)` (never
+    # `len(l_idx)` or chunk offset) for 0-ULP parity across chunked per-root S1->S2 overlap.
+    ruids_ctx = stage2_ctx.get("root_uids")
+    root_seeds_s2 = np.array(
+        [
+            derive_joint_root_seed_u64(
+                seed_s2,
+                int(ruids_ctx[li]) if ruids_ctx is not None else int(li),
+            )
+            for li in l_idx
+        ],
+        dtype=np.uint64,
+    )
     l_arr = np.asarray(l_idx, dtype=np.intp)
     idx1, w1 = randomized_moment_compress_batch(
         p_norm[l_arr],
         phi_pair,
         k1,
-        seed=eff_seed,
+        seed=seed_s2,
         valid_mask=valid_mask[l_arr],
         box_split=True,
         rank_cap_mode=True,
+        root_seeds_u64=root_seeds_s2,
     )
     return _write_stage1_compressed_slice_np(
         w_raw=w_raw,
@@ -4052,6 +4083,15 @@ def validate_v8_config(
     bep_eta = float(getattr(cfg, "bernoulli_ep_eta", 0.70))
     if math.isnan(bep_eta) or bep_eta < 0.0:
         raise ValueError(f"--bernoulli-ep-eta must be >= 0.0 or +inf, got {bep_eta}")
+    if int(getattr(cfg, "hard_root_accum_min", 0)) < 0:
+        raise ValueError(
+            f"--hard-root-accum-min must be >= 0, got {getattr(cfg, 'hard_root_accum_min', 0)}"
+        )
+    if int(getattr(cfg, "hard_root_accum_max_ticks", 8)) < 1:
+        raise ValueError(
+            "--hard-root-accum-max-ticks must be >= 1, "
+            f"got {getattr(cfg, 'hard_root_accum_max_ticks', 8)}"
+        )
     cfg.portfolio_paths()
 
 
@@ -4398,6 +4438,7 @@ def sample_raw_proposal_worlds(
     root_actor_fn: Callable[..., dict[str, Any]] | None = None,
     b2_is_nwm: bool | None = None,
     infonce_meta: Mapping[str, str] | None = None,
+    root_seeds_u64: np.ndarray | None = None,
 ) -> tuple[dict[str, Any], np.ndarray, np.ndarray, np.ndarray | None]:
     """Sample raw proposal worlds `[G, k_sample, 4, 37]` for one cohort with exact `seed_u64`."""
     g_cnt = len(sb_list)
@@ -4432,6 +4473,7 @@ def sample_raw_proposal_worlds(
             use_a2_mixture=True,
             scarcity_delta=0.25,
             non_riichi_genbutsu=True,
+            root_seeds_u64=root_seeds_u64,
         )
         telemetry.riichi_invalid_worlds += int(sw["raw_riichi_invalid"])
         if hasattr(telemetry, "mis_roots"):
@@ -4533,6 +4575,8 @@ def sample_hard_worlds(
     precomputed_sc_ic: np.ndarray | None = None,
     b2_danger_h: np.ndarray | None = None,
     shortlist_has_non_discard: np.ndarray | None = None,
+    root_seeds_u64: np.ndarray | None = None,
+    root_uids: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Sample `[G, K, 4, 37]` opponent worlds via oracle, SWAR b1+b2, SQMC, Cube, SafeBayes, or InfoNCE."""
     g_cnt, k_w = len(sb_list), int(cfg.k_worlds)
@@ -4594,6 +4638,7 @@ def sample_hard_worlds(
             root_actor_fn=root_actor_fn,
             b2_is_nwm=b2_is_nwm,
             infonce_meta=infonce_meta,
+            root_seeds_u64=root_seeds_u64,
         )
 
     sb_eta = float(getattr(cfg, "safebayes_eta", 0.0))
@@ -4790,6 +4835,7 @@ def sample_hard_worlds(
                 stage2_ctx_out=rank_cube_stage2_ctx if use_rank_cube else None,
                 residual_cv_ctx_out=residual_cv_ctx,
                 stage0_only=bool(rank_cube_stage0_only and use_rank_cube),
+                root_uids=root_uids,
             )
             telemetry.infonce_ess_sum += float(np.sum(ess))
             telemetry.infonce_roots += g_cnt
@@ -4896,6 +4942,7 @@ def sample_hard_worlds(
             stage2_ctx_out=rank_cube_stage2_ctx if use_rank_cube else None,
             residual_cv_ctx_out=residual_cv_ctx,
             stage0_only=bool(rank_cube_stage0_only and use_rank_cube),
+            root_uids=root_uids,
         )
         telemetry.infonce_ess_sum += float(np.sum(ess))
         telemetry.infonce_roots += g_cnt
@@ -5076,6 +5123,16 @@ def create_belief_search_pool(
             wire_version=wire_version,
             num_slots=num_slots,
         )
+    except (ValueError, RuntimeError, IndexError):
+        if int(num_slots) > 6:
+            return mext.BeliefSearchPool(
+                tables_dir,
+                batch_size=batch_size,
+                num_threads=num_threads,
+                wire_version=wire_version,
+                num_slots=6,
+            )
+        raise
     except TypeError:
         return mext.BeliefSearchPool(
             tables_dir,
