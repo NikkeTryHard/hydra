@@ -177,12 +177,17 @@ class _FastSerialWorker:
             if item is stop:
                 return
             fut, fn, args, kwargs = item
+            res: Any = None
             try:
                 res = fn(*args) if kwargs is None else fn(*args, **kwargs)
             except BaseException as exc:  # noqa: BLE001
                 fut._set_exception(exc)
             else:
                 fut._set_result(res)
+            finally:
+                # Drop references before blocking in q_get() so idle daemon threads never pin
+                # MahCuTpuPool / NumPy / JAX objects across generations or interpreter exit.
+                item = fut = fn = args = kwargs = res = None
 
     def submit(self, fn: Any, *args: Any, **kwargs: Any) -> _SlotFuture:
         if self._closed:
@@ -940,6 +945,8 @@ class TerminalVerifiedRing:
         self._commit_ho_rk4: np.ndarray = np.empty((self._commit_buf_cap, 4), dtype=np.int8)
         # Lazily allocated `[Bc, ...]` C-contiguous scratch for legacy fallback `select_tv_uniform_into`
         self._cpp_tv_tok: np.ndarray | None = None
+        self._cpp_tv_tok_tile: np.ndarray | None = None
+        self._cpp_tv_tok_meta: np.ndarray | None = None
         self._cpp_tv_priv: np.ndarray | None = None
         self._cpp_tv_ev: np.ndarray | None = None
         self._cpp_tv_el: np.ndarray | None = None
@@ -953,7 +960,11 @@ class TerminalVerifiedRing:
         self._self_wref: weakref.ReferenceType[TerminalVerifiedRing] | None = None
         self._cpp_bridge: Any = (
             _TvHostRingBridge(self.u4)
-            if (use_cpp_bridge and (not self.packed_tok_pub) and _TvHostRingBridge is not None)
+            if (
+                use_cpp_bridge
+                and _TvHostRingBridge is not None
+                and ((not self.packed_tok_pub) or hasattr(_TvHostRingBridge, "is_packed_tok_pub"))
+            )
             else None
         )
         if self._cpp_bridge is not None:
@@ -1004,88 +1015,182 @@ class TerminalVerifiedRing:
     def _bind_cpp_bridge_pool(self) -> None:
         if self._cpp_bridge is None:
             return
-        for arr in (
-            self._pool_tok_pub,
-            self._pool_priv_ex,
-            self._pool_events,
-            self._pool_ev_lens,
-            self._pool_ch_desc,
-            self._pool_seat,
-            self._pool_u4_act,
-            self._pool_tok_ext,
-            self._pool_ch_cf,
-        ):
+        if self.packed_tok_pub:
+            assert self._pool_tok_tile is not None and self._pool_tok_meta is not None
+            check_arrs: tuple[np.ndarray | None, ...] = (
+                self._pool_tok_tile,
+                self._pool_tok_meta,
+                self._pool_priv_ex,
+                self._pool_events,
+                self._pool_ev_lens,
+                self._pool_ch_desc,
+                self._pool_seat,
+                self._pool_u4_act,
+                self._pool_tok_ext,
+                self._pool_ch_cf,
+            )
+        else:
+            check_arrs = (
+                self._pool_tok_pub,
+                self._pool_priv_ex,
+                self._pool_events,
+                self._pool_ev_lens,
+                self._pool_ch_desc,
+                self._pool_seat,
+                self._pool_u4_act,
+                self._pool_tok_ext,
+                self._pool_ch_cf,
+            )
+        for arr in check_arrs:
             if arr is not None:
                 assert arr.flags.c_contiguous and arr.flags.writeable, (
                     "TvHostRingBridge pending pool array must be writable C-contiguous"
                 )
-        self._cpp_bridge.bind_pending_pool(
-            self._pool_tok_pub,
-            self._pool_priv_ex,
-            self._pool_events,
-            self._pool_ev_lens,
-            self._pool_ch_desc,
-            self._pool_seat,
-            pool_weight=None,
-            pool_u4=self._pool_u4_act,
-            pool_tok_ext=self._pool_tok_ext,
-            pool_ch_cand_feat=self._pool_ch_cf,
-        )
+        if self.packed_tok_pub:
+            self._cpp_bridge.bind_pending_pool(
+                None,
+                self._pool_priv_ex,
+                self._pool_events,
+                self._pool_ev_lens,
+                self._pool_ch_desc,
+                self._pool_seat,
+                pool_weight=None,
+                pool_u4=self._pool_u4_act,
+                pool_tok_ext=self._pool_tok_ext,
+                pool_ch_cand_feat=self._pool_ch_cf,
+                pool_tok_tile=self._pool_tok_tile,
+                pool_tok_meta=self._pool_tok_meta,
+            )
+        else:
+            self._cpp_bridge.bind_pending_pool(
+                self._pool_tok_pub,
+                self._pool_priv_ex,
+                self._pool_events,
+                self._pool_ev_lens,
+                self._pool_ch_desc,
+                self._pool_seat,
+                pool_weight=None,
+                pool_u4=self._pool_u4_act,
+                pool_tok_ext=self._pool_tok_ext,
+                pool_ch_cand_feat=self._pool_ch_cf,
+            )
         self._bound_bridge = self._cpp_bridge
         self._bridge_pool_bound = True
 
     def _bind_cpp_bridge_rings(self) -> None:
         if self._cpp_bridge is None:
             return
-        for arr in (
-            self.v_tok_pub,
-            self.v_priv_ex,
-            self.v_events,
-            self.v_ev_lens,
-            self.v_ch_desc,
-            self.v_ret,
-            self.v_rk4,
-            self.v_u4_act,
-            self.v_tok_ext,
-            self.v_ch_cf,
-            self.u_tok_pub,
-            self.u_priv_ex,
-            self.u_events,
-            self.u_ev_lens,
-            self.u_ch_desc,
-            self.u_ret,
-            self.u_rk4,
-            self.u_u4_act,
-            self.u_tok_ext,
-            self.u_ch_cf,
-        ):
+        if self.packed_tok_pub:
+            assert (
+                self.v_tok_tile is not None
+                and self.v_tok_meta is not None
+                and self.u_tok_tile is not None
+                and self.u_tok_meta is not None
+            )
+            ring_check_arrs: tuple[np.ndarray | None, ...] = (
+                self.v_tok_tile,
+                self.v_tok_meta,
+                self.v_priv_ex,
+                self.v_events,
+                self.v_ev_lens,
+                self.v_ch_desc,
+                self.v_ret,
+                self.v_rk4,
+                self.v_u4_act,
+                self.v_tok_ext,
+                self.v_ch_cf,
+                self.u_tok_tile,
+                self.u_tok_meta,
+                self.u_priv_ex,
+                self.u_events,
+                self.u_ev_lens,
+                self.u_ch_desc,
+                self.u_ret,
+                self.u_rk4,
+                self.u_u4_act,
+                self.u_tok_ext,
+                self.u_ch_cf,
+            )
+        else:
+            ring_check_arrs = (
+                self.v_tok_pub,
+                self.v_priv_ex,
+                self.v_events,
+                self.v_ev_lens,
+                self.v_ch_desc,
+                self.v_ret,
+                self.v_rk4,
+                self.v_u4_act,
+                self.v_tok_ext,
+                self.v_ch_cf,
+                self.u_tok_pub,
+                self.u_priv_ex,
+                self.u_events,
+                self.u_ev_lens,
+                self.u_ch_desc,
+                self.u_ret,
+                self.u_rk4,
+                self.u_u4_act,
+                self.u_tok_ext,
+                self.u_ch_cf,
+            )
+        for arr in ring_check_arrs:
             if arr is not None:
                 assert arr.flags.c_contiguous and arr.flags.writeable, (
                     "TvHostRingBridge verified ring array must be writable C-contiguous"
                 )
-        self._cpp_bridge.bind_verified_rings(
-            self.v_tok_pub,
-            self.v_priv_ex,
-            self.v_events,
-            self.v_ev_lens,
-            self.v_ch_desc,
-            self.u_tok_pub,
-            self.u_priv_ex,
-            self.u_events,
-            self.u_ev_lens,
-            self.u_ch_desc,
-            v_ret=self.v_ret,
-            v_rk4=self.v_rk4,
-            v_u4=self.v_u4_act,
-            v_tok_ext=self.v_tok_ext,
-            v_ch_cand_feat=self.v_ch_cf,
-            u_ret=self.u_ret,
-            u_rk4=self.u_rk4,
-            u_u4=self.u_u4_act,
-            u_tok_ext=self.u_tok_ext,
-            u_ch_cand_feat=self.u_ch_cf,
-            default_u4=np.ascontiguousarray(self.u4, dtype=np.float32).reshape(4),
-        )
+        if self.packed_tok_pub:
+            self._cpp_bridge.bind_verified_rings(
+                None,
+                self.v_priv_ex,
+                self.v_events,
+                self.v_ev_lens,
+                self.v_ch_desc,
+                None,
+                self.u_priv_ex,
+                self.u_events,
+                self.u_ev_lens,
+                self.u_ch_desc,
+                v_ret=self.v_ret,
+                v_rk4=self.v_rk4,
+                v_u4=self.v_u4_act,
+                v_tok_ext=self.v_tok_ext,
+                v_ch_cand_feat=self.v_ch_cf,
+                u_ret=self.u_ret,
+                u_rk4=self.u_rk4,
+                u_u4=self.u_u4_act,
+                u_tok_ext=self.u_tok_ext,
+                u_ch_cand_feat=self.u_ch_cf,
+                default_u4=np.ascontiguousarray(self.u4, dtype=np.float32).reshape(4),
+                v_tok_tile=self.v_tok_tile,
+                v_tok_meta=self.v_tok_meta,
+                u_tok_tile=self.u_tok_tile,
+                u_tok_meta=self.u_tok_meta,
+            )
+        else:
+            self._cpp_bridge.bind_verified_rings(
+                self.v_tok_pub,
+                self.v_priv_ex,
+                self.v_events,
+                self.v_ev_lens,
+                self.v_ch_desc,
+                self.u_tok_pub,
+                self.u_priv_ex,
+                self.u_events,
+                self.u_ev_lens,
+                self.u_ch_desc,
+                v_ret=self.v_ret,
+                v_rk4=self.v_rk4,
+                v_u4=self.v_u4_act,
+                v_tok_ext=self.v_tok_ext,
+                v_ch_cand_feat=self.v_ch_cf,
+                u_ret=self.u_ret,
+                u_rk4=self.u_rk4,
+                u_u4=self.u_u4_act,
+                u_tok_ext=self.u_tok_ext,
+                u_ch_cand_feat=self.u_ch_cf,
+                default_u4=np.ascontiguousarray(self.u4, dtype=np.float32).reshape(4),
+            )
         self._bound_bridge = self._cpp_bridge
         self._bridge_rings_bound = True
 
@@ -1405,10 +1510,16 @@ class TerminalVerifiedRing:
 
     def _ensure_cpp_tv_scratch(self) -> None:
         """Lazily allocate one reusable `[Bc, ...]` C-contiguous scratch set for legacy fallback."""
-        if self._cpp_tv_tok is not None:
+        if (self._cpp_tv_tok_tile if self.packed_tok_pub else self._cpp_tv_tok) is not None:
             return
         bc = self.Bc
-        self._cpp_tv_tok = np.empty((bc, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16)
+        if self.packed_tok_pub:
+            self._cpp_tv_tok_tile = np.empty((bc, TOK_TILE_U32_COLS), dtype=np.uint32)
+            self._cpp_tv_tok_meta = np.empty(
+                (bc, TOK_META_ROWS, PUBLIC_WIRE_WIDTH), dtype=np.uint16
+            )
+        else:
+            self._cpp_tv_tok = np.empty((bc, SEQ_LEN, PUBLIC_WIRE_WIDTH), dtype=np.uint16)
         self._cpp_tv_priv = np.empty((bc, SEQ_LEN, PRIV_EXTRA_COLS), dtype=np.uint16)
         self._cpp_tv_ev = np.empty((bc, self.max_events), dtype=np.uint32)
         self._cpp_tv_el = np.empty((bc,), dtype=np.int32)
@@ -1438,10 +1549,15 @@ class TerminalVerifiedRing:
         (0 intermediate scratch arrays, 0 NumPy scatters) on native `MahCuTpuPool`, with an
         atomic `-1` free-slot exhaustion grow+rebind retry and automatic legacy fallback for mocks.
         """
-        if self.packed_tok_pub:
+        if self.packed_tok_pub and (not bool(getattr(pool, "packed_tok_pub", False))):
             raise ValueError(
-                "TerminalVerifiedRing(packed_tok_pub=True) does not support capture_uniform_cpp_into "
-                "(use select_capture_indices + store_captured_rows with (tok_tile_u32, tok_meta_u16))"
+                "TerminalVerifiedRing(packed_tok_pub=True).capture_uniform_cpp_into requires a "
+                "packed pool (pool.packed_tok_pub=True)"
+            )
+        if (not self.packed_tok_pub) and bool(getattr(pool, "packed_tok_pub", False)):
+            raise ValueError(
+                "TerminalVerifiedRing(packed_tok_pub=False).capture_uniform_cpp_into received a "
+                "packed pool (pool.packed_tok_pub=True)"
             )
         ch_arg = (
             ch_local
@@ -1549,35 +1665,62 @@ class TerminalVerifiedRing:
 
         self._ensure_cpp_tv_scratch()
         assert (
-            self._cpp_tv_tok is not None
-            and self._cpp_tv_priv is not None
+            self._cpp_tv_priv is not None
             and self._cpp_tv_ev is not None
             and self._cpp_tv_el is not None
             and self._cpp_tv_desc is not None
             and self._cpp_tv_seat is not None
         )
-        n_sel = int(
-            pool.select_tv_uniform_into(
-                cohort,
-                self.c_tv,
-                self.p_calib,
-                self.crn_group,
-                self.L,
-                seed_u64,
-                self._cpp_tv_gid,
-                hero_mask=hero_arg,
-                ch_local=ch_arg,
-                out_tok_pub=self._cpp_tv_tok,
-                out_priv_extra=self._cpp_tv_priv,
-                out_events=self._cpp_tv_ev,
-                out_event_lens=self._cpp_tv_el,
-                out_ch_desc=self._cpp_tv_desc,
-                out_seat=self._cpp_tv_seat,
-                out_weight=self._cpp_tv_weight,
-                out_tok_ext=self._cpp_tv_tok_ext,
-                out_ch_cand_feat=self._cpp_tv_ch_cf,
+        if self.packed_tok_pub:
+            assert self._cpp_tv_tok_tile is not None and self._cpp_tv_tok_meta is not None
+            n_sel = int(
+                pool.select_tv_uniform_into(
+                    cohort,
+                    self.c_tv,
+                    self.p_calib,
+                    self.crn_group,
+                    self.L,
+                    seed_u64,
+                    self._cpp_tv_gid,
+                    hero_mask=hero_arg,
+                    ch_local=ch_arg,
+                    out_tok_pub=None,
+                    out_priv_extra=self._cpp_tv_priv,
+                    out_events=self._cpp_tv_ev,
+                    out_event_lens=self._cpp_tv_el,
+                    out_ch_desc=self._cpp_tv_desc,
+                    out_seat=self._cpp_tv_seat,
+                    out_weight=self._cpp_tv_weight,
+                    out_tok_ext=self._cpp_tv_tok_ext,
+                    out_ch_cand_feat=self._cpp_tv_ch_cf,
+                    out_tok_tile_u32=self._cpp_tv_tok_tile,
+                    out_tok_meta_u16=self._cpp_tv_tok_meta,
+                )
             )
-        )
+        else:
+            assert self._cpp_tv_tok is not None
+            n_sel = int(
+                pool.select_tv_uniform_into(
+                    cohort,
+                    self.c_tv,
+                    self.p_calib,
+                    self.crn_group,
+                    self.L,
+                    seed_u64,
+                    self._cpp_tv_gid,
+                    hero_mask=hero_arg,
+                    ch_local=ch_arg,
+                    out_tok_pub=self._cpp_tv_tok,
+                    out_priv_extra=self._cpp_tv_priv,
+                    out_events=self._cpp_tv_ev,
+                    out_event_lens=self._cpp_tv_el,
+                    out_ch_desc=self._cpp_tv_desc,
+                    out_seat=self._cpp_tv_seat,
+                    out_weight=self._cpp_tv_weight,
+                    out_tok_ext=self._cpp_tv_tok_ext,
+                    out_ch_cand_feat=self._cpp_tv_ch_cf,
+                )
+            )
         if n_sel <= 0:
             return 0
         idx_sub = self._cpp_tv_gid[:n_sel]
@@ -1586,10 +1729,19 @@ class TerminalVerifiedRing:
         if (u4_seat_prof_c is not None) and (mu_u4_table is not None):
             tv_prof_act = u4_seat_prof_c[idx_sub, seat_sub.astype(np.int32) & 3]
             u4_act_sub = mu_u4_table[tv_prof_act]
+        if self.packed_tok_pub:
+            assert self._cpp_tv_tok_tile is not None and self._cpp_tv_tok_meta is not None
+            tok_cap_sub: np.ndarray | tuple[np.ndarray, np.ndarray] = (
+                self._cpp_tv_tok_tile[:n_sel],
+                self._cpp_tv_tok_meta[:n_sel],
+            )
+        else:
+            assert self._cpp_tv_tok is not None
+            tok_cap_sub = self._cpp_tv_tok[:n_sel]
         self.store_captured_rows(
             cohort,
             idx_sub,
-            self._cpp_tv_tok[:n_sel],
+            tok_cap_sub,
             self._cpp_tv_priv[:n_sel],
             self._cpp_tv_ev[:n_sel],
             self._cpp_tv_el[:n_sel],
@@ -1708,8 +1860,22 @@ class TerminalVerifiedRing:
         if n_all == 0:
             return cur_ptr, cur_fill, 0
         bridge = self._cpp_bridge
-        is_v_ring = (not self.packed_tok_pub) and (dst_tok is self.v_tok_pub)
-        is_u_ring = (not self.packed_tok_pub) and (dst_tok is self.u_tok_pub)
+        if self.packed_tok_pub:
+            is_v_ring = (
+                isinstance(dst_tok, tuple)
+                and len(dst_tok) == 2
+                and (dst_tok[0] is self.v_tok_tile)
+                and (dst_tok[1] is self.v_tok_meta)
+            )
+            is_u_ring = (
+                isinstance(dst_tok, tuple)
+                and len(dst_tok) == 2
+                and (dst_tok[0] is self.u_tok_tile)
+                and (dst_tok[1] is self.u_tok_meta)
+            )
+        else:
+            is_v_ring = dst_tok is self.v_tok_pub
+            is_u_ring = dst_tok is self.u_tok_pub
         if (
             bridge is not None
             and (is_v_ring or is_u_ring)

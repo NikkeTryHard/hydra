@@ -993,6 +993,76 @@ struct PyTvHostRingBridge {
         bridge.set_default_u4(arr.data());
     }
 
+    struct ParsedTokStorage {
+        std::uint16_t* tok_pub = nullptr;
+        std::uint32_t* tok_tile_u32 = nullptr;
+        std::uint16_t* tok_meta_u16 = nullptr;
+        bool packed_tok_pub = false;
+    };
+
+    static ParsedTokStorage parse_tok_storage(
+        const char* fn_name,
+        const char* tag,
+        int cap,
+        const nb::object& tok_pub_obj,
+        const nb::object& tok_tile_obj,
+        const nb::object& tok_meta_obj,
+        std::vector<nb::object>& refs
+    ) {
+        const bool has_pub = !tok_pub_obj.is_none();
+        const bool has_tile = !tok_tile_obj.is_none();
+        const bool has_meta = !tok_meta_obj.is_none();
+        if (has_pub) {
+            if (has_tile || has_meta) {
+                throw std::invalid_argument(
+                    std::string(fn_name) + ": " + tag +
+                    " cannot provide both tok_pub and packed tok_tile/tok_meta"
+                );
+            }
+            auto tok_arr = nb::cast<
+                nb::ndarray<std::uint16_t, nb::shape<-1, 39, 128>, nb::c_contig, nb::device::cpu>>(
+                tok_pub_obj
+            );
+            if (static_cast<int>(tok_arr.shape(0)) != cap) {
+                throw std::invalid_argument(
+                    std::string(fn_name) + ": " + tag + "_tok_pub capacity mismatch"
+                );
+            }
+            refs.push_back(tok_pub_obj);
+            ParsedTokStorage out{};
+            out.tok_pub = tok_arr.data();
+            out.packed_tok_pub = false;
+            return out;
+        }
+        if (!has_tile || !has_meta) {
+            throw std::invalid_argument(
+                std::string(fn_name) + ": " + tag +
+                " requires either tok_pub or both tok_tile and tok_meta"
+            );
+        }
+        auto tile_arr =
+            nb::cast<nb::ndarray<std::uint32_t, nb::shape<-1, 384>, nb::c_contig, nb::device::cpu>>(
+                tok_tile_obj
+            );
+        auto meta_arr = nb::cast<
+            nb::ndarray<std::uint16_t, nb::shape<-1, 5, 128>, nb::c_contig, nb::device::cpu>>(
+            tok_meta_obj
+        );
+        if (static_cast<int>(tile_arr.shape(0)) != cap ||
+            static_cast<int>(meta_arr.shape(0)) != cap) {
+            throw std::invalid_argument(
+                std::string(fn_name) + ": " + tag + " packed tok_tile/tok_meta capacity mismatch"
+            );
+        }
+        refs.push_back(tok_tile_obj);
+        refs.push_back(tok_meta_obj);
+        ParsedTokStorage out{};
+        out.tok_tile_u32 = tile_arr.data();
+        out.tok_meta_u16 = meta_arr.data();
+        out.packed_tok_pub = true;
+        return out;
+    }
+
     void bind_pending_pool(
         const nb::object& tok_pub_obj,
         const nb::object& priv_extra_obj,
@@ -1003,12 +1073,10 @@ struct PyTvHostRingBridge {
         const nb::object& weight_obj,
         const nb::object& u4_obj,
         const nb::object& tok_ext_obj,
-        const nb::object& ch_cand_feat_obj
+        const nb::object& ch_cand_feat_obj,
+        const nb::object& tok_tile_obj,
+        const nb::object& tok_meta_obj
     ) {
-        auto tok_arr = nb::cast<
-            nb::ndarray<std::uint16_t, nb::shape<-1, 39, 128>, nb::c_contig, nb::device::cpu>>(
-            tok_pub_obj
-        );
         auto priv_arr = nb::cast<
             nb::ndarray<std::uint16_t, nb::shape<-1, 39, 16>, nb::c_contig, nb::device::cpu>>(
             priv_extra_obj
@@ -1030,10 +1098,9 @@ struct PyTvHostRingBridge {
                 seat_obj
             );
 
-        const int cap = static_cast<int>(tok_arr.shape(0));
+        const int cap = static_cast<int>(priv_arr.shape(0));
         const int max_ev = static_cast<int>(ev_arr.shape(1));
-        if (static_cast<int>(priv_arr.shape(0)) != cap ||
-            static_cast<int>(ev_arr.shape(0)) != cap || static_cast<int>(el_arr.shape(0)) != cap ||
+        if (static_cast<int>(ev_arr.shape(0)) != cap || static_cast<int>(el_arr.shape(0)) != cap ||
             static_cast<int>(desc_arr.shape(0)) != cap ||
             static_cast<int>(seat_arr.shape(0)) != cap) {
             throw std::invalid_argument(
@@ -1041,19 +1108,31 @@ struct PyTvHostRingBridge {
             );
         }
 
+        std::vector<nb::object> new_refs;
+        new_refs.reserve(12U);
+        const ParsedTokStorage tok = parse_tok_storage(
+            "bind_pending_pool",
+            "pool",
+            cap,
+            tok_pub_obj,
+            tok_tile_obj,
+            tok_meta_obj,
+            new_refs
+        );
+
         TvPendingPoolPointers ptrs{};
         ptrs.cap = cap;
         ptrs.max_events = max_ev;
-        ptrs.tok_pub = tok_arr.data();
+        ptrs.tok_pub = tok.tok_pub;
+        ptrs.tok_tile_u32 = tok.tok_tile_u32;
+        ptrs.tok_meta_u16 = tok.tok_meta_u16;
+        ptrs.packed_tok_pub = tok.packed_tok_pub;
         ptrs.priv_extra = priv_arr.data();
         ptrs.events = ev_arr.data();
         ptrs.event_lens = el_arr.data();
         ptrs.ch_desc = desc_arr.data();
         ptrs.seat = seat_arr.data();
 
-        std::vector<nb::object> new_refs;
-        new_refs.reserve(10U);
-        new_refs.push_back(tok_pub_obj);
         new_refs.push_back(priv_extra_obj);
         new_refs.push_back(events_obj);
         new_refs.push_back(event_lens_obj);
@@ -1123,12 +1202,10 @@ struct PyTvHostRingBridge {
         const nb::object& u4_obj,
         const nb::object& tok_ext_obj,
         const nb::object& ch_cand_feat_obj,
+        const nb::object& tok_tile_obj,
+        const nb::object& tok_meta_obj,
         std::vector<nb::object>& refs
     ) {
-        auto tok_arr = nb::cast<
-            nb::ndarray<std::uint16_t, nb::shape<-1, 39, 128>, nb::c_contig, nb::device::cpu>>(
-            tok_pub_obj
-        );
         auto priv_arr = nb::cast<
             nb::ndarray<std::uint16_t, nb::shape<-1, 39, 16>, nb::c_contig, nb::device::cpu>>(
             priv_extra_obj
@@ -1145,25 +1222,36 @@ struct PyTvHostRingBridge {
             nb::cast<nb::ndarray<std::int8_t, nb::shape<-1, 16>, nb::c_contig, nb::device::cpu>>(
                 ch_desc_obj
             );
-        const int cap = static_cast<int>(tok_arr.shape(0));
+        const int cap = static_cast<int>(priv_arr.shape(0));
         const int max_ev = static_cast<int>(ev_arr.shape(1));
-        if (static_cast<int>(priv_arr.shape(0)) != cap ||
-            static_cast<int>(ev_arr.shape(0)) != cap || static_cast<int>(el_arr.shape(0)) != cap ||
+        if (static_cast<int>(ev_arr.shape(0)) != cap || static_cast<int>(el_arr.shape(0)) != cap ||
             static_cast<int>(desc_arr.shape(0)) != cap) {
             throw std::invalid_argument(
                 std::string("bind_verified_rings: ") + tag + " core ring capacity mismatch"
             );
         }
 
+        const ParsedTokStorage tok = parse_tok_storage(
+            "bind_verified_rings",
+            tag,
+            cap,
+            tok_pub_obj,
+            tok_tile_obj,
+            tok_meta_obj,
+            refs
+        );
+
         TvVerifiedRingPointers r{};
         r.cap = cap;
         r.max_events = max_ev;
-        r.tok_pub = tok_arr.data();
+        r.tok_pub = tok.tok_pub;
+        r.tok_tile_u32 = tok.tok_tile_u32;
+        r.tok_meta_u16 = tok.tok_meta_u16;
+        r.packed_tok_pub = tok.packed_tok_pub;
         r.priv_extra = priv_arr.data();
         r.events = ev_arr.data();
         r.event_lens = el_arr.data();
         r.ch_desc = desc_arr.data();
-        refs.push_back(tok_pub_obj);
         refs.push_back(priv_extra_obj);
         refs.push_back(events_obj);
         refs.push_back(event_lens_obj);
@@ -1299,10 +1387,14 @@ struct PyTvHostRingBridge {
         const nb::object& u_u4,
         const nb::object& u_tok_ext,
         const nb::object& u_ch_cand_feat,
-        const nb::object& default_u4_obj
+        const nb::object& default_u4_obj,
+        const nb::object& v_tok_tile,
+        const nb::object& v_tok_meta,
+        const nb::object& u_tok_tile,
+        const nb::object& u_tok_meta
     ) {
         std::vector<nb::object> new_refs;
-        new_refs.reserve(26U);
+        new_refs.reserve(30U);
         const TvVerifiedRingPointers v_ptrs = parse_verified_ring(
             "v",
             v_tok_pub,
@@ -1318,6 +1410,8 @@ struct PyTvHostRingBridge {
             v_u4,
             v_tok_ext,
             v_ch_cand_feat,
+            v_tok_tile,
+            v_tok_meta,
             new_refs
         );
         const TvVerifiedRingPointers u_ptrs = parse_verified_ring(
@@ -1335,6 +1429,8 @@ struct PyTvHostRingBridge {
             u_u4,
             u_tok_ext,
             u_ch_cand_feat,
+            u_tok_tile,
+            u_tok_meta,
             new_refs
         );
         const float* u4_ptr = nullptr;
@@ -1600,7 +1696,9 @@ int select_tv_capture_into_py(
     const nb::object& out_weight_obj,
     const nb::object& out_tok_ext_obj,
     const nb::object& out_ch_cand_feat_obj,
-    bool uniform_train
+    bool uniform_train,
+    const nb::object& out_tok_tile_u32_obj = nb::none(),
+    const nb::object& out_tok_meta_u16_obj = nb::none()
 ) {
     const int cap = static_cast<int>(out_game_id.shape(0));
     const int batch = pool.batch_per_cohort();
@@ -1750,6 +1848,30 @@ int select_tv_capture_into_py(
             throw std::invalid_argument("out_ch_cand_feat leading dim must be >= len(out_game_id)");
         }
         out.out_ch_cand_feat = cf_arr.data();
+    }
+
+    nb::ndarray<std::uint32_t, nb::shape<-1, 384>, nb::c_contig, nb::device::cpu> tile_arr;
+    if (!out_tok_tile_u32_obj.is_none()) {
+        tile_arr =
+            nb::cast<nb::ndarray<std::uint32_t, nb::shape<-1, 384>, nb::c_contig, nb::device::cpu>>(
+                out_tok_tile_u32_obj
+            );
+        if (static_cast<int>(tile_arr.shape(0)) < cap) {
+            throw std::invalid_argument("out_tok_tile_u32 leading dim must be >= len(out_game_id)");
+        }
+        out.out_tok_tile_u32 = tile_arr.data();
+    }
+
+    nb::ndarray<std::uint16_t, nb::shape<-1, 5, 128>, nb::c_contig, nb::device::cpu> meta_arr;
+    if (!out_tok_meta_u16_obj.is_none()) {
+        meta_arr = nb::cast<
+            nb::ndarray<std::uint16_t, nb::shape<-1, 5, 128>, nb::c_contig, nb::device::cpu>>(
+            out_tok_meta_u16_obj
+        );
+        if (static_cast<int>(meta_arr.shape(0)) < cap) {
+            throw std::invalid_argument("out_tok_meta_u16 leading dim must be >= len(out_game_id)");
+        }
+        out.out_tok_meta_u16 = meta_arr.data();
     }
 
     nb::gil_scoped_release release;
@@ -8059,7 +8181,9 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("out_weight") = nb::none(),
             nb::arg("out_tok_ext") = nb::none(),
             nb::arg("out_ch_cand_feat") = nb::none(),
-            nb::arg("uniform_train") = false
+            nb::arg("uniform_train") = false,
+            nb::arg("out_tok_tile_u32") = nb::none(),
+            nb::arg("out_tok_meta_u16") = nb::none()
         )
         .def(
             "select_tv_uniform_into",
@@ -8081,7 +8205,9 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                const nb::object& out_seat_obj,
                const nb::object& out_weight_obj,
                const nb::object& out_tok_ext_obj,
-               const nb::object& out_ch_cand_feat_obj) {
+               const nb::object& out_ch_cand_feat_obj,
+               const nb::object& out_tok_tile_u32_obj,
+               const nb::object& out_tok_meta_u16_obj) {
                 return select_tv_capture_into_py(
                     pool,
                     cohort,
@@ -8102,7 +8228,9 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                     out_weight_obj,
                     out_tok_ext_obj,
                     out_ch_cand_feat_obj,
-                    true
+                    true,
+                    out_tok_tile_u32_obj,
+                    out_tok_meta_u16_obj
                 );
             },
             nb::arg("cohort"),
@@ -8122,7 +8250,9 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("out_seat") = nb::none(),
             nb::arg("out_weight") = nb::none(),
             nb::arg("out_tok_ext") = nb::none(),
-            nb::arg("out_ch_cand_feat") = nb::none()
+            nb::arg("out_ch_cand_feat") = nb::none(),
+            nb::arg("out_tok_tile_u32") = nb::none(),
+            nb::arg("out_tok_meta_u16") = nb::none()
         )
         .def(
             "init_raw_k_staging",
@@ -10839,7 +10969,7 @@ NB_MODULE(_mahcu_tpu_ext, m) {
         .def(
             "bind_pending_pool",
             &PyTvHostRingBridge::bind_pending_pool,
-            nb::arg("pool_tok_pub"),
+            nb::arg("pool_tok_pub").none(),
             nb::arg("pool_priv_extra"),
             nb::arg("pool_events"),
             nb::arg("pool_event_lens"),
@@ -10848,17 +10978,19 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("pool_weight") = nb::none(),
             nb::arg("pool_u4") = nb::none(),
             nb::arg("pool_tok_ext") = nb::none(),
-            nb::arg("pool_ch_cand_feat") = nb::none()
+            nb::arg("pool_ch_cand_feat") = nb::none(),
+            nb::arg("pool_tok_tile") = nb::none(),
+            nb::arg("pool_tok_meta") = nb::none()
         )
         .def(
             "bind_verified_rings",
             &PyTvHostRingBridge::bind_verified_rings,
-            nb::arg("v_tok_pub"),
+            nb::arg("v_tok_pub").none(),
             nb::arg("v_priv_extra"),
             nb::arg("v_events"),
             nb::arg("v_event_lens"),
             nb::arg("v_ch_desc"),
-            nb::arg("u_tok_pub"),
+            nb::arg("u_tok_pub").none(),
             nb::arg("u_priv_extra"),
             nb::arg("u_events"),
             nb::arg("u_event_lens"),
@@ -10879,7 +11011,11 @@ NB_MODULE(_mahcu_tpu_ext, m) {
             nb::arg("u_u4") = nb::none(),
             nb::arg("u_tok_ext") = nb::none(),
             nb::arg("u_ch_cand_feat") = nb::none(),
-            nb::arg("default_u4") = nb::none()
+            nb::arg("default_u4") = nb::none(),
+            nb::arg("v_tok_tile") = nb::none(),
+            nb::arg("v_tok_meta") = nb::none(),
+            nb::arg("u_tok_tile") = nb::none(),
+            nb::arg("u_tok_meta") = nb::none()
         )
         .def(
             "capture_uniform_direct",
@@ -10943,8 +11079,14 @@ NB_MODULE(_mahcu_tpu_ext, m) {
                 return s.bridge.is_pool_bound();
             }
         )
-        .def_prop_ro("is_rings_bound", [](const PyTvHostRingBridge& s) {
-            return s.bridge.is_rings_bound();
+        .def_prop_ro(
+            "is_rings_bound",
+            [](const PyTvHostRingBridge& s) {
+                return s.bridge.is_rings_bound();
+            }
+        )
+        .def_prop_ro("is_packed_tok_pub", [](const PyTvHostRingBridge& s) {
+            return s.bridge.is_packed_tok_pub();
         });
 
     Py_AtExit(&shutdown_joint_dfa_work_pools_atexit);

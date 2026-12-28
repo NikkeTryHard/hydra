@@ -4391,6 +4391,25 @@ def _supports_encode_belief(pool: Any) -> bool:
     return val
 
 
+def _supports_packed_select_tv_uniform_into(pool: Any) -> bool:
+    key = (type(pool), "packed_select_tv_uniform_into")
+    cached = _POOL_CAP_CACHE.get(key)
+    if cached is not None:
+        return cached
+    fn = getattr(pool, "select_tv_uniform_into", None)
+    val = False
+    if fn is not None:
+        if "out_tok_tile_u32" in (getattr(fn, "__doc__", "") or ""):
+            val = True
+        else:
+            try:
+                val = "out_tok_tile_u32" in inspect.signature(fn).parameters
+            except (TypeError, ValueError):
+                val = False
+    _POOL_CAP_CACHE[key] = val
+    return val
+
+
 def _supports_tick_meta(pool: Any) -> bool:
     key = (type(pool), "tick_meta")
     cached = _POOL_CAP_CACHE.get(key)
@@ -21248,8 +21267,12 @@ class Hydra3TpuTrainer:
         )
         has_cpp_tv_select = hasattr(pool, "select_tv_capture")
         use_cpp_tv_uniform_into = bool(
-            (not self._packed_tok_pub)
-            and (self._tv_ring is not None)
+            (self._tv_ring is not None)
+            and (
+                (not self._packed_tok_pub)
+                or (self._tv_ring._cpp_bridge is not None)
+                or _supports_packed_select_tv_uniform_into(pool)
+            )
             and self._tv_ring.uniform_train
             and hasattr(pool, "select_tv_uniform_into")
             and (getattr(pool, "max_events", self._tv_ring.max_events) == self._tv_ring.max_events)

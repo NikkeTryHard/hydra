@@ -26,6 +26,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
 #ifdef __linux__
 #include <sys/mman.h>
 #include <unistd.h>
@@ -3020,6 +3023,27 @@ inline void advise_hugepage(void* ptr, std::size_t bytes) noexcept {
 #endif
 }
 
+template <std::size_t kBytes>
+inline void copy_packed_row_256b(void* __restrict__ dst, const void* __restrict__ src) noexcept {
+    static_assert((kBytes % 256U) == 0U, "copy_packed_row_256b requires 256-byte multiple");
+#if defined(__AVX512F__)
+    auto* d = static_cast<char*>(dst);
+    const auto* s = static_cast<const char*>(src);
+    for (std::size_t off = 0U; off < kBytes; off += 256U) {
+        const __m512i v0 = _mm512_loadu_si512(s + off + 0U);
+        const __m512i v1 = _mm512_loadu_si512(s + off + 64U);
+        const __m512i v2 = _mm512_loadu_si512(s + off + 128U);
+        const __m512i v3 = _mm512_loadu_si512(s + off + 192U);
+        _mm512_storeu_si512(d + off + 0U, v0);
+        _mm512_storeu_si512(d + off + 64U, v1);
+        _mm512_storeu_si512(d + off + 128U, v2);
+        _mm512_storeu_si512(d + off + 192U, v3);
+    }
+#else
+    std::memcpy(dst, src, kBytes);
+#endif
+}
+
 template <typename T>
 struct AlignedSlab {
     std::shared_ptr<void> owner;
@@ -3750,6 +3774,9 @@ struct TvPendingPoolPointers {
     float* u4 = nullptr;  // optional [cap, 4]
     u16* tok_ext = nullptr;  // optional [cap, 39, 16]
     u16* ch_cand_feat = nullptr;  // optional [cap, 16]
+    u32* tok_tile_u32 = nullptr;  // [cap, 384] when packed_tok_pub == true
+    u16* tok_meta_u16 = nullptr;  // [cap, 5, 128] when packed_tok_pub == true
+    bool packed_tok_pub = false;
 };
 
 struct TvVerifiedRingPointers {
@@ -3768,6 +3795,9 @@ struct TvVerifiedRingPointers {
     float* u4 = nullptr;  // optional [cap, 4]
     u16* tok_ext = nullptr;  // optional [cap, 39, 16]
     u16* ch_cand_feat = nullptr;  // optional [cap, 16]
+    u32* tok_tile_u32 = nullptr;  // [cap, 384] when packed_tok_pub == true
+    u16* tok_meta_u16 = nullptr;  // [cap, 5, 128] when packed_tok_pub == true
+    bool packed_tok_pub = false;
 };
 
 struct TvDirectCaptureArgs {
@@ -3818,6 +3848,8 @@ struct TvCaptureOutBufs {
     float* out_weight = nullptr;
     u16* out_tok_ext = nullptr;
     u16* out_ch_cand_feat = nullptr;
+    u32* out_tok_tile_u32 = nullptr;
+    u16* out_tok_meta_u16 = nullptr;
 };
 
 // Zero-copy 4 KiB-aligned PrivQ packet batch for VR-2 Channel-20 Imaginary Opening-Deal CV.
@@ -8295,6 +8327,13 @@ public:
         }
 
         const auto& bf = bufs_[cohort];
+        if ((out.out_tok_tile_u32 != nullptr || out.out_tok_meta_u16 != nullptr) &&
+            !bf.packed_tok_pub) {
+            throw std::invalid_argument(
+                "select_tv_capture_into: out_tok_tile_u32/out_tok_meta_u16 require "
+                "packed_tok_pub=true pool"
+            );
+        }
         const int base = cohort * batch_;
         const int ho_mode = tv_heldout_mode(params.crn_group, params.total_lanes);
         const std::size_t evu = static_cast<std::size_t>(max_events_);
@@ -8350,6 +8389,18 @@ public:
                         static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16)
                     );
                 }
+            }
+            if (out.out_tok_tile_u32 != nullptr) {
+                copy_packed_row_256b<static_cast<std::size_t>(kTokTileU32Words) * sizeof(u32)>(
+                    out.out_tok_tile_u32 + ku * static_cast<std::size_t>(kTokTileU32Words),
+                    bf.tok_tile_u32.ptr + gu * static_cast<std::size_t>(kTokTileU32Words)
+                );
+            }
+            if (out.out_tok_meta_u16 != nullptr) {
+                copy_packed_row_256b<static_cast<std::size_t>(kTokMetaU16Elems) * sizeof(u16)>(
+                    out.out_tok_meta_u16 + ku * static_cast<std::size_t>(kTokMetaU16Elems),
+                    bf.tok_meta_u16.ptr + gu * static_cast<std::size_t>(kTokMetaU16Elems)
+                );
             }
             if (out.out_priv_extra != nullptr) {
                 std::memcpy(
@@ -11023,7 +11074,10 @@ public:
                 "TvHostRingBridge::bind_pending_pool: cap and max_events must be positive"
             );
         }
-        if (ptrs.tok_pub == nullptr || ptrs.priv_extra == nullptr || ptrs.events == nullptr ||
+        const bool tok_ok = ptrs.packed_tok_pub
+            ? (ptrs.tok_tile_u32 != nullptr && ptrs.tok_meta_u16 != nullptr)
+            : (ptrs.tok_pub != nullptr);
+        if (!tok_ok || ptrs.priv_extra == nullptr || ptrs.events == nullptr ||
             ptrs.event_lens == nullptr || ptrs.ch_desc == nullptr || ptrs.seat == nullptr) {
             throw std::invalid_argument(
                 "TvHostRingBridge::bind_pending_pool: core pending pool pointers must not be null"
@@ -11034,12 +11088,29 @@ public:
                 "TvHostRingBridge::bind_pending_pool: max_events mismatch with bound verified rings"
             );
         }
+        if (rings_bound_ && ptrs.packed_tok_pub != v_ring_.packed_tok_pub) {
+            throw std::invalid_argument(
+                "TvHostRingBridge::bind_pending_pool: packed_tok_pub mismatch with bound verified "
+                "rings"
+            );
+        }
         const std::size_t capu = static_cast<std::size_t>(ptrs.cap);
         const std::size_t evu = static_cast<std::size_t>(ptrs.max_events);
-        advise_hugepage(
-            ptrs.tok_pub,
-            capu * static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16)
-        );
+        if (ptrs.packed_tok_pub) {
+            advise_hugepage(
+                ptrs.tok_tile_u32,
+                capu * static_cast<std::size_t>(kTokTileU32Words) * sizeof(u32)
+            );
+            advise_hugepage(
+                ptrs.tok_meta_u16,
+                capu * static_cast<std::size_t>(kTokMetaU16Elems) * sizeof(u16)
+            );
+        } else {
+            advise_hugepage(
+                ptrs.tok_pub,
+                capu * static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16)
+            );
+        }
         advise_hugepage(
             ptrs.priv_extra,
             capu * static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72) * sizeof(u16)
@@ -11082,7 +11153,10 @@ public:
                     " cap and max_events must be positive"
                 );
             }
-            if (r.tok_pub == nullptr || r.priv_extra == nullptr || r.events == nullptr ||
+            const bool tok_ok = r.packed_tok_pub
+                ? (r.tok_tile_u32 != nullptr && r.tok_meta_u16 != nullptr)
+                : (r.tok_pub != nullptr);
+            if (!tok_ok || r.priv_extra == nullptr || r.events == nullptr ||
                 r.event_lens == nullptr || r.ch_desc == nullptr) {
                 throw std::invalid_argument(
                     std::string("TvHostRingBridge::bind_verified_rings: ") + tag +
@@ -11097,18 +11171,41 @@ public:
                 "TvHostRingBridge::bind_verified_rings: v_ring and u_ring max_events must match"
             );
         }
+        if (v_ptrs.packed_tok_pub != u_ptrs.packed_tok_pub) {
+            throw std::invalid_argument(
+                "TvHostRingBridge::bind_verified_rings: v_ring and u_ring packed_tok_pub must "
+                "match"
+            );
+        }
         if (pool_bound_ && v_ptrs.max_events != pool_.max_events) {
             throw std::invalid_argument(
                 "TvHostRingBridge::bind_verified_rings: max_events mismatch with bound pending pool"
             );
         }
+        if (pool_bound_ && v_ptrs.packed_tok_pub != pool_.packed_tok_pub) {
+            throw std::invalid_argument(
+                "TvHostRingBridge::bind_verified_rings: packed_tok_pub mismatch with bound pending "
+                "pool"
+            );
+        }
         auto advise_ring = [](const TvVerifiedRingPointers& r) noexcept {
             const std::size_t capu = static_cast<std::size_t>(r.cap);
             const std::size_t evu = static_cast<std::size_t>(r.max_events);
-            advise_hugepage(
-                r.tok_pub,
-                capu * static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16)
-            );
+            if (r.packed_tok_pub) {
+                advise_hugepage(
+                    r.tok_tile_u32,
+                    capu * static_cast<std::size_t>(kTokTileU32Words) * sizeof(u32)
+                );
+                advise_hugepage(
+                    r.tok_meta_u16,
+                    capu * static_cast<std::size_t>(kTokMetaU16Elems) * sizeof(u16)
+                );
+            } else {
+                advise_hugepage(
+                    r.tok_pub,
+                    capu * static_cast<std::size_t>(kTpuTokenFloatsV72) * sizeof(u16)
+                );
+            }
             advise_hugepage(
                 r.priv_extra,
                 capu * static_cast<std::size_t>(kTpuTokenCountV72 * kTpuPrivExtraColsV72) *
@@ -11173,6 +11270,12 @@ public:
             );
         }
         const CohortBuffers& bf = pool.buffers(args.cohort);
+        if (pool_.packed_tok_pub && !bf.packed_tok_pub) {
+            throw std::invalid_argument(
+                "TvHostRingBridge::capture_direct: packed pending pool requires "
+                "packed_tok_pub=true MahCuTpuPool"
+            );
+        }
         const int batch = pool.batch_per_cohort();
         if (pool.max_events() != pool_.max_events) {
             throw std::invalid_argument(
@@ -11282,7 +11385,16 @@ public:
                 const std::size_t su = static_cast<std::size_t>(slot);
                 const std::size_t chu = static_cast<std::size_t>(ch);
 
-                if (bf.packed_tok_pub) {
+                if (pool_.packed_tok_pub) {
+                    copy_packed_row_256b<static_cast<std::size_t>(kTokTileU32Words) * sizeof(u32)>(
+                        pool_.tok_tile_u32 + su * static_cast<std::size_t>(kTokTileU32Words),
+                        bf.tok_tile_u32.ptr + gu * static_cast<std::size_t>(kTokTileU32Words)
+                    );
+                    copy_packed_row_256b<static_cast<std::size_t>(kTokMetaU16Elems) * sizeof(u16)>(
+                        pool_.tok_meta_u16 + su * static_cast<std::size_t>(kTokMetaU16Elems),
+                        bf.tok_meta_u16.ptr + gu * static_cast<std::size_t>(kTokMetaU16Elems)
+                    );
+                } else if (bf.packed_tok_pub) {
                     unpack_actor_tokens_v72_packed_ref(
                         bf.tok_tile_u32.ptr + gu * static_cast<std::size_t>(kTokTileU32Words),
                         bf.tok_meta_u16.ptr + gu * static_cast<std::size_t>(kTokMetaU16Elems),
@@ -11427,6 +11539,12 @@ public:
         }
 
         const TvVerifiedRingPointers& dst = to_calib ? u_ring_ : v_ring_;
+        if (dst.packed_tok_pub != pool_.packed_tok_pub) {
+            throw std::logic_error(
+                "TvHostRingBridge::commit_slots_direct: packed_tok_pub mismatch between pending "
+                "pool and verified ring"
+            );
+        }
         const int k_begin = (dst_indices == nullptr && n_rows > dst.cap) ? (n_rows - dst.cap) : 0;
         const std::size_t evu = static_cast<std::size_t>(dst.max_events);
         constexpr std::size_t kTokFloats = static_cast<std::size_t>(kTpuTokenFloatsV72);
@@ -11456,11 +11574,22 @@ public:
             const std::size_t su = static_cast<std::size_t>(s);
             const std::size_t du = static_cast<std::size_t>(d);
 
-            std::memcpy(
-                dst.tok_pub + du * kTokFloats,
-                pool_.tok_pub + su * kTokFloats,
-                kTokFloats * sizeof(u16)
-            );
+            if (dst.packed_tok_pub) {
+                copy_packed_row_256b<static_cast<std::size_t>(kTokTileU32Words) * sizeof(u32)>(
+                    dst.tok_tile_u32 + du * static_cast<std::size_t>(kTokTileU32Words),
+                    pool_.tok_tile_u32 + su * static_cast<std::size_t>(kTokTileU32Words)
+                );
+                copy_packed_row_256b<static_cast<std::size_t>(kTokMetaU16Elems) * sizeof(u16)>(
+                    dst.tok_meta_u16 + du * static_cast<std::size_t>(kTokMetaU16Elems),
+                    pool_.tok_meta_u16 + su * static_cast<std::size_t>(kTokMetaU16Elems)
+                );
+            } else {
+                std::memcpy(
+                    dst.tok_pub + du * kTokFloats,
+                    pool_.tok_pub + su * kTokFloats,
+                    kTokFloats * sizeof(u16)
+                );
+            }
             std::memcpy(
                 dst.priv_extra + du * kPrivFloats,
                 pool_.priv_extra + su * kPrivFloats,
@@ -11558,6 +11687,10 @@ public:
 
     [[nodiscard]] bool is_rings_bound() const noexcept {
         return rings_bound_;
+    }
+
+    [[nodiscard]] bool is_packed_tok_pub() const noexcept {
+        return pool_bound_ ? pool_.packed_tok_pub : (rings_bound_ && v_ring_.packed_tok_pub);
     }
 
 private:
