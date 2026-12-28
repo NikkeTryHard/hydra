@@ -19,6 +19,7 @@ Upgrades Wave-8 Rank 2 (`edit_scorer_vmem.py`) to close all 4 MLIR/XProf-proven 
 
 from __future__ import annotations
 
+import os
 from functools import partial
 from typing import Any, Literal, overload
 
@@ -4428,99 +4429,144 @@ def edit_scorer_all_k_vmem(
                 desc_u32=desc_u32_use,
             )
     else:
-        w_head_8 = _pack_w_head_8(
-            params,
-            use_q_rank4=use_q_rank4,
-            use_actor_q_pub=use_actor_q_pub,
-            fp32_matmul=fp32_matmul,
-        )
+        n_sub_sol: int | None = None
+        if (
+            enc_sb is not None
+            and (int(enc_sb.shape[-1]) % 128 == 0)
+            and (not use_q_rank4)
+            and (not use_actor_q_pub)
+            and (not has_v73)
+            and (not fp32_matmul)
+            and os.environ.get("HYDRA3_EDIT_SCORER_SOL", "1") != "0"
+        ):
+            from .edit_scorer_actor1ch_sol_vmem import choose_n_sub_actor1ch_sol
 
-        if enc_sb is not None:
             assert desc_bk_use.shape[0] == B and valid_bk.shape[0] == B, (
                 f"orig_B={B} mismatch with desc_bk {desc_bk_use.shape} / valid_bk {valid_bk.shape}"
             )
             n_sb_in = int(enc_sb.shape[0])
             assert n_sb_in % 2 == 0, f"enc_sb requires even n_sb, got {enc_sb.shape}"
-            n_sub = _choose_n_sub_6g_all_k(n_sb_in) if sb_per_tile is None else int(sb_per_tile)
-            assert n_sub in (1, 2, 3, 4, 6, 8, 9) and (n_sb_in % (2 * n_sub) == 0), (
-                f"sb_per_tile={n_sub} invalid for n_sb={n_sb_in}"
+            cand_n_sub = (
+                choose_n_sub_actor1ch_sol(n_sb_in)
+                if sb_per_tile is None
+                else (int(sb_per_tile) if int(sb_per_tile) in (4, 8) else None)
             )
-            core_sb_op = _get_all_k_sb_core_op(
-                fp32_matmul=fp32_matmul, interpret=interpret, n_sub=n_sub, has_v73=has_v73
+            if cand_n_sub is not None and (n_sb_in % (2 * cand_n_sub) == 0):
+                n_sub_sol = cand_n_sub
+
+        if n_sub_sol is not None:
+            from .edit_scorer_actor1ch_sol_vmem import get_actor1ch_sol_core_op
+
+            assert enc_sb is not None
+            sol_op = get_actor1ch_sol_core_op(n_sub=n_sub_sol, interpret=interpret)
+            raw_out_bk = sol_op(
+                enc_sb,
+                desc_bk_use,
+                valid_bk,
+                params["scorer.w_tile_prim"],
+                params["scorer.w_tile_edit"],
+                params["scorer.w_seat"],
+                params["scorer.w_glob"],
+                params["scorer.w_mid"],
+                params["scorer.b_mid"],
+                shared_40,
+                params["scorer.w_out"],
             )
-            if has_v73:
-                assert cf_use is not None
-                raw_out_bk, q_rk4_raw_bk = core_sb_op(
-                    enc_sb,
-                    desc_bk_use,
-                    valid_bk,
-                    cf_use,
-                    params["scorer.w_tile_prim"],
-                    params["scorer.w_tile_edit"],
-                    params["scorer.w_seat"],
-                    params["scorer.w_glob"],
-                    params["scorer.w_hero_seat"],
-                    params["scorer.w_cand_feat"],
-                    params["scorer.w_mid"],
-                    params["scorer.b_mid"],
-                    shared_40,
-                    w_head_8,
-                )
-            else:
-                raw_out_bk, q_rk4_raw_bk = core_sb_op(
-                    enc_sb,
-                    desc_bk_use,
-                    valid_bk,
-                    params["scorer.w_tile_prim"],
-                    params["scorer.w_tile_edit"],
-                    params["scorer.w_seat"],
-                    params["scorer.w_glob"],
-                    params["scorer.w_mid"],
-                    params["scorer.b_mid"],
-                    shared_40,
-                    w_head_8,
-                )
+            q_rk4_raw_bk = jnp.zeros((B, _K_MAX, 4), dtype=jnp.float32)
         else:
-            assert encoded is not None
-            n_sb = _choose_sb_per_tile_all_k(B) if sb_per_tile is None else int(sb_per_tile)
-            assert n_sb in (_SB_PER_TILE_K, _SB_PER_TILE_K_LARGE), (
-                f"sb_per_tile must be 4 or 8, got {n_sb}"
+            w_head_8 = _pack_w_head_8(
+                params,
+                use_q_rank4=use_q_rank4,
+                use_actor_q_pub=use_actor_q_pub,
+                fp32_matmul=fp32_matmul,
             )
-            core_op = _get_all_k_core_op(
-                fp32_matmul=fp32_matmul, interpret=interpret, n_sb=n_sb, has_v73=has_v73
-            )
-            if has_v73:
-                assert cf_use is not None
-                raw_out_bk, q_rk4_raw_bk = core_op(
-                    encoded,
-                    desc_bk_use,
-                    valid_bk,
-                    cf_use,
-                    params["scorer.w_tile_prim"],
-                    params["scorer.w_tile_edit"],
-                    params["scorer.w_seat"],
-                    params["scorer.w_glob"],
-                    params["scorer.w_hero_seat"],
-                    params["scorer.w_cand_feat"],
-                    params["scorer.w_mid"],
-                    params["scorer.b_mid"],
-                    shared_40,
-                    w_head_8,
+
+            if enc_sb is not None:
+                assert desc_bk_use.shape[0] == B and valid_bk.shape[0] == B, (
+                    f"orig_B={B} mismatch with desc_bk {desc_bk_use.shape} / valid_bk {valid_bk.shape}"
                 )
+                n_sb_in = int(enc_sb.shape[0])
+                assert n_sb_in % 2 == 0, f"enc_sb requires even n_sb, got {enc_sb.shape}"
+                n_sub = _choose_n_sub_6g_all_k(n_sb_in) if sb_per_tile is None else int(sb_per_tile)
+                assert n_sub in (1, 2, 3, 4, 6, 8, 9) and (n_sb_in % (2 * n_sub) == 0), (
+                    f"sb_per_tile={n_sub} invalid for n_sb={n_sb_in}"
+                )
+                core_sb_op = _get_all_k_sb_core_op(
+                    fp32_matmul=fp32_matmul, interpret=interpret, n_sub=n_sub, has_v73=has_v73
+                )
+                if has_v73:
+                    assert cf_use is not None
+                    raw_out_bk, q_rk4_raw_bk = core_sb_op(
+                        enc_sb,
+                        desc_bk_use,
+                        valid_bk,
+                        cf_use,
+                        params["scorer.w_tile_prim"],
+                        params["scorer.w_tile_edit"],
+                        params["scorer.w_seat"],
+                        params["scorer.w_glob"],
+                        params["scorer.w_hero_seat"],
+                        params["scorer.w_cand_feat"],
+                        params["scorer.w_mid"],
+                        params["scorer.b_mid"],
+                        shared_40,
+                        w_head_8,
+                    )
+                else:
+                    raw_out_bk, q_rk4_raw_bk = core_sb_op(
+                        enc_sb,
+                        desc_bk_use,
+                        valid_bk,
+                        params["scorer.w_tile_prim"],
+                        params["scorer.w_tile_edit"],
+                        params["scorer.w_seat"],
+                        params["scorer.w_glob"],
+                        params["scorer.w_mid"],
+                        params["scorer.b_mid"],
+                        shared_40,
+                        w_head_8,
+                    )
             else:
-                raw_out_bk, q_rk4_raw_bk = core_op(
-                    encoded,
-                    desc_bk_use,
-                    valid_bk,
-                    params["scorer.w_tile_prim"],
-                    params["scorer.w_tile_edit"],
-                    params["scorer.w_seat"],
-                    params["scorer.w_glob"],
-                    params["scorer.w_mid"],
-                    params["scorer.b_mid"],
-                    shared_40,
-                    w_head_8,
+                assert encoded is not None
+                n_sb = _choose_sb_per_tile_all_k(B) if sb_per_tile is None else int(sb_per_tile)
+                assert n_sb in (_SB_PER_TILE_K, _SB_PER_TILE_K_LARGE), (
+                    f"sb_per_tile must be 4 or 8, got {n_sb}"
                 )
+                core_op = _get_all_k_core_op(
+                    fp32_matmul=fp32_matmul, interpret=interpret, n_sb=n_sb, has_v73=has_v73
+                )
+                if has_v73:
+                    assert cf_use is not None
+                    raw_out_bk, q_rk4_raw_bk = core_op(
+                        encoded,
+                        desc_bk_use,
+                        valid_bk,
+                        cf_use,
+                        params["scorer.w_tile_prim"],
+                        params["scorer.w_tile_edit"],
+                        params["scorer.w_seat"],
+                        params["scorer.w_glob"],
+                        params["scorer.w_hero_seat"],
+                        params["scorer.w_cand_feat"],
+                        params["scorer.w_mid"],
+                        params["scorer.b_mid"],
+                        shared_40,
+                        w_head_8,
+                    )
+                else:
+                    raw_out_bk, q_rk4_raw_bk = core_op(
+                        encoded,
+                        desc_bk_use,
+                        valid_bk,
+                        params["scorer.w_tile_prim"],
+                        params["scorer.w_tile_edit"],
+                        params["scorer.w_seat"],
+                        params["scorer.w_glob"],
+                        params["scorer.w_mid"],
+                        params["scorer.b_mid"],
+                        shared_40,
+                        w_head_8,
+                    )
 
     vf = valid_bk.astype(jnp.float32)
     if use_q_rank4:
