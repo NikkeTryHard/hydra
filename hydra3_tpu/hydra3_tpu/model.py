@@ -18,6 +18,7 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import math
+import os
 from collections.abc import Mapping
 from functools import partial
 from typing import Any, Literal, NamedTuple, overload
@@ -4426,6 +4427,7 @@ def forward_model(
     return_loop_tap: bool = False,
     stop_grad_tap_tail: bool = True,
     cand_readout_idx: jax.Array | None = None,
+    skip_encoded_output: bool = False,
 ) -> ModelOutputs:
     """Full Hydra3 v7.2/v7.3 forward pass (Actor or PrivQCritic)."""
     ops = kernel_ops or {}
@@ -4637,6 +4639,56 @@ def forward_model(
             r0_sb, n_sb, orig_B = pack_fn(res_0, align_sb)
 
         # 3. Backbone staying natively in [n_sb, 128, W] (ZERO pack/unpack!)
+        use_fused_rollout_vh = (
+            os.environ.get("HYDRA3_FUSE_ROLLOUT_VH", "1") != "0"
+            and bool(skip_encoded_output)
+            and (not cfg.enable_attn_res)
+            and cfg.depth in (4, 6)
+            and cfg.rec_loops == 1
+            and rollout_mega is not None
+            and hasattr(rollout_mega, "run_prestacked_sb_with_value_head")
+            and (not skip_value_head)
+            and skip_belief_heads
+            and (not cfg.uses_critic_perm24)
+            and (not cfg.uses_critic_assign4x4)
+            and (desc_bk is None)
+            and (desc_u32 is None)
+            and (desc_i8 is None)
+            and (chosen_desc_i8 is None)
+            and (eff_tap_stage is None)
+            and ("critic.pma_seeds" in params)
+            and ("critic.w_rank4" in params)
+            and ("critic.w_hlgauss" in params)
+        )
+        if use_fused_rollout_vh:
+            assert rollout_mega is not None
+            sw_r = params.get("_stacked_rollout_w") if isinstance(params, dict) else None
+            if sw_r is None:
+                sw_r = rollout_mega.pack_weights(params, cfg)
+            vh_w = params.get("_stacked_vh_w") if isinstance(params, dict) else None
+            if vh_w is None:
+                vh_w = rollout_mega.pack_value_head_weights(params, cfg)
+            rank4_vh, hlgauss_vh = rollout_mega.run_prestacked_sb_with_value_head(
+                sw_r, vh_w, cfg, r0_sb, orig_B
+            )
+            return ModelOutputs(
+                encoded=jnp.empty((0,), dtype=jnp.bfloat16),
+                action_logits=None,
+                q_rank4_logits=None,
+                regret_logits=None,
+                rank4_logits=rank4_vh,
+                hlgauss_logits=hlgauss_vh,
+                b1_logits=None,
+                b1_probs=None,
+                b2_wait_logits=None,
+                b2_danger_logits=None,
+                q_opp_rank4_logits=None,
+                actor_q_pub_rank4_logits=None,
+                loop_tap=None,
+                perm24_logits=None,
+                assign4x4_logits=None,
+            )
+
         tap_sb: jax.Array | None = None
         if rollout_mega is not None and hasattr(rollout_mega, "run_prestacked_sb"):
             sw_r = params.get("_stacked_rollout_w") if isinstance(params, dict) else None

@@ -1412,11 +1412,23 @@ def make_rollout_mega_6l_op(
             sw = pack_rollout_weights(params, cfg, e128_oh_f32, mask_128_f32)
         return _run_with_stacked(sw, cfg, res_0, tap_stages=tap_stages)
 
+    def _run_with_stacked_sb_vh(
+        sw: StackedMiniNoArRolloutWeights,
+        vh_w: Any,
+        cfg: V72ModelConfig,
+        r0_sb: jax.Array,
+        orig_B: int,
+    ) -> tuple[jax.Array, jax.Array]:
+        assert (not cfg.enable_attn_res) and isinstance(sw, StackedMiniNoArRolloutWeights)
+        return _mini_op.run_prestacked_sb_with_value_head(sw, vh_w, cfg, r0_sb, orig_B)
+
     _mega_op.pack_weights = lambda params, cfg: pack_rollout_weights(
         params, cfg, e128_oh_f32, mask_128_f32
     )  # type: ignore[attr-defined]
+    _mega_op.pack_value_head_weights = _mini_op.pack_value_head_weights  # type: ignore[attr-defined]
     _mega_op.run_prestacked = _run_with_stacked  # type: ignore[attr-defined]
     _mega_op.run_prestacked_sb = _run_with_stacked_sb  # type: ignore[attr-defined]
+    _mega_op.run_prestacked_sb_with_value_head = _run_with_stacked_sb_vh  # type: ignore[attr-defined]
     return _mega_op
 
 

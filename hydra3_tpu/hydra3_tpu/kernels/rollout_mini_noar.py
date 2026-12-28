@@ -24,6 +24,7 @@ zero-AttnRes vertical Pallas VMEM fast path:
 
 from __future__ import annotations
 
+import math
 import os
 from typing import Any, NamedTuple
 
@@ -164,6 +165,54 @@ class StackedMiniNoArRolloutWeights(NamedTuple):
     g_pf_t_all: jax.Array  # [D, W, 128] bf16
     g_fin_t: jax.Array  # [W, 128] bf16
     b_h_T_all: jax.Array  # [D, H, 128_key, 128_query] f32
+
+
+class StackedMiniValueHeadWeights(NamedTuple):
+    """Pre-packed TPU VMEM weights for fused ValueHead epilogue (`~0.85 MiB` at `W=256`)."""
+
+    seeds_32: jax.Array  # [32, W] bf16 (4 blocks of 8 identical rows, block k = pma_seeds[k])
+    w_in_4: jax.Array  # [4, W, W] bf16 (seed-sliced critic.w_in [W, 4*W])
+    b_in_8: jax.Array  # [8, W] bf16 (broadcast critic.b_in)
+    w_sb1: jax.Array  # [W, W] bf16 (critic.w_sb1)
+    w_sb2: jax.Array  # [W, W] bf16 (critic.w_sb2)
+    w_head_128: jax.Array  # [128, W] bf16 ([w_rank4(16); w_hlgauss(21); zeros(91)])
+    b_head_8: jax.Array  # [8, 128] f32 ([b_rank4(16); b_hlgauss(21); zeros(91)])
+    alpha_8: jax.Array  # [8, 128] f32 (broadcast critic.alpha_sb1[0])
+
+
+def pack_mini_value_head_weights(
+    params: dict[str, jax.Array], cfg: V72ModelConfig
+) -> StackedMiniValueHeadWeights:
+    """Pack `critic.*` ValueHead parameters into native `(8, 128)`-aligned TPU VMEM tensors."""
+    W = int(cfg.width)
+    seeds_4 = params["critic.pma_seeds"].astype(jnp.bfloat16)  # [4, W]
+    seeds_32 = jnp.repeat(seeds_4, 8, axis=0)  # [32, W]
+    w_in = params["critic.w_in"].astype(jnp.bfloat16)  # [W, 4*W]
+    w_in_4 = jnp.swapaxes(w_in.reshape(W, 4, W), 0, 1)  # [4, W, W]
+    b_in_8 = jnp.broadcast_to(params["critic.b_in"].astype(jnp.bfloat16)[None, :], (8, W))
+    w_sb1 = params["critic.w_sb1"].astype(jnp.bfloat16)
+    w_sb2 = params["critic.w_sb2"].astype(jnp.bfloat16)
+    w_rk4 = params["critic.w_rank4"].astype(jnp.bfloat16)  # [16, W]
+    w_hlg = params["critic.w_hlgauss"].astype(jnp.bfloat16)  # [21, W]
+    n_hlg = int(w_hlg.shape[0])
+    pad_h = 128 - 16 - n_hlg
+    assert pad_h >= 0, f"Unexpected hlgauss bins {n_hlg} > 112"
+    w_head_128 = jnp.concatenate([w_rk4, w_hlg, jnp.zeros((pad_h, W), dtype=jnp.bfloat16)], axis=0)
+    b_rk4 = params["critic.b_rank4"].astype(jnp.float32)
+    b_hlg = params["critic.b_hlgauss"].astype(jnp.float32)
+    b_head_1 = jnp.concatenate([b_rk4, b_hlg, jnp.zeros((pad_h,), dtype=jnp.float32)], axis=0)
+    b_head_8 = jnp.broadcast_to(b_head_1[None, :], (8, 128))
+    alpha_8 = jnp.broadcast_to(params["critic.alpha_sb1"].astype(jnp.float32)[0:1, None], (8, 128))
+    return StackedMiniValueHeadWeights(
+        seeds_32=seeds_32,
+        w_in_4=w_in_4,
+        b_in_8=b_in_8,
+        w_sb1=w_sb1,
+        w_sb2=w_sb2,
+        w_head_128=w_head_128,
+        b_head_8=b_head_8,
+        alpha_8=alpha_8,
+    )
 
 
 def pack_mini_rollout_weights(
@@ -563,6 +612,7 @@ def _stage_rollout_noar_pallas(
     eps: float,
     sb_c: int,
     dual: bool,
+    vh_w: StackedMiniValueHeadWeights | None = None,
     interpret: bool = False,
     lp_scheduler: bool | None = None,
 ):
@@ -570,6 +620,7 @@ def _stage_rollout_noar_pallas(
 
     Exact explicit VMEM (`5m_clean` `W=256, F=512, H=4, D=6, 1x6L`, 1-pair attention scratch):
     - Dual-1024 (`sb_c=8, m_c=1024, m_tile=2048`): `30.44 MiB` (`11.31` w + `15.12` scr + `4.00` io2x)
+    - Dual-1024 + fused ValueHead (`vh_w != None`): `27.39 MiB` (`-3.05 MiB` net; `0` `enc_sb` HBM!)
     - Dual-512  (`sb_c=4, m_c=512,  m_tile=1024`): `20.88 MiB` (`11.31` w + `7.56`  scr + `2.00` io2x)
     """
     assert depth in (2, 4, 6) and stage_depth in (2, depth) and depth % stage_depth == 0
@@ -580,6 +631,8 @@ def _stage_rollout_noar_pallas(
     n_pairs_sb = sb_c // 2
     n_pairs = H // 2
     n_coh = 2 if dual else 1
+    use_vh = bool(is_last and (vh_w is not None))
+    n_r_coh = n_pairs_sb * 8
 
     if stage_idx == 0:
         x_tiled = stage_inputs[0]
@@ -589,6 +642,7 @@ def _stage_rollout_noar_pallas(
     assert H % 2 == 0, f"Expected even heads H for dual-head pairing, got H={H}"
     assert W == H * 64, f"Expected head_dim == 64 (W == H * 64), got W={W}, H={H}"
     big_w = max(2 * F, 4 * W)
+    inv_sqrt_w_py = float(1.0 / math.sqrt(float(W)))
 
     def _mxu_wqgkv(c: _NoArRolloutCohort, wqgkv_r, l_loc: int) -> None:
         c.big_t[0 : 4 * W, :] = lax.dot_general(
@@ -661,6 +715,21 @@ def _stage_rollout_noar_pallas(
             pos += 1
         else:
             gfin_t_r = None
+        if use_vh:
+            (
+                vh_seeds_r,
+                vh_win_r,
+                vh_bin_r,
+                vh_wsb1_r,
+                vh_wsb2_r,
+                vh_whead_r,
+                vh_bhead_r,
+                vh_alpha_r,
+            ) = args[pos : pos + 8]
+            pos += 8
+        else:
+            vh_seeds_r = vh_win_r = vh_bin_r = vh_wsb1_r = None
+            vh_wsb2_r = vh_whead_r = vh_bhead_r = vh_alpha_r = None
 
         # 3. Stage outputs
         if is_last:
@@ -699,7 +768,130 @@ def _stage_rollout_noar_pallas(
                     row_off=ci * m_c,
                 )
             )
+        if use_vh:
+            vh_p_buf, vh_h0_buf = args[pos : pos + 2]
+            pos += 2
+        else:
+            vh_p_buf = vh_h0_buf = None
         assert pos == len(args)
+
+        def _eval_vh_cohort(c: _NoArRolloutCohort, out_row_off: int) -> None:
+            """Fused Final-RMSNorm (zero transpose) + PMA-4 + SimBaV2 + rank4/hlgauss in VMEM."""
+            _rmsnorm_fwd_cohort(
+                c.h_t,
+                gfin_t_r,
+                None,
+                c.ln_t,
+                W=W,
+                sb_c=sb_c,
+                eps=eps,
+                transpose_out=False,
+                rpa_buf=c.rpa_buf,
+                use_precomputed_rpa=True,
+            )
+            z_32xm = lax.dot_general(
+                vh_seeds_r[...],
+                c.ln_t[...],
+                (((1,), (0,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            ) * jnp.float32(inv_sqrt_w_py)
+            r8 = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
+            c128 = lax.broadcasted_iota(jnp.int32, (8, 128), 1)
+            m_sb0 = (
+                ((r8 == 0) & (c128 < 39))
+                | ((r8 == 1) & (c128 >= 39) & (c128 < 78))
+                | ((r8 == 2) & (c128 >= 78) & (c128 < 117))
+            )
+            m_sb1 = (
+                ((r8 == 3) & (c128 < 39))
+                | ((r8 == 4) & (c128 >= 39) & (c128 < 78))
+                | ((r8 == 5) & (c128 >= 78) & (c128 < 117))
+            )
+            vh_h0_buf[...] = jnp.zeros((n_r_coh, W), dtype=jnp.float32)
+            for k in range(4):
+                z_k = z_32xm[k * 8 : (k + 1) * 8, :]
+                for p in range(n_pairs_sb):
+                    z0 = z_k[:, (2 * p) * 128 : (2 * p + 1) * 128]
+                    z1 = z_k[:, (2 * p + 1) * 128 : (2 * p + 2) * 128]
+                    zm0 = jnp.where(m_sb0, z0, jnp.float32(-1.0e9))
+                    ex0 = jnp.where(
+                        m_sb0, jnp.exp(zm0 - jnp.max(zm0, axis=1, keepdims=True)), jnp.float32(0.0)
+                    )
+                    al0 = (
+                        ex0 / jnp.maximum(jnp.sum(ex0, axis=1, keepdims=True), jnp.float32(1.0e-30))
+                    ).astype(jnp.bfloat16)
+                    zm1 = jnp.where(m_sb1, z1, jnp.float32(-1.0e9))
+                    ex1 = jnp.where(
+                        m_sb1, jnp.exp(zm1 - jnp.max(zm1, axis=1, keepdims=True)), jnp.float32(0.0)
+                    )
+                    al1 = (
+                        ex1 / jnp.maximum(jnp.sum(ex1, axis=1, keepdims=True), jnp.float32(1.0e-30))
+                    ).astype(jnp.bfloat16)
+                    al_2sb = jnp.concatenate([al0, al1], axis=1)
+                    enc_2sb = c.ln_t[:, p * 256 : (p + 1) * 256]
+                    vh_p_buf[p * 8 : (p + 1) * 8, :] = lax.dot_general(
+                        al_2sb,
+                        enc_2sb,
+                        (((1,), (1,)), ((), ())),
+                        preferred_element_type=jnp.float32,
+                    ).astype(jnp.bfloat16)
+                vh_h0_buf[...] = vh_h0_buf[...] + lax.dot_general(
+                    vh_p_buf[...],
+                    vh_win_r[k, :, :],
+                    (((1,), (1,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+            b_in_8 = vh_bin_r[...].astype(jnp.float32)
+            for r0 in range(0, n_r_coh, 8):
+                vh_p_buf[r0 : r0 + 8, :] = jax.nn.silu(vh_h0_buf[r0 : r0 + 8, :] + b_in_8).astype(
+                    jnp.bfloat16
+                )
+            z_sb1 = lax.dot_general(
+                vh_p_buf[...],
+                vh_wsb1_r[...],
+                (((1,), (1,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
+            a_sb1 = jax.nn.relu(z_sb1).astype(jnp.bfloat16)
+            vh_h0_buf[...] = lax.dot_general(
+                a_sb1,
+                vh_wsb2_r[...],
+                (((1,), (1,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
+            eps_f = jnp.float32(eps)
+            a_8 = vh_alpha_r[...]
+            oma_8 = jnp.float32(1.0) - a_8
+            for r0 in range(0, n_r_coh, 8):
+                x_sq = jnp.zeros((8, 1), dtype=jnp.float32)
+                r_sq = jnp.zeros((8, 1), dtype=jnp.float32)
+                for c0 in range(0, W, 128):
+                    xc = vh_p_buf[r0 : r0 + 8, c0 : c0 + 128].astype(jnp.float32)
+                    rc = vh_h0_buf[r0 : r0 + 8, c0 : c0 + 128]
+                    x_sq = x_sq + jnp.sum(xc * xc, axis=1, keepdims=True)
+                    r_sq = r_sq + jnp.sum(rc * rc, axis=1, keepdims=True)
+                x_rs = lax.rsqrt(x_sq + eps_f)
+                r_rs = lax.rsqrt(r_sq + eps_f)
+                ys: list[jax.Array] = []
+                y_sq = jnp.zeros((8, 1), dtype=jnp.float32)
+                for c0 in range(0, W, 128):
+                    xc = vh_p_buf[r0 : r0 + 8, c0 : c0 + 128].astype(jnp.float32)
+                    rc = vh_h0_buf[r0 : r0 + 8, c0 : c0 + 128]
+                    yt = oma_8 * (xc * x_rs) + a_8 * (rc * r_rs)
+                    ys.append(yt)
+                    y_sq = y_sq + jnp.sum(yt * yt, axis=1, keepdims=True)
+                y_rs = lax.rsqrt(y_sq + eps_f)
+                for idx_c, c0 in enumerate(range(0, W, 128)):
+                    vh_p_buf[r0 : r0 + 8, c0 : c0 + 128] = (ys[idx_c] * y_rs).astype(jnp.bfloat16)
+            out_f = lax.dot_general(
+                vh_p_buf[...],
+                vh_whead_r[...],
+                (((1,), (1,)), ((), ())),
+                preferred_element_type=jnp.float32,
+            )
+            b_h8 = vh_bhead_r[...]
+            for r0 in range(0, n_r_coh, 8):
+                y_ref[out_row_off + r0 : out_row_off + r0 + 8, :] = out_f[r0 : r0 + 8, :] + b_h8
 
         @pl.when(pl.program_id(0) == 0)
         def _init():
@@ -754,7 +946,9 @@ def _stage_rollout_noar_pallas(
                     dst_out_last if not has_next else False,
                     compute_rpa=(has_next or is_last),
                 )
-            if is_last:
+            if use_vh:
+                _eval_vh_cohort(c, 0)
+            elif is_last:
                 _rmsnorm_fwd_cohort(
                     c.h_t,
                     gfin_t_r,
@@ -885,7 +1079,9 @@ def _stage_rollout_noar_pallas(
             use_precomputed_rpa=True,
         )
         _mxu_wgu(cb, wgu_r, last_l)
-        if is_last:
+        if use_vh:
+            _eval_vh_cohort(ca, 0)
+        elif is_last:
             _rmsnorm_fwd_cohort(
                 ca.h_t,
                 gfin_t_r,
@@ -901,7 +1097,9 @@ def _stage_rollout_noar_pallas(
             )
         _swiglu_cohort(cb.big_t, cb.act_t, F=F, sb_c=sb_c)
         _mxu_wdn(cb, wdn_r, last_l, dst_out_last, compute_rpa=is_last)
-        if is_last:
+        if use_vh:
+            _eval_vh_cohort(cb, n_r_coh)
+        elif is_last:
             _rmsnorm_fwd_cohort(
                 cb.h_t,
                 gfin_t_r,
@@ -956,10 +1154,40 @@ def _stage_rollout_noar_pallas(
     if is_last:
         in_specs.append(pl.BlockSpec((W, 128), lambda i: (0, 0)))
         call_args.append(sw.g_fin_t)
+    if use_vh:
+        assert vh_w is not None
+        in_specs.extend(
+            [
+                pl.BlockSpec((32, W), lambda i: (0, 0)),
+                pl.BlockSpec((4, W, W), lambda i: (0, 0, 0)),
+                pl.BlockSpec((8, W), lambda i: (0, 0)),
+                pl.BlockSpec((W, W), lambda i: (0, 0)),
+                pl.BlockSpec((W, W), lambda i: (0, 0)),
+                pl.BlockSpec((128, W), lambda i: (0, 0)),
+                pl.BlockSpec((8, 128), lambda i: (0, 0)),
+                pl.BlockSpec((8, 128), lambda i: (0, 0)),
+            ]
+        )
+        call_args.extend(
+            [
+                vh_w.seeds_32,
+                vh_w.w_in_4,
+                vh_w.b_in_8,
+                vh_w.w_sb1,
+                vh_w.w_sb2,
+                vh_w.w_head_128,
+                vh_w.b_head_8,
+                vh_w.alpha_8,
+            ]
+        )
 
-    if is_last:
-        out_shape: Any = jax.ShapeDtypeStruct((n_tiles, m_tile, W), jnp.bfloat16)
-        out_specs: Any = pl.BlockSpec((None, m_tile, W), lambda i: (i, 0, 0))
+    if use_vh:
+        out_rows_vh = n_coh * n_r_coh
+        out_shape: Any = jax.ShapeDtypeStruct((n_tiles, out_rows_vh, 128), jnp.float32)
+        out_specs: Any = pl.BlockSpec((None, out_rows_vh, 128), lambda i: (i, 0, 0))
+    elif is_last:
+        out_shape = jax.ShapeDtypeStruct((n_tiles, m_tile, W), jnp.bfloat16)
+        out_specs = pl.BlockSpec((None, m_tile, W), lambda i: (i, 0, 0))
     else:
         out_shape = tuple(
             jax.ShapeDtypeStruct((n_tiles, W, m_c), jnp.bfloat16) for _ in range(n_coh)
@@ -983,11 +1211,19 @@ def _stage_rollout_noar_pallas(
                 pltpu.VMEM((n_pairs_sb, 256, 256), jnp.bfloat16),  # pT_buf (1-pair)
             ]
         )
+    if use_vh:
+        scratch_list.extend(
+            [
+                pltpu.VMEM((n_r_coh, W), jnp.bfloat16),  # vh_p_buf
+                pltpu.VMEM((n_r_coh, W), jnp.float32),  # vh_h0_buf
+            ]
+        )
 
+    k_suf = "_vh" if use_vh else ""
     k_name = (
-        f"hydra_rollout_noar_d{depth}_1x{depth}"
+        f"hydra_rollout_noar_d{depth}_1x{depth}{k_suf}"
         if stage_depth == depth
-        else f"hydra_rollout_noar_d{depth}_s{stage_idx}_2l"
+        else f"hydra_rollout_noar_d{depth}_s{stage_idx}_2l{k_suf}"
     )
     interpret_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
     return pl.pallas_call(
@@ -1107,6 +1343,97 @@ def make_rollout_mini_noar_op(
         y_sb = y_tiled.reshape(n_sb_pad, 128, W)
         return y_sb[:n_sb_orig] if pad_sb > 0 else y_sb
 
+    def _run_with_stacked_sb_vh(
+        sw: StackedMiniNoArRolloutWeights,
+        vh_w: StackedMiniValueHeadWeights,
+        cfg: V72ModelConfig,
+        r0_sb: jax.Array,  # [n_sb, 128, W] bf16 (n_sb EVEN)
+        orig_B: int,
+    ) -> tuple[jax.Array, jax.Array]:
+        """Fused backbone + ValueHead epilogue (`0` `enc_sb` HBM write/read, `-12..15 ms/gen`)."""
+        assert (
+            cfg.depth in (4, 6)
+            and cfg.rec_loops == 1
+            and (not cfg.enable_attn_res)
+            and cfg.enable_graph_bias
+        )
+        n_sb_orig, sb_len, W = r0_sb.shape
+        assert sb_len == 128 and n_sb_orig % 2 == 0 and W % 128 == 0
+        H = cfg.heads
+        F = cfg.ff_dim
+        assert F % 128 == 0 and H % 2 == 0 and W == H * 64
+        eps = cfg.rms_eps
+        stage_depth = cfg.depth if (W == 256 and F <= 1024) else 2
+        n_stages = cfg.depth // stage_depth
+
+        r0_bf = r0_sb if r0_sb.dtype == jnp.bfloat16 else r0_sb.astype(jnp.bfloat16)
+        use_dual1024 = (
+            _use_fwd_dual1024(fwd_dual1024)
+            and W == 256
+            and F <= 1024
+            and n_sb_orig >= 16
+            and (n_sb_orig % 16 == 0)
+        )
+        if use_dual1024:
+            dual = True
+            sb_c = 8
+            sb_per_tile = 16
+            pad_sb = 0
+            n_sb_pad = n_sb_orig
+        elif n_sb_orig >= 8:
+            dual = True
+            sb_c = 4
+            sb_per_tile = 8
+            pad_sb = (8 - (n_sb_orig % 8)) % 8
+            n_sb_pad = n_sb_orig + pad_sb
+            if pad_sb > 0:
+                r0_bf = jnp.pad(
+                    r0_bf, ((0, pad_sb), (0, 0), (0, 0)), constant_values=jnp.bfloat16(0.0)
+                )
+        else:
+            dual = False
+            sb_c = 4 if n_sb_orig == 4 else 2
+            sb_per_tile = sb_c
+            pad_sb = 0
+            n_sb_pad = n_sb_orig
+
+        m_tile = sb_per_tile * 128
+        n_tiles = n_sb_pad // sb_per_tile
+        cur_h: tuple[jax.Array, ...] = (r0_bf.reshape(n_tiles, m_tile, W),)
+        y_vh_tiled: jax.Array | None = None
+
+        for stage_idx in range(n_stages):
+            is_last = stage_idx == n_stages - 1
+            out = _stage_rollout_noar_pallas(
+                stage_idx,
+                cur_h,
+                sw,
+                depth=cfg.depth,
+                stage_depth=stage_depth,
+                is_last=is_last,
+                H=H,
+                F=F,
+                eps=eps,
+                sb_c=sb_c,
+                dual=dual,
+                vh_w=(vh_w if is_last else None),
+                interpret=interpret,
+                lp_scheduler=lp_scheduler,
+            )
+            if is_last:
+                y_vh_tiled = out
+            else:
+                cur_h = out
+
+        assert y_vh_tiled is not None
+        # Each 8-row block holds 6 real games (2 SBs x 3 games) + 2 zero pad rows.
+        n_pairs_tot = n_sb_pad // 2
+        y_6 = y_vh_tiled.reshape(n_pairs_tot, 8, 128)[:, 0:6, :].reshape(n_pairs_tot * 6, 128)
+        y_live = y_6[:orig_B, :]
+        rank4 = y_live[:, 0:16].reshape(orig_B, 4, 4)
+        hlgauss = y_live[:, 16:37]
+        return rank4, hlgauss
+
     def _run_with_stacked(
         sw: StackedMiniNoArRolloutWeights, cfg: V72ModelConfig, res_0: jax.Array
     ) -> jax.Array:
@@ -1128,8 +1455,10 @@ def make_rollout_mini_noar_op(
     _mini_op.pack_weights = lambda params, cfg: pack_mini_rollout_weights(
         params, cfg, e128_oh_f32, mask_128_f32
     )  # type: ignore[attr-defined]
+    _mini_op.pack_value_head_weights = pack_mini_value_head_weights  # type: ignore[attr-defined]
     _mini_op.run_prestacked = _run_with_stacked  # type: ignore[attr-defined]
     _mini_op.run_prestacked_sb = _run_with_stacked_sb  # type: ignore[attr-defined]
+    _mini_op.run_prestacked_sb_with_value_head = _run_with_stacked_sb_vh  # type: ignore[attr-defined]
     return _mini_op
 
 
@@ -1233,9 +1562,11 @@ def rollout_mini_noar(
 
 __all__ = [
     "StackedMiniNoArRolloutWeights",
+    "StackedMiniValueHeadWeights",
     "estimate_mini_rollout_vmem_mib",
     "make_rollout_mini_noar_op",
     "pack_mini_rollout_weights",
+    "pack_mini_value_head_weights",
     "rollout_mini_noar",
     "rollout_mini_noar_prestacked",
     "rollout_mini_noar_prestacked_sb",

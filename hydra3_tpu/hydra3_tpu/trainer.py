@@ -9417,6 +9417,7 @@ class Hydra3TpuTrainer:
                         event_lens=boot_el_in,
                         skip_value_head=False,
                         skip_belief_heads=True,
+                        skip_encoded_output=True,
                         kernel_ops=rkops,
                     )
                 assert out_b.rank4_logits is not None
@@ -12794,6 +12795,7 @@ class Hydra3TpuTrainer:
                 event_lens=el,
                 skip_value_head=False,
                 skip_belief_heads=True,
+                skip_encoded_output=True,
                 kernel_ops=rkops,
             )
             assert out.rank4_logits is not None
@@ -13293,6 +13295,7 @@ class Hydra3TpuTrainer:
                         event_lens=el,
                         skip_value_head=False,
                         skip_belief_heads=True,
+                        skip_encoded_output=True,
                         kernel_ops=rkops,
                     )
                     assert out.rank4_logits is not None
@@ -15666,6 +15669,7 @@ class Hydra3TpuTrainer:
                 u4=None,
                 skip_value_head=False,
                 skip_belief_heads=True,
+                skip_encoded_output=True,
                 kernel_ops=rkops,
             )
             assert q_out.rank4_logits is not None
