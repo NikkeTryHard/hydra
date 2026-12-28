@@ -3482,7 +3482,7 @@ def sample_gumbel_with_commit_floor_dense_bk(
     """
     if float(commit_floor) <= 0.0:
         ch_local, _, old_logp_bk, _ = sample_gumbel_actions_dense_bk(
-            rng_key, logits_bk, None, legal_counts
+            rng_key, logits_bk, None, legal_counts, compute_chosen_logp=False
         )
         return ch_local, old_logp_bk
 
@@ -8403,7 +8403,7 @@ class Hydra3TpuTrainer:
                 )
             else:
                 ch_local, _, old_logp_bk, _ = sample_gumbel_actions_dense_bk(
-                    step_key, out.action_logits, None, pkt.legal_counts
+                    step_key, out.action_logits, None, pkt.legal_counts, compute_chosen_logp=False
                 )
             hero_all = jnp.ones((Bc,), dtype=jnp.bool_)
             return next_key, ch_local, old_logp_bk, hero_all
@@ -13542,9 +13542,11 @@ class Hydra3TpuTrainer:
                 )
             else:
                 maj_ch, _, maj_lp_bk, _ = sample_gumbel_actions_dense_bk(
-                    key_maj, h_lg, None, maj_lc
+                    key_maj, h_lg, None, maj_lc, compute_chosen_logp=False
                 )
-            min_ch, _, min_lp_bk, _ = sample_gumbel_actions_dense_bk(key_min, o_lg, None, min_lc)
+            min_ch, _, min_lp_bk, _ = sample_gumbel_actions_dense_bk(
+                key_min, o_lg, None, min_lc, compute_chosen_logp=False
+            )
             both_ch = jnp.concatenate([maj_ch, min_ch], axis=0)
             both_lp = jnp.concatenate([maj_lp_bk, min_lp_bk], axis=0)
             if pad_rows > 0:
@@ -13711,7 +13713,9 @@ class Hydra3TpuTrainer:
                         b_key, lg_s, bt[4], bt[3], bt[0], self._q_beh_commit_floor
                     )
                 else:
-                    ch_k, _, lp_k, _ = sample_gumbel_actions_dense_bk(b_key, lg_s, None, bt[4])
+                    ch_k, _, lp_k, _ = sample_gumbel_actions_dense_bk(
+                        b_key, lg_s, None, bt[4], compute_chosen_logp=False
+                    )
                 return ch_k, lp_k
 
             h_ch, h_lp = _run_bucket(actor_inf, b_h_t, v_h, key_h, is_hero_bucket=True)
@@ -13883,9 +13887,11 @@ class Hydra3TpuTrainer:
                 )
             else:
                 maj_ch, _, maj_lp_bk, _ = sample_gumbel_actions_dense_bk(
-                    key_maj, h_lg, None, maj_lc
+                    key_maj, h_lg, None, maj_lc, compute_chosen_logp=False
                 )
-            min_ch, _, min_lp_bk, _ = sample_gumbel_actions_dense_bk(key_min, o_lg, None, min_lc)
+            min_ch, _, min_lp_bk, _ = sample_gumbel_actions_dense_bk(
+                key_min, o_lg, None, min_lc, compute_chosen_logp=False
+            )
             both_ch = jnp.concatenate([maj_ch, min_ch], axis=0)
             both_lp = jnp.concatenate([maj_lp_bk, min_lp_bk], axis=0)
             if pad_rows > 0:
@@ -14054,7 +14060,9 @@ class Hydra3TpuTrainer:
                         b_key, lg_s, bt[4], bt[3], bt[0], self._q_beh_commit_floor
                     )
                 else:
-                    ch_k, _, lp_k, _ = sample_gumbel_actions_dense_bk(b_key, lg_s, None, bt[4])
+                    ch_k, _, lp_k, _ = sample_gumbel_actions_dense_bk(
+                        b_key, lg_s, None, bt[4], compute_chosen_logp=False
+                    )
                 return ch_k, lp_k
 
             h_ch, h_lp = _run_bucket(actor_inf, b_h_t, v_h, key_h, is_hero_bucket=True)
@@ -14127,7 +14135,9 @@ class Hydra3TpuTrainer:
             inv_t = jnp.float32(1.0) / jnp.maximum(
                 temp_f32.astype(jnp.float32), jnp.float32(1.0e-6)
             )
-            s_ch, _, s_lp, _ = sample_gumbel_actions_dense_bk(key_s, s_logits * inv_t, None, s_lc)
+            s_ch, _, s_lp, _ = sample_gumbel_actions_dense_bk(
+                key_s, s_logits * inv_t, None, s_lc, compute_chosen_logp=False
+            )
             ar_s = jnp.arange(bs_len, dtype=jnp.int32)
             dst = jnp.where(
                 ar_s < n_strag.astype(jnp.int32),
@@ -14270,7 +14280,7 @@ class Hydra3TpuTrainer:
                 )
             else:
                 ch_local, _, old_logp_bk, _ = sample_gumbel_actions_dense_bk(
-                    step_key, lg, None, lcs
+                    step_key, lg, None, lcs, compute_chosen_logp=False
                 )
             return next_key, ch_local, old_logp_bk
 

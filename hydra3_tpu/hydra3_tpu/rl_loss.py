@@ -155,14 +155,18 @@ def sample_gumbel_actions_dense_bk(
     legal_counts: jax.Array,
     *,
     temperature: float = 1.0,
+    compute_chosen_logp: bool = True,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Zero-SparseCore dense [B, 32] Gumbel-Max sampling (NO segment_max/sum/min!).
+
+    When `compute_chosen_logp=False`, skips the `[B, 32]` gather for `chosen_logp` and
+    returns `zeros([B], f32)` (0 gather ops in lowered HLO; identical `chosen_local`).
 
     Returns:
       chosen_local: [B] int32 (0..lc_b - 1)
       chosen_flat:  [B] int32 (cand_offsets[b] + chosen_local[b], or chosen_local if cand_offsets is None)
       logp_bk:      [B, 32] f32 (exact behavior log-probs at sampling temperature)
-      chosen_logp:  [B] f32
+      chosen_logp:  [B] f32 (zeros when `compute_chosen_logp=False`)
     """
     B, K_MAX = logits_bk.shape
     slot_k = jnp.arange(K_MAX, dtype=jnp.int32)[None, :]
@@ -187,7 +191,11 @@ def sample_gumbel_actions_dense_bk(
     chosen_flat = (
         cand_offsets.astype(jnp.int32) + chosen_local if cand_offsets is not None else chosen_local
     )
-    chosen_logp = logp_bk[jnp.arange(B, dtype=jnp.int32), chosen_local]
+    chosen_logp = (
+        logp_bk[jnp.arange(B, dtype=jnp.int32), chosen_local]
+        if compute_chosen_logp
+        else jnp.zeros((B,), dtype=jnp.float32)
+    )
     return chosen_local, chosen_flat, logp_bk, chosen_logp
 
 
@@ -571,6 +579,47 @@ def actor_qpub_rank4_distill_loss(
     return gate * (jnp.sum(jnp.where(act_b, row_ce, jnp.float32(0.0))) / n_act)
 
 
+def _gather_seat4_f32(arr_b4: jax.Array, m_s_bool: jax.Array) -> jax.Array:
+    """Pure-VPU zero-gather seat select on `[B, 4]` f32 (0-ULP bit-exact and NaN-safe)."""
+    return jnp.sum(jnp.where(m_s_bool, arr_b4, jnp.float32(0.0)), axis=1)
+
+
+def _barrel_left_roll_axis1_4(arr_b4x: jax.Array, s_i32: jax.Array) -> jax.Array:
+    """Pure-VPU 2-stage barrel left-roll on `[B, 4, 4]` along axis 1 by `(s_i32 & 3)` (0 gather).
+
+    Computes `out[b, r, :] = arr_b4x[b, (s_i32[b] + r) & 3, :]` using static slice/concatenate
+    plus 2 VPU selects so XLA never emits `gather` or SparseCore `gather_offload_custom_fusion`.
+    """
+    rot1 = jnp.where(
+        ((s_i32 & 1) != 0)[:, None, None],
+        jnp.concatenate([arr_b4x[:, 1:, :], arr_b4x[:, :1, :]], axis=1),
+        arr_b4x,
+    )
+    return jnp.where(
+        ((s_i32 & 2) != 0)[:, None, None],
+        jnp.concatenate([rot1[:, 2:, :], rot1[:, :2, :]], axis=1),
+        rot1,
+    )
+
+
+def _barrel_right_roll_last4(arr_x4: jax.Array, s_i32: jax.Array) -> jax.Array:
+    """Pure-VPU 2-stage barrel right-roll along last axis (len 4) by `(s_i32 & 3)` (0 gather).
+
+    Computes `out[..., a] = arr_x4[..., (a - s_i32[...]) & 3]` using static slice/concatenate
+    plus 2 VPU selects with zero dynamic gather ops.
+    """
+    rot1 = jnp.where(
+        ((s_i32 & 1) != 0)[..., None],
+        jnp.concatenate([arr_x4[..., 3:4], arr_x4[..., 0:3]], axis=-1),
+        arr_x4,
+    )
+    return jnp.where(
+        ((s_i32 & 2) != 0)[..., None],
+        jnp.concatenate([rot1[..., 2:4], rot1[..., 0:2]], axis=-1),
+        rot1,
+    )
+
+
 def compute_draw_cv37_trace(
     d_hat_b37_4: jax.Array,
     obs_tile37_b: jax.Array,
@@ -611,10 +660,8 @@ def compute_draw_cv37_trace(
     d_obs = jnp.sum(obs_oh[..., None] * d_f, axis=-2)
     delta = jnp.where(valid[..., None], d_obs - d_mean, jnp.float32(0.0))
     if actor_seat_b is not None:
-        rel_offs = jnp.arange(4, dtype=jnp.int32)
         s_act = actor_seat_b.astype(jnp.int32) & 3
-        rel_for_abs = (rel_offs - s_act[..., None]) & 3
-        delta = jnp.take_along_axis(delta, rel_for_abs, axis=-1)
+        delta = _barrel_right_roll_last4(delta, s_act)
     return delta
 
 
@@ -1354,8 +1401,7 @@ def compute_semimdp_gae(
         else init_carry_base
     )
 
-    b_idx = jnp.arange(B, dtype=jnp.int32)
-    rel_offs = jnp.arange(4, dtype=jnp.int32)[None, :]  # [1, 4]
+    seat_ar = jnp.arange(4, dtype=jnp.int32)[None, :]  # [1, 4]
 
     def _rev_step(carry, xs):
         if use_qb4:
@@ -1439,12 +1485,17 @@ def compute_semimdp_gae(
         kp = kp + ds_t
 
         # 4. Acting seat s_t Decoupled-GAE / Q-Boosting update (+ V-trace cut when q_beh_is_ratio set)
-        ar_s = ar[b_idx, s_t]
-        nv_s = nv[b_idx, s_t]
-        gae_a_s = gae_a[b_idx, s_t]
-        gae_c_s = gae_c[b_idx, s_t]
+        # Pure-VPU zero-gather masks: `s_gather` preserves exact JAX clip+neg-wrap semantics for any
+        # out-of-range s_t while `seat_mask` matches `one_hot(s_t, 4)` (all-False for out-of-range).
+        s_i32 = s_t.astype(jnp.int32)
+        s_gather = jnp.clip(jnp.where(s_i32 < 0, s_i32 + 4, s_i32), 0, 3)
+        m_s_bool = seat_ar == s_gather[:, None]  # [B, 4] bool
+        ar_s = _gather_seat4_f32(ar, m_s_bool)
+        nv_s = _gather_seat4_f32(nv, m_s_bool)
+        gae_a_s = _gather_seat4_f32(gae_a, m_s_bool)
+        gae_c_s = _gather_seat4_f32(gae_c, m_s_bool)
         if use_is_trace:
-            c_next_s = c_next[b_idx, s_t]
+            c_next_s = _gather_seat4_f32(c_next, m_s_bool)
             gae_a_eff = c_next_s * gae_a_s
             gae_c_eff = c_next_s * gae_c_s
         else:
@@ -1468,7 +1519,7 @@ def compute_semimdp_gae(
         # 5. Update ONLY acting seat s_t on real decision turns (lc >= 2); forced lc <= 1
         # post-Riichi tsumogiri ticks pass rewards & VR-2 CVs straight through without
         # bootstrapping OOD V_priv(s_t) or applying spurious gae_lambda decay.
-        seat_mask = jax.nn.one_hot(s_t, 4, dtype=jnp.bool_)  # [B, 4]
+        seat_mask = seat_ar == s_i32[:, None]  # [B, 4] bool
         if is_forced is not None:
             adv_t = jnp.where(is_forced, jnp.float32(0.0), adv_t)
             ret_t = jnp.where(
@@ -1499,8 +1550,8 @@ def compute_semimdp_gae(
             # P0-4 Decoupled Actor-Only 4-Seat All-Ply Q-Boosting (mirror of VR-2):
             # Opponent action-sampling CVs flow strictly through actor-only (opp_cv_ar, opp_cv_gae)
             # and are added ONLY to adv_t — NEVER to critic returns ret_t or gae_c!
-            opp_cv_ar_s = opp_cv_ar[b_idx, s_t]
-            opp_cv_gae_s = opp_cv_gae[b_idx, s_t]
+            opp_cv_ar_s = _gather_seat4_f32(opp_cv_ar, m_s_bool)
+            opp_cv_gae_s = _gather_seat4_f32(opp_cv_gae, m_s_bool)
             opp_cv_gae_eff = (c_next_s * opp_cv_gae_s) if (c_next_s is not None) else opp_cv_gae_s
             opp_trace_unit = opp_cv_ar_s + (gamma * gae_lambda) * opp_cv_gae_eff
             if is_forced is not None:
@@ -1509,22 +1560,20 @@ def compute_semimdp_gae(
             opp_cv_ar = jnp.where(seat_mask, 0.0, opp_cv_ar)
             opp_cv_gae = jnp.where(seat_mask, opp_trace_unit[:, None], opp_cv_gae)
 
-            valid_seat = (s_t >= 0) & (s_t < 4)
+            valid_seat = (s_i32 >= 0) & (s_i32 < 4)
             if is_forced is not None:
                 valid_seat = valid_seat & (~is_forced)
-            s_safe = jnp.where(valid_seat, s_t & 3, 0)
+            s_safe = jnp.where(valid_seat, s_i32 & 3, 0)
             opp_mask4 = jnp.asarray((0.0, 1.0, 1.0, 1.0), dtype=jnp.float32)[None, :]
             d_rel4_unit = (qc4_t.astype(jnp.float32) - ve4_t.astype(jnp.float32)) * opp_mask4
             d_rel4_unit = jnp.where(valid_seat[:, None], d_rel4_unit, jnp.float32(0.0))
-            rel_for_abs = (rel_offs - s_safe[:, None]) & 3  # [B, 4]
-            d_abs4_unit = d_rel4_unit[b_idx[:, None], rel_for_abs]  # [B, 4]
+            d_abs4_unit = _barrel_right_roll_last4(d_rel4_unit, s_safe)  # [B, 4]
             opp_cv_ar = opp_cv_ar - d_abs4_unit
 
-        # 6. Rotate rp from absolute seats to actor-relative seats [B, 4, 4]
-        abs_for_rel = (s_t[:, None] + rel_offs) & 3  # [B, 4]
-        rk4_rel = rp[b_idx[:, None], abs_for_rel]  # [B, 4, 4]
-        hlg_tgt = kp[b_idx, s_t]
-        hlg_mask = kres[b_idx, s_t].astype(jnp.float32)
+        # 6. Rotate rp from absolute seats to actor-relative seats [B, 4, 4] (pure VPU barrel roll)
+        rk4_rel = _barrel_left_roll_axis1_4(rp, s_i32)  # [B, 4, 4]
+        hlg_tgt = _gather_seat4_f32(kp, m_s_bool)
+        hlg_mask = jnp.any(m_s_bool & kres, axis=1).astype(jnp.float32)
 
         next_carry: tuple[jax.Array, ...] = (
             (gae_a, gae_c, nv, ar, rp, kp, kres, c_next, opp_cv_ar, opp_cv_gae)
@@ -1829,6 +1878,10 @@ def compute_vr2_trace_and_gram(
         jnp.zeros((B, 4, K_dim), dtype=jnp.float32),
         jnp.zeros((B, 4, K_dim), dtype=jnp.float32),
     )
+    post_col_mask = (
+        (jnp.arange(K_dim, dtype=jnp.int32) >= post_start_col)
+        & (jnp.arange(K_dim, dtype=jnp.int32) < k_base)
+    )[None, None, :]
 
     def _rev_step(carry, xs):
         tr, ar = carry
@@ -1852,10 +1905,7 @@ def compute_vr2_trace_and_gram(
             tr = jnp.where(kd_vgrp_3, vgrp_keep * tr, tr)
             ar = jnp.where(kd_vgrp_3, vgrp_keep * ar, ar)
             if k_base > post_start_col:
-                d_post = d_t[:, :, post_start_col:k_base]
-                d_t = d_t.at[:, :, post_start_col:k_base].set(
-                    jnp.where(kd_vgrp_3, vgrp_keep * d_post, d_post)
-                )
+                d_t = jnp.where(kd_vgrp_3 & post_col_mask, vgrp_keep * d_t, d_t)
         elif c_inter is not None:
             # VC-PPO Decoupled-GAE exact VR-2 cancellation: multiply ONLY tr by c_inter;
             # leave ar and d_t (including imag_deal_m) untouched at 1.0!
