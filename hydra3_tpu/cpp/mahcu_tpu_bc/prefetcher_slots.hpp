@@ -86,12 +86,14 @@ inline BcTpuPrefetcher::BcTpuPrefetcher(BcTpuPrefetcherConfig cfg)
     for (int s = 0; s < kSlots; ++s) {
         slots_[static_cast<std::size_t>(s)]
             .allocate(batch_size_, wire_version_, max_events_, max_cands_, alloc_actor_priv_extra);
+        slot_cand_overflow_[static_cast<std::size_t>(s)] = 0ULL;
         slot_state_[static_cast<std::size_t>(s)] = SlotState::kFree;
     }
     if (privq_batch_size_ > 0) {
         for (int s = 0; s < kPrivqSlots; ++s) {
             pq_slots_[static_cast<std::size_t>(s)]
                 .allocate(privq_batch_size_, wire_version_, max_events_, max_cands_);
+            pq_slot_cand_overflow_[static_cast<std::size_t>(s)] = 0ULL;
             pq_slot_state_[static_cast<std::size_t>(s)] = SlotState::kFree;
         }
     }
@@ -156,6 +158,24 @@ inline const BcTpuPrivqSlotBuffers& BcTpuPrefetcher::privq_slot_buffers(int slot
         throw std::out_of_range("BcTpuPrefetcher: invalid privq slot_id");
     }
     return pq_slots_[static_cast<std::size_t>(slot_id)];
+}
+
+inline std::uint64_t BcTpuPrefetcher::slot_cand_overflow(int slot_id) const {
+    if (slot_id < 0 || slot_id >= kSlots) {
+        throw std::out_of_range("BcTpuPrefetcher: invalid slot_id");
+    }
+    return slot_cand_overflow_[static_cast<std::size_t>(slot_id)];
+}
+
+inline std::uint64_t BcTpuPrefetcher::privq_slot_cand_overflow(int slot_id) const {
+    if (slot_id < 0 || slot_id >= kPrivqSlots) {
+        throw std::out_of_range("BcTpuPrefetcher: invalid privq slot_id");
+    }
+    return pq_slot_cand_overflow_[static_cast<std::size_t>(slot_id)];
+}
+
+inline std::uint64_t BcTpuPrefetcher::cand_overflow_total() const noexcept {
+    return cand_overflow_total_.load(std::memory_order_acquire);
 }
 
 inline int BcTpuPrefetcher::pop_batch_slot() {

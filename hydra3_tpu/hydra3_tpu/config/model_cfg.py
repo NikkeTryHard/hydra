@@ -67,6 +67,8 @@ class V72ModelConfig:
     )
     readout_mode: str = READOUT_MODE_EDIT  # "edit_scorer" or "per_tile" (Mikiri shared readout)
     readout_tile_slots: int = 20  # Supported values: 16 or 20
+    enable_scorer_pre_rmsnorm: bool = False  # Parameter-free RMSNorm on EditScorer pre-L1 `a_c`
+    scorer_fp32_head: bool = False  # FP32 L2 SiLU + FP32 w_out/b_out + valid-logit centering
 
     def __post_init__(self) -> None:
         if int(self.wire_version) not in (WIRE_VERSION_V72, WIRE_VERSION_V73, WIRE_VERSION_V8):
@@ -91,6 +93,16 @@ class V72ModelConfig:
         if int(self.readout_tile_slots) not in (16, 20):
             raise ValueError(
                 f"Unsupported readout_tile_slots={self.readout_tile_slots!r}; expected 16 or 20"
+            )
+        if self.is_priv_qcritic and self.scorer_fp32_head:
+            raise ValueError(
+                "scorer_fp32_head=True is forbidden when is_priv_qcritic=True "
+                "(valid-logit centering destroys PrivQ value scale)"
+            )
+        if self.uses_per_tile_readout and (self.enable_scorer_pre_rmsnorm or self.scorer_fp32_head):
+            raise ValueError(
+                "enable_scorer_pre_rmsnorm and scorer_fp32_head require EditScorer "
+                "(readout_mode='edit_scorer'); not supported with readout_mode='per_tile'"
             )
 
     @property
@@ -299,6 +311,8 @@ class V72ModelConfig:
         pin_prelude_attnres: bool | None = None,
         readout_mode: str | None = None,
         readout_tile_slots: int | None = None,
+        enable_scorer_pre_rmsnorm: bool | None = None,
+        scorer_fp32_head: bool | None = None,
     ) -> V72ModelConfig:
         if name not in PRESETS:
             raise ValueError(f"Unknown v7.2 preset {name!r}; valid={sorted(PRESETS)}")
@@ -323,6 +337,14 @@ class V72ModelConfig:
             spec["enable_cand_direct"] = bool(enable_cand_direct)
         elif is_priv_qcritic or eff_per_tile:
             spec["enable_cand_direct"] = False
+        if enable_scorer_pre_rmsnorm is not None:
+            spec["enable_scorer_pre_rmsnorm"] = bool(enable_scorer_pre_rmsnorm)
+        elif eff_per_tile:
+            spec["enable_scorer_pre_rmsnorm"] = False
+        if scorer_fp32_head is not None:
+            spec["scorer_fp32_head"] = bool(scorer_fp32_head)
+        elif is_priv_qcritic or eff_per_tile:
+            spec["scorer_fp32_head"] = False
         if untie_loop_norms is not None:
             spec["untie_loop_norms"] = bool(untie_loop_norms)
         if attnres_max_sources is not None:

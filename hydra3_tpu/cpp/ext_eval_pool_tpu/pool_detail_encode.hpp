@@ -15,7 +15,8 @@ inline void encode_v72_single_slot(
     mahcu::i32* legal_count_dst,
     int wire_version = mahcu::kWireVersionV72,
     mahcu::u16* tok_ext_dst = nullptr,
-    mahcu::u16* cand_feat_dst = nullptr
+    mahcu::u16* cand_feat_dst = nullptr,
+    std::atomic<std::uint64_t>* cand_overflow_out = nullptr
 ) noexcept {
     static_assert(
         kTpuTokenWidthV72 == 128 && kTpuTokenFloatsV72 == 39 * 128,
@@ -76,6 +77,9 @@ inline void encode_v72_single_slot(
     mahcu::i8 d_tmp[mahcu::kNumActionsV71 * 16];
     const int raw_lc =
         mahcu::encode_action_descriptors_v71(st, sh.riichi_tenpai_mask, nullptr, d_tmp);
+    if (raw_lc > kExtV72MaxCands && cand_overflow_out != nullptr) {
+        cand_overflow_out->fetch_add(1ULL, std::memory_order_release);
+    }
     const int lc = std::clamp(raw_lc, 0, kExtV72MaxCands);
     *legal_count_dst = static_cast<mahcu::i32>(lc);
     if (lc > 0) {

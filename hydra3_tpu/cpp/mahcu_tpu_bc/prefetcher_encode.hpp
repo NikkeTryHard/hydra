@@ -60,9 +60,11 @@ inline int BcTpuPrefetcher::encode_cands_and_v73_row(
     std::int8_t* desc_dst,
     std::uint8_t* mask_dst,
     mahcu::u16* ext_dst,
-    mahcu::u16* cf_dst
+    mahcu::u16* cf_dst,
+    bool& cand_overflow_out
 ) const noexcept {
     const int lc = mahcu::encode_action_descriptors_v71(st, sh.riichi_tenpai_mask, nullptr, d_tmp);
+    cand_overflow_out = (lc > max_cands_);
     const int lc_copy = std::min(std::max(lc, 0), max_cands_);
     const auto kcu = static_cast<std::size_t>(max_cands_);
     if (lc_copy > 0) {
@@ -176,7 +178,8 @@ inline std::uint64_t BcTpuPrefetcher::encode_single_row(
     BcTpuSlotBuffers& sl,
     int row,
     mahcu::State& st,
-    mahcu::i8* d_tmp
+    mahcu::i8* d_tmp,
+    std::uint64_t& cand_overflow_out
 ) const noexcept {
     const auto ru = static_cast<std::size_t>(row);
     hydra3::v72::v72_bc_raw_to_mahcu_state(raw, st, &tables_, rules_);
@@ -260,6 +263,7 @@ inline std::uint64_t BcTpuPrefetcher::encode_single_row(
         ? (sl.cand_feat_u16.ptr + ru * kcu * static_cast<std::size_t>(kTpuCandFeatColsV73))
         : nullptr;
 
+    bool cand_overflow = false;
     const int lc_copy = encode_cands_and_v73_row(
         st,
         sh,
@@ -269,8 +273,10 @@ inline std::uint64_t BcTpuPrefetcher::encode_single_row(
         desc_dst,
         mask_dst,
         ext_dst,
-        cf_dst
+        cf_dst,
+        cand_overflow
     );
+    cand_overflow_out += cand_overflow ? 1ULL : 0ULL;
 
     const bool mismatched = encode_chosen_and_rank4_row(
         raw,
@@ -305,7 +311,8 @@ inline std::uint64_t BcTpuPrefetcher::encode_single_privq_row(
     BcTpuPrivqSlotBuffers& sl,
     int row,
     mahcu::State& st,
-    mahcu::i8* d_tmp
+    mahcu::i8* d_tmp,
+    std::uint64_t& cand_overflow_out
 ) const noexcept {
     const auto ru = static_cast<std::size_t>(row);
     hydra3::v72::v72_bc_raw_to_mahcu_state(raw, st, &tables_, rules_);
@@ -356,6 +363,7 @@ inline std::uint64_t BcTpuPrefetcher::encode_single_privq_row(
         ? (sl.cand_feat_u16.ptr + ru * kcu * static_cast<std::size_t>(kTpuCandFeatColsV73))
         : nullptr;
 
+    bool cand_overflow = false;
     const int lc_copy = encode_cands_and_v73_row(
         st,
         sh,
@@ -365,8 +373,10 @@ inline std::uint64_t BcTpuPrefetcher::encode_single_privq_row(
         desc_dst,
         mask_dst,
         ext_dst,
-        cf_dst
+        cf_dst,
+        cand_overflow
     );
+    cand_overflow_out += cand_overflow ? 1ULL : 0ULL;
 
     const bool mismatched = encode_chosen_and_rank4_row(
         raw,
@@ -382,51 +392,67 @@ inline std::uint64_t BcTpuPrefetcher::encode_single_privq_row(
     return mismatched ? 1ULL : 0ULL;
 }
 
-inline std::uint64_t BcTpuPrefetcher::encode_slice_parallel(
+inline BcTpuPrefetcher::SliceEncodeStats BcTpuPrefetcher::encode_slice_parallel(
     const H3BcV72RawDecision* src,
     int count,
     BcTpuSlotBuffers& sl,
     int row_offset
 ) {
     if (count <= 0) {
-        return 0ULL;
+        return {};
     }
     std::atomic<std::uint64_t> mismatches{0ULL};
+    std::atomic<std::uint64_t> cand_overflows{0ULL};
     encode_pool_.parallel_for_dynamic(count, 64, [&](int lo, int hi) {
         std::uint64_t local_mm = 0ULL;
+        std::uint64_t local_ovf = 0ULL;
         mahcu::State st{};
         mahcu::i8 d_tmp[mahcu::kActionDescriptorCountV71 * mahcu::kActionWidthV71];
         for (int idx = lo; idx < hi; ++idx) {
-            local_mm += encode_single_row(src[idx], sl, row_offset + idx, st, d_tmp);
+            local_mm += encode_single_row(src[idx], sl, row_offset + idx, st, d_tmp, local_ovf);
         }
         if (local_mm != 0ULL) {
             mismatches.fetch_add(local_mm, std::memory_order_relaxed);
         }
+        if (local_ovf != 0ULL) {
+            cand_overflows.fetch_add(local_ovf, std::memory_order_relaxed);
+        }
     });
-    return mismatches.load(std::memory_order_relaxed);
+    return SliceEncodeStats{
+        mismatches.load(std::memory_order_relaxed),
+        cand_overflows.load(std::memory_order_relaxed),
+    };
 }
 
-inline std::uint64_t BcTpuPrefetcher::encode_privq_slice_parallel(
+inline BcTpuPrefetcher::SliceEncodeStats BcTpuPrefetcher::encode_privq_slice_parallel(
     const H3BcV72RawDecision* src,
     int count,
     BcTpuPrivqSlotBuffers& sl
 ) {
     if (count <= 0) {
-        return 0ULL;
+        return {};
     }
     std::atomic<std::uint64_t> mismatches{0ULL};
+    std::atomic<std::uint64_t> cand_overflows{0ULL};
     encode_pool_.parallel_for_dynamic(count, 64, [&](int lo, int hi) {
         std::uint64_t local_mm = 0ULL;
+        std::uint64_t local_ovf = 0ULL;
         mahcu::State st{};
         mahcu::i8 d_tmp[mahcu::kActionDescriptorCountV71 * mahcu::kActionWidthV71];
         for (int idx = lo; idx < hi; ++idx) {
-            local_mm += encode_single_privq_row(src[idx], sl, idx, st, d_tmp);
+            local_mm += encode_single_privq_row(src[idx], sl, idx, st, d_tmp, local_ovf);
         }
         if (local_mm != 0ULL) {
             mismatches.fetch_add(local_mm, std::memory_order_relaxed);
         }
+        if (local_ovf != 0ULL) {
+            cand_overflows.fetch_add(local_ovf, std::memory_order_relaxed);
+        }
     });
-    return mismatches.load(std::memory_order_relaxed);
+    return SliceEncodeStats{
+        mismatches.load(std::memory_order_relaxed),
+        cand_overflows.load(std::memory_order_relaxed),
+    };
 }
 
 }  // namespace hydra3::tpu_host

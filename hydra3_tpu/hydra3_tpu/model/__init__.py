@@ -15,14 +15,20 @@ _LAZY_EXPORTS = {
         r"\S+",
         "ModelOutputs ParamsDict _EDGE_TYPE_39X39 _EDGE_TYPE_39X39_DIRECTED "
         "_S4_MARG_IDX_6X4X4 _S4_PERMS_NP _S4_PERMS_SEAT_TO_RANK _S4_R0_NP "
-        "_S4_R1_NP _S4_R2_NP _S4_R3_NP _apply_cand_direct_post_vmem _arr _bf16 "
+        "_S4_R1_NP _S4_R2_NP _S4_R3_NP _arr _bf16 "
         "_block_attnres _bmm_nn_bf16 _bmm_nn_bf16_bwd _bmm_nn_bf16_fwd "
         "_bmm_nt_bf16_to_f32 _bmm_nt_bf16_to_f32_bwd _bmm_nt_bf16_to_f32_fwd "
-        "_cand_direct_delta _compute_stem_r0 _extract_kind_from_desc_u32 _f32 "
+        "_compute_stem_r0 _f32 "
         "_fn_accepts_kwarg _gemm_bf16 _gemm_bf16_to_f32 _gemm_bf16_to_f32_bwd "
         "_gemm_bf16_to_f32_fwd _red5_proj_bf16 _red5_proj_bf16_bwd "
         "_red5_proj_bf16_fwd _rmsnorm_bf16 _tile37_to_face _unpack_desc_u32_to_bk "
         "assignment4x4_perm24_and_marginals boardmix_stem_forward",
+    ),
+    ".scorer_post": findall(
+        r"\S+",
+        "_apply_cand_direct_post_vmem _cand_direct_delta "
+        "_center_valid_logits_bk_fp32 _center_valid_logits_tc_fp32 "
+        "_extract_kind_from_desc_u32",
     ),
     ".value_critic": findall(
         r"\S+",
@@ -55,7 +61,7 @@ _LAZY_EXPORTS = {
         "_apply_chi_geom_emb _decode_chi_geom_onehot _decode_edit_desc "
         "_edit_scorer_chosen_mid_act _edit_scorer_head_from_mid_act "
         "_edit_scorer_mid_act _edit_scorer_mlp_tail _ensure_enc_b39 "
-        "_fast_silu_bf16 _pack_shared_scorer_table extract_all_k_sc_mid_act "
+        "_fast_silu_bf16 _fast_silu_f32 _pack_shared_scorer_table extract_all_k_sc_mid_act "
         "extract_chosen_sc_mid_act",
     ),
     ".forward_privq": findall(r"\S+", "edit_scorer_forward"),

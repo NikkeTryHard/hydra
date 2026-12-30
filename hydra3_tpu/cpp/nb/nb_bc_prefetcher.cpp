@@ -116,7 +116,9 @@ void bind_bc_prefetcher(nb::module_& m) {
                 if (slot_id < 0) {
                     return nb::none();
                 }
-                return bc_slot_to_dict(self, slot_id);
+                nb::dict d = bc_slot_to_dict(self, slot_id);
+                d["cand_overflow_count"] = nb::int_(self.slot_cand_overflow(slot_id));
+                return d;
             }
         )
         .def("release_slot", &BcTpuPrefetcher::release_slot, nb::arg("slot_id"))
@@ -131,11 +133,14 @@ void bind_bc_prefetcher(nb::module_& m) {
                 if (slot_id < 0) {
                     return nb::none();
                 }
-                return bc_privq_slot_to_dict(self, slot_id);
+                nb::dict d = bc_privq_slot_to_dict(self, slot_id);
+                d["cand_overflow_count"] = nb::int_(self.privq_slot_cand_overflow(slot_id));
+                return d;
             },
             nb::arg("wait") = false
         )
         .def("release_privq_slot", &BcTpuPrefetcher::release_privq_slot, nb::arg("slot_id"))
+        .def("cand_overflow_total", &BcTpuPrefetcher::cand_overflow_total)
         .def(
             "close",
             [](BcTpuPrefetcher& self) {

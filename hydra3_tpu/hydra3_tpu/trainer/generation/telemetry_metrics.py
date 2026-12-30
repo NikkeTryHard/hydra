@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import math
 import time
 
@@ -179,7 +180,7 @@ def build_generation_metrics(self, ctx: GenerationState) -> None:
         "ppo_ms": ctx.t_actor_s * 1000.0,
         "critic_upd_s": ctx.t_critic_s,
         "critic_ms": ctx.t_critic_s * 1000.0,
-        "actor_lr": float(ctx.sched["actor_lr"]),
+        "actor_lr": float(ctx.sched["actor_lr"]) * float(ctx.actor_lr_mult_used),
         "critic_lr": float(ctx.sched["critic_lr"]),
         "alpha_q": float(ctx.sched["alpha_q"]),
         "ent_scale": float(ctx.sched["ent_scale"]),
@@ -254,6 +255,18 @@ def build_generation_metrics(self, ctx: GenerationState) -> None:
                     ctx.metrics["tpu_hbm_peak_gb"] = float(ctx.mstats["peak_bytes_in_use"]) / float(
                         1024**3
                     )
+                bytes_in_use = float(ctx.mstats.get("bytes_in_use") or 0.0)
+                bytes_limit = float(ctx.mstats.get("bytes_limit") or 0.0)
+                if bytes_limit > 0.0 and bytes_in_use > 0.55 * bytes_limit:
+                    used_gb = bytes_in_use / float(1024**3)
+                    lim_gb = bytes_limit / float(1024**3)
+                    print(
+                        f"[HBM-GUARD] gen={ctx.gen} bytes_in_use={used_gb:.2f}GiB "
+                        f"({100.0 * bytes_in_use / bytes_limit:.1f}%) > 55% of limit "
+                        f"({lim_gb:.2f}GiB); running gc.collect()",
+                        flush=True,
+                    )
+                    gc.collect()
         except (AttributeError, NotImplementedError, RuntimeError):
             ctx.mstats = None
     if self._tv_ring is not None:
@@ -384,3 +397,17 @@ def build_generation_metrics(self, ctx: GenerationState) -> None:
         ctx.metrics["kl_cov_loss"] = ctx.metrics["actor/kl_cov_loss"]
         ctx.metrics["kl_cov_active_frac"] = ctx.metrics.get("actor/kl_cov_active_frac", 0.0)
         ctx.metrics["kl_cov_pos_cov_mean"] = ctx.metrics.get("actor/kl_cov_pos_cov_mean", 0.0)
+    if (
+        float(getattr(ctx.rl_cfg, "max_cohort_kl_rollback", 0.0)) > 0.0
+        or int(self.kl_rollback_count) > 0
+    ):
+        ctx.metrics["kl_rollback_count"] = float(self.kl_rollback_count)
+        ctx.metrics["kl_rollback_consecutive"] = float(self._consecutive_kl_rollbacks)
+        ctx.metrics["kl_rollback_triggered"] = 1.0 if bool(ctx.kl_rollback_triggered) else 0.0
+        ctx.metrics["kl_rollback_repeat_halt"] = 1.0 if bool(ctx.kl_rollback_repeat_halt) else 0.0
+        ctx.metrics["actor_lr_rollback_mult"] = float(self._actor_lr_rollback_mult)
+        ctx.metrics["actor_nonfinite_rolled_back"] = (
+            1.0 if bool(ctx.actor_nonfinite_rolled_back) else 0.0
+        )
+        if bool(ctx.kl_rollback_triggered) and math.isfinite(float(ctx.kl_rollback_val)):
+            ctx.metrics["kl_rollback_kl"] = float(ctx.kl_rollback_val)

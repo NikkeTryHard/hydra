@@ -28,6 +28,11 @@ def setup_actor_update(self, ctx: GenerationState) -> None:
     ctx.cstar_nums = []
     ctx.cstar_dens = []
     ctx.actor_stepped = False
+    ctx.actor_lr_mult_used = float(self._actor_lr_rollback_mult)
+    ctx.actor_nonfinite_rolled_back = False
+    ctx.kl_rollback_triggered = False
+    ctx.kl_rollback_val = 0.0
+    ctx.kl_rollback_repeat_halt = False
     ctx.pion_act_now = bool(ctx.sched["pion_active"])
     ctx.hb_act_now = bool(ctx.sched["hb_active"])
     ctx.actor_mb_fn = self._get_actor_mb_step_fn(ctx.pion_act_now, ctx.hb_act_now)

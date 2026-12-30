@@ -37,8 +37,15 @@ from hydra3_tpu.model import (
 from hydra3_tpu.rl_loss import (
     critic_assign4x4_ce_loss,
     critic_perm24_ce_loss,
+    hlgauss_open_tail_10k_probs,
     hlgauss_target_probs,
 )
+
+
+def _hlgauss_probs_for_mode(targets: jax.Array, mode: str) -> jax.Array:
+    if str(mode).strip().lower() == "open_tail_10k":
+        return hlgauss_open_tail_10k_probs(targets)
+    return hlgauss_target_probs(targets)
 
 
 def actor_bc_microbatch_loss(
@@ -49,6 +56,7 @@ def actor_bc_microbatch_loss(
     denoms: BcGlobalDenoms | None = None,
     *,
     kernel_ops: dict[str, Any] | None = None,
+    label_smoothing: jax.Array | float | None = None,
 ) -> tuple[jax.Array, dict[str, jax.Array]]:
     """Compute exact masked Actor BC loss (Policy CE + optional B1/B2/CandTarget/VH) for 1 microbatch."""
     B = int(mb.tok_pub_u16.shape[0])
@@ -92,8 +100,22 @@ def actor_bc_microbatch_loss(
 
     ch_oh = jax.nn.one_hot(ch_safe, K_MAX, dtype=jnp.float32)
     ce_hard_row = -jnp.sum(ch_oh * log_p, axis=-1)
-    ls = float(bc_cfg.label_smoothing)
-    if ls > 0.0:
+    if label_smoothing is not None:
+        ls_val = jnp.clip(
+            jnp.asarray(label_smoothing, dtype=jnp.float32),
+            jnp.float32(0.0),
+            jnp.float32(1.0),
+        )
+        kind_bk = mb.cand_desc_i8[:, :, 1].astype(jnp.int32)
+        has_win = jnp.any(valid_bk & ((kind_bk == 9) | (kind_bk == 10)), axis=-1)
+        eps_row = jnp.where((lc > 2) & (~has_win), ls_val, jnp.float32(0.0))
+        mean_valid_logp = jnp.sum(
+            jnp.where(valid_bk, log_p, jnp.float32(0.0)), axis=-1
+        ) / jnp.maximum(lc.astype(jnp.float32), jnp.float32(1.0))
+        ce_smooth_row = (jnp.float32(1.0) - eps_row) * ce_hard_row - eps_row * mean_valid_logp
+        ce_loss_row = jnp.where(eps_row > 0.0, ce_smooth_row, ce_hard_row)
+    elif float(bc_cfg.label_smoothing) > 0.0:
+        ls = float(bc_cfg.label_smoothing)
         kind_bk = mb.cand_desc_i8[:, :, 1].astype(jnp.int32)
         has_win = jnp.any(valid_bk & ((kind_bk == 9) | (kind_bk == 10)), axis=-1)
         eps_row = jnp.where(
@@ -181,11 +203,14 @@ def actor_bc_microbatch_loss(
         e_d = _bce_elem_with_logits(out.b2_danger_logits, b2d_tgt, pos_weight=bc_cfg.b2_pos_weight)
         l_b2a = jnp.sum(e_w * aux_f[:, None, None]) * inv_b2_denom
         l_b2b = jnp.sum(e_d * aux_f[:, None, None]) * inv_b2_denom
-        total_loss = (
-            total_loss
-            + jnp.float32(bc_cfg.b2_weight) * l_b2a
-            + jnp.float32(bc_cfg.b2_weight) * l_b2b
-        )
+        if bc_cfg.b2_mean_weight:
+            total_loss = total_loss + jnp.float32(0.5 * bc_cfg.b2_weight) * (l_b2a + l_b2b)
+        else:
+            total_loss = (
+                total_loss
+                + jnp.float32(bc_cfg.b2_weight) * l_b2a
+                + jnp.float32(bc_cfg.b2_weight) * l_b2b
+            )
 
     # Optional Actor CandidateTarget auxiliary head
     l_ct = jnp.float32(0.0)
@@ -193,7 +218,7 @@ def actor_bc_microbatch_loss(
         bc_cfg.need_cand_target
         and ("cand_target.w" in actor_params)
         and (mb.kyoku_dpts_f32 is not None)
-        and (mb.critic_mask_f32 is not None)
+        and (bc_cfg.cand_target_all_rows or mb.critic_mask_f32 is not None)
     ):
         enc_b39 = (
             unpack_games_3_3d(out.encoded, int(out.encoded.shape[0]), B)
@@ -222,7 +247,11 @@ def actor_bc_microbatch_loss(
             + _bce_elem_with_logits(ct_logits[:, 2], t_loss)
             + _huber_loss(ct_logits[:, 3] - t_dpts, 1.0)
         )
-        ct_valid = aux_valid & (mb.critic_mask_f32.astype(jnp.float32) > 0.0)
+        if bc_cfg.cand_target_all_rows:
+            ct_valid = aux_valid
+        else:
+            assert mb.critic_mask_f32 is not None
+            ct_valid = aux_valid & (mb.critic_mask_f32.astype(jnp.float32) > 0.0)
         inv_ct = jnp.where(
             eff_denoms.ct_n > 0.0,
             jnp.float32(1.0) / jnp.maximum(eff_denoms.ct_n, jnp.float32(1.0)),
@@ -236,14 +265,15 @@ def actor_bc_microbatch_loss(
         bc_cfg.actor_rank4_weight > 0.0
         and (out.rank4_logits is not None)
         and (mb.final_rank4_u8 is not None)
-        and (mb.critic_mask_f32 is not None)
+        and (bc_cfg.actor_vh_all_rows or mb.critic_mask_f32 is not None)
     ):
         rk4_i32 = mb.final_rank4_u8.astype(jnp.int32)
-        act_v_valid = (
-            (aux_valid & (mb.critic_mask_f32.astype(jnp.float32) > 0.0))[:, None]
-            & (rk4_i32 >= 0)
-            & (rk4_i32 < 4)
-        )
+        if bc_cfg.actor_vh_all_rows:
+            act_row_valid = aux_valid
+        else:
+            assert mb.critic_mask_f32 is not None
+            act_row_valid = aux_valid & (mb.critic_mask_f32.astype(jnp.float32) > 0.0)
+        act_v_valid = act_row_valid[:, None] & (rk4_i32 >= 0) & (rk4_i32 < 4)
         rk4_oh = jax.nn.one_hot(jnp.clip(rk4_i32, 0, 3), 4, dtype=jnp.float32)
         log_pv = jax.nn.log_softmax(out.rank4_logits.astype(jnp.float32), axis=-1)
         v_ce_b4 = -jnp.sum(rk4_oh * log_pv, axis=-1)
@@ -259,11 +289,17 @@ def actor_bc_microbatch_loss(
         bc_cfg.actor_hlgauss_weight > 0.0
         and (out.hlgauss_logits is not None)
         and (mb.kyoku_dpts_f32 is not None)
-        and (mb.critic_mask_f32 is not None)
+        and (bc_cfg.actor_vh_all_rows or mb.critic_mask_f32 is not None)
     ):
-        crit_w = jnp.maximum(mb.critic_mask_f32.astype(jnp.float32), jnp.float32(0.0))
-        ah_valid = aux_valid & (crit_w > 0.0)
-        p_hlg = hlgauss_target_probs(mb.kyoku_dpts_f32)
+        if bc_cfg.actor_vh_all_rows:
+            ah_valid = aux_valid
+            ah_w = aux_valid.astype(jnp.float32)
+        else:
+            assert mb.critic_mask_f32 is not None
+            crit_w = jnp.maximum(mb.critic_mask_f32.astype(jnp.float32), jnp.float32(0.0))
+            ah_valid = aux_valid & (crit_w > 0.0)
+            ah_w = crit_w
+        p_hlg = _hlgauss_probs_for_mode(mb.kyoku_dpts_f32, bc_cfg.hlgauss_mode)
         log_ph = jax.nn.log_softmax(out.hlgauss_logits.astype(jnp.float32), axis=-1)
         hlg_b = -jnp.sum(p_hlg * log_ph, axis=-1)
         inv_ah = jnp.where(
@@ -271,7 +307,7 @@ def actor_bc_microbatch_loss(
             jnp.float32(1.0) / jnp.maximum(eff_denoms.actor_hlg_w, jnp.float32(1.0e-30)),
             jnp.float32(0.0),
         )
-        l_ah = jnp.sum(jnp.where(ah_valid, crit_w * hlg_b, jnp.float32(0.0))) * inv_ah
+        l_ah = jnp.sum(jnp.where(ah_valid, ah_w * hlg_b, jnp.float32(0.0))) * inv_ah
         total_loss = total_loss + jnp.float32(bc_cfg.actor_hlgauss_weight) * l_ah
 
     aux = {
@@ -431,7 +467,7 @@ def privq_bc_microbatch_loss(
         and (out.hlgauss_logits is not None)
         and (mb.kyoku_dpts_f32 is not None)
     ):
-        p_hlg = hlgauss_target_probs(mb.kyoku_dpts_f32)
+        p_hlg = _hlgauss_probs_for_mode(mb.kyoku_dpts_f32, bc_cfg.hlgauss_mode)
         log_ph = jax.nn.log_softmax(out.hlgauss_logits.astype(jnp.float32), axis=-1)
         hlg_b = -jnp.sum(p_hlg * log_ph, axis=-1)
         inv_hlg_w = jnp.where(

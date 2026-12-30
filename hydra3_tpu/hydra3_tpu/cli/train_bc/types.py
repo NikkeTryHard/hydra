@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -32,6 +33,8 @@ class BcTrainConfig:
     privq_factorization_a: bool = True
     retro_event_residual: bool = False
     critic_assign4x4: bool = False
+    enable_scorer_pre_rmsnorm: bool = False
+    scorer_fp32_head: bool = False
 
     batch_size: int = 2048
     grad_accum: int = 4
@@ -42,6 +45,7 @@ class BcTrainConfig:
     lr_min_ratio: float = 0.10
     warmup_frac: float = 0.05
     wsd_stable_frac: float = 0.80
+    wsd_decay_start_frac: float = -1.0
     adam_beta1: float = 0.9
     adam_beta2: float = 0.95
     adam_wd: float = 0.01
@@ -57,13 +61,18 @@ class BcTrainConfig:
     privq_ema_beta: float = 0.99
 
     label_smoothing: float = 0.0
+    label_smoothing_end: float = -1.0
     b1_weight: float = 0.0
     b2_weight: float = 0.0
     b2_pos_weight: float = 4.0
+    b2_mean_weight: bool = False
     cand_target_weight: float = 0.0
     cand_target_stop_grad: bool = True
+    cand_target_all_rows: bool = False
     actor_rank4_weight: float = 0.0
     actor_hlgauss_weight: float = 0.0
+    actor_vh_all_rows: bool = False
+    hlgauss_mode: str = "legacy_24k"
 
     train_privq: bool = True
     q_rk4_weight: float = 1.0
@@ -88,6 +97,26 @@ class BcTrainConfig:
             raise ValueError(f"opt_mode must be 'adamw', 'muon', or 'pion', got {self.opt_mode!r}")
         if not (0.0 <= self.label_smoothing <= 1.0):
             raise ValueError(f"label_smoothing must be in [0, 1], got {self.label_smoothing}")
+        lse = float(self.label_smoothing_end)
+        if not math.isfinite(lse) or lse > 1.0:
+            raise ValueError(
+                f"label_smoothing_end must be < 0 (disabled) or in [0, 1], got {self.label_smoothing_end}"
+            )
+        dsf = float(self.wsd_decay_start_frac)
+        if not math.isfinite(dsf):
+            raise ValueError(
+                f"wsd_decay_start_frac must be finite, got {self.wsd_decay_start_frac}"
+            )
+        if dsf > 0.0 and not (float(self.warmup_frac) < dsf < 1.0):
+            raise ValueError(
+                f"wsd_decay_start_frac must be in (warmup_frac={self.warmup_frac}, 1.0) "
+                f"when > 0, got {dsf}"
+            )
+        hlg_mode = str(self.hlgauss_mode).strip().lower()
+        if hlg_mode not in ("legacy_24k", "open_tail_10k"):
+            raise ValueError(
+                f"hlgauss_mode must be 'legacy_24k' or 'open_tail_10k', got {self.hlgauss_mode!r}"
+            )
         if not bool(self.privq_factorization_a):
             raise ValueError(
                 "privq_factorization_a=False is forbidden in Human BC: "
@@ -143,7 +172,9 @@ class BcTrainConfig:
 
     @property
     def need_critic_mask(self) -> bool:
-        return bool(self.train_privq or self.cand_target_weight > 0.0 or self.need_actor_value_head)
+        need_ct = self.cand_target_weight > 0.0 and (not self.cand_target_all_rows)
+        need_avh = self.need_actor_value_head and (not self.actor_vh_all_rows)
+        return bool(self.train_privq or need_ct or need_avh)
 
 
 class BcBatch(NamedTuple):
@@ -232,6 +263,7 @@ class _PrefetchedActorBatch(NamedTuple):
     h2d_ms: float
     host_wait_ms: float
     ev_trunc_count: int = 0
+    cand_overflow_count: int = 0
 
 
 class BcRuntimeComponents(NamedTuple):

@@ -65,6 +65,10 @@ def build_bc_ckpt_metadata(
     if cfg.uses_per_tile_readout:
         meta["readout_mode"] = str(cfg.readout_mode)
         meta["readout_tile_slots"] = str(int(cfg.readout_tile_slots))
+    if cfg.enable_scorer_pre_rmsnorm:
+        meta["enable_scorer_pre_rmsnorm"] = "true"
+    if cfg.scorer_fp32_head:
+        meta["scorer_fp32_head"] = "true"
     if cfg.is_priv_qcritic and cfg.critic_perm24:
         meta["critic_perm24"] = "1"
     if cfg.uses_critic_assign4x4:
@@ -75,6 +79,9 @@ def build_bc_ckpt_metadata(
         meta["retro_event_residual"] = "true"
     if (not cfg.is_priv_qcritic) and has_cand_target:
         meta["enable_cand_target"] = "true"
+    hlg_mode = str(bc_cfg.hlgauss_mode).strip().lower()
+    if hlg_mode != "legacy_24k":
+        meta["hlgauss_mode"] = hlg_mode
     if canary_hash:
         meta["canary_logit_hash"] = canary_hash
     return meta
@@ -316,3 +323,30 @@ def save_periodic_bc_checkpoints(
             is_ema=True,
             ema_kind="ema",
         )
+
+
+def save_swa_snapshot_checkpoint(
+    out_dir: Path,
+    *,
+    snapshot_idx: int,
+    actor_params: ParamsDict,
+    actor_cfg: V72ModelConfig,
+    bc_cfg: BcTrainConfig,
+    git_sha: str,
+    step: int,
+    total_decisions: int,
+) -> Path:
+    """Save raw `actor_params` SWA snapshot preserving exact checkpoint metadata."""
+    path = out_dir / f"actor.swa_k{int(snapshot_idx):02d}_step{int(step)}.safetensors"
+    save_bc_checkpoint(
+        path,
+        actor_params,
+        actor_cfg,
+        bc_cfg,
+        git_sha=git_sha,
+        step=step,
+        total_decisions=total_decisions,
+        is_ema=False,
+        ema_kind="swa_snapshot",
+    )
+    return path

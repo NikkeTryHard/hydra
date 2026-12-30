@@ -82,6 +82,7 @@ def setup_league_runtime(
     ap = model.ap
     backend = startup.backend
     dev = startup.dev
+    do_new_stage_reset = startup.do_new_stage_reset
     from_scratch = startup.from_scratch
     git_sha = startup.git_sha
     league_dir = startup.league_dir
@@ -240,6 +241,7 @@ def setup_league_runtime(
         else (0.65 if n_pinned_anchors >= 2 else 0.35)
     )
     eff_league_max_pool = max(int(args.league_max_pool), n_pinned_anchors + 1)
+    skipped_incompatible_snapshots = False
     if league_enabled and resumed_league_paths and static_league_opp_weights is None:
         resume_iter = (
             resumed_league_paths[n_pinned_anchors:] if pin_init_anchor else resumed_league_paths
@@ -263,6 +265,19 @@ def setup_league_runtime(
                 lp_cand = lp_raw
             if lp_cand is None or not lp_cand.exists():
                 continue
+            try:
+                _validate_league_anchor_cfg_compat(
+                    lp_cand, actor_cfg, label="resumed league snapshot"
+                )
+            except ValueError as exc:
+                if do_new_stage_reset:
+                    skipped_incompatible_snapshots = True
+                    print(
+                        f"[LEAGUE][NEW-STAGE] Skipping incompatible snapshot {lp_cand}: {exc}",
+                        flush=True,
+                    )
+                    continue
+                raise
             dst_lp = league_dir / lp_cand.name
             if lp_cand.resolve() != dst_lp.resolve():
                 _link_or_copy_atomic(lp_cand, dst_lp)
@@ -294,7 +309,11 @@ def setup_league_runtime(
         )
 
     n_lp_init = len(league_pool)
-    if len(resumed_league_slot_pl_sum) == n_lp_init and len(resumed_league_slot_games) == n_lp_init:
+    if (
+        (not skipped_incompatible_snapshots)
+        and len(resumed_league_slot_pl_sum) == n_lp_init
+        and len(resumed_league_slot_games) == n_lp_init
+    ):
         league_slot_pl_sum: list[float] = [float(x) for x in resumed_league_slot_pl_sum]
         league_slot_games: list[float] = [float(x) for x in resumed_league_slot_games]
         league_slot_eff_n: list[float] = (
@@ -306,11 +325,11 @@ def setup_league_runtime(
         league_slot_pl_sum = [0.0] * n_lp_init
         league_slot_eff_n = [0.0] * n_lp_init
         league_slot_games = [0.0] * n_lp_init
-    if len(resumed_league_slot_target_g) == n_lp_init:
+    if (not skipped_incompatible_snapshots) and len(resumed_league_slot_target_g) == n_lp_init:
         league_slot_target_g: list[float] = [float(x) for x in resumed_league_slot_target_g]
     else:
         league_slot_target_g = [float(g) for g in league_slot_games]
-    if len(resumed_league_slot_style4) == n_lp_init:
+    if (not skipped_incompatible_snapshots) and len(resumed_league_slot_style4) == n_lp_init:
         league_slot_style4: list[list[float]] = [
             [float(v) for v in row] for row in resumed_league_slot_style4
         ]

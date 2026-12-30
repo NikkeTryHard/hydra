@@ -56,6 +56,8 @@ def finalize_parsed_args(args: argparse.Namespace, raw_argv: list[str]) -> argpa
         ("privq_factorization_a", ("--privq-factorization-a",)),
         ("readout_mode", ("--readout-mode",)),
         ("readout_tile_slots", ("--readout-tile-slots",)),
+        ("scorer_pre_rmsnorm", ("--scorer-pre-rmsnorm", "--no-scorer-pre-rmsnorm")),
+        ("scorer_fp32_head", ("--scorer-fp32-head", "--no-scorer-fp32-head")),
     ):
         if _cli_flag_explicit(raw_argv, *cli_flags):
             explicit_arch_flags.add(attr_name)
@@ -90,6 +92,13 @@ def finalize_parsed_args(args: argparse.Namespace, raw_argv: list[str]) -> argpa
         )
     if bool(args.cand_direct) and str(args.readout_mode).strip().lower() == READOUT_MODE_PER_TILE:
         raise ValueError("--cand-direct is incompatible with --readout-mode per_tile.")
+    if (bool(args.scorer_pre_rmsnorm) or bool(args.scorer_fp32_head)) and str(
+        args.readout_mode
+    ).strip().lower() == READOUT_MODE_PER_TILE:
+        raise ValueError(
+            "--scorer-pre-rmsnorm and --scorer-fp32-head are incompatible with "
+            "--readout-mode per_tile (both apply to EditScorer)."
+        )
     if (
         float(args.cand_target_weight) > 0.0
         and str(args.readout_mode).strip().lower() == READOUT_MODE_PER_TILE
@@ -360,6 +369,39 @@ def finalize_parsed_args(args: argparse.Namespace, raw_argv: list[str]) -> argpa
         raise ValueError(f"--clip-power must be finite and >= 0, got {args.clip_power}")
     if (not np.isfinite(float(args.clip_min))) or float(args.clip_min) < 0.0:
         raise ValueError(f"--clip-min must be finite and >= 0, got {args.clip_min}")
+    if (not np.isfinite(float(args.dual_clip))) or float(args.dual_clip) < 0.0:
+        raise ValueError(f"--dual-clip must be finite and >= 0, got {args.dual_clip}")
+    if (not np.isfinite(float(args.max_cohort_kl_rollback))) or float(
+        args.max_cohort_kl_rollback
+    ) < 0.0:
+        raise ValueError(
+            f"--max-cohort-kl-rollback must be finite and >= 0, got {args.max_cohort_kl_rollback}"
+        )
+    args.r12_dashboard_panel = str(args.r12_dashboard_panel).strip()
+    args.r12_dashboard_bc_logits = str(args.r12_dashboard_bc_logits).strip()
+    args.r12_dashboard_bc_ckpt = str(args.r12_dashboard_bc_ckpt).strip()
+    args.r12_dashboard_gens = str(args.r12_dashboard_gens).strip()
+    if int(args.r12_dashboard_every) < 0:
+        raise ValueError(f"--r12-dashboard-every must be >= 0, got {args.r12_dashboard_every}")
+    if int(args.r12_dashboard_rank_rows) < 2:
+        raise ValueError(
+            f"--r12-dashboard-rank-rows must be >= 2, got {args.r12_dashboard_rank_rows}"
+        )
+    if args.r12_dashboard_gens:
+        for _gtok in args.r12_dashboard_gens.split(","):
+            _gs = _gtok.strip()
+            if not _gs:
+                continue
+            try:
+                _gi = int(_gs)
+            except ValueError as exc:
+                raise ValueError(
+                    f"--r12-dashboard-gens must be comma-separated positive ints, got {args.r12_dashboard_gens!r}"
+                ) from exc
+            if _gi <= 0:
+                raise ValueError(
+                    f"--r12-dashboard-gens entries must be > 0, got {_gi} in {args.r12_dashboard_gens!r}"
+                )
     if (not np.isfinite(float(args.kl_ema_power))) or float(args.kl_ema_power) < 0.0:
         raise ValueError(f"--kl-ema-power must be finite and >= 0, got {args.kl_ema_power}")
     if (not np.isfinite(float(args.kl_ema_g0))) or float(args.kl_ema_g0) < 0.0:

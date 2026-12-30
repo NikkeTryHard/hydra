@@ -251,6 +251,9 @@ def _dispatch_edit_scorer(
             all_k_fn, "skip_q_pub_head"
         )
         all_k_supports_u32 = (all_k_fn is not None) and _fn_accepts_kwarg(all_k_fn, "desc_u32")
+        all_k_supports_skip_center = (all_k_fn is not None) and _fn_accepts_kwarg(
+            all_k_fn, "skip_score_center"
+        )
         feat_k = cf_bf if is_sb else cand_feat_bf16
         use_all_k_kernel = (
             (all_k_fn is not None)
@@ -298,6 +301,8 @@ def _dispatch_edit_scorer(
                 kw_f["cand_feat_bf16"] = feat_k
             if all_k_supports_q_pub:
                 kw_f["skip_q_pub_head"] = skip_q_pub_head
+            if use_cand_direct_vmem and all_k_supports_skip_center:
+                kw_f["skip_score_center"] = True
             if accepts_enc_sb or accepts_desc_bk or (all_k_supports_u32 and desc_u32 is not None):
                 used_all_k_vmem = True
                 if desc_u32 is not None and all_k_supports_u32:

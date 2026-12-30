@@ -207,6 +207,7 @@ def privq_minibatch_loss(
             active_b,
             n_act,
             chosen_cand_feat_bf16=chosen_cand_feat_bf16,
+            cfg=cfg,
         )
         total_loss = total_loss + rl_cfg.q_rk4_weight * l_q_opp_ce
         aux["loss_critic"] = total_loss
@@ -368,6 +369,7 @@ def privq_tv_loss(
                 all_act,
                 jnp.float32(max(B_tv, 1)),
                 chosen_cand_feat_bf16=chosen_cand_feat_bf16,
+                cfg=cfg,
             )
             total_loss = total_loss + rl_cfg.q_rk4_weight * l_q_opp_ce
     err_raw = pred_hero - ret_raw_tv

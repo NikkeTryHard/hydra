@@ -12,25 +12,52 @@ from hydra3_tpu.cli.train_bc.io_utils import _append_jsonl
 PQ_METRIC_KEYS = ("q_ce", "q_mse", "v_ce", "v_hlg", "critic_gn", "critic_nf")
 
 
+def accumulate_nf_metric(
+    acc: jax.Array | None,
+    m_dev: dict[str, jax.Array] | None,
+    key: str,
+) -> jax.Array | None:
+    """Asynchronously sum a scalar device nonfinite flag across a logging window."""
+    if m_dev is None or key not in m_dev:
+        return acc
+    val = m_dev[key]
+    return val if acc is None else (acc + val)
+
+
 def materialize_metrics(
     m_dev: dict[str, jax.Array],
     pq_m_dev: dict[str, jax.Array] | None,
     *,
     compact_privq: bool,
     last_pq_host: dict[str, float],
+    win_actor_nf_dev: jax.Array | None = None,
+    win_critic_nf_dev: jax.Array | None = None,
 ) -> dict[str, float]:
     """Move device metrics to host and merge the last stamped compact-PrivQ metric block."""
-    if compact_privq and pq_m_dev is not None:
-        m_raw, pq_raw_m = jax.device_get((m_dev, pq_m_dev))
-        m_host = {k: float(v) for k, v in m_raw.items()}
+    pq_src = pq_m_dev if (compact_privq and pq_m_dev is not None) else None
+    m_raw, pq_raw_m, win_a_nf, win_c_nf = jax.device_get(
+        (m_dev, pq_src, win_actor_nf_dev, win_critic_nf_dev)
+    )
+    m_host = {k: float(v) for k, v in m_raw.items()}
+    if pq_raw_m is not None:
         for pk in PQ_METRIC_KEYS:
             if pk in pq_raw_m:
                 last_pq_host[pk] = float(pq_raw_m[pk])
-    else:
-        m_host = {k: float(v) for k, v in jax.device_get(m_dev).items()}
     if compact_privq:
         for pk in PQ_METRIC_KEYS:
-            m_host[pk] = last_pq_host[pk]
+            if pk != "critic_nf":
+                m_host[pk] = last_pq_host[pk]
+        if win_c_nf is not None:
+            m_host["critic_nf"] = float(win_c_nf)
+        elif pq_raw_m is not None and "critic_nf" in pq_raw_m:
+            m_host["critic_nf"] = float(pq_raw_m["critic_nf"])
+        else:
+            m_host["critic_nf"] = 0.0
+        last_pq_host["critic_nf"] = m_host["critic_nf"]
+    elif win_c_nf is not None:
+        m_host["critic_nf"] = float(win_c_nf)
+    if win_a_nf is not None:
+        m_host["actor_nf"] = float(win_a_nf)
     return m_host
 
 

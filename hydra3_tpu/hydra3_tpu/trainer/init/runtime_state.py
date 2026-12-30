@@ -150,6 +150,13 @@ def init_runtime_state(
     self.actor_opt_steps = 0
     self.critic_opt_steps = 0
     self.tv_opt_steps = 0
+    self.kl_rollback_count: int = 0
+    self._consecutive_kl_rollbacks: int = 0
+    self._actor_lr_rollback_mult: float = 1.0
+    self._post_step_kl_probe_fn: Any = None
+    self._kl_rb_snapshot_fn: Any = None
+    self._last_pre_actor_audit: Any = None
+    self._last_r12_audit_s: float = 0.0
     self.total_fork_pairs = 0
     self._last_fork_prism_forced_frac: float = 0.0
     self._last_critic_ev: float = 0.0

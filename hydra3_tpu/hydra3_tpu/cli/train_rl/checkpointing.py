@@ -445,6 +445,8 @@ class CheckpointCoordinator:
             "privq_factorization_a": bool(args.privq_factorization_a),
             "readout_mode": str(actor_cfg.readout_mode),
             "readout_tile_slots": int(actor_cfg.readout_tile_slots),
+            "scorer_pre_rmsnorm": bool(actor_cfg.enable_scorer_pre_rmsnorm),
+            "scorer_fp32_head": bool(actor_cfg.scorer_fp32_head),
             "stage_start_gen": int(stage_start_gen),
             "stage_target_gens": int(stage_target_gens),
             "best_s1_pl120": float(best_s1_pl120),
@@ -494,6 +496,10 @@ class CheckpointCoordinator:
         }
         if static_league_opp_weights is not None:
             meta_dict["league_opp_weights"] = [float(w) for w in static_league_opp_weights]
+        if actor_cfg.enable_scorer_pre_rmsnorm:
+            meta_dict["scorer_pre_rmsnorm"] = True
+        if actor_cfg.scorer_fp32_head:
+            meta_dict["scorer_fp32_head"] = True
 
         # Stage TV ring snapshot into resume_bundle.tmp/ on the main thread (zero in-place tearing!)
         stage_dir = bundle_dir.parent / f"{bundle_dir.name}.tmp"

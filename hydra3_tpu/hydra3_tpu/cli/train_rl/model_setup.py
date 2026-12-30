@@ -9,7 +9,10 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from hydra3_tpu.cli.train_rl.ckpt_resume import maybe_rescale_privq_assign4x4_warmstart
+from hydra3_tpu.cli.train_rl.ckpt_resume import (
+    _validate_actor_scorer_compat,
+    maybe_rescale_privq_assign4x4_warmstart,
+)
 from hydra3_tpu.cli.train_rl.config_resolve import _build_ckpt_metadata, _cfg_meta_flags
 from hydra3_tpu.cli.train_rl.startup import StartupState
 from hydra3_tpu.config import V72RlConfig
@@ -124,6 +127,8 @@ def load_model_artifacts(
             is_resume=is_privq_resume,
             label="INIT-PRIVQ",
         )
+    if init_actor_ema_path:
+        _validate_actor_scorer_compat(init_actor_ema_path, actor_cfg, label="INIT-ACTOR-EMA")
     ap_ema = (
         load_safetensors_params(
             init_actor_ema_path,
@@ -148,6 +153,8 @@ def load_model_artifacts(
             is_resume=is_privq_resume,
             label="INIT-PRIVQ-EMA",
         )
+    if init_eval_ema_path:
+        _validate_actor_scorer_compat(init_eval_ema_path, actor_cfg, label="INIT-EVAL-EMA")
     ap_eval_ema = (
         load_safetensors_params(
             init_eval_ema_path,
@@ -159,6 +166,8 @@ def load_model_artifacts(
         if init_eval_ema_path
         else None
     )
+    if init_kl_ref_path:
+        _validate_actor_scorer_compat(init_kl_ref_path, actor_cfg, label="KL-REF-CKPT")
     ap_kl_ref = (
         load_safetensors_params(
             init_kl_ref_path,
@@ -170,16 +179,16 @@ def load_model_artifacts(
         if init_kl_ref_path
         else None
     )
-    ap_edm2: dict[str, dict[str, jax.Array]] = {
-        edm2_k: load_safetensors_params(
+    ap_edm2: dict[str, dict[str, jax.Array]] = {}
+    for edm2_k, edm2_p in init_edm2_paths.items():
+        _validate_actor_scorer_compat(edm2_p, actor_cfg, label=f"INIT-EDM2-{edm2_k}")
+        ap_edm2[edm2_k] = load_safetensors_params(
             edm2_p,
             actor_cfg,
             strict=True,
             include_reading_heads=True if want_reading_heads else None,
             include_cand_target_head=True if want_cand_target else None,
         )
-        for edm2_k, edm2_p in init_edm2_paths.items()
-    }
     if want_reading_heads:
         ap = ensure_reading_head_params(ap, actor_cfg)
         if ap_ema is not None:
@@ -280,6 +289,7 @@ def load_model_artifacts(
     actor_init_params: dict[str, jax.Array] | None = None
     if rl_cfg.actor_l2_init_wd > 0.0:
         if init_actor_init_path:
+            _validate_actor_scorer_compat(init_actor_init_path, actor_cfg, label="INIT-ACTOR-INIT")
             actor_init_params = load_safetensors_params(
                 init_actor_init_path,
                 actor_cfg,
@@ -335,6 +345,9 @@ def load_model_artifacts(
     )
     if a_opt_loaded is not None and use_actor_gpa:
         if init_actor_gpa_z_path:
+            _validate_actor_scorer_compat(
+                init_actor_gpa_z_path, actor_cfg, label="INIT-ACTOR-GPA-Z"
+            )
             ap_gpa_z = load_safetensors_params(
                 init_actor_gpa_z_path,
                 actor_cfg,

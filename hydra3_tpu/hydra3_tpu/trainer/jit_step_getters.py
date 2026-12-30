@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -81,6 +82,7 @@ class _JitStepGettersMixin:
         league_pool: list[ParamsDict] | None = None,
         league_opp_weights: np.ndarray | None = None,
         league_slot_deficit: np.ndarray | None = None,
+        pre_actor_audit_fn: Callable[[Any, Any], Any] | None = None,
     ) -> tuple[TrainState, dict[str, float]]:
         tv_cap_fut_c: list[Any] = [None] * self.rl_cfg.num_cohorts
         tv_cap_futs: list[Any] = []
@@ -97,6 +99,7 @@ class _JitStepGettersMixin:
                 tv_cap_fut_c=tv_cap_fut_c,
                 tv_cap_futs=tv_cap_futs,
                 tv_commit_futs=tv_commit_futs,
+                pre_actor_audit_fn=pre_actor_audit_fn,
             )
         finally:
             rem_tv = (

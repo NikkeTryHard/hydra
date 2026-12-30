@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import dataclasses
+from typing import Any
+
 import jax
 import jax.numpy as jnp
 from jax import lax
@@ -31,9 +34,83 @@ from hydra3_tpu.model import (
     ParamsDict,
     _bf16,
     _f32,
+    _fn_accepts_kwarg,
     _is_tpu_lowering_target,
+    edit_scorer_forward,
     extract_all_k_sc_mid_act,
 )
+
+
+def _call_edit_scorer_forward_fallback(
+    params: ParamsDict,
+    cfg: V72ModelConfig,
+    enc_fb: jax.Array,
+    desc_i8: jax.Array | None,
+    cand_game_id: jax.Array | None,
+    *,
+    desc_bk: jax.Array | None,
+    cand_feat_bf16: jax.Array | None,
+    cand_offsets: jax.Array | None,
+    legal_counts: jax.Array | None,
+    legal_mask: jax.Array | None,
+    return_dense_bk: bool,
+    u4: jax.Array | None,
+    emit_regret_head: bool,
+    fix_qmse_jacobian: bool,
+    return_q_rank4: bool | None,
+    return_q_opp_rank4: bool,
+    w_q_rank4_opp: jax.Array | None,
+    b_q_rank4_opp: jax.Array | None,
+    skip_q_pub_head: bool,
+    skip_score_center: bool,
+) -> (
+    tuple[jax.Array, jax.Array | None, jax.Array | None]
+    | tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]
+):
+    """Delegate cleanly to pure-JAX `edit_scorer_forward` matching VMEM contract (no cand_direct)."""
+    need_copy = ("scorer.w_cand_direct" in params) or (
+        return_q_opp_rank4 and (w_q_rank4_opp is not None or b_q_rank4_opp is not None)
+    )
+    p_fb = {k: v for k, v in params.items() if k != "scorer.w_cand_direct"} if need_copy else params
+    if return_q_opp_rank4:
+        if w_q_rank4_opp is not None:
+            p_fb["scorer.w_q_rank4_opp"] = w_q_rank4_opp
+        if b_q_rank4_opp is not None:
+            p_fb["scorer.b_q_rank4_opp"] = b_q_rank4_opp
+    cfg_fb = (
+        dataclasses.replace(cfg, enable_dist_q_rank4=bool(return_q_rank4))
+        if (
+            return_q_rank4 is not None
+            and cfg.is_priv_qcritic
+            and bool(return_q_rank4) != bool(cfg.enable_dist_q_rank4)
+        )
+        else cfg
+    )
+    opt_kw: dict[str, Any] = {}
+    if legal_mask is not None and _fn_accepts_kwarg(edit_scorer_forward, "legal_mask"):
+        opt_kw["legal_mask"] = legal_mask
+    if _fn_accepts_kwarg(edit_scorer_forward, "skip_score_center"):
+        opt_kw["skip_score_center"] = skip_score_center
+    if return_q_opp_rank4:
+        opt_kw["return_q_opp_rank4"] = True
+    fwd_fn: Any = edit_scorer_forward
+    return fwd_fn(
+        p_fb,
+        cfg_fb,
+        enc_fb,
+        desc_i8,
+        cand_game_id,
+        desc_bk=desc_bk,
+        cand_feat_bf16=cand_feat_bf16,
+        cand_offsets=cand_offsets,
+        legal_counts=legal_counts,
+        return_dense_bk=return_dense_bk,
+        u4=u4,
+        emit_regret_head=emit_regret_head,
+        fix_qmse_jacobian=fix_qmse_jacobian,
+        skip_q_pub_head=skip_q_pub_head,
+        **opt_kw,
+    )
 
 
 def _run_all_k_qb4_fwd(
@@ -212,12 +289,13 @@ def edit_scorer_all_k_multihead_vmem(
 
     Zero-pads `w_readouts_bf16 [M, W]` to `[24, W]` and invokes `_edit_scorer_all_k_sb_fwd_pallas`
     on TPU (or when `interpret=True`) so all `M <= 24` readouts share one VMEM MXU matmul with
-    zero HBM traffic for `sc_mid_act`. Falls back to pure-JAX `extract_all_k_sc_mid_act`
-    (`use_fast_sigmoid_tanh=True`) on CPU for fast bit-equivalent unit testing.
+    zero HBM traffic for `sc_mid_act`. Routes through pure-JAX `extract_all_k_sc_mid_act` on CPU
+    or whenever `enable_scorer_pre_rmsnorm` / actor `scorer_fp32_head` is active (with FP32 head
+    dot-product and pre-softcap valid-slot centering for `scorer_fp32_head`).
 
-    Applies exact FP32 `+ b_out` and `cap * tanh(raw / cap)` (when `cfg.logit_softcap > 0` for
-    non-PrivQ actors), masks illegal slots `k >= legal_counts` with `-1e9`, and returns
-    `(logits_bkm [B, K, M] f32, best_bm [B, M] i32)`.
+    Applies exact FP32 `+ b_out`, optional valid-slot centering, and `cap * tanh(raw / cap)`
+    (when `cfg.logit_softcap > 0` for non-PrivQ actors), masks illegal slots `k >= legal_counts`
+    with `-1e9`, and returns `(logits_bkm [B, K, M] f32, best_bm [B, M] i32)`.
     """
     B, K = int(desc_bk.shape[0]), int(desc_bk.shape[1])
     W = int(enc_sb.shape[-1])
@@ -258,8 +336,12 @@ def edit_scorer_all_k_multihead_vmem(
             else cand_feat_bf16
         )
 
+    use_pre_rms = bool(getattr(cfg, "enable_scorer_pre_rmsnorm", False))
+    use_fp32_head = bool(getattr(cfg, "scorer_fp32_head", False)) and (not cfg.is_priv_qcritic)
     run_pallas = (
-        (interpret or _is_tpu_lowering_target()) if use_pallas is None else bool(use_pallas)
+        ((interpret or _is_tpu_lowering_target()) if use_pallas is None else bool(use_pallas))
+        and (not use_pre_rms)
+        and (not use_fp32_head)
     )
     if run_pallas:
         if K != _K_MAX:
@@ -372,18 +454,28 @@ def edit_scorer_all_k_multihead_vmem(
             desc_bk,
             legal_counts,
             cand_feat_bf16=cf_use,
-            use_fast_sigmoid_tanh=True,
+            use_fast_sigmoid_tanh=not (use_pre_rms or use_fp32_head),
         )
-        w_m = w_readouts_bf16.astype(mat_dtype)
+        head_dtype = jnp.float32 if (fp32_matmul or use_fp32_head) else mat_dtype
+        w_m = w_readouts_bf16.astype(head_dtype)
         raw_bkm = lax.dot_general(
-            sc_mid_act.astype(mat_dtype),
+            sc_mid_act.astype(head_dtype),
             w_m,
             (((2,), (1,)), ((), ())),
-            precision=lax.Precision.HIGHEST if fp32_matmul else None,
+            precision=lax.Precision.HIGHEST if (fp32_matmul or use_fp32_head) else None,
             preferred_element_type=jnp.float32,
         )
 
     logits_raw = raw_bkm + b_vec
+    if use_fp32_head:
+        valid_bkm = valid_bk[:, :, None]
+        vf = valid_bkm.astype(jnp.float32)
+        denom = jnp.maximum(jnp.sum(vf, axis=1, keepdims=True), jnp.float32(1.0))
+        mean_v = (
+            jnp.sum(jnp.where(valid_bkm, logits_raw, jnp.float32(0.0)), axis=1, keepdims=True)
+            / denom
+        )
+        logits_raw = jnp.where(valid_bkm, logits_raw - mean_v, jnp.float32(0.0))
     cap = 0.0 if cfg.is_priv_qcritic else float(cfg.logit_softcap)
     if cap > 0.0:
         logits_capped = jnp.float32(cap) * jnp.tanh(logits_raw / jnp.float32(cap))

@@ -76,7 +76,9 @@ def make_bc_train_step_fn(
         batch: BcBatch,
         actor_lr: jax.Array | np.floating[Any],
         critic_lr: jax.Array | np.floating[Any],
+        cur_ls: jax.Array | np.floating[Any] | None = None,
     ) -> tuple[BcTrainState, dict[str, jax.Array]]:
+        ls_arg = None if cur_ls is None else jnp.asarray(cur_ls, dtype=jnp.float32)
         g_actor, g_privq, metrics = accumulate_bc_grads_scan(
             state.actor_params,
             state.privq_params,
@@ -86,6 +88,7 @@ def make_bc_train_step_fn(
             bc_cfg,
             u4,
             kernel_ops=kernel_ops,
+            label_smoothing=ls_arg,
         )
 
         new_ap, new_aopt, a_om = optimizer_step(
@@ -289,6 +292,7 @@ def make_bc_eval_step_fn(
     eval_bc_cfg = dataclasses.replace(
         bc_cfg,
         label_smoothing=0.0,
+        label_smoothing_end=-1.0,
         b1_weight=0.0,
         b2_weight=0.0,
         cand_target_weight=0.0,

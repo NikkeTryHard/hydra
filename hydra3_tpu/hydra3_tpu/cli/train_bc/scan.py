@@ -67,6 +67,7 @@ def accumulate_bc_grads_scan(
     u4: jax.Array,
     *,
     kernel_ops: dict[str, Any] | None = None,
+    label_smoothing: jax.Array | float | None = None,
 ) -> tuple[ParamsDict, ParamsDict | None, dict[str, jax.Array]]:
     """Accumulate exact FP32 gradients across `grad_accum` microbatches via `jax.lax.scan`.
 
@@ -133,6 +134,7 @@ def accumulate_bc_grads_scan(
                     mb,
                     denoms,
                     kernel_ops=kops,
+                    label_smoothing=label_smoothing,
                 )
 
             (_, a_aux), (g_sw_a, g_nbb_a) = jax.value_and_grad(
@@ -145,7 +147,13 @@ def accumulate_bc_grads_scan(
         else:
             (_, a_aux), g_a = jax.value_and_grad(
                 lambda p: actor_bc_microbatch_loss(
-                    p, actor_cfg, bc_cfg, mb, denoms, kernel_ops=kops
+                    p,
+                    actor_cfg,
+                    bc_cfg,
+                    mb,
+                    denoms,
+                    kernel_ops=kops,
+                    label_smoothing=label_smoothing,
                 ),
                 has_aux=True,
             )(actor_params)

@@ -156,11 +156,8 @@ def compute_global_denoms(batch: BcBatch, bc_cfg: BcTrainConfig) -> BcGlobalDeno
         crit_w = jnp.zeros(batch.chosen_idx_i32.shape, dtype=jnp.float32)
         crit_valid = jnp.zeros(batch.chosen_idx_i32.shape, dtype=jnp.bool_)
 
-    ct_n = (
-        jnp.sum((aux_valid & crit_valid).astype(jnp.float32))
-        if bc_cfg.need_cand_target
-        else jnp.float32(0.0)
-    )
+    ct_mask = aux_valid if bc_cfg.cand_target_all_rows else (aux_valid & crit_valid)
+    ct_n = jnp.sum(ct_mask.astype(jnp.float32)) if bc_cfg.need_cand_target else jnp.float32(0.0)
 
     if batch.final_rank4_u8 is not None:
         rk4_i32 = batch.final_rank4_u8.astype(jnp.int32)
@@ -170,14 +167,18 @@ def compute_global_denoms(batch: BcBatch, bc_cfg: BcTrainConfig) -> BcGlobalDeno
         rk4_in_range = jnp.zeros((*batch.chosen_idx_i32.shape, 4), dtype=jnp.bool_)
         hero_rk_ok = jnp.zeros(batch.chosen_idx_i32.shape, dtype=jnp.bool_)
 
+    avh_mask = aux_valid if bc_cfg.actor_vh_all_rows else (aux_valid & crit_valid)
     if bc_cfg.actor_rank4_weight > 0.0:
-        act_v_valid = (aux_valid & crit_valid)[..., None] & rk4_in_range
+        act_v_valid = avh_mask[..., None] & rk4_in_range
         actor_v_seat_n = jnp.sum(act_v_valid.astype(jnp.float32))
     else:
         actor_v_seat_n = jnp.float32(0.0)
 
     if bc_cfg.actor_hlgauss_weight > 0.0:
-        actor_hlg_w = jnp.sum(jnp.where(aux_valid & crit_valid, crit_w, jnp.float32(0.0)))
+        if bc_cfg.actor_vh_all_rows:
+            actor_hlg_w = jnp.sum(aux_valid.astype(jnp.float32))
+        else:
+            actor_hlg_w = jnp.sum(jnp.where(aux_valid & crit_valid, crit_w, jnp.float32(0.0)))
     else:
         actor_hlg_w = jnp.float32(0.0)
 

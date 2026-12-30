@@ -217,3 +217,45 @@ def add_wave9_and_opd_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--xprof-dir", default="", help="Optional JAX XProf trace output directory")
     p.add_argument("--xprof-start-gen", type=int, default=22)
     p.add_argument("--xprof-end-gen", type=int, default=24)
+    p.add_argument(
+        "--r12-dashboard-panel",
+        type=str,
+        default="",
+        help="Report #12 fixed internal panel .npz path (empty => dashboard disabled, 0%% overhead)",
+    )
+    p.add_argument(
+        "--r12-dashboard-bc-logits",
+        type=str,
+        default="",
+        help="Optional frozen BC panel logits .npz path for Report #12 dashboard Part (1)/(4)",
+    )
+    p.add_argument(
+        "--r12-dashboard-bc-ckpt",
+        type=str,
+        default="",
+        help="Optional frozen BC actor checkpoint path for Report #12 dashboard reference logits",
+    )
+    p.add_argument(
+        "--r12-dashboard-every",
+        type=int,
+        default=0,
+        help="Periodic generation cadence for Report #12 dashboard cuts (0 => explicit --r12-dashboard-gens only)",
+    )
+    p.add_argument(
+        "--r12-dashboard-gens",
+        type=str,
+        default="256,512,1024,2048,4096,8192,16384,32768",
+        help="Comma-separated explicit generation numbers for Report #12 dashboard cuts",
+    )
+    p.add_argument(
+        "--r12-dashboard-rank-rows",
+        type=int,
+        default=2048,
+        help="Maximum panel rows probed per cut for Part (3) layerwise effective rank and FFN dormancy",
+    )
+    p.add_argument(
+        "--r12-dashboard-credit-audit",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Run Part (2) 3-way GAE credit quality & split-half gradient audit on dashboard gens (default True)",
+    )

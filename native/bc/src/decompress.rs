@@ -6,6 +6,8 @@ use std::path::Path;
 
 use flate2::read::GzDecoder;
 
+use crate::index::h3zpack::{parse_pack_member_path, read_pack_member};
+
 const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 const GZIP_MAGIC: [u8; 2] = [0x1F, 0x8B];
 
@@ -48,6 +50,12 @@ pub(crate) fn decompress_mjai_bytes(raw: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub(crate) fn read_mjai_file(path: &Path) -> Result<Vec<u8>, String> {
+    if let Some(path_str) = path.to_str()
+        && let Some(member) = parse_pack_member_path(path_str)
+    {
+        let raw = read_pack_member(&member)?;
+        return decompress_mjai_bytes(&raw);
+    }
     let mut file = File::open(path).map_err(|e| format!("open {} failed: {e}", path.display()))?;
     let meta_len = file.metadata().map(|m| m.len() as usize).unwrap_or(8192);
     let mut raw = Vec::with_capacity(meta_len);

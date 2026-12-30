@@ -23,6 +23,14 @@ class _StateRestoreMixin:
         self.actor_opt_steps = int(data.get("actor_opt_steps", self.actor_opt_steps))
         self.critic_opt_steps = int(data.get("critic_opt_steps", self.critic_opt_steps))
         self.tv_opt_steps = int(data.get("tv_opt_steps", self.tv_opt_steps))
+        if "kl_rollback_count" in data:
+            self.kl_rollback_count = max(0, int(data["kl_rollback_count"]))
+        if "consecutive_kl_rollbacks" in data:
+            self._consecutive_kl_rollbacks = max(0, int(data["consecutive_kl_rollbacks"]))
+        if "actor_lr_rollback_mult" in data:
+            rb_mult = float(data["actor_lr_rollback_mult"])
+            if np.isfinite(rb_mult) and 0.0 < rb_mult <= 1.0:
+                self._actor_lr_rollback_mult = rb_mult
         self.total_fork_pairs = int(data.get("total_fork_pairs", self.total_fork_pairs))
         self.total_decisions = int(data.get("total_decisions", self.total_decisions))
         self.hanchans_total = int(data.get("hanchans_total", self.hanchans_total))

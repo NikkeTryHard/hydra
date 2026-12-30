@@ -7,6 +7,7 @@ import jax.numpy as jnp
 from jax import lax
 
 from ..config import SEQ_LEN, V72ModelConfig
+from .scorer_post import _center_valid_logits_bk_fp32, _center_valid_logits_tc_fp32
 from .stem import (
     ParamsDict,
     _bf16,
@@ -37,25 +38,11 @@ def _decode_edit_desc(
     rem_r = rem_ok & (r[..., 11:15] > 0)  # [..., 4]
 
     # 14 scalar flags (v72_heads.cu:99-119)
-    scal_bits = jnp.stack(
-        [
-            pri_ok & (r[..., 4] > 0),
-            r[..., 5] > 0,
-            r[..., 6] > 0,
-            r[..., 15] > 0,
-            src_ok,
-            pri_ok,
-            rem_ok[..., 0],
-            rem_ok[..., 1],
-            rem_ok[..., 2],
-            rem_ok[..., 3],
-            rem_r[..., 0],
-            rem_r[..., 1],
-            rem_r[..., 2],
-            rem_r[..., 3],
-        ],
+    scal_6 = jnp.stack(
+        [pri_ok & (r[..., 4] > 0), r[..., 5] > 0, r[..., 6] > 0, r[..., 15] > 0, src_ok, pri_ok],
         axis=-1,
-    ).astype(jnp.float32)  # [..., 14]
+    )
+    scal_bits = jnp.concatenate([scal_6, rem_ok, rem_r], axis=-1).astype(jnp.float32)  # [..., 14]
 
     # Deduplicated edit tuples across 4 removal slots (v72_heads.cu:103-160)
     eq = rem_ok[..., :, None] & rem_ok[..., None, :] & (rem_f[..., :, None] == rem_f[..., None, :])
@@ -124,11 +111,16 @@ def _pack_shared_scorer_table(params: ParamsDict) -> jax.Array:
     )  # [35, W] bf16
 
 
-def _fast_silu_bf16(x: jax.Array) -> jax.Array:
-    """Single-op vtanh SiLU matching `edit_scorer_vmem.py`'s `_fast_sigmoid_tanh`."""
+def _fast_silu_f32(x: jax.Array) -> jax.Array:
+    """FP32 single-op vtanh SiLU matching `edit_scorer_vmem.py`'s `_fast_sigmoid_tanh`."""
     x_f32 = _f32(x)
     sig = jnp.float32(0.5) * jnp.tanh(jnp.float32(0.5) * x_f32) + jnp.float32(0.5)
-    return _bf16(x_f32 * sig)
+    return x_f32 * sig
+
+
+def _fast_silu_bf16(x: jax.Array) -> jax.Array:
+    """Single-op vtanh SiLU matching `edit_scorer_vmem.py`'s `_fast_sigmoid_tanh`."""
+    return _bf16(_fast_silu_f32(x))
 
 
 def _edit_scorer_mid_act(
@@ -136,13 +128,24 @@ def _edit_scorer_mid_act(
     a_c: jax.Array,
     *,
     use_fast_sigmoid_tanh: bool = False,
+    enable_pre_rmsnorm: bool = False,
+    rms_eps: float = 1.0e-6,
+    fp32_head: bool = False,
 ) -> jax.Array:
-    """Shared EditScorer Layer-1 SiLU -> Layer-2 pre-activation residual inside SiLU -> [..., W] bf16."""
+    """Shared EditScorer Layer-1 SiLU -> Layer-2 pre-activation residual inside SiLU -> [..., W]."""
     silu_bf16 = _fast_silu_bf16 if use_fast_sigmoid_tanh else (lambda x: _bf16(jax.nn.silu(x)))
-    sc_hact = silu_bf16(a_c)  # [..., W] bf16
+    if enable_pre_rmsnorm:
+        af = _f32(a_c)
+        a_in = af * lax.rsqrt(jnp.mean(af * af, axis=-1, keepdims=True) + jnp.float32(rms_eps))
+    else:
+        a_in = a_c
+    sc_hact = silu_bf16(a_in)  # [..., W] bf16
     # Layer 2: CRITICAL pre-activation residual INSIDE SiLU (v72_model_fwd.cu:840-850)!
     mid_mm = _gemm_bf16(sc_hact, params["scorer.w_mid"])
-    v_c = _f32(mid_mm) + _f32(_bf16(params["scorer.b_mid"])) + _f32(sc_hact)
+    b_mid_f = _f32(params["scorer.b_mid"]) if fp32_head else _f32(_bf16(params["scorer.b_mid"]))
+    v_c = _f32(mid_mm) + b_mid_f + _f32(sc_hact)
+    if fp32_head:
+        return _fast_silu_f32(v_c) if use_fast_sigmoid_tanh else jax.nn.silu(v_c)
     return silu_bf16(v_c)  # [..., W] bf16
 
 
@@ -158,6 +161,10 @@ def _edit_scorer_head_from_mid_act(
     return_q_opp_rank4: Literal[False] = False,
     direct_delta: jax.Array | None = None,
     skip_q_pub_head: bool = False,
+    valid_mask: jax.Array | None = None,
+    cand_game_id: jax.Array | None = None,
+    batch_size: int | None = None,
+    skip_score_center: bool = False,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]: ...
 
 
@@ -173,6 +180,10 @@ def _edit_scorer_head_from_mid_act(
     return_q_opp_rank4: Literal[True],
     direct_delta: jax.Array | None = None,
     skip_q_pub_head: bool = False,
+    valid_mask: jax.Array | None = None,
+    cand_game_id: jax.Array | None = None,
+    batch_size: int | None = None,
+    skip_score_center: bool = False,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]: ...
 
 
@@ -187,11 +198,15 @@ def _edit_scorer_head_from_mid_act(
     return_q_opp_rank4: bool = False,
     direct_delta: jax.Array | None = None,
     skip_q_pub_head: bool = False,
+    valid_mask: jax.Array | None = None,
+    cand_game_id: jax.Array | None = None,
+    batch_size: int | None = None,
+    skip_score_center: bool = False,
 ) -> (
     tuple[jax.Array, jax.Array | None, jax.Array | None]
     | tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]
 ):
-    """Shared EditScorer output head from `sc_mid_act [..., W]` bf16."""
+    """Shared EditScorer output head from `sc_mid_act [..., W]` (bf16 or fp32)."""
     # Output Branch B: Distributional PrivQCritic + optional Regret / 4-seat Opp-Rank4 heads
     if cfg.is_priv_qcritic and cfg.enable_dist_q_rank4 and ("scorer.w_q_rank4" in params):
         q_rk4 = _gemm_bf16_to_f32(sc_mid_act, params["scorer.w_q_rank4"]) + _f32(
@@ -223,15 +238,24 @@ def _edit_scorer_head_from_mid_act(
         return action_logits, q_rk4, regret_logits, q_opp_rk4
 
     # Output Branch A: Actor policy logits (softcap=18.0) or linear scalar PrivQ
-    w_out = _bf16(params["scorer.w_out"])[None, :]  # [1, W]
-    logits_raw = _gemm_bf16_to_f32(sc_mid_act, w_out)[..., 0] + _f32(params["scorer.b_out"])[0]
+    use_fp32_head = bool(cfg.scorer_fp32_head and (not cfg.is_priv_qcritic))
+    if use_fp32_head:
+        logits_raw = (
+            jnp.sum(_f32(sc_mid_act) * _f32(params["scorer.w_out"]), axis=-1)
+            + _f32(params["scorer.b_out"])[0]
+        )
+    else:
+        w_out = _bf16(params["scorer.w_out"])[None, :]  # [1, W]
+        logits_raw = _gemm_bf16_to_f32(sc_mid_act, w_out)[..., 0] + _f32(params["scorer.b_out"])[0]
     if direct_delta is not None:
         logits_raw = logits_raw + _f32(direct_delta)
+    if use_fp32_head and (not skip_score_center):
+        if logits_raw.ndim >= 2 and valid_mask is not None:
+            logits_raw = _center_valid_logits_bk_fp32(logits_raw, valid_mask)
+        elif logits_raw.ndim == 1 and cand_game_id is not None and batch_size is not None:
+            logits_raw = _center_valid_logits_tc_fp32(logits_raw, cand_game_id, int(batch_size))
     cap = 0.0 if cfg.is_priv_qcritic else float(cfg.logit_softcap)
-    if cap > 0.0:
-        action_logits = cap * jnp.tanh(logits_raw / cap)
-    else:
-        action_logits = logits_raw
+    action_logits = cap * jnp.tanh(logits_raw / cap) if cap > 0.0 else logits_raw
     q_pub_rk4: jax.Array | None = None
     if (not cfg.is_priv_qcritic) and ("scorer.w_q_pub_rank4" in params) and (not skip_q_pub_head):
         b_q_pub = (
@@ -257,6 +281,10 @@ def _edit_scorer_mlp_tail(
     return_q_opp_rank4: Literal[False] = False,
     direct_delta: jax.Array | None = None,
     skip_q_pub_head: bool = False,
+    valid_mask: jax.Array | None = None,
+    cand_game_id: jax.Array | None = None,
+    batch_size: int | None = None,
+    skip_score_center: bool = False,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]: ...
 
 
@@ -272,6 +300,10 @@ def _edit_scorer_mlp_tail(
     return_q_opp_rank4: Literal[True],
     direct_delta: jax.Array | None = None,
     skip_q_pub_head: bool = False,
+    valid_mask: jax.Array | None = None,
+    cand_game_id: jax.Array | None = None,
+    batch_size: int | None = None,
+    skip_score_center: bool = False,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]: ...
 
 
@@ -286,12 +318,22 @@ def _edit_scorer_mlp_tail(
     return_q_opp_rank4: bool = False,
     direct_delta: jax.Array | None = None,
     skip_q_pub_head: bool = False,
+    valid_mask: jax.Array | None = None,
+    cand_game_id: jax.Array | None = None,
+    batch_size: int | None = None,
+    skip_score_center: bool = False,
 ) -> (
     tuple[jax.Array, jax.Array | None, jax.Array | None]
     | tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]
 ):
     """Shared EditScorer Layer-1 SiLU -> Layer-2 pre-act residual SiLU -> output head."""
-    sc_mid_act = _edit_scorer_mid_act(params, a_c)
+    sc_mid_act = _edit_scorer_mid_act(
+        params,
+        a_c,
+        enable_pre_rmsnorm=bool(cfg.enable_scorer_pre_rmsnorm),
+        rms_eps=float(cfg.rms_eps),
+        fp32_head=bool(cfg.scorer_fp32_head and (not cfg.is_priv_qcritic)),
+    )
     if return_q_opp_rank4:
         return _edit_scorer_head_from_mid_act(
             params,
@@ -303,6 +345,10 @@ def _edit_scorer_mlp_tail(
             return_q_opp_rank4=True,
             direct_delta=direct_delta,
             skip_q_pub_head=skip_q_pub_head,
+            valid_mask=valid_mask,
+            cand_game_id=cand_game_id,
+            batch_size=batch_size,
+            skip_score_center=skip_score_center,
         )
     return _edit_scorer_head_from_mid_act(
         params,
@@ -313,6 +359,10 @@ def _edit_scorer_mlp_tail(
         fix_qmse_jacobian=fix_qmse_jacobian,
         direct_delta=direct_delta,
         skip_q_pub_head=skip_q_pub_head,
+        valid_mask=valid_mask,
+        cand_game_id=cand_game_id,
+        batch_size=batch_size,
+        skip_score_center=skip_score_center,
     )
 
 
@@ -335,12 +385,8 @@ def _edit_scorer_chosen_mid_act(
     *,
     chosen_cand_feat_bf16: jax.Array | None = None,  # [B, 16] bf16/u16 (v7.3)
 ) -> jax.Array:
-    """Compute chosen-action EditScorer hidden representation `sc_mid_act [B, W]` BF16."""
-    del cfg
-    tiles = encoded[:, 0:34, :]  # [B, 34, W] bf16
-    seats = encoded[:, 34:38, :]  # [B, 4, W] bf16
-    glob = encoded[:, 38, :]  # [B, W] bf16
-
+    """Compute chosen-action EditScorer hidden representation `sc_mid_act [B, W]` (bf16 or fp32)."""
+    tiles, seats, glob = encoded[:, 0:34, :], encoded[:, 34:38, :], encoded[:, 38, :]
     r = chosen_desc_i8.astype(jnp.int32)  # [B, 16]
     w_shared, pri_safe, pri_ok, src_safe, src_ok, rem_f_safe, is_first, _ = _decode_edit_desc(r)
     shared_tbl = _pack_shared_scorer_table(params)
@@ -353,19 +399,15 @@ def _edit_scorer_chosen_mid_act(
     )
 
     # Handle up to 2 distinct removed tile faces bit-faithfully (Chi=2; Pon/Kan/Disc=1; else=0).
-    # Pack slots 0 and 1 into [B, 2, W] for a single GEMM with w_tile_edit.
-    oh_ed0 = jax.nn.one_hot(rem_f_safe[:, 0], 34, dtype=jnp.bfloat16) * is_first[:, 0:1].astype(
-        jnp.bfloat16
-    )
-    oh_ed1 = jax.nn.one_hot(rem_f_safe[:, 1], 34, dtype=jnp.bfloat16) * is_first[:, 1:2].astype(
-        jnp.bfloat16
-    )
-    oh_ed01 = jnp.stack([oh_ed0, oh_ed1], axis=1)  # [B, 2, 34]
+    oh_ed01 = jax.nn.one_hot(rem_f_safe[:, :2], 34, dtype=jnp.bfloat16) * is_first[
+        :, :2, None
+    ].astype(jnp.bfloat16)
     t_ed01 = _bf16(jnp.einsum("bkt,btw->bkw", oh_ed01, tiles, preferred_element_type=jnp.float32))
-    p_ed01 = _f32(_gemm_bf16(t_ed01, params["scorer.w_tile_edit"]))  # [B, 2, W]
-    p_ed = p_ed01[:, 0, :] * is_first[:, 0:1].astype(jnp.float32) + p_ed01[:, 1, :] * is_first[
-        :, 1:2
-    ].astype(jnp.float32)
+    p_ed = jnp.sum(
+        _f32(_gemm_bf16(t_ed01, params["scorer.w_tile_edit"]))
+        * is_first[:, :2, None].astype(jnp.float32),
+        axis=1,
+    )
 
     oh_src = jax.nn.one_hot(src_safe, 4, dtype=jnp.bfloat16) * src_ok[:, None].astype(jnp.bfloat16)
     s_src = _bf16(jnp.einsum("bs,bsw->bw", oh_src, seats, preferred_element_type=jnp.float32))
@@ -380,8 +422,7 @@ def _edit_scorer_chosen_mid_act(
     if "scorer.w_hero_seat" in params:
         a_c = a_c + _f32(_gemm_bf16(encoded[:, 34, :], params["scorer.w_hero_seat"]))
     if "scorer.chi_geom_emb" in params:
-        chi_oh = _decode_chi_geom_onehot(r)
-        a_c = a_c + _apply_chi_geom_emb(chi_oh, params["scorer.chi_geom_emb"])
+        a_c = a_c + _apply_chi_geom_emb(_decode_chi_geom_onehot(r), params["scorer.chi_geom_emb"])
     if chosen_cand_feat_bf16 is not None and ("scorer.w_cand_feat" in params):
         ch_cf = (
             lax.bitcast_convert_type(chosen_cand_feat_bf16, jnp.bfloat16)
@@ -389,7 +430,13 @@ def _edit_scorer_chosen_mid_act(
             else _bf16(chosen_cand_feat_bf16)
         )
         a_c = a_c + _gemm_bf16_to_f32(ch_cf, params["scorer.w_cand_feat"])
-    return _edit_scorer_mid_act(params, a_c)
+    return _edit_scorer_mid_act(
+        params,
+        a_c,
+        enable_pre_rmsnorm=bool(cfg.enable_scorer_pre_rmsnorm),
+        rms_eps=float(cfg.rms_eps),
+        fp32_head=bool(cfg.scorer_fp32_head and (not cfg.is_priv_qcritic)),
+    )
 
 
 def _ensure_enc_b39(enc_bf16: jax.Array, orig_b: int) -> jax.Array:
@@ -456,15 +503,11 @@ def extract_all_k_sc_mid_act(
     cand_feat_bf16: jax.Array | None = None,
     use_fast_sigmoid_tanh: bool = True,
 ) -> jax.Array:
-    """Extract all-candidate EditScorer hidden representation `[B, K, W]` BF16.
+    """Extract all-candidate EditScorer hidden representation `[B, K, W]` (bf16 or fp32).
 
-    Accepts either unpacked `[B, 39, W]` or 3-game packed `enc_sb [n_sb, 128, W]` backbone
-    outputs, and either `[B, K, 16]` `int8` or `[B, K, 4]` `uint32` action descriptors.
-    When `use_fast_sigmoid_tanh=True` (default), uses `_fast_silu_bf16` so extracted features
-    match the deployed Tier-2 VMEM kernel bit-for-bit; when `False`, uses exact `jax.nn.silu`
-    matching `edit_scorer_forward`. Padded slots `k >= legal_counts` are zeroed cleanly.
+    Accepts unpacked `[B, 39, W]` or 3-game packed `enc_sb [n_sb, 128, W]` and `[B, K, 16]` i8
+    or `[B, K, 4]` u32 descriptors. Padded slots `k >= legal_counts` are zeroed preserving dtype.
     """
-    del cfg
     if desc_bk.dtype == jnp.uint32 and desc_bk.ndim == 3 and desc_bk.shape[-1] == 4:
         r_bk = _unpack_desc_u32_to_bk(desc_bk).astype(jnp.int32)
     else:
@@ -472,16 +515,12 @@ def extract_all_k_sc_mid_act(
     B, K = int(r_bk.shape[0]), int(r_bk.shape[1])
     encoded = _ensure_enc_b39(enc_bf16, B)
     W_dim = int(encoded.shape[-1])
-    tiles = encoded[:, 0:34, :]
-    seats = encoded[:, 34:38, :]
-    glob = encoded[:, 38, :]
+    tiles, seats, glob = encoded[:, 0:34, :], encoded[:, 34:38, :], encoded[:, 38, :]
 
-    w_tile_pe = jnp.concatenate(
-        [params["scorer.w_tile_prim"], params["scorer.w_tile_edit"]], axis=0
+    tile_pe = _gemm_bf16(
+        tiles, jnp.concatenate([params["scorer.w_tile_prim"], params["scorer.w_tile_edit"]], axis=0)
     )
-    tile_pe = _gemm_bf16(tiles, w_tile_pe)
-    tile_prim = tile_pe[:, :, :W_dim]
-    tile_edit = tile_pe[:, :, W_dim:]
+    tile_prim, tile_edit = tile_pe[:, :, :W_dim], tile_pe[:, :, W_dim:]
     seat_proj = _gemm_bf16(seats, params["scorer.w_seat"])
     glob_proj = _gemm_bf16(glob, params["scorer.w_glob"])
     hero_proj = (
@@ -491,10 +530,11 @@ def extract_all_k_sc_mid_act(
     )
 
     slot_k = jnp.arange(K, dtype=jnp.int32)[None, :]
-    if legal_counts is not None:
-        valid_bk = slot_k < jnp.clip(legal_counts.astype(jnp.int32), 0, K)[:, None]
-    else:
-        valid_bk = jnp.ones((B, K), dtype=jnp.bool_)
+    valid_bk = (
+        slot_k < jnp.clip(legal_counts.astype(jnp.int32), 0, K)[:, None]
+        if legal_counts is not None
+        else jnp.ones((B, K), dtype=jnp.bool_)
+    )
 
     w_shared, pri_safe, pri_ok, src_safe, src_ok, rem_f_safe, is_first, _ = _decode_edit_desc(r_bk)
     shared_tbl = _pack_shared_scorer_table(params)
@@ -528,8 +568,9 @@ def extract_all_k_sc_mid_act(
     if hero_proj is not None:
         a_bk = a_bk + _f32(hero_proj)[:, None, :] * vf_f32[..., None]
     if "scorer.chi_geom_emb" in params:
-        chi_oh_bk = _decode_chi_geom_onehot(r_bk) * vf_f32[..., None]
-        a_bk = a_bk + _apply_chi_geom_emb(chi_oh_bk, params["scorer.chi_geom_emb"])
+        a_bk = a_bk + _apply_chi_geom_emb(
+            _decode_chi_geom_onehot(r_bk) * vf_f32[..., None], params["scorer.chi_geom_emb"]
+        )
     if cand_feat_bf16 is not None and ("scorer.w_cand_feat" in params):
         cf_bk = (
             lax.bitcast_convert_type(cand_feat_bf16, jnp.bfloat16)
@@ -538,5 +579,12 @@ def extract_all_k_sc_mid_act(
         )
         a_bk = a_bk + _gemm_bf16_to_f32(cf_bk * vf_bf, params["scorer.w_cand_feat"])
 
-    sc_mid_act = _edit_scorer_mid_act(params, a_bk, use_fast_sigmoid_tanh=use_fast_sigmoid_tanh)
-    return jnp.where(valid_bk[..., None], sc_mid_act, jnp.bfloat16(0.0))
+    sc_mid_act = _edit_scorer_mid_act(
+        params,
+        a_bk,
+        use_fast_sigmoid_tanh=use_fast_sigmoid_tanh,
+        enable_pre_rmsnorm=bool(cfg.enable_scorer_pre_rmsnorm),
+        rms_eps=float(cfg.rms_eps),
+        fp32_head=bool(cfg.scorer_fp32_head and (not cfg.is_priv_qcritic)),
+    )
+    return jnp.where(valid_bk[..., None], sc_mid_act, jnp.zeros((), dtype=sc_mid_act.dtype))

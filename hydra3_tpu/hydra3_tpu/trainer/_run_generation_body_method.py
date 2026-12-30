@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+from collections.abc import Callable
 from typing import Any
 
 import numpy as np
@@ -46,6 +48,7 @@ class _RunGenerationBodyMethodMixin:
         tv_cap_fut_c: list[Any],
         tv_cap_futs: list[Any],
         tv_commit_futs: list[Any],
+        pre_actor_audit_fn: Callable[[Any, Any], Any] | None = None,
     ) -> tuple[TrainState, dict[str, float]]:
         ctx = GenerationState(
             state=state,
@@ -59,24 +62,44 @@ class _RunGenerationBodyMethodMixin:
             tv_cap_futs=tv_cap_futs,
             tv_commit_futs=tv_commit_futs,
         )
-        setup_rollout_state(self, ctx)
-        configure_rollout_kernels(self, ctx)
-        configure_rollout_buffers(self, ctx)
-        configure_rollout_host_helpers(self, ctx)
-        configure_async_h2d(self, ctx)
-        configure_rollout_dispatch(self, ctx)
-        configure_rollout_submit(self, ctx)
-        configure_rollout_pipeline(self, ctx)
-        configure_boot_dispatch(self, ctx)
-        run_rollout_loop(self, ctx)
-        pack_rollout_groups(self, ctx)
-        run_sweep_and_gae(self, ctx)
-        apply_vr2_and_imag_deals(self, ctx)
-        run_forks_and_opd(self, ctx)
-        setup_actor_update(self, ctx)
-        run_actor_update(self, ctx)
-        prepare_critic_update(self, ctx)
-        run_critic_update(self, ctx)
-        finalize_ema_and_vr2(self, ctx)
-        build_generation_metrics(self, ctx)
-        return finalize_generation_telemetry(self, ctx)
+        try:
+            setup_rollout_state(self, ctx)
+            configure_rollout_kernels(self, ctx)
+            configure_rollout_buffers(self, ctx)
+            configure_rollout_host_helpers(self, ctx)
+            configure_async_h2d(self, ctx)
+            configure_rollout_dispatch(self, ctx)
+            configure_rollout_submit(self, ctx)
+            configure_rollout_pipeline(self, ctx)
+            configure_boot_dispatch(self, ctx)
+            run_rollout_loop(self, ctx)
+            pack_rollout_groups(self, ctx)
+            run_sweep_and_gae(self, ctx)
+            apply_vr2_and_imag_deals(self, ctx)
+            run_forks_and_opd(self, ctx)
+            if pre_actor_audit_fn is not None:
+                t_aud0 = time.perf_counter()
+                ctx.pre_actor_audit_result = pre_actor_audit_fn(self, ctx)
+                t_audit_s = time.perf_counter() - t_aud0
+                ctx.t_gen0 += t_audit_s
+                ctx.t_r12_audit_s = t_audit_s
+                self._last_pre_actor_audit = ctx.pre_actor_audit_result
+                self._last_r12_audit_s = t_audit_s
+            else:
+                self._last_pre_actor_audit = None
+                self._last_r12_audit_s = 0.0
+            setup_actor_update(self, ctx)
+            run_actor_update(self, ctx)
+            prepare_critic_update(self, ctx)
+            run_critic_update(self, ctx)
+            finalize_ema_and_vr2(self, ctx)
+            build_generation_metrics(self, ctx)
+            return finalize_generation_telemetry(self, ctx)
+        finally:
+            # Break all self-referential ctx <-> closure cycles deterministically so ctx
+            # is freed by refcounting on exit instead of being promoted into CPython Gen-2
+            # and trapping per-generation JAX/TPU HBM buffers. Safe here because
+            # run_rollout_loop's finally joins every worker touching ctx, TV futures only
+            # receive copied arguments, and finalize_generation_telemetry returns standalone
+            # (TrainState, metrics) objects before this finally runs.
+            ctx.__dict__.clear()

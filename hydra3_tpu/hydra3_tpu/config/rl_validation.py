@@ -46,6 +46,8 @@ class _RlValidationMixin:
                 f"v73_new_layer_warmup_gens must be >= 0, got {self.v73_new_layer_warmup_gens!r}"
             )
         for _fname in (
+            "dual_clip",
+            "max_cohort_kl_rollback",
             "clip_power",
             "clip_min",
             "kl_ema_power",

@@ -94,6 +94,12 @@ def add_optim_and_loss_args(p: argparse.ArgumentParser) -> None:
         default=0.015,
         help="Minimum clip floor for --decay-clip / --clip-power (default 0.015)",
     )
+    p.add_argument(
+        "--dual-clip",
+        type=float,
+        default=2.0,
+        help="Dual-clip PPO lower bound c for negative adv (<= 1.0 disables dual-clip; default 2.0)",
+    )
     p.add_argument("--kl-ema-beta", type=float, default=0.005)
     p.add_argument(
         "--kl-ema-end",
@@ -132,6 +138,12 @@ def add_optim_and_loss_args(p: argparse.ArgumentParser) -> None:
         help="Optional explicit frozen BC anchor safetensors path (empty => default to --init-actor when --kl-ref-frozen-bc is set)",
     )
     p.add_argument("--kl-old-beta", type=float, default=0.0)
+    p.add_argument(
+        "--max-cohort-kl-rollback",
+        type=float,
+        default=0.0,
+        help="> 0.0 => rollback actor step & halve LR once when cohort KL exceeds threshold (0.0 => off)",
+    )
     p.add_argument(
         "--kl-cov-frac",
         type=float,

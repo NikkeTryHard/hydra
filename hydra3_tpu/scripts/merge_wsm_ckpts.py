@@ -43,10 +43,25 @@ COMPAT_METADATA_KEYS = (
     "untie_loop_norms",
     "attnres_max_sources",
     "pin_prelude_attnres",
+    "enable_scorer_pre_rmsnorm",
+    "scorer_fp32_head",
 )
+_COMPAT_BOOL_KEYS = frozenset({"enable_scorer_pre_rmsnorm", "scorer_fp32_head"})
 _ST_DTYPES = {"F64": ("<f8", 8), "F32": ("<f4", 4), "F16": ("<f2", 2), "BF16": ("<u2", 2)}
 _GEN_RE = re.compile(r"(?:^|[._/\-])gen[_-]?(\d+)(?=[._/\-]|$)", re.IGNORECASE)
 _NAT_RE = re.compile(r"(\d+)")
+
+
+def _norm_compat_meta_val(key: str, val: str | None) -> str | None:
+    """Normalize boolean scorer metadata keys to match `swa_utils._norm_swa_compat_meta`."""
+    if key not in _COMPAT_BOOL_KEYS:
+        return val
+    raw = "" if val is None else str(val).strip().lower()
+    if raw in ("", "0", "false", "no"):
+        return "false"
+    if raw in ("1", "true", "yes"):
+        return "true"
+    return raw
 
 
 def _read_exact(fh: Any, n: int, path: Path) -> bytes:
@@ -355,7 +370,9 @@ def merge_checkpoints(
             if set(r.specs) != ref_keys:
                 raise ValueError(f"Tensor key mismatch: {ref.path.name} vs {r.path.name}")
             for f in COMPAT_METADATA_KEYS:
-                if ref.meta.get(f) != r.meta.get(f):
+                if _norm_compat_meta_val(f, ref.meta.get(f)) != _norm_compat_meta_val(
+                    f, r.meta.get(f)
+                ):
                     raise ValueError(
                         f"Metadata {f!r} mismatch: {ref.meta.get(f)!r} vs {r.meta.get(f)!r}"
                     )

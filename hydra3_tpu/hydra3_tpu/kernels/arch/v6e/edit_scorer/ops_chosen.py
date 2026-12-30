@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 from functools import partial
 from typing import Any
 
@@ -16,7 +17,7 @@ from hydra3_tpu.kernels.arch.v6e.edit_scorer.common import (
 from hydra3_tpu.kernels.arch.v6e.edit_scorer.core_chosen import _get_chosen_core_op
 from hydra3_tpu.kernels.arch.v6e.edit_scorer.core_chosen_sb import _get_chosen_sb_core_op
 from hydra3_tpu.kernels.arch.v6e.edit_scorer.ops import edit_scorer_all_k_vmem
-from hydra3_tpu.model import ParamsDict, _f32, reprice_q_rank4_st
+from hydra3_tpu.model import ParamsDict, _f32, edit_scorer_chosen_forward, reprice_q_rank4_st
 
 
 def edit_scorer_chosen_vmem(
@@ -85,6 +86,62 @@ def edit_scorer_chosen_vmem(
                 f"chosen_cand_feat_bf16 shape {chosen_cand_feat_bf16.shape} != {(B, _CAND_FEAT_COLS)}"
             )
             cf_2d = chosen_cand_feat_bf16
+
+    use_pre_rms = bool(getattr(cfg, "enable_scorer_pre_rmsnorm", False))
+    use_fp32_head = bool(getattr(cfg, "scorer_fp32_head", False)) and (not cfg.is_priv_qcritic)
+    if use_pre_rms or use_fp32_head:
+        if enc_sb is not None:
+            if orig_B is not None:
+                assert int(orig_B) == B, (
+                    f"orig_B={orig_B} mismatch with chosen_desc_i8 {desc_2d.shape}"
+                )
+            enc_fb = enc_sb[:, :117, :].reshape(enc_sb.shape[0] * 3, 39, enc_sb.shape[-1])[:B]
+        else:
+            assert encoded is not None, (
+                "edit_scorer_chosen_vmem requires either `encoded` or `enc_sb`."
+            )
+            enc_fb = encoded
+        p_fb = (
+            {k: v for k, v in params.items() if k != "scorer.w_cand_direct"}
+            if "scorer.w_cand_direct" in params
+            else params
+        )
+        cfg_fb = (
+            dataclasses.replace(cfg, enable_dist_q_rank4=bool(return_q_rank4))
+            if (
+                return_q_rank4 is not None
+                and cfg.is_priv_qcritic
+                and bool(return_q_rank4) != bool(cfg.enable_dist_q_rank4)
+            )
+            else cfg
+        )
+        cf_fb = (
+            cf_2d
+            if cf_2d is not None
+            else (
+                chosen_cand_feat_bf16[:, 0, :]
+                if chosen_cand_feat_bf16 is not None and chosen_cand_feat_bf16.ndim == 3
+                else chosen_cand_feat_bf16
+            )
+        )
+        action_logits, q_rk4, regret_logits = edit_scorer_chosen_forward(
+            p_fb,
+            cfg_fb,
+            enc_fb,
+            desc_2d,
+            chosen_cand_feat_bf16=cf_fb,
+            u4=u4,
+            emit_regret_head=emit_regret_head,
+            fix_qmse_jacobian=fix_qmse_jacobian,
+            skip_q_pub_head=skip_q_pub_head,
+        )
+        if not squeeze_out:
+            action_logits = action_logits[:, None]
+            if q_rk4 is not None:
+                q_rk4 = q_rk4[:, None, :]
+            if regret_logits is not None:
+                regret_logits = regret_logits[:, None]
+        return action_logits, q_rk4, regret_logits
 
     shared_40 = _pack_shared_table_40(params, fp32_matmul=fp32_matmul)
     w_head_8 = _pack_w_head_8(

@@ -103,6 +103,7 @@ bool verify_wave9_last_discard_batch_encode(const std::string& tables_dir);
 bool verify_wave14_pending_and_kan(BeliefSearchPool& sp, const Tables& tb, const RuleConfig& rules);
 bool verify_wave14_sinkhorn_and_last_copy(const Tables& tb);
 bool verify_wave14_nagashi_pao_and_snap(
+    const std::string& tables_dir,
     BeliefSearchPool& sp,
     const Tables& tb,
     const RuleConfig& rules,

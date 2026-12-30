@@ -6,6 +6,7 @@ and v8_simbav2_hlgauss.cu.
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Any
 
 import jax
@@ -13,18 +14,13 @@ import jax.numpy as jnp
 from jax import lax
 
 from ..config import (
-    SEQ_LEN,
     V72ModelConfig,
     V72RlConfig,
 )
 from ..model import (
     ParamsDict,
-    _apply_chi_geom_emb,
-    _decode_chi_geom_onehot,
-    _decode_edit_desc,
-    _gemm_bf16,
     _gemm_bf16_to_f32,
-    _pack_shared_scorer_table,
+    extract_chosen_sc_mid_act,
     forward_model,
 )
 
@@ -216,85 +212,23 @@ def _chosen_q_rank4_opp_ce_loss(
     active_b: jax.Array,  # [B] bool
     n_act: jax.Array,  # scalar f32 >= 1
     chosen_cand_feat_bf16: jax.Array | None = None,
+    cfg: V72ModelConfig | None = None,
 ) -> jax.Array:
     """Exact 3-opponent DistQ-Rank4 CE scaled by 1/3 (matches CUDA v72_model_bwd.cu:1351)."""
-    B = chosen_desc.shape[0]
-    enc_b39 = (
-        encoded[:, : 3 * SEQ_LEN, :].reshape(-1, SEQ_LEN, encoded.shape[-1])[:B]
-        if encoded.shape[1] != SEQ_LEN
-        else encoded
+    B = int(chosen_desc.shape[0])
+    if cfg is None:
+        cfg_eff = V72ModelConfig(is_priv_qcritic=True)
+    elif (not cfg.is_priv_qcritic) or cfg.scorer_fp32_head:
+        cfg_eff = dataclasses.replace(cfg, is_priv_qcritic=True, scorer_fp32_head=False)
+    else:
+        cfg_eff = cfg
+    sc_mid_act = extract_chosen_sc_mid_act(
+        privq_params,
+        cfg_eff,
+        encoded,
+        chosen_desc,
+        chosen_cand_feat_bf16=chosen_cand_feat_bf16,
     )
-    tiles = enc_b39[:, 0:34, :]
-    seats = enc_b39[:, 34:38, :]
-    glob = enc_b39[:, 38, :]
-
-    r = chosen_desc.astype(jnp.int32)
-    w_shared, pri_safe, pri_ok, src_safe, src_ok, rem_f_safe, is_first, _ = _decode_edit_desc(r)
-    shared_tbl = _pack_shared_scorer_table(privq_params)
-
-    oh_pri = jax.nn.one_hot(pri_safe, 34, dtype=jnp.bfloat16) * pri_ok[:, None].astype(jnp.bfloat16)
-    t_pri = jnp.einsum("bt,btw->bw", oh_pri, tiles, preferred_element_type=jnp.float32).astype(
-        jnp.bfloat16
-    )
-    p_pri = _gemm_bf16(t_pri, privq_params["scorer.w_tile_prim"]).astype(jnp.float32) * pri_ok[
-        :, None
-    ].astype(jnp.float32)
-
-    oh_ed0 = jax.nn.one_hot(rem_f_safe[:, 0], 34, dtype=jnp.bfloat16) * is_first[:, 0:1].astype(
-        jnp.bfloat16
-    )
-    oh_ed1 = jax.nn.one_hot(rem_f_safe[:, 1], 34, dtype=jnp.bfloat16) * is_first[:, 1:2].astype(
-        jnp.bfloat16
-    )
-    t_ed01 = jnp.einsum(
-        "bkt,btw->bkw",
-        jnp.stack([oh_ed0, oh_ed1], axis=1),
-        tiles,
-        preferred_element_type=jnp.float32,
-    ).astype(jnp.bfloat16)
-    p_ed01 = _gemm_bf16(t_ed01, privq_params["scorer.w_tile_edit"]).astype(jnp.float32)
-    p_ed = p_ed01[:, 0, :] * is_first[:, 0:1].astype(jnp.float32) + p_ed01[:, 1, :] * is_first[
-        :, 1:2
-    ].astype(jnp.float32)
-
-    oh_src = jax.nn.one_hot(src_safe, 4, dtype=jnp.bfloat16) * src_ok[:, None].astype(jnp.bfloat16)
-    s_src = jnp.einsum("bs,bsw->bw", oh_src, seats, preferred_element_type=jnp.float32).astype(
-        jnp.bfloat16
-    )
-    p_src = _gemm_bf16(s_src, privq_params["scorer.w_seat"]).astype(jnp.float32) * src_ok[
-        :, None
-    ].astype(jnp.float32)
-
-    p_glob = _gemm_bf16(glob, privq_params["scorer.w_glob"]).astype(jnp.float32)
-    p_shared = lax.dot_general(
-        w_shared.astype(jnp.bfloat16),
-        shared_tbl,
-        (((1,), (0,)), ((), ())),
-        preferred_element_type=jnp.float32,
-    )
-    a_c = p_glob + p_pri + p_ed + p_src + p_shared
-    if "scorer.w_hero_seat" in privq_params:
-        a_c = a_c + _gemm_bf16(enc_b39[:, 34, :], privq_params["scorer.w_hero_seat"]).astype(
-            jnp.float32
-        )
-    if "scorer.chi_geom_emb" in privq_params:
-        chi_oh = _decode_chi_geom_onehot(r)
-        a_c = a_c + _apply_chi_geom_emb(chi_oh, privq_params["scorer.chi_geom_emb"])
-    if chosen_cand_feat_bf16 is not None and ("scorer.w_cand_feat" in privq_params):
-        ch_cf = (
-            lax.bitcast_convert_type(chosen_cand_feat_bf16, jnp.bfloat16)
-            if chosen_cand_feat_bf16.dtype == jnp.uint16
-            else chosen_cand_feat_bf16.astype(jnp.bfloat16)
-        )
-        a_c = a_c + _gemm_bf16_to_f32(ch_cf, privq_params["scorer.w_cand_feat"])
-    sc_hact = jax.nn.silu(a_c).astype(jnp.bfloat16)
-    mid_mm = _gemm_bf16(sc_hact, privq_params["scorer.w_mid"])
-    v_c = (
-        mid_mm.astype(jnp.float32)
-        + privq_params["scorer.b_mid"].astype(jnp.bfloat16).astype(jnp.float32)
-        + sc_hact.astype(jnp.float32)
-    )
-    sc_mid_act = jax.nn.silu(v_c).astype(jnp.bfloat16)
 
     q_rk4_opp = (
         _gemm_bf16_to_f32(sc_mid_act, privq_params["scorer.w_q_rank4_opp"])

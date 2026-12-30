@@ -9,7 +9,6 @@ import jax
 import numpy as np
 
 from ...eval_tpu import _flat_slice_max_events
-from ...model import ParamsDict
 from ...tpu_buffers import _SlotFuture
 from ..constants_sampling import SingleIntervStepRec
 from ..exposure_helpers import _active_opp_slots_tick
@@ -103,9 +102,10 @@ def configure_rollout_pipeline(self, ctx: GenerationState) -> None:
         lp_chunk: tuple[jax.Array, ...] | None = None,
         cs_chunk_np: np.ndarray | None = None,
         req_roll_seq: int = 0,
-        privq_ro: ParamsDict = ctx.privq_ema_ro,
-        actor_ro_ref: ParamsDict = ctx.actor_ema_ro,
     ) -> None:
+        # Read packed EMA weights dynamically from ctx instead of binding them as default
+        # arguments so critic_setup's ctx.privq_ema_ro/ctx.actor_ema_ro clears release HBM
+        # immediately; _pipe_exec is joined inside run_rollout_loop before critic_setup runs.
         payload = (
             payload_in.result() if isinstance(payload_in, (Future, _SlotFuture)) else payload_in
         )
@@ -134,12 +134,14 @@ def configure_rollout_pipeline(self, ctx: GenerationState) -> None:
             )
             ctx.ring_state[0], ctx.ring_state[1], ctx.ring_state[2] = pk_r, ch_r, old_r
             del pk_r, ch_r, old_r, bf_k, tail_k, ch_k, old_k
-            ctx.pipe_v_res_c[c_idx][g_idx] = ctx.pipe_privq_fn(privq_ro, pkt_grp, priv_grp, prof_d)
+            ctx.pipe_v_res_c[c_idx][g_idx] = ctx.pipe_privq_fn(
+                ctx.privq_ema_ro, pkt_grp, priv_grp, prof_d
+            )
             del priv_grp
             if ctx.pipe_actor_ema_on:
                 assert ctx.pipe_actor_ema_fn is not None
                 ctx.pipe_ema_res_c[c_idx][g_idx] = ctx.pipe_actor_ema_fn(
-                    actor_ro_ref, pkt_grp, ctx.ones_bpipe_bool_d
+                    ctx.actor_ema_ro, pkt_grp, ctx.ones_bpipe_bool_d
                 )
             del pkt_grp
             return
@@ -161,6 +163,7 @@ def configure_rollout_pipeline(self, ctx: GenerationState) -> None:
                     else None
                 )
             ctx._wait_roll_seq(req_roll_seq)
+            privq_ro = ctx.privq_ema_ro
             if ctx.pipe_mode in ("flat_split_bf16", "raw1_selfplay"):
                 ctx.pipe_v_res_c[c_idx][g_idx] = ctx.pipe_privq_fn(
                     privq_ro, payload[0], payload[1], prof_d
@@ -178,6 +181,7 @@ def configure_rollout_pipeline(self, ctx: GenerationState) -> None:
             else ctx.ones_bpipe_bool_d
         )
         ctx._wait_roll_seq(req_roll_seq)
+        actor_ro_ref = ctx.actor_ema_ro
         if ctx.pipe_mode in ("flat_split_bf16", "raw1_selfplay"):
             ctx.pipe_ema_res_c[c_idx][g_idx] = ctx.pipe_actor_ema_fn(
                 actor_ro_ref, payload[0], payload[1], hero_d

@@ -61,6 +61,15 @@ def finalize_ema_and_vr2(self, ctx: GenerationState) -> None:
         ctx.privq_ema,
         pack_boot_val_infer_params(ctx.privq_ema, self.privq_cfg, ctx.privq_ro_w),
     )
+    ctx.actor_ro_w = None
+    ctx.actor_s35 = None
+    ctx.actor_ema_ro_w = None
+    ctx.actor_ema_s35 = None
+    ctx.privq_ro_w = None
+    ctx.privq_s35 = None
+    ctx.kl_ref_ro_w = None
+    ctx.kl_ref_s35 = None
+    ctx.kl_ref_next = None
     ctx.run_tv_unif = self._tv_ring is not None and self._tv_ring.u_fill >= 256
     if ctx.run_tv_unif:
         assert self._tv_ring is not None
@@ -102,6 +111,10 @@ def finalize_ema_and_vr2(self, ctx: GenerationState) -> None:
             *ctx.ub_tail,
         )
         ctx.ub = None
+        ctx.ub_tok_arg = None
+        ctx.ub_rest = None
+        ctx.ub_tail = None
+        ctx.ub_u4 = None
     else:
         ctx.final_scalars_d = ctx.packed_scalars_d
     _prefetch_d2h(ctx.final_scalars_d)
@@ -124,6 +137,14 @@ def finalize_ema_and_vr2(self, ctx: GenerationState) -> None:
     ctx.cstar_dens = None
     ctx.packed_scalars_d = None
     ctx.crit_source_slab = None
+    ctx.crit_slab = None
+    ctx.crit_slab_in = None
+    ctx.tv_ring_dev = None
+    ctx.zero_extra_grads = None
+    ctx.fk_g = None
+    ctx.fk_g_rp = None
+    ctx.tv_g = None
+    ctx.new_eval_ema = None
     ctx.adv_mean_d = None
     ctx.adv_std_d = None
     ctx.ep0_init_kl = None

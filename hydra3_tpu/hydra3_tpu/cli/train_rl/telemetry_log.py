@@ -94,6 +94,12 @@ def log_startup_summary(
         extra_flags.append(f"s1_guard={rl_cfg.pion_s1_guard_beta:g}")
     if rl_cfg.clip_power > 0.0 or abs(rl_cfg.clip_min - 0.015) > 1.0e-12:
         extra_flags.append(f"clip_pow={rl_cfg.clip_power:g}(min={rl_cfg.clip_min:g})")
+    if abs(float(rl_cfg.dual_clip) - 2.0) > 1.0e-9:
+        extra_flags.append(f"dual_clip={float(rl_cfg.dual_clip):g}")
+    if float(getattr(rl_cfg, "max_cohort_kl_rollback", 0.0)) > 0.0:
+        extra_flags.append(f"kl_rb={float(rl_cfg.max_cohort_kl_rollback):g}")
+    if str(getattr(args, "r12_dashboard_panel", "") or "").strip():
+        extra_flags.append("r12_dash")
     if rl_cfg.kl_ema_power > 0.0:
         if rl_cfg.kl_ema_g0 > 0.0:
             extra_flags.append(f"kl_ema_pow={rl_cfg.kl_ema_power:g}(g0={rl_cfg.kl_ema_g0:g})")
@@ -167,6 +173,10 @@ def log_startup_summary(
         extra_flags.append("retro_ev_res=1")
     if actor_cfg.uses_per_tile_readout:
         extra_flags.append(f"readout=per_tile(K={actor_cfg.readout_tile_slots})")
+    if actor_cfg.enable_scorer_pre_rmsnorm:
+        extra_flags.append("pre_rms=1")
+    if actor_cfg.scorer_fp32_head:
+        extra_flags.append("fp32_head=1")
     if abs(rl_cfg.hlgauss_weight - 0.15) > 1.0e-12:
         extra_flags.append(f"hlg_w={rl_cfg.hlgauss_weight:g}")
     if rl_cfg.actor_rank4_weight >= 0.0:
@@ -270,6 +280,17 @@ def log_generation(
         if ("kl_cov_loss" in m or "actor/kl_cov_loss" in m)
         else ""
     )
+    kl_rb_cnt = round(float(m.get("kl_rollback_count", 0.0)))
+    kl_rb_log = (
+        f" klrb={kl_rb_cnt}"
+        + (
+            f"(trig:{float(m.get('kl_rollback_kl', 0.0)):.4f})"
+            if float(m.get("kl_rollback_triggered", 0.0)) > 0.5
+            else ""
+        )
+        if kl_rb_cnt > 0
+        else ""
+    )
     print(
         f"[gen {gen:4d}/{args.gens}] {m['decisions_per_sec']:7,.0f} dec/s | "
         f"gen={m['gen_s']:.2f}s (r={m['rollout_s']:.2f} sw={m['sweep_gae_s']:.2f} "
@@ -280,6 +301,7 @@ def log_generation(
         f"hdl={m.get('hero_dealin_per_kyoku', 0.0):.3f} "
         f"tron={m.get('table_ron_per_kyoku', m.get('dealin_per_kyoku', 0.0)):.3f} "
         f"gn={m['actor_grad_norm']:.2f}/{m['critic_grad_norm']:.2f} "
-        f"nf={int(m['nonfinite'])} al={len(alerts)}{vr2_log}{opd_buf_log}{rltt_log}{ks_log}{kl_cov_log}",
+        f"nf={int(m['nonfinite'])} al={len(alerts)}"
+        f"{vr2_log}{opd_buf_log}{rltt_log}{ks_log}{kl_cov_log}{kl_rb_log}",
         flush=True,
     )

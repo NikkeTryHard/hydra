@@ -165,6 +165,24 @@ def hlgauss_target_probs(targets: jax.Array) -> jax.Array:
     return probs  # [B, 21]
 
 
+def hlgauss_open_tail_10k_probs(targets: jax.Array) -> jax.Array:
+    """Exact 21-bin open-tail HL-Gauss targets on centers -10000..+10000 (step 1000, sigma=1000).
+
+    Uses 20 interior midpoint edges (-9500..+9500 by 1000) with open outer tails `(-inf, -9500]`
+    and `[+9500, +inf)` (no hard target clamp), clips bin probs to `>= 1e-7`, and renormalizes
+    to exact sum 1.0 (Report #12 §Q4.1).
+    """
+    edges = jnp.linspace(-9500.0, 9500.0, 20, dtype=jnp.float32)
+    y = targets.astype(jnp.float32)[..., None]
+    inv_s = jnp.float32((1.0 / math.sqrt(2.0)) / 1000.0)
+    phi_int = jnp.float32(0.5) * (jnp.float32(1.0) + erf((edges - y) * inv_s))
+    zeros = jnp.zeros(y.shape, dtype=jnp.float32)
+    ones = jnp.ones(y.shape, dtype=jnp.float32)
+    cdf = jnp.concatenate([zeros, phi_int, ones], axis=-1)
+    probs = jnp.maximum(jnp.diff(cdf, axis=-1), jnp.float32(1.0e-7))
+    return probs / jnp.sum(probs, axis=-1, keepdims=True)
+
+
 def hlgauss_ce_loss(
     logits: jax.Array, targets: jax.Array, mask: jax.Array | None = None
 ) -> jax.Array:

@@ -35,8 +35,10 @@ class UpdateState:
     actor_gnbs: list[Any] | None = None
     actor_gns: list[Any] | None = None
     actor_l2_init_in: Any = None
+    actor_lr_mult_used: float = 1.0
     actor_mb_fn: Any = None
     actor_nfs: list[Any] | None = None
+    actor_nonfinite_rolled_back: bool = False
     actor_opd_buf_fn: Any = None
     actor_opt: Any = None
     actor_p: Any = None
@@ -145,6 +147,9 @@ class UpdateState:
     kl_ref_next: Any = None
     kl_ref_ro_w: Any = None
     kl_ref_s35: Any = None
+    kl_rollback_repeat_halt: bool = False
+    kl_rollback_triggered: bool = False
+    kl_rollback_val: float = 0.0
     ks_beta_d: Any = None
     ks_teacher_logp_all: Any = None
     l2_k_new: Any = None
@@ -191,6 +196,7 @@ class UpdateState:
     pg_gn_ref: Any = None
     pion_act_now: bool | None = None
     pion_ramp_d: Any = None
+    pre_actor_audit_result: Any = None
     privq_ema: Any = None
     privq_gnas: list[Any] | None = None
     privq_gnbs: list[Any] | None = None
@@ -236,6 +242,7 @@ class UpdateState:
     t_opd0: Any = None
     t_opd_buf_s: Any = None
     t_opd_s: Any = None
+    t_r12_audit_s: float = 0.0
     t_solve0: Any = None
     true_d: Any = None
     tv_active: bool | None = None

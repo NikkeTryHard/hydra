@@ -21,6 +21,16 @@ def prepare_critic_update(self, ctx: GenerationState) -> None:
     ctx.hlgm_all = None
     ctx.outcomes_tb = None
     ctx.boot_tuple = None
+    ctx.boot_pkts = None
+    ctx.sweep_out = None
+    ctx.cap_grp_payload = None
+    ctx.h2d_bf16_d = None
+    ctx.h2d_tail_d = None
+    ctx.h2d_old_lp_d = None
+    ctx.h2d_ch_local_d = None
+    ctx.p_ch_d = None
+    ctx.cur_pend = None
+    ctx.cur_pend_opt = None
     ctx.out_dev = None
     ctx.compact_g_d = None
     ctx.compact_inv_d = None

@@ -99,6 +99,26 @@ def add_model_and_league_args(p: argparse.ArgumentParser) -> None:
         help="Per-tile readout slot count K_tile when readout_mode='per_tile' (16 or 20).",
     )
     p.add_argument(
+        "--scorer-pre-rmsnorm",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Apply parameter-free RMSNorm on Actor EditScorer pre-L1 features "
+            "(default: auto-inherit from --init-actor/--resume-dir, else False; "
+            "incompatible with --readout-mode per_tile)."
+        ),
+    )
+    p.add_argument(
+        "--scorer-fp32-head",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Compute Actor EditScorer L2/output head in FP32 with valid-logit centering "
+            "(default: auto-inherit from --init-actor/--resume-dir, else False; "
+            "incompatible with --readout-mode per_tile)."
+        ),
+    )
+    p.add_argument(
         "--wire-version",
         type=int,
         default=None,

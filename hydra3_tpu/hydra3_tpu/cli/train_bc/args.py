@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 from collections.abc import Sequence
 
 from hydra3_tpu.config import PRESETS, READOUT_MODE_EDIT, READOUT_MODE_PER_TILE
@@ -115,6 +116,18 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Per-tile readout slot count K_tile when --readout-mode=per_tile (16 or 20).",
     )
     p.add_argument(
+        "--scorer-pre-rmsnorm",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Apply parameter-free RMSNorm on EditScorer pre-L1 features (incompatible with per_tile).",
+    )
+    p.add_argument(
+        "--scorer-fp32-head",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Compute Actor EditScorer L2/output head in FP32 with valid-logit centering (incompatible with per_tile).",
+    )
+    p.add_argument(
         "--augment-mode",
         type=int,
         default=0,
@@ -151,6 +164,27 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     p.add_argument("--epochs", type=int, default=2)
     p.add_argument("--max-steps", type=int, default=0)
+    p.add_argument(
+        "--max-active-decisions",
+        type=int,
+        default=0,
+        help=(
+            "Exact cumulative active-decision budget (0=off). Masks excess tail rows on the "
+            "boundary batch before H2D and exits cleanly."
+        ),
+    )
+    p.add_argument(
+        "--swa-snapshots",
+        type=int,
+        default=0,
+        help="Number of equally spaced raw actor SWA snapshots in the tail window (0=off).",
+    )
+    p.add_argument(
+        "--swa-tail-frac",
+        type=float,
+        default=0.04,
+        help="Tail fraction of target steps spanned by SWA snapshots (default 0.04).",
+    )
     p.add_argument("--val-max-decisions", type=int, default=262144)
     p.add_argument("--log-every", type=int, default=10)
     p.add_argument("--val-every", type=int, default=250)
@@ -180,6 +214,15 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--lr-min-ratio", type=float, default=0.10)
     p.add_argument("--warmup-frac", type=float, default=0.05)
     p.add_argument("--wsd-stable-frac", type=float, default=0.80)
+    p.add_argument(
+        "--wsd-decay-start-frac",
+        type=float,
+        default=-1.0,
+        help=(
+            "Direct WSD decay start fraction of total steps (default -1.0=legacy formula; "
+            "when > 0 must lie in (warmup_frac, 1.0))."
+        ),
+    )
     p.add_argument("--adam-beta1", type=float, default=0.9)
     p.add_argument("--adam-beta2", type=float, default=0.95)
     p.add_argument("--adam-wd", type=float, default=0.01)
@@ -196,13 +239,43 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
     # Losses
     p.add_argument("--label-smoothing", type=float, default=0.0)
+    p.add_argument(
+        "--label-smoothing-end",
+        type=float,
+        default=-1.0,
+        help="Final label smoothing at end of WSD cooldown (<0=constant label_smoothing).",
+    )
     p.add_argument("--b1-weight", type=float, default=0.0)
     p.add_argument("--b2-weight", type=float, default=0.0)
     p.add_argument("--b2-pos-weight", type=float, default=4.0)
+    p.add_argument(
+        "--b2-mean-weight",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Add 0.5 * b2_weight * (l_b2a + l_b2b) instead of legacy 2x b2_weight sum.",
+    )
     p.add_argument("--cand-target-weight", type=float, default=0.0)
     p.add_argument("--cand-target-stop-grad", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument(
+        "--cand-target-all-rows",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Supervise CandTarget on all active decisions (aux_valid) instead of critic_mask > 0.",
+    )
     p.add_argument("--actor-rank4-weight", type=float, default=0.0)
     p.add_argument("--actor-hlgauss-weight", type=float, default=0.0)
+    p.add_argument(
+        "--actor-vh-all-rows",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Supervise Actor ValueHead L_rank and L_HL on all active rows (aux_valid).",
+    )
+    p.add_argument(
+        "--hlgauss-mode",
+        default="legacy_24k",
+        choices=("legacy_24k", "open_tail_10k"),
+        help="HL-Gauss bin distribution: legacy_24k (default) or open_tail_10k (Report #12 §Q4.1).",
+    )
 
     p.add_argument("--train-privq", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--q-rk4-weight", type=float, default=1.0)
@@ -232,5 +305,32 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         raise ValueError(
             "--cand-target-weight > 0 is incompatible with --readout-mode per_tile "
             "(CandTarget requires EditScorer candidate features)."
+        )
+    if (bool(args.scorer_pre_rmsnorm) or bool(args.scorer_fp32_head)) and (
+        str(args.readout_mode).strip().lower() == READOUT_MODE_PER_TILE
+    ):
+        raise ValueError(
+            "--scorer-pre-rmsnorm and --scorer-fp32-head are incompatible with "
+            "--readout-mode per_tile (both apply to EditScorer)."
+        )
+    if int(args.max_active_decisions) < 0:
+        raise ValueError(f"--max-active-decisions must be >= 0, got {args.max_active_decisions}")
+    if int(args.swa_snapshots) < 0:
+        raise ValueError(f"--swa-snapshots must be >= 0, got {args.swa_snapshots}")
+    swa_tf = float(args.swa_tail_frac)
+    if (not math.isfinite(swa_tf)) or not (0.0 < swa_tf <= 1.0):
+        raise ValueError(f"--swa-tail-frac must be in (0, 1], got {args.swa_tail_frac}")
+    dsf = float(args.wsd_decay_start_frac)
+    if not math.isfinite(dsf):
+        raise ValueError(f"--wsd-decay-start-frac must be finite, got {args.wsd_decay_start_frac}")
+    if dsf > 0.0 and not (float(args.warmup_frac) < dsf < 1.0):
+        raise ValueError(
+            f"--wsd-decay-start-frac must be in (warmup_frac={args.warmup_frac}, 1.0) "
+            f"when > 0, got {dsf}"
+        )
+    lse = float(args.label_smoothing_end)
+    if (not math.isfinite(lse)) or lse > 1.0:
+        raise ValueError(
+            f"--label-smoothing-end must be < 0 (disabled) or in [0, 1], got {args.label_smoothing_end}"
         )
     return args

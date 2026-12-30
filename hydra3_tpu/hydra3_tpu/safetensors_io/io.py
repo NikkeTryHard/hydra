@@ -374,6 +374,10 @@ def save_safetensors_numpy(
             meta_out["attnres_max_sources"] = str(int(cfg.attnres_max_sources))
         if cfg.pin_prelude_attnres:
             meta_out["pin_prelude_attnres"] = "true"
+        if cfg.enable_scorer_pre_rmsnorm:
+            meta_out["enable_scorer_pre_rmsnorm"] = "true"
+        if cfg.scorer_fp32_head:
+            meta_out["scorer_fp32_head"] = "true"
     else:
         has_v73_scorer = any(
             k in c_dict for k in ("scorer.w_hero_seat", "scorer.chi_geom_emb", "scorer.w_cand_feat")

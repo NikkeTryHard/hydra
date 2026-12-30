@@ -18,7 +18,7 @@ bool test_wave14_leak_sinkhorn_lastcopy_and_rules(const std::string& tables_dir)
     if (!verify_wave14_sinkhorn_and_last_copy(tb)) {
         return false;
     }
-    if (!verify_wave14_nagashi_pao_and_snap(sp, tb, rules, vgrp)) {
+    if (!verify_wave14_nagashi_pao_and_snap(tables_dir, sp, tb, rules, vgrp)) {
         return false;
     }
 

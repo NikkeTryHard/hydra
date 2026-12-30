@@ -116,6 +116,8 @@ def infer_model_cfg_from_ckpt(
     critic_assign4x4: bool | None = None,
     retro_event_pool: bool | None = None,
     retro_event_residual: bool | None = None,
+    enable_scorer_pre_rmsnorm: bool | None = None,
+    scorer_fp32_head: bool | None = None,
     enable_graph_bias: bool = True,
     metadata: Mapping[str, Any] | None = None,
 ) -> V72ModelConfig:
@@ -312,4 +314,45 @@ def infer_model_cfg_from_ckpt(
                     and abs(float(base.logit_softcap) - sc_f) > 1.0e-9
                 ):
                     overrides["logit_softcap"] = sc_f
+    eff_per_tile = (not is_priv_qcritic) and (
+        overrides.get("readout_mode", base.readout_mode) == READOUT_MODE_PER_TILE
+    )
+    if enable_scorer_pre_rmsnorm is not None:
+        pre_rms_eff = bool(enable_scorer_pre_rmsnorm)
+        if base.enable_scorer_pre_rmsnorm != pre_rms_eff:
+            overrides["enable_scorer_pre_rmsnorm"] = pre_rms_eff
+    elif metadata is not None and (
+        "enable_scorer_pre_rmsnorm" in metadata or "scorer_pre_rmsnorm" in metadata
+    ):
+        raw_pre_rms = metadata.get(
+            "enable_scorer_pre_rmsnorm", metadata.get("scorer_pre_rmsnorm", "")
+        )
+        pre_rms_b = str(raw_pre_rms).strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        if eff_per_tile:
+            pre_rms_b = False
+        if base.enable_scorer_pre_rmsnorm != pre_rms_b:
+            overrides["enable_scorer_pre_rmsnorm"] = pre_rms_b
+    elif eff_per_tile and base.enable_scorer_pre_rmsnorm:
+        overrides["enable_scorer_pre_rmsnorm"] = False
+
+    if scorer_fp32_head is not None:
+        fp32_head_eff = False if is_priv_qcritic else bool(scorer_fp32_head)
+        if base.scorer_fp32_head != fp32_head_eff:
+            overrides["scorer_fp32_head"] = fp32_head_eff
+    elif metadata is not None and "scorer_fp32_head" in metadata:
+        fp32_head_b = str(metadata.get("scorer_fp32_head", "")).strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        if is_priv_qcritic or eff_per_tile:
+            fp32_head_b = False
+        if base.scorer_fp32_head != fp32_head_b:
+            overrides["scorer_fp32_head"] = fp32_head_b
+    elif (is_priv_qcritic or eff_per_tile) and base.scorer_fp32_head:
+        overrides["scorer_fp32_head"] = False
     return replace(base, **overrides) if overrides else base

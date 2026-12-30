@@ -1,6 +1,7 @@
 //! Fast multi-core MJAI corpus indexing, cross-directory deduplication, and seeded game split.
 
 mod filter;
+pub(crate) mod h3zpack;
 mod manifest;
 mod scan;
 #[cfg(test)]

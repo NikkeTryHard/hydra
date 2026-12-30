@@ -211,6 +211,9 @@ def _score_tapped_loop_logits(
     all_k_fn = ops.get("edit_scorer_all_k")
     all_k_supports_v73 = (all_k_fn is not None) and _fn_accepts_kwarg(all_k_fn, "cand_feat_bf16")
     all_k_supports_q_pub = (all_k_fn is not None) and _fn_accepts_kwarg(all_k_fn, "skip_q_pub_head")
+    all_k_supports_skip_center = (all_k_fn is not None) and _fn_accepts_kwarg(
+        all_k_fn, "skip_score_center"
+    )
     use_all_k = (all_k_fn is not None) and (
         (not (has_v73_scorer or cf_bf is not None)) or all_k_supports_v73
     )
@@ -228,6 +231,8 @@ def _score_tapped_loop_logits(
             kw_s["cand_feat_bf16"] = cf_bf
         if all_k_supports_q_pub:
             kw_s["skip_q_pub_head"] = True
+        if use_cand_direct_vmem and all_k_supports_skip_center:
+            kw_s["skip_score_center"] = True
         logits_k1, _, _ = all_k_fn(
             scorer_sg_params,
             cfg_ak,

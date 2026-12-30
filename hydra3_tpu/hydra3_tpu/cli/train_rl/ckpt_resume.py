@@ -9,6 +9,7 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+from safetensors import SafetensorError
 from safetensors import safe_open as st_safe_open
 
 from hydra3_tpu.config import (
@@ -20,37 +21,102 @@ from hydra3_tpu.config import (
 from hydra3_tpu.safetensors_io import load_safetensors_metadata
 
 
+def _read_ckpt_scorer_flags(meta: Mapping[str, Any]) -> tuple[bool, bool]:
+    """Read `(enable_scorer_pre_rmsnorm, scorer_fp32_head)` from safetensors metadata."""
+    if "enable_scorer_pre_rmsnorm" in meta:
+        pre_rms = _parse_meta_bool(meta["enable_scorer_pre_rmsnorm"])
+    elif "scorer_pre_rmsnorm" in meta:
+        pre_rms = _parse_meta_bool(meta["scorer_pre_rmsnorm"])
+    else:
+        pre_rms = False
+    fp32_head = _parse_meta_bool(meta["scorer_fp32_head"]) if "scorer_fp32_head" in meta else False
+    return pre_rms, fp32_head
+
+
+def _validate_actor_scorer_compat(
+    ckpt_path: str | Path,
+    actor_cfg: V72ModelConfig,
+    *,
+    label: str,
+) -> None:
+    """Fail closed if a secondary actor checkpoint mismatches `actor_cfg` scorer flags.
+
+    `enable_scorer_pre_rmsnorm` and `scorer_fp32_head` are parameter-free (identical tensor
+    keys/shapes), so `load_safetensors_params(..., strict=True)` cannot detect mismatches alone.
+    Legacy checkpoints lacking both metadata keys resolve cleanly to `(False, False)`.
+    """
+    ckpt_str = str(ckpt_path or "").strip()
+    if not ckpt_str or not Path(ckpt_str).is_file():
+        return
+    meta = load_safetensors_metadata(ckpt_str)
+    ckpt_pre_rms, ckpt_fp32_head = _read_ckpt_scorer_flags(meta)
+    act_pre_rms = bool(actor_cfg.enable_scorer_pre_rmsnorm)
+    act_fp32_head = bool(actor_cfg.scorer_fp32_head)
+    mismatches: list[str] = []
+    if ckpt_pre_rms != act_pre_rms:
+        mismatches.append(f"enable_scorer_pre_rmsnorm: ckpt={ckpt_pre_rms} != actor={act_pre_rms}")
+    if ckpt_fp32_head != act_fp32_head:
+        mismatches.append(f"scorer_fp32_head: ckpt={ckpt_fp32_head} != actor={act_fp32_head}")
+    if mismatches:
+        raise ValueError(
+            f"[{label}] Secondary actor checkpoint {ckpt_str!r} mismatches active actor_cfg "
+            f"EditScorer flags ({', '.join(mismatches)}); refusing to silently load "
+            "parameter-free mismatched EditScorer weights."
+        )
+
+
 def _resolve_new_stage_kl_ref_path(
     *,
     init_kl_ref_path: str,
     explicit_kl_ref_ckpt: str,
     kl_ref_frozen_bc: bool,
     init_actor_path: str,
+    actor_cfg: V72ModelConfig | None = None,
 ) -> tuple[str, str]:
     """Resolve `init_kl_ref_path` on a cross-dir `--new-stage` reset.
 
     Returns ``(resolved_path, reason)``. When ``kl_ref_frozen_bc=True`` and
     ``--kl-ref-ckpt`` is empty, only reuses a carried-over ``actor.kl_ref.safetensors``
-    whose metadata declares ``ema_kind == "kl_ref_frozen_bc"``; otherwise falls back
-    cleanly to ``init_actor_path`` so an old NashPG/R-NaD RL reference cannot leak into
-    a new Frozen-BC stage.
+    whose metadata declares ``ema_kind == "kl_ref_frozen_bc"`` and matches target
+    EditScorer flags (`actor_cfg` if given, else `init_actor_path` metadata); otherwise
+    falls back cleanly to ``init_actor_path`` so an old NashPG/R-NaD or scorer-mismatched
+    reference cannot silently corrupt a new Frozen-BC stage.
     """
     if not kl_ref_frozen_bc:
         return "", "cleared_non_frozen"
     explicit = str(explicit_kl_ref_ckpt).strip()
     if explicit:
         return explicit, "explicit_kl_ref_ckpt"
+    init_actor_str = str(init_actor_path).strip()
     cand = str(init_kl_ref_path).strip()
     if cand and Path(cand).is_file():
         try:
             meta = load_safetensors_metadata(cand)
-        except (OSError, ValueError, RuntimeError):
+        except (OSError, ValueError, RuntimeError, SafetensorError):
             meta = {}
         ema_kind = str(meta.get("ema_kind", "") or "").strip()
         if ema_kind == "kl_ref_frozen_bc":
+            cand_flags = _read_ckpt_scorer_flags(meta)
+            target_flags: tuple[bool, bool] | None = None
+            if actor_cfg is not None:
+                target_flags = (
+                    bool(actor_cfg.enable_scorer_pre_rmsnorm),
+                    bool(actor_cfg.scorer_fp32_head),
+                )
+            elif init_actor_str and Path(init_actor_str).is_file():
+                try:
+                    init_meta = load_safetensors_metadata(init_actor_str)
+                except (OSError, ValueError, RuntimeError, SafetensorError):
+                    init_meta = {}
+                target_flags = _read_ckpt_scorer_flags(init_meta)
+            if target_flags is not None and cand_flags != target_flags:
+                return (
+                    init_actor_str,
+                    f"rejected_scorer_mismatch:kl_ref={cand_flags}!=target={target_flags}",
+                )
             return cand, "reused_frozen_bc_kl_ref"
-        return str(init_actor_path).strip(), f"rejected_stale_ema_kind:{ema_kind or 'missing'}"
-    return str(init_actor_path).strip(), "fallback_init_actor"
+        return init_actor_str, f"rejected_stale_ema_kind:{ema_kind or 'missing'}"
+    return init_actor_str, "fallback_init_actor"
 
 
 _PRESET_CHOICES: tuple[str, ...] = (
@@ -94,6 +160,8 @@ def _infer_ckpt_model_cfg(
         metadata = dict(raw_meta) if raw_meta else {}
     if "enable_s3_equiv" not in metadata and "s3_equiv" in metadata:
         metadata["enable_s3_equiv"] = metadata["s3_equiv"]
+    if "enable_scorer_pre_rmsnorm" not in metadata and "scorer_pre_rmsnorm" in metadata:
+        metadata["enable_scorer_pre_rmsnorm"] = metadata["scorer_pre_rmsnorm"]
     return infer_model_cfg_from_ckpt(
         keys,
         shapes,
@@ -106,8 +174,10 @@ def _infer_ckpt_model_cfg(
 def _validate_league_anchor_cfg_compat(
     anc_path: str | Path,
     actor_cfg: V72ModelConfig,
+    *,
+    label: str = "--league-ckpt anchor",
 ) -> None:
-    """Fail closed if a `--league-ckpt` / `--league-ckpts` anchor mismatches `actor_cfg`.
+    """Fail closed if a `--league-ckpt` / `--league-ckpts` or resumed snapshot mismatches `actor_cfg`.
 
     League rollouts execute frozen anchors under the live actor's `actor_cfg`, so any
     architecture, readout, wire, or Event-GRU pooling mismatch would either crash or silently
@@ -118,7 +188,7 @@ def _validate_league_anchor_cfg_compat(
         anc_cfg = _infer_ckpt_model_cfg(anc_str, preset="auto", is_priv_qcritic=False)
     except ValueError as exc:
         raise ValueError(
-            f"[LEAGUE] Failed to infer compatible model config for --league-ckpt={anc_str!r} "
+            f"[LEAGUE] Failed to infer compatible model config for {label}={anc_str!r} "
             f"(actor preset={actor_cfg.preset!r}): {exc}. League rollouts execute anchors under "
             "actor_cfg, so cross-arch anchors cannot be loaded into --league-ckpt / "
             "--league-ckpts; use --eval-ref-ckpt for cross-arch H2H evaluation."
@@ -165,6 +235,16 @@ def _validate_league_anchor_cfg_compat(
             bool(actor_cfg.enable_cand_direct),
         ),
         (
+            "enable_scorer_pre_rmsnorm",
+            bool(anc_cfg.enable_scorer_pre_rmsnorm),
+            bool(actor_cfg.enable_scorer_pre_rmsnorm),
+        ),
+        (
+            "scorer_fp32_head",
+            bool(anc_cfg.scorer_fp32_head),
+            bool(actor_cfg.scorer_fp32_head),
+        ),
+        (
             "retro_event_pool",
             bool(anc_cfg.retro_event_pool) and (not bool(anc_cfg.retro_event_residual)),
             bool(actor_cfg.retro_event_pool) and (not bool(actor_cfg.retro_event_residual)),
@@ -201,7 +281,7 @@ def _validate_league_anchor_cfg_compat(
         )
     if mismatches:
         raise ValueError(
-            f"[LEAGUE] Incompatible --league-ckpt anchor {anc_str!r} "
+            f"[LEAGUE] Incompatible {label} {anc_str!r} "
             f"(anchor preset={anc_cfg.preset!r} vs actor preset={actor_cfg.preset!r}); "
             f"mismatched fields: {', '.join(mismatches)}. "
             "League rollouts execute anchors under actor_cfg, so cross-arch anchors cannot be "
@@ -458,5 +538,12 @@ def resolve_actor_readout_cfg(
         if float(getattr(args, "actor_qpub_rank4_weight", 0.0)) > 0.0:
             raise ValueError(
                 "--actor-qpub-rank4-weight > 0 is incompatible with per_tile actor readout."
+            )
+        if bool(getattr(args, "scorer_pre_rmsnorm", False)) or bool(
+            getattr(args, "scorer_fp32_head", False)
+        ):
+            raise ValueError(
+                "--scorer-pre-rmsnorm and --scorer-fp32-head are incompatible with "
+                "per_tile actor readout."
             )
     return eff_mode, eff_slots

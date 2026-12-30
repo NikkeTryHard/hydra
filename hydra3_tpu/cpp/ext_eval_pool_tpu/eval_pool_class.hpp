@@ -271,6 +271,10 @@ public:
 
     [[nodiscard]] ExtHarvestResult get_finished_quad_aivat_and_combat() const;
 
+    [[nodiscard]] std::uint64_t cand_overflow_total() const noexcept {
+        return cand_overflow_total_.load(std::memory_order_acquire);
+    }
+
 private:
     struct AllCohortsLock {
         std::vector<std::unique_lock<std::mutex>> locks;
@@ -415,6 +419,7 @@ private:
     std::atomic<bool> epsilon_rel_attr_{false};
     std::atomic<bool> epsilon_2d_pack_{true};
     std::atomic<bool> epsilon_force_max_bucket_{false};
+    std::atomic<std::uint64_t> cand_overflow_total_{0ULL};
 
     bool mixed_mode_ = false;
     bool force_swap_seed_ = false;

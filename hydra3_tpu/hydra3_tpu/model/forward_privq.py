@@ -15,11 +15,11 @@ from .edit_scorer import (
     _edit_scorer_mlp_tail,
     _pack_shared_scorer_table,
 )
+from .scorer_post import _cand_direct_delta, _center_valid_logits_tc_fp32
 from .stem import (
     ModelOutputs,
     ParamsDict,
     _bf16,
-    _cand_direct_delta,
     _f32,
     _gemm_bf16,
     _gemm_bf16_to_f32,
@@ -43,12 +43,14 @@ def edit_scorer_forward(
     cand_feat_bf16: jax.Array | None = None,
     cand_offsets: jax.Array | None = None,
     legal_counts: jax.Array | None = None,
+    legal_mask: jax.Array | None = None,
     return_dense_bk: bool = False,
     u4: jax.Array | None = None,
     emit_regret_head: bool = False,
     fix_qmse_jacobian: bool = False,
     return_q_opp_rank4: Literal[False] = False,
     skip_q_pub_head: bool = False,
+    skip_score_center: bool = False,
     custom_gather_fn: Any = None,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]: ...
 
@@ -65,12 +67,14 @@ def edit_scorer_forward(
     cand_feat_bf16: jax.Array | None = None,
     cand_offsets: jax.Array | None = None,
     legal_counts: jax.Array | None = None,
+    legal_mask: jax.Array | None = None,
     return_dense_bk: bool = False,
     u4: jax.Array | None = None,
     emit_regret_head: bool = False,
     fix_qmse_jacobian: bool = False,
     return_q_opp_rank4: Literal[True],
     skip_q_pub_head: bool = False,
+    skip_score_center: bool = False,
     custom_gather_fn: Any = None,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]: ...
 
@@ -86,12 +90,14 @@ def edit_scorer_forward(
     cand_feat_bf16: jax.Array | None = None,  # [B, 32, 16] or [TC, 16] bf16/u16 (v7.3)
     cand_offsets: jax.Array | None = None,
     legal_counts: jax.Array | None = None,
+    legal_mask: jax.Array | None = None,
     return_dense_bk: bool = False,
     u4: jax.Array | None = None,
     emit_regret_head: bool = False,
     fix_qmse_jacobian: bool = False,
     return_q_opp_rank4: bool = False,
     skip_q_pub_head: bool = False,
+    skip_score_center: bool = False,
     custom_gather_fn: Any = None,
 ) -> (
     tuple[jax.Array, jax.Array | None, jax.Array | None]
@@ -135,11 +141,13 @@ def edit_scorer_forward(
         desc_bk is not None or (cand_offsets is not None and legal_counts is not None)
     ):
         # Dense MXU [B, 32] path: hard max legal actions in 4p Riichi Mahjong is 30 <= 32.
-        K_MAX = 32
-        slot_k = jnp.arange(K_MAX, dtype=jnp.int32)[None, :]  # [1, 32]
-        if legal_counts is not None:
+        K_MAX = int(desc_bk.shape[1]) if desc_bk is not None else 32
+        slot_k = jnp.arange(K_MAX, dtype=jnp.int32)[None, :]  # [1, K_MAX]
+        if legal_mask is not None:
+            valid_bk = legal_mask.astype(jnp.bool_)
+        elif legal_counts is not None:
             lc_i32 = legal_counts.astype(jnp.int32)[:, None]  # [B, 1]
-            valid_bk = slot_k < lc_i32  # [B, 32]
+            valid_bk = slot_k < lc_i32  # [B, K_MAX]
         else:
             valid_bk = jnp.ones((B, K_MAX), dtype=jnp.bool_)
 
@@ -233,6 +241,8 @@ def edit_scorer_forward(
                 return_q_opp_rank4=True,
                 direct_delta=direct_delta_bk,
                 skip_q_pub_head=skip_q_pub_head,
+                valid_mask=valid_bk,
+                skip_score_center=skip_score_center,
             )
         else:
             logits_bk, q_rk4_bk, regret_bk = _edit_scorer_mlp_tail(
@@ -244,6 +254,8 @@ def edit_scorer_forward(
                 fix_qmse_jacobian=fix_qmse_jacobian,
                 direct_delta=direct_delta_bk,
                 skip_q_pub_head=skip_q_pub_head,
+                valid_mask=valid_bk,
+                skip_score_center=skip_score_center,
             )
         if return_dense_bk or desc_i8 is None or cand_offsets is None:
             out_logits = logits_bk * vf_f32
@@ -290,12 +302,20 @@ def edit_scorer_forward(
     valid_g = cand_game_id.astype(jnp.int32) < B
 
     if custom_gather_fn is not None:
+        if cfg.enable_scorer_pre_rmsnorm:
+            raise ValueError(
+                "enable_scorer_pre_rmsnorm=True is not supported with legacy custom_gather_fn"
+            )
         sc_hact = custom_gather_fn(
             tile_prim, tile_edit, seat_proj, glob_proj, params, desc_i8, cand_game_id
         )
+        use_fp32_head = bool(cfg.scorer_fp32_head and (not cfg.is_priv_qcritic))
         mid_mm = _gemm_bf16(sc_hact, params["scorer.w_mid"])
-        v_c = _f32(mid_mm) + _f32(_bf16(params["scorer.b_mid"]))[None, :] + _f32(sc_hact)
-        sc_mid_act = _bf16(jax.nn.silu(v_c))
+        b_mid_f = (
+            _f32(params["scorer.b_mid"]) if use_fp32_head else _f32(_bf16(params["scorer.b_mid"]))
+        )
+        v_c = _f32(mid_mm) + b_mid_f[None, :] + _f32(sc_hact)
+        sc_mid_act = jax.nn.silu(v_c) if use_fp32_head else _bf16(jax.nn.silu(v_c))
         if cfg.is_priv_qcritic and cfg.enable_dist_q_rank4 and ("scorer.w_q_rank4" in params):
             q_rk4 = (
                 _gemm_bf16_to_f32(sc_mid_act, params["scorer.w_q_rank4"])
@@ -326,8 +346,16 @@ def edit_scorer_forward(
                     + _f32(params["scorer.b_q_rank4_opp"])[None, :]
                 ).reshape(TC, 3, 4) * valid_g[:, None, None].astype(jnp.float32)
             return action_logits, q_rk4, regret_logits, q_opp_cg
-        w_out = _bf16(params["scorer.w_out"])[None, :]
-        logits_raw = _gemm_bf16_to_f32(sc_mid_act, w_out)[:, 0] + _f32(params["scorer.b_out"])[0]
+        if use_fp32_head:
+            logits_raw = (
+                jnp.sum(_f32(sc_mid_act) * _f32(params["scorer.w_out"]), axis=-1)
+                + _f32(params["scorer.b_out"])[0]
+            )
+        else:
+            w_out = _bf16(params["scorer.w_out"])[None, :]
+            logits_raw = (
+                _gemm_bf16_to_f32(sc_mid_act, w_out)[:, 0] + _f32(params["scorer.b_out"])[0]
+            )
         if (
             (not cfg.is_priv_qcritic)
             and ("scorer.w_cand_direct" in params)
@@ -336,6 +364,8 @@ def edit_scorer_forward(
             logits_raw = logits_raw + _cand_direct_delta(
                 params, desc_i8[:, 1].astype(jnp.int32), cand_feat_bf16, valid_g
             )
+        if use_fp32_head and (not skip_score_center):
+            logits_raw = _center_valid_logits_tc_fp32(logits_raw, cand_game_id, B)
         cap = 0.0 if cfg.is_priv_qcritic else float(cfg.logit_softcap)
         out_l = cap * jnp.tanh(logits_raw / cap) if cap > 0.0 else logits_raw
         q_pub_cg: jax.Array | None = None
@@ -421,6 +451,9 @@ def edit_scorer_forward(
             return_q_opp_rank4=True,
             direct_delta=direct_delta_c,
             skip_q_pub_head=skip_q_pub_head,
+            cand_game_id=cand_game_id,
+            batch_size=B,
+            skip_score_center=skip_score_center,
         )
         if out_q4 is not None and (not cfg.is_priv_qcritic):
             out_q4 = out_q4 * valid_g[:, None].astype(jnp.float32)
@@ -436,6 +469,9 @@ def edit_scorer_forward(
         fix_qmse_jacobian=fix_qmse_jacobian,
         direct_delta=direct_delta_c,
         skip_q_pub_head=skip_q_pub_head,
+        cand_game_id=cand_game_id,
+        batch_size=B,
+        skip_score_center=skip_score_center,
     )
     if out_q4 is not None and (not cfg.is_priv_qcritic):
         out_q4 = out_q4 * valid_g[:, None].astype(jnp.float32)

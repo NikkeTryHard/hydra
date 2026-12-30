@@ -34,6 +34,15 @@ def _check_alerts(
 
     if m.get("nonfinite", 0.0) > 0.0:
         alerts.append({"level": "RED", "rule": "nonfinite_grad", "gen": g, "val": m["nonfinite"]})
+    if float(m.get("kl_rollback_repeat_halt", 0.0)) > 0.5:
+        alerts.append(
+            {
+                "level": "RED",
+                "rule": "kl_rollback_repeat_halt",
+                "gen": g,
+                "val": float(m.get("kl_rollback_consecutive", 2.0)),
+            }
+        )
     ep0 = abs(float(m.get("ep0_init_kl", 0.0)))
     if ep0 > 2.0e-4:
         alerts.append({"level": "RED", "rule": "ep0_init_kl_spike", "gen": g, "val": ep0})
@@ -52,9 +61,18 @@ def _check_alerts(
     if actor_stepped and ent_v is not None and float(ent_v) > 0.0:
         ent = float(ent_v)
         ent_hi_red = 2.80 if (from_scratch and g < 64) else 2.40
-        if ent < 0.18:
+        ent_low_yel = 0.18 if (not from_scratch or g >= 2000) else 0.32
+        h_call = m.get("hero_call_rate")
+        h_rii = m.get("hero_riichi_rate")
+        wtr = m.get("win_take_ratio")
+        ent_combat_bad = (
+            (h_call is not None and (float(h_call) < 0.15 or float(h_call) > 0.55))
+            or (h_rii is not None and (float(h_rii) < 0.08 or float(h_rii) > 0.35))
+            or (wtr is not None and float(wtr) < 0.90)
+        )
+        if ent < 0.10 or (ent < 0.22 and ent_combat_bad):
             alerts.append({"level": "RED", "rule": "entropy_collapse", "gen": g, "val": ent})
-        elif ent < 0.32:
+        elif ent < ent_low_yel:
             alerts.append({"level": "YELLOW", "rule": "entropy_low", "gen": g, "val": ent})
         elif ent > ent_hi_red:
             alerts.append({"level": "RED", "rule": "entropy_explosion", "gen": g, "val": ent})

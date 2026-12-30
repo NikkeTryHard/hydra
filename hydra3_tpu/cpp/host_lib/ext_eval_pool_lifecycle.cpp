@@ -128,6 +128,7 @@ void ExtEvalPool::reset_ext_eval(
     total_quads_ = dir_quads_ * n_dirs_;
     total_games_target_ = total_quads_ * 4;
     games_finished_ = 0;
+    cand_overflow_total_.store(0ULL, std::memory_order_release);
 
     qseats_[0].assign(static_cast<std::size_t>(dir_quads_), QuadSeatAccum{});
     qseats_[1].assign(bidirectional ? static_cast<std::size_t>(dir_quads_) : 0U, QuadSeatAccum{});

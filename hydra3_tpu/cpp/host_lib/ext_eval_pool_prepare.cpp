@@ -256,7 +256,8 @@ void ExtEvalPool::encode_hero_slot_locked(ExtCohort& coh, int slot) {
         coh.hero_legal_counts.ptr + su,
         slot_wv,
         pass_ext,
-        pass_cf
+        pass_cf,
+        &cand_overflow_total_
     );
     const std::size_t slot_evu =
         static_cast<std::size_t>(hydra3::tpu_host::max_events_for_wire(slot_wv));
@@ -393,7 +394,8 @@ void ExtEvalPool::prepare_cohort_v72_locked(
                     (coh.opp_v72_cand_feat.ptr != nullptr)
                         ? (coh.opp_v72_cand_feat.ptr +
                            su * static_cast<std::size_t>(hydra3::tpu_host::kTpuCandFeatFloatsV73))
-                        : nullptr
+                        : nullptr,
+                    &cand_overflow_total_
                 );
             }
         }

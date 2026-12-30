@@ -360,7 +360,8 @@ void ExtEvalPool::encode_mortal_and_hero_slots_locked(
                         ht.legal_counts + du,
                         slot_wv,
                         pass_ext,
-                        pass_cf
+                        pass_cf,
+                        &cand_overflow_total_
                     );
                     const std::size_t slot_evu =
                         static_cast<std::size_t>(hydra3::tpu_host::max_events_for_wire(slot_wv));

@@ -46,6 +46,7 @@ from hydra3_tpu.cli.train_rl.telemetry_log import (
 from hydra3_tpu.cli.train_rl.trainer_setup import TrainerRuntime, build_trainer
 from hydra3_tpu.config import V72RlConfig
 from hydra3_tpu.optim import resolve_opt_mode
+from hydra3_tpu.trainer.generation.kl_rollback import KLRollbackRepeatError
 
 
 def run_training_loop(
@@ -113,6 +114,25 @@ def run_training_loop(
     alert_hist: list[dict[str, float]] = []
     xprof_active = False
     last_saved_gen = start_gen - 1
+    r12_dash: Any = None
+    r12_panel_path = str(getattr(args, "r12_dashboard_panel", "") or "").strip()
+    if r12_panel_path:
+        from hydra3_tpu.cli.train_rl.r12_dashboard import R12DashboardRunner
+
+        r12_dash = R12DashboardRunner(
+            out_dir=startup.out_dir,
+            panel_path=r12_panel_path,
+            actor_cfg=startup.actor_cfg,
+            init_actor_params=state.actor,
+            bc_logits_path=str(getattr(args, "r12_dashboard_bc_logits", "") or "").strip(),
+            bc_ckpt_path=str(getattr(args, "r12_dashboard_bc_ckpt", "") or "").strip(),
+            every=int(getattr(args, "r12_dashboard_every", 0) or 0),
+            explicit_gens=str(getattr(args, "r12_dashboard_gens", "") or ""),
+            rank_rows=int(getattr(args, "r12_dashboard_rank_rows", 2048) or 2048),
+            credit_audit=bool(getattr(args, "r12_dashboard_credit_audit", True)),
+            kernel_ops=runtime.ro_ops,
+            start_gen=start_gen,
+        )
     try:
         for gen in range(start_gen, args.gens + 1):
             if args.xprof_dir and not xprof_active and gen == int(args.xprof_start_gen):
@@ -185,6 +205,12 @@ def run_training_loop(
             league_live_active = bool(
                 league_pool and (pfsp_w is not None) and (float(np.sum(pfsp_w)) > 1.0e-12)
             )
+            run_r12_now = bool((r12_dash is not None) and r12_dash.should_run(gen))
+            pre_audit_kw: dict[str, Any] = (
+                {"pre_actor_audit_fn": r12_dash.make_pre_actor_audit_fn()}
+                if (run_r12_now and r12_dash is not None)
+                else {}
+            )
             state, m = trainer.run_generation(
                 state,
                 pool,
@@ -192,6 +218,7 @@ def run_training_loop(
                 league_pool=league_pool if league_live_active else None,
                 league_opp_weights=pfsp_w if league_live_active else None,
                 league_slot_deficit=league_slot_deficit if league_live_active else None,
+                **pre_audit_kw,
             )
             if xprof_active and gen >= int(args.xprof_end_gen):
                 jax.block_until_ready((state.actor, state.privq))
@@ -263,8 +290,39 @@ def run_training_loop(
                 kl_ref_frozen_bc=bool(rl_cfg.kl_ref_frozen_bc),
                 ref_reset_every=int(rl_cfg.ref_reset_every),
             )
+            if run_r12_now and r12_dash is not None:
+                m.update(
+                    r12_dash.run_cut(
+                        gen=gen,
+                        actor_params=state.actor,
+                        total_decisions=total_decs,
+                        metrics=m,
+                    )
+                )
             record_generation_metrics(metrics_path, alerts_path, m, alerts, alert_hist)
             log_generation(args, rl_cfg, gen, m, alerts)
+
+            if float(m.get("kl_rollback_repeat_halt", 0.0)) > 0.5:
+                if last_saved_gen != gen:
+                    print(
+                        f"[KL-ROLLBACK][REPEAT-HALT] Flushing synchronous resume_bundle at gen={gen} "
+                        "before halting...",
+                        flush=True,
+                    )
+                    coord.flush_checkpoint_bundle(
+                        gen,
+                        synchronous=True,
+                        state=state,
+                        total_decs=total_decs,
+                        best_s1_pl120=best_s1_pl120,
+                        latest_style4=latest_style4,
+                    )
+                    last_saved_gen = gen
+                raise KLRollbackRepeatError(
+                    f"Consecutive KL rollbacks triggered repeat-halt at gen={gen} "
+                    f"(count={round(float(m.get('kl_rollback_count', 0.0)))}, "
+                    f"consec={round(float(m.get('kl_rollback_consecutive', 0.0)))})"
+                )
 
             maybe_snapshot_league(
                 startup,

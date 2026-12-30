@@ -1,13 +1,26 @@
 from __future__ import annotations
 
 import time
+from typing import Any
 
 import jax
 import numpy as np
 
 from ..league_metrics_helpers import _put_tuple
 from ..misc_helpers import _actor_minibatch_group_indices
+from .kl_rollback import (
+    KLRollbackRepeatError,
+    _get_post_step_kl_probe_fn,
+    _get_snapshot_actor_opt_fn,
+    evaluate_and_maybe_rollback_actor,
+)
 from .state import GenerationState
+
+__all__ = [
+    "KLRollbackRepeatError",
+    "_get_post_step_kl_probe_fn",
+    "run_actor_update",
+]
 
 
 def run_actor_update(self, ctx: GenerationState) -> None:
@@ -49,8 +62,9 @@ def run_actor_update(self, ctx: GenerationState) -> None:
             or (ctx.actor_l2_init_in is not None)
             or ctx.has_abc_extra
         )
+        ctx.actor_lr_mult_used = float(self._actor_lr_rollback_mult)
         ctx.a_scalars_np = (
-            np.float32(ctx.sched["actor_lr"]),
+            np.float32(float(ctx.sched["actor_lr"]) * float(ctx.actor_lr_mult_used)),
             np.float32(ctx.sched["alpha_q"]),
             np.float32(ctx.sched["ent_scale"]),
             np.float32(ctx.sched["kl_unif"]),
@@ -88,6 +102,20 @@ def run_actor_update(self, ctx: GenerationState) -> None:
             ) = _put_tuple(ctx.a_scalars_np, self._sharding)
             ctx.cstar_cat_d = None
         ctx.mb_ident_indices = self._mb_grp_indices_ident_d
+        kl_rb_thr = float(getattr(ctx.rl_cfg, "max_cohort_kl_rollback", 0.0))
+        do_kl_rb = kl_rb_thr > 0.0
+        pre_actor_p: Any = None
+        pre_actor_opt: Any = None
+        pre_actor_opt_steps = int(self.actor_opt_steps)
+        pre_actor_pion_inited = bool(self._actor_pion_inited)
+        if do_kl_rb:
+            if bool(ctx.will_donate_actor):
+                pre_actor_p, pre_actor_opt = _get_snapshot_actor_opt_fn(self)(
+                    ctx.actor_p, ctx.actor_opt
+                )
+            else:
+                pre_actor_p = ctx.actor_p
+                pre_actor_opt = ctx.actor_opt
 
         if ctx.rl_cfg.actor_accum_gens > 1:
             ctx.abc_grad_tail = (
@@ -363,6 +391,21 @@ def run_actor_update(self, ctx: GenerationState) -> None:
                     ctx.actor_gnas.append(ctx.gna_e)
                     ctx.actor_gnbs.append(ctx.gnb_e)
                     ctx.actor_nfs.append(ctx.nf_e)
+
+        if do_kl_rb:
+            evaluate_and_maybe_rollback_actor(
+                self,
+                ctx,
+                kl_rb_thr=kl_rb_thr,
+                pre_actor_p=pre_actor_p,
+                pre_actor_opt=pre_actor_opt,
+                pre_actor_opt_steps=pre_actor_opt_steps,
+                pre_actor_pion_inited=pre_actor_pion_inited,
+            )
+            pre_actor_p = None
+            pre_actor_opt = None
+        elif ctx.actor_stepped and self._consecutive_kl_rollbacks:
+            self._consecutive_kl_rollbacks = 0
 
         # Stage S3 Periodic-Refresh Semi-Online Buffer-OPD consumer (1 dense microbatch/gen)
         if (

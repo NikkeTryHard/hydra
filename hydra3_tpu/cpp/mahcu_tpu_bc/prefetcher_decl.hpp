@@ -38,6 +38,12 @@ public:
 
     [[nodiscard]] const BcTpuPrivqSlotBuffers& privq_slot_buffers(int slot_id) const;
 
+    [[nodiscard]] std::uint64_t slot_cand_overflow(int slot_id) const;
+
+    [[nodiscard]] std::uint64_t privq_slot_cand_overflow(int slot_id) const;
+
+    [[nodiscard]] std::uint64_t cand_overflow_total() const noexcept;
+
     // Blocks until next encoded ring slot is ready. Returns slot_id in [0,
     // kSlots), or -1 on clean EOF / closed prefetcher. Caller MUST call
     // release_slot(slot_id).
@@ -61,6 +67,11 @@ private:
         kFilling = 1U,
         kReady = 2U,
         kInUse = 3U,
+    };
+
+    struct SliceEncodeStats {
+        std::uint64_t mismatches = 0ULL;
+        std::uint64_t cand_overflow_count = 0ULL;
     };
 
     [[nodiscard]] bool is_stopped() const noexcept;
@@ -104,7 +115,8 @@ private:
         std::int8_t* desc_dst,
         std::uint8_t* mask_dst,
         mahcu::u16* ext_dst,
-        mahcu::u16* cf_dst
+        mahcu::u16* cf_dst,
+        bool& cand_overflow_out
     ) const noexcept;
 
     static bool encode_chosen_and_rank4_row(
@@ -120,7 +132,8 @@ private:
         BcTpuSlotBuffers& sl,
         int row,
         mahcu::State& st,
-        mahcu::i8* d_tmp
+        mahcu::i8* d_tmp,
+        std::uint64_t& cand_overflow_out
     ) const noexcept;
 
     std::uint64_t encode_single_privq_row(
@@ -128,17 +141,18 @@ private:
         BcTpuPrivqSlotBuffers& sl,
         int row,
         mahcu::State& st,
-        mahcu::i8* d_tmp
+        mahcu::i8* d_tmp,
+        std::uint64_t& cand_overflow_out
     ) const noexcept;
 
-    std::uint64_t encode_slice_parallel(
+    SliceEncodeStats encode_slice_parallel(
         const H3BcV72RawDecision* src,
         int count,
         BcTpuSlotBuffers& sl,
         int row_offset
     );
 
-    std::uint64_t encode_privq_slice_parallel(
+    SliceEncodeStats encode_privq_slice_parallel(
         const H3BcV72RawDecision* src,
         int count,
         BcTpuPrivqSlotBuffers& sl
@@ -189,6 +203,9 @@ private:
 
     BcTpuSlotBuffers slots_[kSlots]{};
     BcTpuPrivqSlotBuffers pq_slots_[kPrivqSlots]{};
+    std::uint64_t slot_cand_overflow_[kSlots] = {0ULL, 0ULL, 0ULL};
+    std::uint64_t pq_slot_cand_overflow_[kPrivqSlots] = {0ULL, 0ULL, 0ULL, 0ULL};
+    std::atomic<std::uint64_t> cand_overflow_total_{0ULL};
     WorkPool encode_pool_;
     std::vector<H3BcV72RawDecision> chunk_buf_;
     std::size_t chunk_len_ = 0U;

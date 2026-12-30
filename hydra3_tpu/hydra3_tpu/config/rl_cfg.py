@@ -112,6 +112,9 @@ class V72RlConfig(_RlValidationMixin):
     )
     kl_bc_beta: float = 0.0  # Pure Zero-RL
     kl_old_beta: float = 0.0
+    max_cohort_kl_rollback: float = (
+        0.0  # >0 => rollback actor step & halve LR once when cohort KL exceeds threshold
+    )
     # Opt-in KL-Cov / Clip-Cov surgical entropy-collapse guard (Cui et al., May 2025, arXiv:2505.22617).
     # Active iff BOTH kl_cov_frac > 0.0 and kl_cov_coef > 0.0 (0.00% overhead when disabled).
     # Penalty/damping is normalized by pg_denom in actor_minibatch_loss (matching l_pg and l_reg).

@@ -51,7 +51,7 @@ inline bool BcTpuPrefetcher::flush_privq_batch(
     auto& pq_sl = pq_slots_[static_cast<std::size_t>(pq_slot_id)];
 
     const auto t_e0 = std::chrono::steady_clock::now();
-    const std::uint64_t mm = encode_privq_slice_parallel(src, count, pq_sl);
+    const SliceEncodeStats enc_stats = encode_privq_slice_parallel(src, count, pq_sl);
     if (count < privq_batch_size_) {
         pad_privq_tail_rows(pq_sl, count);
     }
@@ -62,8 +62,12 @@ inline bool BcTpuPrefetcher::flush_privq_batch(
         return false;
     }
     pq_sl.valid_count = count;
-    pq_sl.mismatches = mm;
+    pq_sl.mismatches = enc_stats.mismatches;
     pq_sl.encode_ms = encode_ms;
+    pq_slot_cand_overflow_[static_cast<std::size_t>(pq_slot_id)] = enc_stats.cand_overflow_count;
+    if (enc_stats.cand_overflow_count != 0ULL) {
+        cand_overflow_total_.fetch_add(enc_stats.cand_overflow_count, std::memory_order_release);
+    }
     pfg.dismiss();
     publish_ready_privq_slot(pq_slot_id);
     return true;
@@ -248,7 +252,7 @@ inline void BcTpuPrefetcher::produce_loop() noexcept {
 
                 const int filled = static_cast<int>(actor_raw.size());
                 const auto t_e0 = std::chrono::steady_clock::now();
-                const std::uint64_t batch_mm =
+                const SliceEncodeStats enc_stats =
                     encode_slice_parallel(actor_raw.data(), filled, sl, 0);
                 if (filled < batch_size_) {
                     pad_tail_rows(sl, filled);
@@ -257,16 +261,24 @@ inline void BcTpuPrefetcher::produce_loop() noexcept {
                 encode_ms += std::chrono::duration<double, std::milli>(t_e1 - t_e0).count();
 
                 sl.valid_count = filled;
-                sl.mismatches = batch_mm;
+                sl.mismatches = enc_stats.mismatches;
                 sl.dropped_forced = batch_dropped_forced;
                 sl.rust_ms = rust_ms;
                 sl.encode_ms = encode_ms;
+                slot_cand_overflow_[static_cast<std::size_t>(slot_id)] =
+                    enc_stats.cand_overflow_count;
 
                 if (privq_batch_size_ > 0) {
                     drain_full_privq_nonblocking(privq_accum, pq_head);
                 }
                 if (is_stopped()) {
                     break;
+                }
+                if (enc_stats.cand_overflow_count != 0ULL) {
+                    cand_overflow_total_.fetch_add(
+                        enc_stats.cand_overflow_count,
+                        std::memory_order_release
+                    );
                 }
                 fg.dismiss();
                 publish_ready_slot(slot_id);

@@ -360,5 +360,6 @@ void bind_ext_eval_a(nb::module_& m) {
             nb::arg("b_hero_buckets") = nb::list(),
             nb::arg("b_opp_buckets") = nb::list(),
             nb::arg("allow_pause_neg1") = false
-        );
+        )
+        .def("cand_overflow_total", &ExtEvalPool::cand_overflow_total);
 }

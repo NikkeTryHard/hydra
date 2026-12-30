@@ -186,6 +186,7 @@ def prepare_startup(args: argparse.Namespace) -> StartupState:
             resume_dir=args.resume_dir,
             allow_critic_assign4x4_transition=do_new_stage_reset,
             privq_ckpt_path=verified_paths.get("privq.latest.safetensors"),
+            actor_ckpt_path=verified_paths.get("actor.latest.safetensors"),
         )
         if ts_d:
             best_s1_pl120 = float(ts_d.get("best_s1_pl120", best_s1_pl120))
@@ -283,6 +284,12 @@ def prepare_startup(args: argparse.Namespace) -> StartupState:
         if kl_ref_reason.startswith("rejected_stale_ema_kind:"):
             print(
                 f"[STAGE] Ignored non-frozen KL-ref from --resume-dir ({prev_kl_ref}, "
+                f"{kl_ref_reason}); falling back to --init-actor={init_kl_ref_path!r}",
+                flush=True,
+            )
+        elif kl_ref_reason.startswith("rejected_scorer_mismatch:"):
+            print(
+                f"[STAGE] Ignored scorer-mismatched KL-ref from --resume-dir ({prev_kl_ref}, "
                 f"{kl_ref_reason}); falling back to --init-actor={init_kl_ref_path!r}",
                 flush=True,
             )

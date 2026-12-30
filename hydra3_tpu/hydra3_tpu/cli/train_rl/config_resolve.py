@@ -54,6 +54,10 @@ def _cfg_meta_flags(cfg: V72ModelConfig) -> dict[str, Any]:
         flags["retro_event_pool"] = True
     if cfg.retro_event_residual:
         flags["retro_event_residual"] = True
+    if cfg.enable_scorer_pre_rmsnorm:
+        flags["enable_scorer_pre_rmsnorm"] = True
+    if cfg.scorer_fp32_head:
+        flags["scorer_fp32_head"] = True
     return flags
 
 
@@ -141,6 +145,8 @@ def _build_ckpt_metadata(
     critic_assign4x4: bool = False,
     retro_event_pool: bool = False,
     retro_event_residual: bool = False,
+    enable_scorer_pre_rmsnorm: bool = False,
+    scorer_fp32_head: bool = False,
     b2_mode: str | None = None,
     b2_pos_weight: float | None = None,
     b2_danger_pos_weight: float | None = None,
@@ -181,6 +187,10 @@ def _build_ckpt_metadata(
         meta["retro_event_pool"] = "true"
     if retro_event_residual:
         meta["retro_event_residual"] = "true"
+    if enable_scorer_pre_rmsnorm:
+        meta["enable_scorer_pre_rmsnorm"] = "true"
+    if scorer_fp32_head:
+        meta["scorer_fp32_head"] = "true"
     if b2_mode is not None and str(b2_mode).strip():
         meta["b2_mode"] = str(b2_mode).strip()
     if b2_pos_weight is not None:
@@ -269,6 +279,14 @@ def resolve_rl_model_configs(
     )
     if eff_readout_mode == READOUT_MODE_PER_TILE and bool(args.cand_direct):
         raise ValueError("--cand-direct is incompatible with per_tile actor readout.")
+    if eff_readout_mode == READOUT_MODE_PER_TILE and (
+        bool(getattr(args, "scorer_pre_rmsnorm", False))
+        or bool(getattr(args, "scorer_fp32_head", False))
+    ):
+        raise ValueError(
+            "--scorer-pre-rmsnorm and --scorer-fp32-head are incompatible with "
+            "per_tile actor readout."
+        )
     if eff_readout_mode == READOUT_MODE_PER_TILE and float(args.cand_target_weight) > 0.0:
         raise ValueError("--cand-target-weight > 0 is incompatible with per_tile actor readout.")
     if eff_readout_mode == READOUT_MODE_PER_TILE and want_actor_qpub:
@@ -284,6 +302,18 @@ def resolve_rl_model_configs(
         if eff_readout_mode == READOUT_MODE_PER_TILE
         else (None if args.cand_direct is None else bool(args.cand_direct))
     )
+    raw_pre_rms = getattr(args, "scorer_pre_rmsnorm", None)
+    raw_fp32_h = getattr(args, "scorer_fp32_head", None)
+    pre_rms_arg: bool | None = (
+        False
+        if eff_readout_mode == READOUT_MODE_PER_TILE
+        else (None if raw_pre_rms is None else bool(raw_pre_rms))
+    )
+    fp32_h_arg: bool | None = (
+        False
+        if eff_readout_mode == READOUT_MODE_PER_TILE
+        else (None if raw_fp32_h is None else bool(raw_fp32_h))
+    )
 
     explicit: frozenset[str] = frozenset(getattr(args, "_explicit_arch_flags", ()))
     ckpt_str = str(init_actor_path or "").strip()
@@ -291,6 +321,7 @@ def resolve_rl_model_configs(
         actor_meta: dict[str, str] = {}
         key_set: set[str] = set()
         shapes: dict[str, tuple[int, ...]] = {}
+        st_open_ok = False
         try:
             with st_safe_open(ckpt_str, framework="numpy") as fh:
                 key_set = set(fh.keys())
@@ -298,6 +329,7 @@ def resolve_rl_model_configs(
                 raw_meta = fh.metadata()
                 if raw_meta:
                     actor_meta = dict(raw_meta)
+                st_open_ok = True
         except (OSError, ValueError, RuntimeError):
             actor_meta = {}
             key_set = set()
@@ -388,6 +420,40 @@ def resolve_rl_model_configs(
                 if meta_cd != bool(preset_defaults.enable_cand_direct):
                     synced.append(f"enable_cand_direct={meta_cd}")
 
+        if st_open_ok and eff_readout_mode != READOUT_MODE_PER_TILE:
+            pr_key = (
+                "enable_scorer_pre_rmsnorm"
+                if "enable_scorer_pre_rmsnorm" in actor_meta
+                else ("scorer_pre_rmsnorm" if "scorer_pre_rmsnorm" in actor_meta else "")
+            )
+            meta_pre_rms = _parse_meta_bool(actor_meta[pr_key]) if pr_key else False
+            if pre_rms_arg is None and "scorer_pre_rmsnorm" not in explicit:
+                pre_rms_arg = meta_pre_rms
+                if meta_pre_rms != bool(preset_defaults.enable_scorer_pre_rmsnorm):
+                    synced.append(f"enable_scorer_pre_rmsnorm={meta_pre_rms}")
+            elif pre_rms_arg is not None and bool(pre_rms_arg) != meta_pre_rms:
+                raise ValueError(
+                    f"[INIT-ACTOR] Explicit --scorer-pre-rmsnorm={bool(pre_rms_arg)} conflicts "
+                    f"with checkpoint metadata enable_scorer_pre_rmsnorm={meta_pre_rms} in "
+                    f"{ckpt_str}; refusing to silently mismatch EditScorer Pre-RMSNorm."
+                )
+
+            meta_fp32_h = (
+                _parse_meta_bool(actor_meta["scorer_fp32_head"])
+                if "scorer_fp32_head" in actor_meta
+                else False
+            )
+            if fp32_h_arg is None and "scorer_fp32_head" not in explicit:
+                fp32_h_arg = meta_fp32_h
+                if meta_fp32_h != bool(preset_defaults.scorer_fp32_head):
+                    synced.append(f"scorer_fp32_head={meta_fp32_h}")
+            elif fp32_h_arg is not None and bool(fp32_h_arg) != meta_fp32_h:
+                raise ValueError(
+                    f"[INIT-ACTOR] Explicit --scorer-fp32-head={bool(fp32_h_arg)} conflicts "
+                    f"with checkpoint metadata scorer_fp32_head={meta_fp32_h} in {ckpt_str}; "
+                    "refusing to silently mismatch EditScorer FP32-head / centering numerics."
+                )
+
         if synced:
             print(
                 f"[INIT-ACTOR] Auto-synced {', '.join(synced)} from checkpoint "
@@ -408,6 +474,8 @@ def resolve_rl_model_configs(
         retro_event_residual=eff_retro_event_residual,
         readout_mode=eff_readout_mode,
         readout_tile_slots=eff_readout_tile_slots,
+        enable_scorer_pre_rmsnorm=pre_rms_arg,
+        scorer_fp32_head=fp32_h_arg,
     )
     eff_cd = bool(
         actor_base.enable_cand_direct
@@ -428,6 +496,8 @@ def resolve_rl_model_configs(
         directed_graph_bias=actor_cfg.directed_graph_bias,
         enable_boardmix=actor_cfg.enable_boardmix,
         enable_cand_direct=False,
+        enable_scorer_pre_rmsnorm=False,
+        scorer_fp32_head=False,
         enable_draw_cv37_head=want_draw_cv37,
         critic_perm24=eff_critic_perm24,
         critic_assign4x4=eff_critic_assign4x4,

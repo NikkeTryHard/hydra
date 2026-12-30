@@ -283,6 +283,8 @@ class _EvalPassRunner(
             tpu_chip=self.tpu_info.chip_name,
             nn_buckets=self.buckets,
         )
+        cand_ovf_fn = getattr(self.eval_pool, "cand_overflow_total", None)
+        pass_summary["cand_overflow_total"] = int(cand_ovf_fn()) if callable(cand_ovf_fn) else 0
         if self.pass_replay_logger is not None:
             self.pass_replay_logger.finalize(harvest=harvest, summary=pass_summary)
         return pass_summary

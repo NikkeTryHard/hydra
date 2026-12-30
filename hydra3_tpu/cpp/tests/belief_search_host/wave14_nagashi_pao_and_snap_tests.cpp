@@ -3,6 +3,7 @@
 namespace hydra3_tpu_tests::belief_search_host {
 
 bool verify_wave14_nagashi_pao_and_snap(
+    const std::string& tables_dir,
     BeliefSearchPool& sp,
     const Tables& tb,
     const RuleConfig& rules,

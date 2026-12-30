@@ -7,6 +7,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from safetensors import SafetensorError
+
 from hydra3_tpu.cli.train_rl.ckpt_resume import _parse_meta_bool
 from hydra3_tpu.config import READOUT_MODE_EDIT, READOUT_MODE_PER_TILE
 from hydra3_tpu.safetensors_io import load_safetensors_metadata
@@ -31,6 +33,7 @@ def _reconcile_resume_arch_flags(
     resume_dir: str | Path,
     allow_critic_assign4x4_transition: bool = False,
     privq_ckpt_path: str | Path | None = None,
+    actor_ckpt_path: str | Path | None = None,
 ) -> None:
     """Restore saved arch flags on `--resume-dir` or fail closed on explicit CLI conflict (P1-4)."""
     explicit: frozenset[str] = frozenset(getattr(args, "_explicit_arch_flags", ()))
@@ -112,6 +115,78 @@ def _reconcile_resume_arch_flags(
         if attr_name not in explicit and cur_val != saved_val:
             setattr(args, attr_name, saved_val)
             restored.append(f"{attr_name}={saved_val}")
+
+    actor_meta_cache: dict[str, str] | None = None
+
+    def _resume_actor_meta() -> dict[str, str]:
+        nonlocal actor_meta_cache
+        if actor_meta_cache is not None:
+            return actor_meta_cache
+        if actor_ckpt_path is not None and str(actor_ckpt_path).strip():
+            candidates: tuple[Path, ...] = (Path(actor_ckpt_path),)
+        else:
+            r_dir_p = Path(resume_dir)
+            candidates = (
+                r_dir_p / "resume_bundle" / "actor.latest.safetensors",
+                r_dir_p / "resume_bundle.prev" / "actor.latest.safetensors",
+                r_dir_p / "actor.latest.safetensors",
+            )
+        for cand in candidates:
+            if not cand.is_file():
+                continue
+            try:
+                actor_meta_cache = load_safetensors_metadata(cand)
+                return actor_meta_cache
+            except (OSError, ValueError, RuntimeError, SafetensorError):
+                continue
+        actor_meta_cache = {}
+        return actor_meta_cache
+
+    has_init_actor_override = bool(str(getattr(args, "init_actor", "") or "").strip())
+    for attr_name, saved_keys, st_key, cli_flag in (
+        (
+            "scorer_pre_rmsnorm",
+            ("scorer_pre_rmsnorm", "enable_scorer_pre_rmsnorm"),
+            "enable_scorer_pre_rmsnorm",
+            "--scorer-pre-rmsnorm",
+        ),
+        ("scorer_fp32_head", ("scorer_fp32_head",), "scorer_fp32_head", "--scorer-fp32-head"),
+    ):
+        if allow_critic_assign4x4_transition and has_init_actor_override:
+            # Explicit --init-actor replaces actor/EMA/opt on cross-dir --new-stage;
+            # let resolve_rl_model_configs(..., init_actor_path=args.init_actor) be
+            # the single fail-closed authority against the effective actor checkpoint.
+            continue
+        has_saved_key = False
+        saved_raw: Any = None
+        for sk in saved_keys:
+            has_k, raw_v = _saved(sk)
+            if has_k:
+                has_saved_key = True
+                saved_raw = raw_v
+                break
+        if has_saved_key:
+            saved_val = _parse_meta_bool(saved_raw)
+        else:
+            st_meta = _resume_actor_meta()
+            if st_key in st_meta:
+                saved_val = _parse_meta_bool(st_meta[st_key])
+            elif attr_name in st_meta:
+                saved_val = _parse_meta_bool(st_meta[attr_name])
+            else:
+                saved_val = False
+        cur_raw = getattr(args, attr_name, None)
+        cur_val = None if cur_raw is None else bool(cur_raw)
+        is_explicit = attr_name in explicit
+        if is_explicit and cur_val != saved_val:
+            raise ValueError(
+                f"[RESUME] Explicit {cli_flag}={cur_val} conflicts with checkpoint "
+                f"{attr_name}={saved_val} in {resume_dir}"
+            )
+        if (not is_explicit) and cur_val != saved_val:
+            setattr(args, attr_name, saved_val)
+            if has_saved_key or saved_val:
+                restored.append(f"{attr_name}={saved_val}")
 
     has_assign4x4, saved_assign4x4_raw = _saved("critic_assign4x4")
     if has_assign4x4:

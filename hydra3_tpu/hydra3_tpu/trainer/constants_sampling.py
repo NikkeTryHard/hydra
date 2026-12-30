@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import logging
 import math
 import re
+import weakref
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -27,7 +29,7 @@ from ..single_interv import (
 
 _LOG = logging.getLogger(__name__)
 _EXPOSURE_SOLO_WARN_THRESHOLD: float = 0.15
-_FN_KWARG_CACHE: dict[tuple[int, str], bool] = {}
+_FN_KWARG_CACHE: weakref.WeakKeyDictionary[Any, dict[str, bool]] = weakref.WeakKeyDictionary()
 
 ACTOR_QPUB_KEYS: tuple[str, ...] = ("scorer.w_q_pub_rank4", "scorer.b_q_pub_rank4")
 DRAW_CV37_KEYS: tuple[str, ...] = (
@@ -219,18 +221,31 @@ def _tok_pub_v73_to_v71_bf16(tok_pub_bf16: jax.Array) -> jax.Array:
 
 def _fn_accepts_kwarg(fn: Any, kw: str) -> bool:
     """Cached signature probe so parallel Wave-4 ABI upgrades wire cleanly without breaking mocks."""
-    key = (id(fn), kw)
-    cached = _FN_KWARG_CACHE.get(key)
-    if cached is not None:
-        return cached
+    per_fn: dict[str, bool] | None
+    try:
+        per_fn = _FN_KWARG_CACHE.get(fn)
+    except TypeError:
+        per_fn = None
+    if per_fn is not None and kw in per_fn:
+        return per_fn[kw]
     try:
         sig = inspect.signature(fn)
-        ok = (kw in sig.parameters) or any(
-            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
-        )
+        param = sig.parameters.get(kw)
+        ok = (
+            param is not None
+            and param.kind
+            in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+        ) or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
     except (TypeError, ValueError):
         ok = False
-    _FN_KWARG_CACHE[key] = ok
+    if per_fn is not None:
+        per_fn[kw] = ok
+    else:
+        with contextlib.suppress(TypeError):
+            _FN_KWARG_CACHE[fn] = {kw: ok}
     return ok
 
 

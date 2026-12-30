@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import itertools
 from typing import Any, NamedTuple
 
@@ -13,6 +14,13 @@ from ..config import (
     V72ModelConfig,
     build_edge_type_39x39,
     build_edge_type_39x39_directed,
+)
+from .scorer_post import (  # noqa: F401
+    _apply_cand_direct_post_vmem,
+    _cand_direct_delta,
+    _center_valid_logits_bk_fp32,
+    _center_valid_logits_tc_fp32,
+    _extract_kind_from_desc_u32,
 )
 
 ParamsDict = dict[str, jax.Array]
@@ -455,143 +463,21 @@ def _compute_stem_r0(
     return _rmsnorm_bf16(_bf16(stem_sum), params["stem.gamma"], cfg.rms_eps)
 
 
-def _extract_kind_from_desc_u32(desc_u32: jax.Array) -> jax.Array:
-    """Extract signed action kind (byte 1) as `int32` from `[..., 4]` little-endian `uint32` descriptors."""
-    d0 = desc_u32[..., 0]
-    d0_u = d0 if d0.dtype == jnp.uint32 else d0.astype(jnp.uint32)
-    kind_u = ((d0_u >> jnp.uint32(8)) & jnp.uint32(0xFF)).astype(jnp.int32)
-    return (kind_u ^ jnp.int32(128)) - jnp.int32(128)
-
-
-def _cand_direct_delta(
-    params: ParamsDict,
-    kind_i32: jax.Array,
-    cand_feat_bf16: jax.Array,
-    valid_mask: jax.Array | None = None,
-) -> jax.Array:
-    """FP32 per-kind direct candidate bypass delta `sum(w_cand_direct[kind] * cand_feat)`.
-
-    Uses a dense `[..., 16] @ [16, 13]` projection (`lax.Precision.HIGH`, matching BF16
-    `cand_feat_bf16` input with 2x fewer MXU passes than `HIGHEST` and `<= 1e-5` FP32 err)
-    plus one-hot selection so TPU XLA avoids slow VPU `gather_fusion` / `scatter_custom_fusion`.
-    """
-    w_cd = _f32(params["scorer.w_cand_direct"])  # [13, 16]
-    cf_f32 = _f32(
-        lax.bitcast_convert_type(cand_feat_bf16, jnp.bfloat16)
-        if cand_feat_bf16.dtype == jnp.uint16
-        else cand_feat_bf16
-    )
-    if valid_mask is not None:
-        cf_f32 = jnp.where(valid_mask.astype(jnp.bool_)[..., None], cf_f32, jnp.float32(0.0))
-    k_idx = jnp.clip(kind_i32.astype(jnp.int32), 0, 12)
-    all_deltas = lax.dot_general(
-        cf_f32,
-        w_cd,
-        (((cf_f32.ndim - 1,), (1,)), ((), ())),
-        precision=lax.Precision.HIGH,
-        preferred_element_type=jnp.float32,
-    )
-    oh = jax.nn.one_hot(k_idx, 13, dtype=jnp.float32)
-    return jnp.sum(all_deltas * oh, axis=-1)
-
-
 def _fn_accepts_kwarg(fn: Any, name: str) -> bool:
-    fn_target = getattr(fn, "func", fn)
-    code_obj = getattr(fn_target, "__code__", None)
-    if code_obj is None:
-        return False
-    return (name in code_obj.co_varnames) or bool(code_obj.co_flags & 0x08)
-
-
-def _apply_cand_direct_post_vmem(
-    params: ParamsDict,
-    cfg: V72ModelConfig,
-    action_logits: jax.Array,
-    *,
-    desc_bk: jax.Array | None,
-    desc_i8: jax.Array | None,
-    cand_game_id: jax.Array | None,
-    cand_offsets: jax.Array | None,
-    legal_counts: jax.Array | None,
-    cand_feat_bf16: jax.Array,
-    batch_size: int,
-    desc_u32: jax.Array | None = None,
-) -> jax.Array:
-    """Add FP32 direct candidate bypass and apply Actor logit softcap after un-capped VMEM scorer."""
-    if action_logits.ndim == 2:
-        B, K_MAX = action_logits.shape
-        slot_k = jnp.arange(K_MAX, dtype=jnp.int32)[None, :]
-        if legal_counts is not None:
-            valid_bk = slot_k < legal_counts.astype(jnp.int32)[:, None]
-        else:
-            valid_bk = jnp.ones((B, K_MAX), dtype=jnp.bool_)
-        if desc_u32 is not None:
-            kind_bk = _extract_kind_from_desc_u32(desc_u32)
-        elif desc_bk is not None:
-            kind_bk = desc_bk[:, :, 1].astype(jnp.int32)
-        else:
-            assert desc_i8 is not None and cand_offsets is not None
-            TC = desc_i8.shape[0]
-            flat_src = jnp.where(
-                valid_bk,
-                jnp.minimum(cand_offsets.astype(jnp.int32)[:, None] + slot_k, max(TC - 1, 0)),
-                0,
-            )
-            kind_bk = desc_i8[flat_src, 1].astype(jnp.int32)
-        if cand_feat_bf16.ndim == 3:
-            cf_bk = cand_feat_bf16
-        else:
-            assert cand_offsets is not None
-            flat_cf = jnp.where(
-                valid_bk,
-                jnp.minimum(
-                    cand_offsets.astype(jnp.int32)[:, None] + slot_k,
-                    max(cand_feat_bf16.shape[0] - 1, 0),
-                ),
-                0,
-            )
-            cf_bk = cand_feat_bf16[flat_cf]
-        delta_bk = _cand_direct_delta(params, kind_bk, cf_bk, valid_bk)
-        logits_bk = action_logits + delta_bk
-        if cfg.logit_softcap > 0.0:
-            cap = float(cfg.logit_softcap)
-            logits_bk = cap * jnp.tanh(logits_bk / cap)
-        return jnp.where(valid_bk, logits_bk, jnp.float32(0.0))
-
-    assert desc_i8 is not None
-    TC = action_logits.shape[0]
-    if cand_game_id is not None:
-        valid_c = cand_game_id.astype(jnp.int32) < int(batch_size)
-    else:
-        valid_c = jnp.ones((TC,), dtype=jnp.bool_)
-    if cand_feat_bf16.ndim == 2:
-        cf_c = cand_feat_bf16
-    else:
-        assert cand_offsets is not None and legal_counts is not None
-        K_MAX = cand_feat_bf16.shape[1]
-        slot_k = jnp.arange(K_MAX, dtype=jnp.int32)[None, :]
-        valid_bk = slot_k < legal_counts.astype(jnp.int32)[:, None]
-        flat_dst = jnp.where(
-            valid_bk,
-            jnp.minimum(cand_offsets.astype(jnp.int32)[:, None] + slot_k, jnp.int32(TC)),
-            jnp.int32(TC),
+    try:
+        sig_params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        fn_target = getattr(fn, "func", fn)
+        code_obj = getattr(fn_target, "__code__", None)
+        if code_obj is None:
+            return False
+        return (name in code_obj.co_varnames) or bool(code_obj.co_flags & 0x08)
+    if name in sig_params:
+        return sig_params[name].kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
         )
-        cf_bf = (
-            lax.bitcast_convert_type(cand_feat_bf16, jnp.bfloat16)
-            if cand_feat_bf16.dtype == jnp.uint16
-            else cand_feat_bf16
-        )
-        cf_c = (
-            jnp.zeros((TC + 1, cf_bf.shape[-1]), dtype=jnp.float32)
-            .at[flat_dst]
-            .add(jnp.where(valid_bk[..., None], _f32(cf_bf), jnp.float32(0.0)))[:TC]
-        )
-    delta_c = _cand_direct_delta(params, desc_i8[:, 1].astype(jnp.int32), cf_c, valid_c)
-    logits_c = action_logits + delta_c
-    if cfg.logit_softcap > 0.0:
-        cap = float(cfg.logit_softcap)
-        logits_c = cap * jnp.tanh(logits_c / cap)
-    return jnp.where(valid_c, logits_c, jnp.float32(0.0))
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
 
 
 def _unpack_desc_u32_to_bk(desc_u32: jax.Array) -> jax.Array:
