@@ -6,10 +6,20 @@ add_library(hydra3_ext_kernels STATIC
     cuda/ext/mortal_v4_sp.cu
     cuda/ext/mortal_v4_engine.cu
     cuda/ext/epsilon_prism_net_kernels.cu
+    cuda/ext/epsilon_prism_net_critic_kernels.cu
+    cuda/ext/epsilon_prism_net_forward.cu
     cuda/ext/epsilon_prism_net.cu
     cuda/ext/epsilon_prism_obs.cu
+    cuda/ext/epsilon_prism_obs_parse.cu
     cuda/ext/epsilon_prism_trans.cu
     cuda/ext/epsilon_prism_engine.cu
+    cuda/ext/mortal_net_ca_kernels.cu
+    cuda/ext/mortal_net_head_kernels.cu
+    cuda/ext/mortal_net_stem_kernels.cu
+    cuda/ext/mortal_sp_hopper_build.cu
+    cuda/ext/mortal_sp_hopper_worker.cu
+    cuda/ext/mortal_sp_prep.cu
+    cuda/ext/mortal_sp_worker.cu
 )
 target_include_directories(hydra3_ext_kernels
     PUBLIC include

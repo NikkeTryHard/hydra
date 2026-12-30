@@ -1,0 +1,111 @@
+from __future__ import annotations
+
+try:
+    from _wave148c_backbone_fwd_sol_common import (
+        Any,
+        V72ModelConfig,
+        bm,
+        build_edge_type_39x39,
+        expected_param_specs,
+        export,
+        jax,
+        jax_mesh,
+        jnp,
+        rm,
+        time,
+    )
+except ModuleNotFoundError:
+    from tests._wave148c_backbone_fwd_sol_common import (
+        Any,
+        V72ModelConfig,
+        bm,
+        build_edge_type_39x39,
+        expected_param_specs,
+        export,
+        jax,
+        jax_mesh,
+        jnp,
+        rm,
+        time,
+    )
+
+
+def test_5_offline_tpu_v6e_mlir_exports() -> None:
+    """Offline TPU `v6 lite` MLIR export for `rollout_6l` and `bvt_1x6_fwd` (`W=256` & `W=384`)."""
+    et = build_edge_type_39x39()
+    dev_tpu = jax_mesh.AbstractDevice(device_kind="TPU v6 lite", num_cores=1, platform="tpu")
+    mesh = jax.sharding.AbstractMesh(
+        (1,), ("x",), axis_types=(jax.sharding.AxisType.Auto,), abstract_device=dev_tpu
+    )
+    t0 = time.perf_counter()
+
+    def _export_ro(preset: str, n_sb: int, d1024: bool) -> str:
+        cfg = V72ModelConfig.from_preset(preset)
+        specs = expected_param_specs(cfg)
+        p_s = {k: jax.ShapeDtypeStruct(sh, jnp.float32) for k, sh in specs.items()}
+        sw = jax.tree.map(
+            lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype),
+            jax.eval_shape(lambda p: rm.pack_mini_rollout_weights(p, cfg, edge_type_39=et), p_s),
+        )
+        x_s = jax.ShapeDtypeStruct((n_sb, 128, cfg.width), jnp.bfloat16)
+        op = rm.make_rollout_mini_noar_op(et, interpret=False, fwd_dual1024=d1024)
+        with jax.sharding.use_abstract_mesh(mesh):
+            return export.export(
+                jax.jit(lambda x, s: op.run_prestacked_sb(s, cfg, x)), platforms=("tpu",)
+            )(x_s, sw).mlir_module()
+
+    def _export_tr(preset: str, n_sb: int, d1024: bool) -> str:
+        cfg = V72ModelConfig.from_preset(preset)
+        specs = expected_param_specs(cfg)
+        p_s = {k: jax.ShapeDtypeStruct(sh, jnp.float32) for k, sh in specs.items()}
+        sw = jax.tree.map(
+            lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype),
+            jax.eval_shape(lambda p: bm.pack_mini_backbone_train_weights(p, et, cfg=cfg), p_s),
+        )
+        x_s = jax.ShapeDtypeStruct((n_sb, 128, cfg.width), jnp.bfloat16)
+        op = bm.make_backbone_mini_noar_op(et, interpret=False, fwd_dual1024=d1024)
+
+        def _fn(x: jax.Array, s: Any) -> Any:
+            return jax.grad(
+                lambda xx, ss: jnp.mean(op.prestacked_sb(ss, cfg, xx).astype(jnp.float32)),
+                argnums=(0, 1),
+            )(x, s)
+
+        with jax.sharding.use_abstract_mesh(mesh):
+            return export.export(jax.jit(_fn), platforms=("tpu",))(x_s, sw).mlir_module()
+
+    # Rollout exports: B=512 (176 -> Dual-1024), B=2048 (688 -> Dual-1024), B=256 (88 -> Dual-512),
+    # and HYDRA3_FWD_DUAL1024=0 (176 -> Dual-512)
+    for n_sb, d1024, expect_2048 in (
+        (176, True, True),
+        (688, True, True),
+        (88, True, False),
+        (176, False, False),
+    ):
+        m = _export_ro("5m_clean", n_sb, d1024)
+        assert "stablehlo.custom_call @tpu_custom_call" in m
+        assert "hydra_rollout_noar_d6_1x6" in m
+        assert ("2048x256" in m) == expect_2048, (
+            f"RO 5m_clean n_sb={n_sb} d1024={d1024}: expect_2048={expect_2048}"
+        )
+
+    # BVT exports: B=2048 (n_sb=688) W=256 Dual-1024 & Dual-512, plus W=384 fast12m fallback
+    m_tr_1024 = _export_tr("5m_clean", 688, True)
+    assert "hydra_bvt_noar_d6_1x6_fwd" in m_tr_1024 and "2048x256" in m_tr_1024
+    assert "hydra_bvt_noar_d6_2x3_s0_dual512_bwd" in m_tr_1024
+    assert "hydra_bvt_noar_d6_2x3_s1_dual512_bwd" in m_tr_1024
+
+    m_tr_512 = _export_tr("5m_clean", 688, False)
+    assert "hydra_bvt_noar_d6_1x6_fwd" in m_tr_512 and "2048x256" not in m_tr_512
+    assert "hydra_bvt_noar_d6_2x3_s0_dual512_bwd" in m_tr_512
+
+    m_tr_w384 = _export_tr("fast12m", 688, True)
+    for stg in range(3):
+        assert f"hydra_bvt_noar_d6_s{stg}_fwd" in m_tr_w384
+        assert f"hydra_bvt_noar_d6_s{stg}_bwd" in m_tr_w384
+
+    print(
+        f"[PASS] Test 5: Offline TPU v6 lite MLIR exports "
+        f"(rollout n_sb=176/688/88 + bvt W=256/384, {time.perf_counter() - t0:.2f}s)",
+        flush=True,
+    )

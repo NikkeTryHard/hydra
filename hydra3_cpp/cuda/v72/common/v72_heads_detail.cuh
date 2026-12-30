@@ -75,6 +75,161 @@ __device__ __forceinline__ void non_atomic_add_f8(float* dst, const float v[8]) 
     *reinterpret_cast<float4*>(dst + 4) = hi;
 }
 
+// 3. PMA-4 Pooling Forward & Backward (Fused 4-seed per state -> 0 d_enc atomics)
+
+__device__ __forceinline__ float dot_u4_bf16(uint4 a, uint4 b) noexcept {
+    const float2 a0 = u32_to_f2(a.x);
+    const float2 a1 = u32_to_f2(a.y);
+    const float2 a2 = u32_to_f2(a.z);
+    const float2 a3 = u32_to_f2(a.w);
+    const float2 b0 = u32_to_f2(b.x);
+    const float2 b1 = u32_to_f2(b.y);
+    const float2 b2 = u32_to_f2(b.z);
+    const float2 b3 = u32_to_f2(b.w);
+    return a0.x * b0.x + a0.y * b0.y + a1.x * b1.x + a1.y * b1.y + a2.x * b2.x + a2.y * b2.y +
+        a3.x * b3.x + a3.y * b3.y;
+}
+
+// 5. Losses: 4-Seat Rank CE, Belief BCE, Candidate MSE (for PrivQCritic)
+
+__device__ __forceinline__ void block_atomic_add_f32(float val, float* dst) noexcept {
+    __shared__ float s_red[8];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        val += __shfl_down_sync(kFullMask, val, off);
+    }
+    const int tid = static_cast<int>(threadIdx.x);
+    if ((tid & 31) == 0) {
+        s_red[tid >> 5] = val;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const float tot =
+            s_red[0] + s_red[1] + s_red[2] + s_red[3] + s_red[4] + s_red[5] + s_red[6] + s_red[7];
+        if (tot != 0.0F) {
+            atomicAdd(dst, tot);
+        }
+    }
+}
+
+__device__ __forceinline__ int block_reduce_sum_i32(int val) noexcept {
+    __shared__ int s_red[8];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        val += __shfl_down_sync(kFullMask, val, off);
+    }
+    const int tid = static_cast<int>(threadIdx.x);
+    if ((tid & 31) == 0) {
+        s_red[tid >> 5] = val;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        s_red[0] =
+            s_red[0] + s_red[1] + s_red[2] + s_red[3] + s_red[4] + s_red[5] + s_red[6] + s_red[7];
+    }
+    __syncthreads();
+    return s_red[0];
+}
+
+__device__ __forceinline__ float block_reduce_sum_f32(float val) noexcept {
+    __shared__ float s_red[8];
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        val += __shfl_down_sync(kFullMask, val, off);
+    }
+    const int tid = static_cast<int>(threadIdx.x);
+    if ((tid & 31) == 0) {
+        s_red[tid >> 5] = val;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        s_red[0] =
+            s_red[0] + s_red[1] + s_red[2] + s_red[3] + s_red[4] + s_red[5] + s_red[6] + s_red[7];
+    }
+    __syncthreads();
+    return s_red[0];
+}
+
+__device__ __forceinline__ float rank4_ce_eval_item(
+    int bs,
+    int active_cnt,
+    float scale,
+    const float* logits,
+    const std::uint8_t* targets,
+    const float* soft_targets,
+    float* dp,
+    bool write_dp0_via_u32
+) noexcept {
+    float q0 = 0.0F;
+    float q1 = 0.0F;
+    float q2 = 0.0F;
+    float q3 = 0.0F;
+    bool valid = (active_cnt > 0);
+    if (valid) {
+        if (soft_targets != nullptr) {
+            const float* sp = soft_targets + static_cast<Sz>(bs) * 4U;
+            q0 = sp[0];
+            q1 = sp[1];
+            q2 = sp[2];
+            q3 = sp[3];
+            const float qsum = q0 + q1 + q2 + q3;
+            if (!(qsum > 0.5F)) {
+                valid = false;
+            } else {
+                const float inv_q = 1.0F / qsum;
+                q0 *= inv_q;
+                q1 *= inv_q;
+                q2 *= inv_q;
+                q3 *= inv_q;
+            }
+        } else {
+            const int tgt = (targets != nullptr) ? static_cast<int>(targets[bs]) : -1;
+            if (tgt < 0 || tgt >= 4) {
+                valid = false;
+            } else {
+                q0 = (tgt == 0) ? 1.0F : 0.0F;
+                q1 = (tgt == 1) ? 1.0F : 0.0F;
+                q2 = (tgt == 2) ? 1.0F : 0.0F;
+                q3 = (tgt == 3) ? 1.0F : 0.0F;
+            }
+        }
+    }
+    float g0 = 0.0F;
+    float g1 = 0.0F;
+    float g2 = 0.0F;
+    float g3 = 0.0F;
+    float loss = 0.0F;
+    if (valid) {
+        const float* lp = logits + static_cast<Sz>(bs) * 4U;
+        const float l0 = lp[0];
+        const float l1 = lp[1];
+        const float l2 = lp[2];
+        const float l3 = lp[3];
+        const float mx = fmaxf(fmaxf(l0, l1), fmaxf(l2, l3));
+        const float e0 = expf(l0 - mx);
+        const float e1 = expf(l1 - mx);
+        const float e2 = expf(l2 - mx);
+        const float e3 = expf(l3 - mx);
+        const float sm = e0 + e1 + e2 + e3;
+        const float inv_sm = 1.0F / sm;
+        const float lz = mx + logf(sm);
+        g0 = (e0 * inv_sm - q0) * scale;
+        g1 = (e1 * inv_sm - q1) * scale;
+        g2 = (e2 * inv_sm - q2) * scale;
+        g3 = (e3 * inv_sm - q3) * scale;
+        loss = -(q0 * (l0 - lz) + q1 * (l1 - lz) + q2 * (l2 - lz) + q3 * (l3 - lz)) * scale;
+    }
+    if (write_dp0_via_u32) {
+        *reinterpret_cast<unsigned int*>(dp) = __float_as_uint(g0);
+    } else {
+        dp[0] = g0;
+    }
+    dp[1] = g1;
+    dp[2] = g2;
+    dp[3] = g3;
+    return loss;
+}
+
 inline void check_cuda(cudaError_t err, const char* tag) {
     if (err != cudaSuccess) {
         throw std::runtime_error(std::string(tag) + ": " + cudaGetErrorString(err));

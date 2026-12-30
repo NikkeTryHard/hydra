@@ -89,15 +89,15 @@ endif()
 add_library(hydra3_host STATIC
     src/seed.cpp
     src/io_safetensors.cpp
+    src/io_safetensors_parse.cpp
+    src/io_safetensors_write.cpp
     src/io_corpus.cpp
     src/telemetry.cpp
     src/build_info.cpp
     src/checkpoint_meta.cpp
     src/cli_args.cpp
     src/ppo_cli_parse.cpp
-    src/ppo_telemetry_json.cpp
-    src/v71_checkpoint_meta.cpp
-    src/v71_bc_parse.cpp
+    src/shared/v71_checkpoint_meta.cpp
 )
 target_include_directories(hydra3_host PUBLIC include)
 target_include_directories(hydra3_host SYSTEM PRIVATE ${CMAKE_SOURCE_DIR}/mahcu/include ${CUDAToolkit_INCLUDE_DIRS})
@@ -110,8 +110,38 @@ if(MAHCU_THIN_LTO)
     target_compile_options(hydra3_host PRIVATE -fno-lto)
 endif()
 
+# Quarantined legacy v7.1 BC option parser (legacy BC CLI/tests only; not part of active host API).
+add_library(hydra3_legacy_v71_bc_parse STATIC
+    legacy/src/v71_bc_parse.cpp
+)
+target_include_directories(hydra3_legacy_v71_bc_parse PUBLIC include PRIVATE legacy/include)
+target_include_directories(hydra3_legacy_v71_bc_parse SYSTEM PRIVATE
+    ${CMAKE_SOURCE_DIR}/mahcu/include ${CUDAToolkit_INCLUDE_DIRS}
+)
+target_compile_features(hydra3_legacy_v71_bc_parse PUBLIC cxx_std_20)
+target_link_libraries(hydra3_legacy_v71_bc_parse PUBLIC hydra3_host)
+target_compile_options(hydra3_legacy_v71_bc_parse PRIVATE ${HYDRA3_CXX_WARNINGS})
+if(MAHCU_THIN_LTO)
+    target_compile_options(hydra3_legacy_v71_bc_parse PRIVATE -fno-lto)
+endif()
+
+# Quarantined legacy v7.0 PPO telemetry/JSON/manifest helpers (legacy CLI/tests only).
+add_library(hydra3_legacy_ppo_telemetry STATIC
+    legacy/src/ppo_telemetry_json.cpp
+)
+target_include_directories(hydra3_legacy_ppo_telemetry PUBLIC include PRIVATE src legacy/include)
+target_include_directories(hydra3_legacy_ppo_telemetry SYSTEM PRIVATE
+    ${CMAKE_SOURCE_DIR}/mahcu/include ${CUDAToolkit_INCLUDE_DIRS}
+)
+target_compile_features(hydra3_legacy_ppo_telemetry PUBLIC cxx_std_20)
+target_link_libraries(hydra3_legacy_ppo_telemetry PUBLIC hydra3_host)
+target_compile_options(hydra3_legacy_ppo_telemetry PRIVATE ${HYDRA3_CXX_WARNINGS})
+if(MAHCU_THIN_LTO)
+    target_compile_options(hydra3_legacy_ppo_telemetry PRIVATE -fno-lto)
+endif()
+
 add_library(hydra3_device_profile STATIC
-    cuda/core/device_profile.cu
+    cuda/shared/device_profile.cu
 )
 target_include_directories(hydra3_device_profile PUBLIC include)
 target_compile_features(hydra3_device_profile PUBLIC cxx_std_20)

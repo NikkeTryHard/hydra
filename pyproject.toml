@@ -42,28 +42,29 @@ build-bc = "python scripts/_mem_guard.py --label build-bc -- cargo build --relea
 test-rust = "python scripts/_mem_guard.py --label test-rust -- bash -c 'cargo fmt --manifest-path native/bc/Cargo.toml -- --check && (if command -v cargo-nextest >/dev/null 2>&1; then cargo nextest run --manifest-path native/bc/Cargo.toml --no-fail-fast; else CARGO_TEST_FORCE=1 cargo test --manifest-path native/bc/Cargo.toml --lib --tests --bins; fi) && cargo clippy --manifest-path native/bc/Cargo.toml --all-targets --target-dir native/bc/target/clippy -- -D warnings'"
 test = "python scripts/run_test_fast.py build/hydra3 build/hydra3/ctest_resources.json --build"
 hygiene = "python scripts/check_code_hygiene.py"
+phase11-clean = "python scripts/check_phase11_clean.py --summary"
 check-banners = "python scripts/check_no_banners.py"
 lint-cpp = "python scripts/_mem_guard.py --label lint-cpp -- cmake --build build/hydra3 -j --target hydra3_cppcheck hydra3_clang_tidy cppcheck"
-lint-tpu-cpp = "bash -lc 'mkdir -p build/cppcheck-tpu-cache && cppcheck -j 12 --cppcheck-build-dir=build/cppcheck-tpu-cache --enable=warning,performance,portability --check-level=normal --std=c++23 --error-exitcode=1 --inline-suppr --quiet -I hydra3_tpu/cpp -I mahcu/include hydra3_tpu/cpp'"
+lint-tpu-cpp = "bash -lc 'mkdir -p build/cppcheck-tpu-cache && cppcheck -j 12 --cppcheck-build-dir=build/cppcheck-tpu-cache --enable=warning,performance,portability --check-level=normal --std=c++23 --error-exitcode=1 --inline-suppr --quiet -U__CUDACC__ -U__CUDA_ARCH__ -D__AVX2__ -D__SSE4_1__ -D__SSSE3__ -D__SSE2__ -I hydra3_tpu/cpp -I mahcu/include hydra3_tpu/cpp'"
 sanitizer = "python scripts/run_gpu_sanitizers.py build/hydra3 mahcu/assets --build"
 sanitizer-full = "python scripts/run_gpu_sanitizers.py build/hydra3 mahcu/assets --build --full"
 asan = "python scripts/_mem_guard.py --label asan -- bash -lc 'test -f build/hydra3-asan/build.ninja || cmake --preset asan && cmake --build build/hydra3-asan --target mahcu_selftest hydra3_selftest hydra3_gtest_host hydra3_gtest_v8_host hydra3_gtest_v71_host -j && ctest --preset asan-cpu'"
 check-all = "python scripts/run_check_all.py build/hydra3 mahcu/assets --build"
 engine-parity = { cmd = "python tests/engine_parity.py", env = { JAX_PLATFORMS = "cpu", JAX_COMPILATION_CACHE_DIR = ".pixi/jax-cache-v2", JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS = "0", JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES = "0" } }
-lint = "ruff check scripts tests/engine_parity.py mahcu/tests mahcu/bench mahcu/tools hydra3_tpu .githooks/pre-commit"
-format-check = "ruff format --check scripts tests/engine_parity.py mahcu/tests mahcu/bench mahcu/tools hydra3_tpu .githooks/pre-commit"
-format-py = "ruff format scripts tests/engine_parity.py mahcu/tests mahcu/bench mahcu/tools hydra3_tpu .githooks/pre-commit"
+lint = "ruff check scripts tests/engine_parity.py mahcu/tests mahcu/bench mahcu/tools hydra3_tpu hydra3_v8 .githooks/pre-commit"
+format-check = "ruff format --check scripts tests/engine_parity.py mahcu/tests mahcu/bench mahcu/tools hydra3_tpu hydra3_v8 .githooks/pre-commit"
+format-py = "ruff format scripts tests/engine_parity.py mahcu/tests mahcu/bench mahcu/tools hydra3_tpu hydra3_v8 .githooks/pre-commit"
 typecheck = "pyrefly check"
-lint-shell = "bash -lc 'find scripts hydra3_tpu -maxdepth 3 \\( -name \"*.sh\" -o -name \"*.slurm\" \\) -print0 | xargs -0 -r shellcheck -S warning'"
+lint-shell = "bash -lc 'find scripts hydra3_tpu legacy -maxdepth 3 \\( -name \"*.sh\" -o -name \"*.slurm\" \\) -print0 | xargs -0 -r shellcheck -S warning'"
 lint-toml = "taplo check pyproject.toml native/bc/Cargo.toml .cargo/config.toml"
-test-scripts = "pytest -q scripts/cluster"
+test-scripts = "pytest -q scripts/cluster legacy/cluster"
 test-tpu = "python scripts/run_check_all.py build/hydra3 mahcu/assets --tpu-only --build --require-tpu --require-tpu-host"
 test-tpu-host = "python scripts/_mem_guard.py --label test-tpu-host -- bash -lc 'set -e; cmake -S hydra3_tpu/cpp -B build/hydra3-tpu -G Ninja -DHYDRA3_TPU_BUILD_PYTHON=ON; extra=(); if ninja -C build/hydra3-tpu -t query _mahcu_tpu_ext >/dev/null 2>&1; then extra=(_mahcu_tpu_ext); fi; cmake --build build/hydra3-tpu --target test_mahcu_tpu_host test_ext_mortal_host test_ext_epsilon_host ${extra[*]} -j; build/hydra3-tpu/test_mahcu_tpu_host mahcu/assets; build/hydra3-tpu/test_ext_mortal_host mahcu/assets; build/hydra3-tpu/test_ext_epsilon_host mahcu/assets'"
 lint-all = "python scripts/run_lint_all.py"
 eval-v72 = "python scripts/eval_mahcu_aivat.py"
 eval-v72-diff = "python scripts/v72_paired_eval_diff.py"
 eval-v72-clearml = "python scripts/v72_clearml_eval_log.py"
-audit-v71 = "python scripts/monitoring/audit_v71.py"
+audit-v71 = "python legacy/monitoring/audit_v71.py"
 mirror-deltaai = "python scripts/v72_mirror_deltaai_session.py"
 
 [tool.ruff]
@@ -101,10 +102,13 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-# Must set LIBTPU_INIT_ARGS (72 MiB scoped VMEM) and sys.path before `import jax`.
+# Must set LIBTPU_INIT_ARGS and sys.path before `import jax`.
+"hydra3_tpu/scripts/train_bc_tpu_v72.py" = ["E402"]
 "hydra3_tpu/scripts/train_tpu_v72.py" = ["E402"]
+"hydra3_v8/train_belief_probe_v8.py" = ["E402"]
 # Must pin JAX_PLATFORMS=cpu and CUDA_VISIBLE_DEVICES="" before `import jax` so CPU tests never grab the RTX 5070.
 "hydra3_tpu/tests/test_p0_clean_zerorl.py" = ["E402"]
+"hydra3_tpu/tests/test_runtime_env.py" = ["E402"]
 "hydra3_tpu/tests/test_wave8_backbone_gru.py" = ["E402"]
 "hydra3_tpu/tests/test_wave8_pipeline.py" = ["E402"]
 "hydra3_tpu/tests/test_wave85_backbone.py" = ["E402"]
@@ -122,14 +126,16 @@ project-includes = [
     "mahcu/bench",
     "mahcu/tools",
     "hydra3_tpu",
+    "hydra3_v8",
     ".githooks/pre-commit",
 ]
 search-path = [
     "hydra3_tpu",
+    "hydra3_v8",
     "scripts",
-    "scripts/monitoring",
     "scripts/cluster",
     "mahcu/tests",
+    "mahcu/bench",
 ]
 ignore-missing-imports = [
     "torch",

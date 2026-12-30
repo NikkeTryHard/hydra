@@ -57,3 +57,49 @@ void compute_pl_delta_stats(
 ) noexcept;
 
 }  // namespace hydra3::v72::eval_stats_detail
+
+namespace hydra3::v72 {
+
+void compute_mean_and_cov4(
+    const std::vector<std::array<double, 4>>& rates,
+    double p_mean[4],
+    double cov_mean[4][4]
+) noexcept;
+
+double welch_df_for_weights(
+    const double w[4],
+    const double cov1[4][4],
+    double df1,
+    const double cov3[4][4],
+    double df3
+) noexcept;
+
+void populate_metrics_from_mean_cov(
+    const double p_mean[4],
+    const double cov_mean[4][4],
+    double df_pl,
+    double df_7d,
+    double df_9d,
+    double df_mr,
+    double n_quads_cs,
+    const std::vector<std::array<double, 4>>& quantile_rates,
+    double mean_score,
+    double uma_lambda,
+    EvalMetricsBlock& out
+);
+
+void compute_metrics_from_rates(
+    const std::vector<std::array<double, 4>>& rates,
+    double mean_score,
+    double uma_lambda,
+    EvalMetricsBlock& out
+);
+
+void compute_pl_oof_ss(
+    const std::vector<std::array<double, 4>>& raw_rates,
+    const std::vector<std::array<double, 4>>& adj_rates,
+    double& sst_out,
+    double& sse_out
+) noexcept;
+
+}  // namespace hydra3::v72

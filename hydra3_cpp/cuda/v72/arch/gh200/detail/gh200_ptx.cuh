@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <string>
 
-#include "detail/v8_attn_common.cuh"
+#include "shared/attn_math_common.cuh"
 
 namespace hydra3::v72::gh200::detail {
 

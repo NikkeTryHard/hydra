@@ -73,7 +73,7 @@ if(HYDRA3_CPPCHECK)
             --suppress=objectIndex:*mahcu/include/mahcu/wall.hpp
             --suppress=memsetClassFloat:*hydra3_cpp/tests/gtest_host_unit.cpp
             --suppress=passedByValue:*hydra3_cpp/tests/gtest_host_unit.cpp
-            --suppress=invalidPointerCast:*hydra3_cpp/cuda/detail/v8_attn_common.cuh
+            --suppress=invalidPointerCast:*hydra3_cpp/cuda/shared/attn_math_common.cuh
             --suppress=throwInEntryPoint:*hydra3_cpp/tests/test_host.cpp
             --error-exitcode=1
             --inline-suppr

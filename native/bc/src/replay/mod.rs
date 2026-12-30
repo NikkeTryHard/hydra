@@ -1,10 +1,15 @@
 //! Fast MJAI replay into MahJax-wire BC decisions using `riichienv-core` hand evaluation.
 
+#[cfg(test)]
+mod consecutive_kan_tests;
+mod emit;
 mod events;
 mod rules;
 #[cfg(test)]
 mod tests;
 mod transitions;
+
+use emit::{ReplayBuffers, apply_kakan, emit_decision};
 
 pub(crate) use events::{EncodedGame, RawEvent, parse_tile37};
 #[cfg(test)]
@@ -20,133 +25,12 @@ pub(crate) use transitions::{
     peek_claim_actions,
 };
 
+#[cfg(test)]
+use crate::mahjax_wire::TOKEN_ELEMS;
 use crate::mahjax_wire::{
     ACTION_COUNT, ACTION_KYUUSHU, ACTION_PASS, ACTION_RIICHI, ACTION_RON, ACTION_TSUMO,
-    ACTION_TSUMOGIRI, ACTION_WIDTH, TILE_WITH_RED, TOKEN_ELEMS, WireState, red_tile37_for_face,
-    tile37_face,
+    ACTION_TSUMOGIRI, TILE_WITH_RED, WireState, red_tile37_for_face, tile37_face,
 };
-
-struct ReplayBuffers {
-    tokens_bf16: Vec<u16>,
-    actions_i32: Vec<i32>,
-    legal: Vec<u16>,
-    chosen: Vec<u16>,
-    max_readout_tokens: u8,
-    seats: Vec<u8>,
-}
-
-impl ReplayBuffers {
-    fn new() -> Self {
-        Self {
-            tokens_bf16: Vec::with_capacity(1024 * TOKEN_ELEMS),
-            actions_i32: Vec::with_capacity(9000 * ACTION_WIDTH),
-            legal: Vec::with_capacity(1024),
-            chosen: Vec::with_capacity(1024),
-            max_readout_tokens: 0,
-            seats: Vec::with_capacity(1024),
-        }
-    }
-}
-
-fn emit_decision(
-    state: &WireState,
-    actor: u8,
-    legal: &[bool; ACTION_COUNT],
-    chosen: usize,
-    bufs: &mut ReplayBuffers,
-) -> bool {
-    let act_start = bufs.actions_i32.len();
-    let Some((lcnt, cidx, readout_tokens)) =
-        state.encode_actions(actor, legal, chosen, &mut bufs.actions_i32)
-    else {
-        bufs.actions_i32.truncate(act_start);
-        return false;
-    };
-    let tok_start = bufs.tokens_bf16.len();
-    bufs.tokens_bf16.resize(tok_start + TOKEN_ELEMS, 0);
-    state.encode_tokens(actor, legal, &mut bufs.tokens_bf16[tok_start..]);
-    bufs.legal.push(lcnt as u16);
-    bufs.max_readout_tokens = bufs.max_readout_tokens.max(readout_tokens);
-    bufs.chosen.push(cidx as u16);
-    bufs.seats.push(actor);
-    true
-}
-
-fn apply_kakan(
-    st: &mut WireState,
-    actor: usize,
-    t: u8,
-    events: &[RawEvent],
-    idx: usize,
-    bufs: &mut ReplayBuffers,
-) -> Result<(), String> {
-    let face = tile37_face(t);
-    let legal = draw_legal_mask(st, actor);
-    let chosen = TILE_WITH_RED + usize::from(face);
-    if !emit_decision(st, actor as u8, &legal, chosen, bufs) {
-        return Err("kakan not legal".to_owned());
-    }
-    let pre_kakan_pending = st.pending_dora_len;
-    apply_kakan_pre_chankan_state(st, actor, t)?;
-
-    // Check chankan ron responders BEFORE mutating n_kan, is_after_kan, or ippatsu
-    // (matches mahcu/include/mahcu/rules.hpp:635-750 + draw_rinshan:298-302).
-    let mut chankan_ron = [false; 4];
-    let mut h = idx + 1;
-    while let Some(RawEvent::Hora {
-        actor: h_act,
-        target: h_tgt,
-        ..
-    }) = events.get(h)
-    {
-        if *h_act < 4 && *h_act != *h_tgt {
-            chankan_ron[*h_act] = true;
-        }
-        h += 1;
-    }
-    let mut any_chankan_ron = false;
-    for rel in 1..4usize {
-        let s = (actor + rel) % 4;
-        let rmask = response_legal_mask(st, s, actor, t, true);
-        if !rmask[ACTION_PASS] {
-            continue;
-        }
-        let chosen_resp = if chankan_ron[s] {
-            ACTION_RON
-        } else {
-            ACTION_PASS
-        };
-        if chosen_resp == ACTION_RON {
-            any_chankan_ron = true;
-        }
-        st.current_player = s as u8;
-        if !emit_decision(st, s as u8, &rmask, chosen_resp, bufs) {
-            return Err("chankan response not legal".to_owned());
-        }
-        if chosen_resp == ACTION_PASS && rmask[ACTION_RON] {
-            st.furiten_by_pass[s] = true;
-        }
-    }
-    if !any_chankan_ron {
-        st.n_kan[actor] += 1;
-        st.is_after_kan = true;
-        st.ippatsu = [false; 4];
-        let take = pre_kakan_pending.min(st.pending_dora_len);
-        if take > 0 {
-            for &d in &st.pending_dora[..take] {
-                if d >= 0 && st.dora_len < 5 {
-                    st.dora[st.dora_len] = d;
-                    st.dora_len += 1;
-                }
-            }
-            let rem = st.pending_dora_len - take;
-            st.pending_dora.copy_within(take..st.pending_dora_len, 0);
-            st.pending_dora[rem..].fill(-1);
-            st.pending_dora_len = rem;
-        }
-    }
-    Ok(())
-}
 
 /// Replay one MJAI JSONL payload into MahJax-aligned BC decisions.
 pub(crate) fn replay_mjai_jsonl(data: &[u8]) -> Result<EncodedGame, String> {
@@ -628,93 +512,4 @@ pub(crate) fn replay_mjai_jsonl(data: &[u8]) -> Result<EncodedGame, String> {
         scores: final_scores,
         ranks,
     })
-}
-
-#[cfg(test)]
-mod consecutive_kan_tests {
-    use super::*;
-
-    #[test]
-    fn early_dora_consecutive_daiminkan_to_kakan_flushes_d1_after_chankan() {
-        // Early-dora MJAI feed: Kan #1 (daiminkan on 4p) emits dora D1=8s BEFORE rinshan draw,
-        // then seat 1 immediately declares Kakan #2 (P) emitting early dora D2=6p.
-        // D1=8s (face 25) MUST be flushed into indicator slot 1 once Kakan #2's Chankan window
-        // passes, while D2=6p (face 14) stays deferred in slot 2 until the post-Kakan dahai.
-        let mjai = concat!(
-            "{\"type\":\"start_kyoku\",\"bakaze\":\"E\",\"kyoku\":1,\"honba\":0,\"kyoutaku\":0,\"oya\":0,\"scores\":[25000,25000,25000,25000],\"dora_marker\":\"E\",\"tehais\":[[\"1m\",\"2m\",\"3m\",\"4m\",\"5m\",\"6m\",\"1s\",\"2s\",\"3s\",\"7s\",\"8s\",\"4p\",\"P\"],[\"P\",\"P\",\"P\",\"4p\",\"4p\",\"4p\",\"1p\",\"2p\",\"3p\",\"7m\",\"8m\",\"9m\",\"F\"],[\"1m\",\"2m\",\"3m\",\"7m\",\"8m\",\"9m\",\"1p\",\"2p\",\"3p\",\"7p\",\"8p\",\"9p\",\"E\"],[\"4m\",\"5m\",\"6m\",\"7m\",\"8m\",\"9m\",\"4s\",\"5s\",\"6s\",\"7s\",\"8s\",\"9s\",\"S\"]]}\n",
-            "{\"type\":\"tsumo\",\"actor\":0,\"pai\":\"9p\"}\n",
-            "{\"type\":\"dahai\",\"actor\":0,\"pai\":\"P\",\"tsumogiri\":false}\n",
-            "{\"type\":\"pon\",\"actor\":1,\"target\":0,\"pai\":\"P\",\"consumed\":[\"P\",\"P\"]}\n",
-            "{\"type\":\"dahai\",\"actor\":1,\"pai\":\"F\",\"tsumogiri\":false}\n",
-            "{\"type\":\"tsumo\",\"actor\":2,\"pai\":\"N\"}\n",
-            "{\"type\":\"dahai\",\"actor\":2,\"pai\":\"N\",\"tsumogiri\":true}\n",
-            "{\"type\":\"tsumo\",\"actor\":3,\"pai\":\"N\"}\n",
-            "{\"type\":\"dahai\",\"actor\":3,\"pai\":\"N\",\"tsumogiri\":true}\n",
-            "{\"type\":\"tsumo\",\"actor\":0,\"pai\":\"W\"}\n",
-            "{\"type\":\"dahai\",\"actor\":0,\"pai\":\"4p\",\"tsumogiri\":false}\n",
-            "{\"type\":\"kan\",\"actor\":1,\"target\":0,\"pai\":\"4p\",\"consumed\":[\"4p\",\"4p\",\"4p\"]}\n",
-            "{\"type\":\"dora\",\"dora_marker\":\"8s\"}\n",
-            "{\"type\":\"tsumo\",\"actor\":1,\"pai\":\"5s\"}\n",
-            "{\"type\":\"kakan\",\"actor\":1,\"pai\":\"P\",\"consumed\":[\"P\",\"P\",\"P\"]}\n",
-            "{\"type\":\"dora\",\"dora_marker\":\"6p\"}\n",
-            "{\"type\":\"tsumo\",\"actor\":1,\"pai\":\"5m\"}\n",
-            "{\"type\":\"dahai\",\"actor\":1,\"pai\":\"5m\",\"tsumogiri\":true}\n",
-            "{\"type\":\"ryukyoku\",\"reason\":\"fanpai\"}\n",
-            "{\"type\":\"end_kyoku\"}\n",
-            "{\"type\":\"end_game\"}\n"
-        );
-        let game = replay_mjai_jsonl(mjai.as_bytes()).expect("early-dora chained kan replay ok");
-        let last_dec = game.legal.len() - 1;
-        let last_tok = &game.tokens_bf16[last_dec * TOKEN_ELEMS..(last_dec + 1) * TOKEN_ELEMS];
-        assert_eq!(
-            last_tok[25 * 48 + 7],
-            16256,
-            "D1=8s from Daiminkan #1 must flush on Kakan #2 post-Chankan commit"
-        );
-        assert_eq!(
-            last_tok[14 * 48 + 8],
-            0,
-            "D2=6p from Kakan #2 must stay deferred until post-Kakan dahai"
-        );
-    }
-
-    #[test]
-    fn early_dora_consecutive_kan_keeps_d1_hidden_during_chankan_ron() {
-        // Seat 0 holds 123m 456m 123s 77s 56p (waiting on 4p/7p). Seat 1 Pons 7p from Seat 2,
-        // Daiminkans P from Seat 0 (early dora D1=8s), draws 4th 7p on rinshan, and declares
-        // Kakan #2 on 7p. During Seat 0's Chankan Ron window, D1=8s must stay hidden.
-        let mjai = concat!(
-            "{\"type\":\"start_kyoku\",\"bakaze\":\"E\",\"kyoku\":1,\"honba\":0,\"kyoutaku\":0,\"oya\":0,\"scores\":[25000,25000,25000,25000],\"dora_marker\":\"E\",\"tehais\":[[\"1m\",\"2m\",\"3m\",\"4m\",\"5m\",\"6m\",\"1s\",\"2s\",\"3s\",\"7s\",\"7s\",\"5p\",\"6p\"],[\"7p\",\"7p\",\"P\",\"P\",\"P\",\"1p\",\"2p\",\"3p\",\"7m\",\"8m\",\"9m\",\"F\",\"W\"],[\"1m\",\"2m\",\"3m\",\"7m\",\"8m\",\"9m\",\"1p\",\"2p\",\"3p\",\"8p\",\"8p\",\"9p\",\"7p\"],[\"4m\",\"5m\",\"6m\",\"7m\",\"8m\",\"9m\",\"4s\",\"5s\",\"6s\",\"8s\",\"8s\",\"9s\",\"S\"]]}\n",
-            "{\"type\":\"tsumo\",\"actor\":0,\"pai\":\"9p\"}\n",
-            "{\"type\":\"dahai\",\"actor\":0,\"pai\":\"9p\",\"tsumogiri\":true}\n",
-            "{\"type\":\"tsumo\",\"actor\":1,\"pai\":\"W\"}\n",
-            "{\"type\":\"dahai\",\"actor\":1,\"pai\":\"W\",\"tsumogiri\":true}\n",
-            "{\"type\":\"tsumo\",\"actor\":2,\"pai\":\"N\"}\n",
-            "{\"type\":\"dahai\",\"actor\":2,\"pai\":\"7p\",\"tsumogiri\":false}\n",
-            "{\"type\":\"pon\",\"actor\":1,\"target\":2,\"pai\":\"7p\",\"consumed\":[\"7p\",\"7p\"]}\n",
-            "{\"type\":\"dahai\",\"actor\":1,\"pai\":\"F\",\"tsumogiri\":false}\n",
-            "{\"type\":\"tsumo\",\"actor\":2,\"pai\":\"N\"}\n",
-            "{\"type\":\"dahai\",\"actor\":2,\"pai\":\"N\",\"tsumogiri\":true}\n",
-            "{\"type\":\"tsumo\",\"actor\":3,\"pai\":\"N\"}\n",
-            "{\"type\":\"dahai\",\"actor\":3,\"pai\":\"N\",\"tsumogiri\":true}\n",
-            "{\"type\":\"tsumo\",\"actor\":0,\"pai\":\"P\"}\n",
-            "{\"type\":\"dahai\",\"actor\":0,\"pai\":\"P\",\"tsumogiri\":true}\n",
-            "{\"type\":\"kan\",\"actor\":1,\"target\":0,\"pai\":\"P\",\"consumed\":[\"P\",\"P\",\"P\"]}\n",
-            "{\"type\":\"dora\",\"dora_marker\":\"8s\"}\n",
-            "{\"type\":\"tsumo\",\"actor\":1,\"pai\":\"7p\"}\n",
-            "{\"type\":\"kakan\",\"actor\":1,\"pai\":\"7p\",\"consumed\":[\"7p\",\"7p\",\"7p\"]}\n",
-            "{\"type\":\"hora\",\"actor\":0,\"target\":1,\"pai\":\"7p\",\"deltas\":[2000,-2000,0,0]}\n",
-            "{\"type\":\"end_kyoku\"}\n",
-            "{\"type\":\"end_game\"}\n"
-        );
-        let game = replay_mjai_jsonl(mjai.as_bytes()).expect("chankan chained kan replay ok");
-        let chankan_dec = game.legal.len() - 1;
-        assert_eq!(game.seats[chankan_dec], 0);
-        let tok = &game.tokens_bf16[chankan_dec * TOKEN_ELEMS..(chankan_dec + 1) * TOKEN_ELEMS];
-        assert_eq!(
-            tok[25 * 48 + 7],
-            0,
-            "D1=8s must stay hidden during Kakan #2 Chankan Ron window"
-        );
-    }
 }

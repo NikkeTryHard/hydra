@@ -38,6 +38,14 @@ hydra3_define_v71_rl_targets()
 
 add_library(hydra3_v72_mjai_cli OBJECT
     src/cli_mjai_v72.cpp
+    src/cli_mjai_v72_options.cpp
+    src/cli_mjai_v72_protocol.cpp
+    src/cli_mjai_v72_bridge.cpp
+    src/cli_mjai_v72_rung0.cpp
+    src/cli_mjai_v72_server_init.cpp
+    src/cli_mjai_v72_server_handle.cpp
+    src/cli_mjai_v72_server_react.cpp
+    src/cli_mjai_v72_server_support.cpp
 )
 target_link_libraries(hydra3_v72_mjai_cli PRIVATE
     hydra3_v72_distill
@@ -52,20 +60,23 @@ add_executable(hydra3
     src/cli_init_bench.cpp
     src/cli_mjai.cpp
     src/cli_mjai_encode.cpp
-    src/bc_eval.cpp
-    src/ppo_league.cpp
-    src/ppo_diag.cpp
-    src/ppo_weight_diag.cpp
-    src/cli_ppo.cpp
-    src/cli_bc.cpp
-    src/v71_bc_cli_helpers.cpp
-    src/cli_bc_v71.cpp
-    src/v71_bc_ddp_state.cpp
-    src/v71_bc_ddp_prep.cpp
-    src/v71_bc_ddp_recovery.cpp
-    src/v71_bc_ddp.cpp
+    legacy/src/bc_eval.cpp
+    legacy/src/ppo_league.cpp
+    legacy/src/ppo_diag.cpp
+    legacy/src/ppo_weight_diag.cpp
+    legacy/src/cli_ppo.cpp
+    legacy/src/cli_bc.cpp
+    legacy/src/v71_bc_cli_helpers.cpp
+    legacy/src/cli_bc_v71.cpp
+    legacy/src/v71_bc_ddp_state.cpp
+    legacy/src/v71_bc_ddp_prep.cpp
+    legacy/src/v71_bc_ddp_recovery.cpp
+    legacy/src/v71_bc_ddp.cpp
     src/cli_distill_v72.cpp
     src/cli_ppo_v72.cpp
+    src/cli_ppo_v72_usage.cpp
+    src/cli_ppo_v72_parse_core.cpp
+    src/cli_ppo_v72_parse_advanced.cpp
     src/cli_bc_v72.cpp
     src/cli_eval_v72.cpp
     src/cli_bnet_v72.cpp
@@ -73,6 +84,8 @@ add_executable(hydra3
     src/cli_main.cpp
 )
 target_link_libraries(hydra3 PRIVATE
+    hydra3_legacy_v71_bc_parse
+    hydra3_legacy_ppo_telemetry
     hydra3_v71_rl_host
     hydra3_v71_rl_kernels
     hydra3_v71_kernels
@@ -81,6 +94,7 @@ target_link_libraries(hydra3 PRIVATE
     hydra3_v72_distill
     hydra3_nn
 )
+target_include_directories(hydra3 PRIVATE src legacy/include)
 target_compile_options(hydra3 PRIVATE ${HYDRA3_CXX_WARNINGS})
 if(HYDRA3_HAS_BC_RUST_LIB)
     target_compile_definitions(hydra3 PRIVATE HYDRA3_HAS_BC_RUST=1)
@@ -90,7 +104,9 @@ endif()
 include(cmake/Tests.cmake)
 
 hydra3_add_gpu_gtest(hydra3_gtest_v72_bc
-    SOURCES tests/gtest_v72_bc.cu
+    SOURCES
+        tests/v72_bc/bc_ce_loss_bwd_parity.cu
+        tests/v72_bc/bc_rust_mjai_wire_ddp_parity.cu
     LIBS hydra3_v72_bc hydra3_v72_gtest_main
     CXX_WARNINGS
     LINK_BC_RUST

@@ -4,17 +4,16 @@
 mod augment;
 mod decompress;
 mod ffi;
-mod grp_eb;
 mod index;
+pub(crate) mod legacy;
 mod mahjax_wire;
-mod mahjax_wire_v71;
 mod mjai_serve;
 mod replay;
-mod replay_v71;
 mod replay_v72;
 mod reservoir;
 mod rng;
-mod shanten_v71;
+
+pub(crate) use self::legacy::{grp_eb, mahjax_wire_v71, replay_v71, shanten_v71};
 
 pub use self::augment::{
     S3_SUIT_INV, S3_SUIT_PERMS, S3AugmentAux, S3GuardMode, augment_decision_s3_v72,

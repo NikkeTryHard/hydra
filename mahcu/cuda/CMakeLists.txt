@@ -34,9 +34,29 @@ endif()
 set(CMAKE_CUDA_ARCHITECTURES "${MAHCU_CUDA_ARCHS}")
 find_package(CUDAToolkit REQUIRED)
 
-add_library(mahcu_cuda STATIC batch.cu observe.cu packet.cu packet_v71_shanten.cu
-    packet_v71_core.cu packet_v72.cu packet_v73.cu fast_hot.cu fast_yaku.cu fast_cold.cu
-    fast_reset.cu fast_kan.cu search_primitives.cu aivat_kernels.cu)
+add_library(mahcu_cuda STATIC
+    aivat/imag_deal_api.cu aivat/imag_deal_capture.cu aivat/imag_deal_reshuffle.cu
+    aivat/observe_post_step4seat_kernel.cu aivat/observe_post_step_kernel.cu
+    aivat/pre_action_ura_kernel.cu aivat/reset_kernel.cu aivat/rl_kernels.cu
+    aivat/v28_accumulate.cu aivat/v28_eval.cu
+    batch/batch_aivat_api.cu batch/batch_async_api.cu batch/batch_download_api.cu
+    batch/batch_draw_cv37_api.cu batch/batch_extract_fast_api.cu batch/batch_impl_alloc.cu
+    batch/batch_impl_lifecycle.cu batch/batch_impl_loops.cu batch/batch_lookahead_api.cu
+    batch/batch_oorasu_api.cu batch/batch_packet_api.cu batch/batch_search_api.cu
+    batch/batch_state_api.cu batch/batch_v72_dense_api.cu
+    fast/cold_reset_pack_kernels.cu fast/cold_straggler_kernel.cu fast/cold_unpack_kernel.cu
+    fast/cold_warp_kernel.cu fast/init_reset_kernel.cu fast/round_reset_kernel.cu
+    fast/self_play_hot_kernel.cu fast/yaku_discard_kernel.cu fast_kan.cu
+    observe/observe_warp_kernel.cu packet/packet_warp_kernel.cu packet.cu
+    packet_v71/core_kernel.cu packet_v71/core_priv_kernel.cu packet_v71/shanten_kernel.cu
+    packet_v72/priv_launch.cu packet_v72/priv_wire_kernel.cu packet_v72/public_dispatch.cu
+    packet_v72/public_wire_kernel.cu packet_v72/tenpai_dama_yaku_kernel.cu
+    packet_v73/cand_feat_kernel.cu packet_v73/public_dispatch.cu
+    packet_v73/reading_targets_kernel.cu packet_v73/s3_sanitize.cu
+    packet_v73/tok_ext_priv_kernel.cu packet_v73/tok_ext_public_kernel.cu
+    search/b2_wait_danger.cu search/copy_indexed_pairs.cu search/dealin_table.cu
+    search/enable_per_seat_queues.cu search/inject_belief_worlds.cu
+    search/lane_rollout_meta.cu search/tile_worlds.cu)
 target_include_directories(mahcu_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 target_link_libraries(mahcu_cuda PUBLIC mahcu_rules CUDA::cudart)
 set_target_properties(mahcu_cuda PROPERTIES
@@ -58,16 +78,44 @@ if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
         # CUDA 13.5 `ptxas -sanitize memcheck` past 15-18 GiB RSS. compute-sanitizer still checks
         # those 3 TUs with 100% coverage via automatic hybrid binary instrumentation.
         set(_mahcu_cucatch_srcs
-            observe.cu packet_v71_shanten.cu packet_v71_core.cu packet_v72.cu packet_v73.cu
-            fast_hot.cu fast_yaku.cu fast_reset.cu fast_kan.cu
-            search_primitives.cu aivat_kernels.cu
+            aivat/imag_deal_api.cu aivat/imag_deal_capture.cu aivat/imag_deal_reshuffle.cu
+            aivat/observe_post_step4seat_kernel.cu aivat/observe_post_step_kernel.cu
+            aivat/pre_action_ura_kernel.cu aivat/reset_kernel.cu aivat/rl_kernels.cu
+            aivat/v28_accumulate.cu aivat/v28_eval.cu
+            fast/init_reset_kernel.cu fast/round_reset_kernel.cu fast/self_play_hot_kernel.cu
+            fast/yaku_discard_kernel.cu fast_kan.cu observe/observe_warp_kernel.cu
+            packet_v71/core_kernel.cu packet_v71/core_priv_kernel.cu packet_v71/shanten_kernel.cu
+            packet_v72/priv_launch.cu packet_v72/priv_wire_kernel.cu packet_v72/public_dispatch.cu
+            packet_v72/public_wire_kernel.cu packet_v72/tenpai_dama_yaku_kernel.cu
+            packet_v73/cand_feat_kernel.cu packet_v73/public_dispatch.cu
+            packet_v73/reading_targets_kernel.cu packet_v73/s3_sanitize.cu
+            packet_v73/tok_ext_priv_kernel.cu packet_v73/tok_ext_public_kernel.cu
+            search/b2_wait_danger.cu search/copy_indexed_pairs.cu search/dealin_table.cu
+            search/enable_per_seat_queues.cu search/inject_belief_worlds.cu
+            search/lane_rollout_meta.cu search/tile_worlds.cu
         )
-        set(_mahcu_hybrid_srcs batch.cu packet.cu fast_cold.cu)
+        set(_mahcu_hybrid_srcs
+            batch/batch_aivat_api.cu batch/batch_async_api.cu batch/batch_download_api.cu
+            batch/batch_draw_cv37_api.cu batch/batch_extract_fast_api.cu batch/batch_impl_alloc.cu
+            batch/batch_impl_lifecycle.cu batch/batch_impl_loops.cu batch/batch_lookahead_api.cu
+            batch/batch_oorasu_api.cu batch/batch_packet_api.cu batch/batch_search_api.cu
+            batch/batch_state_api.cu batch/batch_v72_dense_api.cu
+            packet/packet_warp_kernel.cu packet.cu
+            fast/cold_reset_pack_kernels.cu fast/cold_straggler_kernel.cu
+            fast/cold_unpack_kernel.cu fast/cold_warp_kernel.cu
+        )
+        set(_mahcu_werror_opt "")
+        if(MAHCU_WERROR)
+            set(_mahcu_werror_opt ";$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Werror>")
+        endif()
         set_source_files_properties(${_mahcu_cucatch_srcs} PROPERTIES
-            COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-fdevice-sanitize=memcheck;$<$<NOT:$<CONFIG:Debug>>:-Xptxas=-O1>>"
+            COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:-fdevice-sanitize=memcheck;$<$<NOT:$<CONFIG:Debug>>:-Xptxas=-O1>>${_mahcu_werror_opt}"
         )
+        # Keep hybrid TUs on -Xptxas=-O1 without --split-compile=0 in san-memcheck so giant
+        # 33 MB PTX files (batch_state_api.cu, cold_warp_kernel.cu, packet.cu) assemble in <1m
+        # and <1.5 GiB RSS instead of spiking ptxas -O3 --split-compile=0 past 6 GiB.
         set_source_files_properties(${_mahcu_hybrid_srcs} PROPERTIES
-            COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:$<$<NOT:$<CONFIG:Debug>>:-Xptxas=-O3>;$<$<NOT:$<CONFIG:Debug>>:--split-compile=0>>"
+            COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:$<$<NOT:$<CONFIG:Debug>>:-Xptxas=-O1>>${_mahcu_werror_opt}"
         )
     elseif(DEFINED HYDRA3_EFFECTIVE_CUDA_FAST_COMPILE
        AND NOT "${HYDRA3_EFFECTIVE_CUDA_FAST_COMPILE}" STREQUAL ""
@@ -77,14 +125,17 @@ if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")
             $<$<COMPILE_LANGUAGE:CUDA>:$<$<NOT:$<CONFIG:Debug>>:--Ofast-compile=${HYDRA3_EFFECTIVE_CUDA_FAST_COMPILE}>>
             $<$<COMPILE_LANGUAGE:CUDA>:$<$<NOT:$<CONFIG:Debug>>:--split-compile=0>>
         )
+        if(MAHCU_WERROR)
+            target_compile_options(mahcu_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Werror>)
+        endif()
     else()
         target_compile_options(mahcu_cuda PRIVATE
             $<$<COMPILE_LANGUAGE:CUDA>:$<$<NOT:$<CONFIG:Debug>>:-Xptxas=-O3>>
             $<$<COMPILE_LANGUAGE:CUDA>:$<$<NOT:$<CONFIG:Debug>>:--split-compile=0>>
         )
-    endif()
-    if(MAHCU_WERROR)
-        target_compile_options(mahcu_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Werror>)
+        if(MAHCU_WERROR)
+            target_compile_options(mahcu_cuda PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Werror>)
+        endif()
     endif()
 elseif(CMAKE_CUDA_COMPILER_ID MATCHES "Clang")
     target_compile_options(mahcu_cuda PRIVATE
@@ -106,14 +157,26 @@ if(MAHCU_WERROR)
     target_compile_options(mahcu_cuda_bench PRIVATE -Werror)
 endif()
 
-add_executable(mahcu_cuda_parity parity.cpp)
+add_executable(mahcu_cuda_parity
+    parity.cpp
+    parity_state.cpp
+    parity_self_play.cpp
+    parity_external_step.cpp
+    parity_illegal_actions.cpp
+    parity_lookahead.cpp
+)
 target_link_libraries(mahcu_cuda_parity PRIVATE mahcu_cuda)
 target_compile_options(mahcu_cuda_parity PRIVATE -Wall -Wextra -Wshadow -Wconversion)
 if(MAHCU_WERROR)
     target_compile_options(mahcu_cuda_parity PRIVATE -Werror)
 endif()
 
-add_executable(mahcu_per_seat_parity ../tests/cuda_parity.cu)
+add_executable(mahcu_per_seat_parity
+    ../tests/cuda_parity.cu
+    ../tests/cuda_parity_self_play.cu
+    ../tests/cuda_parity_uniformity.cu
+    ../tests/cuda_parity_crn_sync.cu
+)
 target_link_libraries(mahcu_per_seat_parity PRIVATE mahcu_cuda)
 set_target_properties(mahcu_per_seat_parity PROPERTIES CUDA_ARCHITECTURES "${MAHCU_CUDA_ARCHS}")
 if(CMAKE_CUDA_COMPILER_ID STREQUAL "NVIDIA")

@@ -112,7 +112,7 @@ private:
     struct AlignedCache;
     void unmap() noexcept;
 
-    const std::byte* mapped_ = nullptr;
+    std::byte* mapped_ = nullptr;
     std::size_t mapped_size_ = 0;
     std::size_t data_base_ = 0;
     std::map<std::string, std::string> metadata_;

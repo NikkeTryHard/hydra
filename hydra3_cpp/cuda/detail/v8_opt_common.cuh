@@ -6,7 +6,7 @@
 #include <cstring>
 
 #include "hydra3/kernels/v8_arch_dispatch.cuh"
-#include "hydra3/kernels/v8_heads_opt.cuh"
+#include "hydra3/shared/simbav2_hlgauss.cuh"
 
 #if defined(__CUDACC__)
 #define HYDRA3_V8_OPT_HD __host__ __device__ __forceinline__

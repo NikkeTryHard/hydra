@@ -1,0 +1,43 @@
+# Semantic CUDA/host translation units for the v72 DDP driver (hydra3_v72_ddp target).
+# Add alongside cuda/v72/runtime/v72_ddp.cu in hydra3_cpp/cmake/V72Kernels.cmake.
+set(HYDRA3_V72_DDP_RUNTIME_SOURCES
+    cuda/v72/runtime/ddp/ddp_actor_prep.cu
+    cuda/v72/runtime/ddp/ddp_actor_update.cu
+    cuda/v72/runtime/ddp/ddp_checkpoint.cu
+    cuda/v72/runtime/ddp/ddp_ckpt_io.cu
+    cuda/v72/runtime/ddp/ddp_common.cu
+    cuda/v72/runtime/ddp/ddp_critic_prep.cu
+    cuda/v72/runtime/ddp/ddp_critic_replay.cu
+    cuda/v72/runtime/ddp/ddp_critic_update.cu
+    cuda/v72/runtime/ddp/ddp_cstar.cu
+    cuda/v72/runtime/ddp/ddp_ema_sync.cu
+    cuda/v72/runtime/ddp/ddp_eval_handshake.cu
+    cuda/v72/runtime/ddp/ddp_gen_end.cu
+    cuda/v72/runtime/ddp/ddp_gen_schedule.cu
+    cuda/v72/runtime/ddp/ddp_league_kernels.cu
+    cuda/v72/runtime/ddp/ddp_log_accum.cu
+    cuda/v72/runtime/ddp/ddp_log_emit.cu
+    cuda/v72/runtime/ddp/ddp_opt_state_load.cu
+    cuda/v72/runtime/ddp/ddp_opt_state_save.cu
+    cuda/v72/runtime/ddp/ddp_optimizer.cu
+    cuda/v72/runtime/ddp/ddp_packet_kernels.cu
+    cuda/v72/runtime/ddp/ddp_post_rollout.cu
+    cuda/v72/runtime/ddp/ddp_rank_init.cu
+    cuda/v72/runtime/ddp/ddp_rank_init_weights.cu
+    cuda/v72/runtime/ddp/ddp_rank_state.cu
+    cuda/v72/runtime/ddp/ddp_reward_kernels.cu
+    cuda/v72/runtime/ddp/ddp_rollout.cu
+    cuda/v72/runtime/ddp/ddp_rollout_bootstrap.cu
+    cuda/v72/runtime/ddp/ddp_rollout_driver.cu
+    cuda/v72/runtime/ddp/ddp_rollout_forks.cu
+    cuda/v72/runtime/ddp/ddp_rollout_ref.cu
+    cuda/v72/runtime/ddp/ddp_rollout_sweep.cu
+    cuda/v72/runtime/ddp/ddp_rollout_tv.cu
+    cuda/v72/runtime/ddp/ddp_runtime_setup.cu
+    cuda/v72/runtime/ddp/ddp_schedule.cu
+    cuda/v72/runtime/ddp/ddp_setup.cu
+    cuda/v72/runtime/ddp/ddp_stats_kernels.cu
+    cuda/v72/runtime/ddp/distill_driver.cu
+    cuda/v72/runtime/ddp/distill_rank.cu
+    cuda/v72/runtime/ddp/driver.cu
+)

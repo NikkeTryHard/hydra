@@ -25,7 +25,9 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-_MODULE_PATH = Path(__file__).resolve().parents[1] / "hydra3_tpu" / "decoupled_hlgauss_nap.py"
+_MODULE_PATH = (
+    Path(__file__).resolve().parents[1] / "hydra3_tpu" / "decoupled_hlgauss_nap" / "__init__.py"
+)
 _REPORT: dict[str, dict[str, float]] = {}
 
 if TYPE_CHECKING:

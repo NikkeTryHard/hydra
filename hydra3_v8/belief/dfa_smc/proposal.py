@@ -1,0 +1,408 @@
+"""Proposal, tempering, Waste-Free resampling, MIS, and pool scoring for `PS-WF-DFA`."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+from typing import NamedTuple
+
+import numpy as np
+
+NUM_ZONES: int = 4
+_Z1: np.ndarray = np.array([0, 0, 0, 1, 1, 2], dtype=np.int64)
+_Z2: np.ndarray = np.array([1, 2, 3, 2, 3, 3], dtype=np.int64)
+_REAL_T = (int, float, np.integer, np.floating)
+_INF: float = math.inf
+_DBL_MAX: float = float(np.finfo(np.float64).max)
+_HALF_DBL_MAX: float = 0.5 * _DBL_MAX
+_INT32_MAX: int = 2_147_483_647
+_UINT64_MAX: int = (1 << 64) - 1
+_INT64_MAX_U64: np.uint64 = np.uint64(np.iinfo(np.int64).max)
+_EXP_FLOOR: float = -708.0
+_LOG_FACT: np.ndarray = np.concatenate((np.zeros(1), np.cumsum(np.log(np.arange(1, 1025.0)))))
+
+
+def _chk_int(v: object, nm: str, lo: int, hi: int | None = None) -> int:
+    if isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, np.integer)):
+        raise TypeError(f"{nm} must be int, got {type(v).__name__}")
+    out = int(v)
+    if out < lo or (hi is not None and out > hi):
+        raise ValueError(f"{nm} out of bounds: {out}")
+    return out
+
+
+def _chk_f(
+    v: object, nm: str, lo: float = -_INF, hi: float = _INF, op: str = "[]", neginf: bool = False
+) -> float:
+    if isinstance(v, (bool, np.bool_)) or not isinstance(v, _REAL_T):
+        raise TypeError(f"{nm} must be real, got {type(v).__name__}")
+    x = float(v)
+    if neginf and math.isinf(x) and x < 0.0:
+        return -_INF
+    bad = (not math.isfinite(x)) or ((x <= lo) if op[0] == "(" else (x < lo))
+    if bad or ((x >= hi) if op[1] == ")" else (x > hi)):
+        raise ValueError(f"{nm} invalid: {v!r}")
+    return x
+
+
+def _arr_f64(arr: object, nm: str, nd: tuple[int, ...], neginf: bool = True) -> np.ndarray:
+    raw = np.asarray(arr)
+    if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.number) or np.iscomplexobj(raw):
+        raise TypeError(f"{nm} must be real numeric, got {raw.dtype}")
+    out = raw.astype(np.float64, copy=False)
+    if out.ndim not in nd or out.size == 0:
+        raise ValueError(f"{nm} must be non-empty with ndim in {nd}, got {out.shape}")
+    bad = np.any(np.isnan(out) | np.isposinf(out)) if neginf else (not np.all(np.isfinite(out)))
+    if bool(bad):
+        raise ValueError(f"{nm} contains disallowed non-finite entries")
+    return out
+
+
+def _val_prob(probs: object, nm: str) -> np.ndarray:
+    p = _arr_f64(probs, nm, (1,), False)
+    tot = float(np.sum(p))
+    if bool(np.any(p < 0.0)) or not math.isfinite(tot) or abs(tot - 1.0) > 1.0e-6:
+        raise ValueError(f"{nm} must be non-negative and sum to 1 within 1e-6")
+    return np.asarray(p / tot, dtype=np.float64)
+
+
+def _val_ap(
+    al: object, lp_in: object, beta: float
+) -> tuple[np.ndarray, np.dtype, np.ndarray, float]:
+    raw = np.asarray(al)
+    if raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.integer):
+        raise TypeError(f"alloc must be integer, got {raw.dtype}")
+    if raw.dtype == np.uint64 and bool(np.any(raw > _INT64_MAX_U64)):
+        raise ValueError("alloc exceeds int64 range")
+    if raw.ndim != 2 or raw.shape[0] != NUM_ZONES or raw.shape[1] < 1 or bool(np.any(raw < 0)):
+        raise ValueError(f"alloc must be non-negative (4, F) with F >= 1, got {raw.shape}")
+    lp = _arr_f64(lp_in, "log_pot", (2,), False)
+    if lp.shape != raw.shape:
+        raise ValueError(f"log_pot shape {lp.shape} != alloc shape {raw.shape}")
+    return raw.astype(np.int64, copy=True), raw.dtype, lp, _chk_f(beta, "beta", 0.0)
+
+
+def _coerce_rng(rng: np.random.Generator | int | None) -> np.random.Generator:
+    if isinstance(rng, np.random.Generator):
+        return rng
+    return np.random.default_rng(None if rng is None else _chk_int(rng, "rng", 0))
+
+
+def _safe_scalar_diff(a: float, b: float) -> float:
+    hd = 0.5 * a - 0.5 * b
+    return _INF if hd > _HALF_DBL_MAX else (-_INF if hd < -_HALF_DBL_MAX else a - b)
+
+
+def _safe_sub(a: np.ndarray, b: np.ndarray, m: np.ndarray) -> np.ndarray:
+    sa, sb = np.where(m, a, 0.0), np.where(m, b, 0.0)
+    if bool(np.any(np.abs(0.5 * sa - 0.5 * sb) > _HALF_DBL_MAX)):
+        raise ValueError("log-weight difference overflowed FP64")
+    with np.errstate(over="ignore"):
+        d = sa - sb
+    if bool(np.any(m & (~np.isfinite(d)))):
+        raise ValueError("log-weight difference overflowed FP64")
+    return np.asarray(np.where(m, d, -_INF), dtype=np.float64)
+
+
+def _logaddexp_pair(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    hi, lo = np.maximum(a, b), np.minimum(a, b)
+    fin = np.isfinite(hi)
+    s_hi = np.where(fin, hi, 0.0)
+    act = fin & (lo >= (s_hi + _EXP_FLOOR))
+    diff = np.where(act, np.where(act, lo, s_hi) - s_hi, -_INF)
+    inc = np.log1p(np.where(act, np.exp(np.where(act, diff, 0.0)), 0.0))
+    return np.asarray(np.where(fin, s_hi + inc, -_INF), dtype=np.float64)
+
+
+def _softmax_ess(log_w: np.ndarray) -> tuple[np.ndarray, float, float]:
+    fin = np.isfinite(log_w)
+    n_a = int(np.count_nonzero(fin))
+    if n_a == 0:
+        return np.zeros_like(log_w, dtype=np.float64), 0.0, -_INF
+    vals = log_w[fin]
+    m = float(np.max(vals))
+    keep = vals >= (m + _EXP_FLOOR)
+    sh = np.where(keep, np.where(keep, vals, m) - m, -_INF)
+    ex = np.where(keep, np.exp(np.where(keep, sh, 0.0)), 0.0)
+    s = float(np.sum(ex))
+    wa, w = ex / s, np.zeros_like(log_w, dtype=np.float64)
+    w[fin] = wa
+    ess = min(float(n_a), max(1.0, 1.0 / float(np.sum(wa * wa))))
+    lse = m + math.log(s)
+    return w, ess, lse if math.isfinite(lse) else m
+
+
+def _log_fact_sum(arr: np.ndarray) -> float:
+    if int(np.min(arr)) >= 0 and int(np.max(arr)) < _LOG_FACT.size:
+        return float(np.sum(_LOG_FACT[arr]))
+    return float(sum(math.lgamma(int(v) + 1) for v in arr.ravel().tolist()))
+
+
+def _col_supply_log_fact(h: np.ndarray) -> float:
+    if int(np.max(h)) <= 255:
+        return float(np.sum(_LOG_FACT[np.sum(h, axis=0)]))
+    return float(
+        sum(
+            math.lgamma(sum(int(h[z, f]) for z in range(NUM_ZONES)) + 1)
+            for f in range(int(h.shape[1]))
+        )
+    )
+
+
+def _apply_swap(h: np.ndarray, pi: int, f1: int, f2: int) -> np.ndarray:
+    c = h.copy()
+    z1, z2 = int(_Z1[pi]), int(_Z2[pi])
+    c[[z1, z2], [f1, f2]] -= 1
+    c[[z1, z2], [f2, f1]] += 1
+    return c
+
+
+def _state_energy(
+    h: np.ndarray, lp: np.ndarray, bf: float, lsf: float, efn: Callable[[np.ndarray], float] | None
+) -> tuple[float, float, float, float]:
+    lm = lsf - _log_fact_sum(h)
+    nl = 0.0 if efn is None else _chk_f(efn(h.copy()), "efn", neginf=True)
+    if nl == -_INF:
+        return -_INF, lm, -_INF, -_INF
+    if bf == 0.0:
+        return lm, lm, nl, nl
+    nz = h > 0
+    with np.errstate(over="ignore", invalid="ignore"):
+        lin = float(np.sum(h[nz].astype(np.float64) * lp[nz])) if bool(np.any(nz)) else 0.0
+        en = lin + nl
+        lt = lm + bf * en
+    if not (math.isfinite(lin) and math.isfinite(en) and math.isfinite(lt)):
+        raise ValueError("allocation log-target overflowed FP64")
+    return lt, lm, en, nl
+
+
+class TemperingBetaResult(NamedTuple):
+    beta: float
+    weights: np.ndarray
+    ess: float
+    ess_target: float
+
+
+def bisect_tempering_beta_np(
+    log_w: np.ndarray, target_ess_frac: float = 0.5
+) -> TemperingBetaResult:
+    """Bisect beta in (0, 1] so ESS(softmax(beta * log_w)) hits target_ess_frac * N_alive."""
+    lw = _arr_f64(log_w, "log_w", (1,))
+    frac = _chk_f(target_ess_frac, "target_ess_frac", 0.0, 1.0, "(]")
+    fin = np.isfinite(lw)
+    n_a = int(np.count_nonzero(fin))
+    if n_a == 0:
+        raise ValueError("log_w must contain at least one finite entry")
+    tgt, vals = max(1.0, frac * float(n_a)), lw[fin]
+    hi_v, lo_v = float(np.max(vals)), float(np.min(vals))
+    hspan = 0.5 * hi_v - 0.5 * lo_v
+    if hspan == 0.0 or n_a == 1:
+        w0 = np.where(fin, 1.0 / float(n_a), 0.0)
+        return TemperingBetaResult(1.0, w0, float(n_a), tgt)
+    w1, e1, _ = _softmax_ess(lw)
+    if e1 >= tgt:
+        return TemperingBetaResult(1.0, w1, e1, tgt)
+    u = (0.5 * vals - 0.5 * hi_v) / hspan
+
+    def _eval_a(alpha: float) -> tuple[np.ndarray, float]:
+        with np.errstate(over="ignore", under="ignore"):
+            wa, ea, _ = _softmax_ess(alpha * u)
+        wf = np.zeros_like(lw, dtype=np.float64)
+        wf[fin] = wa
+        return wf, ea
+
+    lo_a, hi_a = 0.0, (2.0 * hspan) if hspan < 0.5 else 1.0
+    for _ in range(1040):
+        if _eval_a(hi_a)[1] < tgt:
+            break
+        lo_a = hi_a
+        if hi_a >= hspan or hi_a >= _HALF_DBL_MAX:
+            hi_a = (2.0 * hspan) if hspan <= _HALF_DBL_MAX else _DBL_MAX
+            break
+        hi_a *= 2.0
+    for _ in range(64):
+        mid = 0.5 * lo_a + 0.5 * hi_a
+        if mid in (lo_a, hi_a):
+            break
+        lo_a, hi_a = (mid, hi_a) if _eval_a(mid)[1] >= tgt else (lo_a, mid)
+    wo, eo = _eval_a(lo_a)
+    return TemperingBetaResult(min(1.0, 0.5 * (lo_a / hspan)), wo, eo, tgt)
+
+
+class WasteFreeResampleResult(NamedTuple):
+    anc_idx: np.ndarray
+    counts: np.ndarray
+    heavy_counts: np.ndarray
+    anc_weights: np.ndarray
+    anc_weight_scalar: float
+    ess_stage1: float
+    n_unique: int
+
+
+def waste_free_resample_ancestors_np(
+    p_stage1: np.ndarray,
+    n_ancestors: int = 48,
+    *,
+    preserve_heavy_exact: bool = False,
+    rng: np.random.Generator | int | None = None,
+) -> WasteFreeResampleResult:
+    """Draw exact stratified systematic sample of M ancestors with E[count_k] == M * p_stage1[k]."""
+    p = _val_prob(p_stage1, "p_stage1")
+    k, m = int(p.size), _chk_int(n_ancestors, "n_ancestors", 1, int(p.size))
+    if not isinstance(preserve_heavy_exact, (bool, np.bool_)):
+        raise TypeError("preserve_heavy_exact must be bool")
+    gen = _coerce_rng(rng)
+    ess1 = min(float(k), max(1.0, 1.0 / float(np.sum(p * p))))
+
+    def _sys(pr: np.ndarray, cnt_m: int) -> np.ndarray:
+        pos = np.flatnonzero(pr > 0.0)
+        cdf = np.cumsum(pr[pos])
+        cdf /= cdf[-1]
+        cdf[-1] = 1.0
+        u = (float(gen.random()) + np.arange(cnt_m, dtype=np.float64)) / float(cnt_m)
+        idx = pos[np.minimum(np.searchsorted(cdf, u, side="right"), pos.size - 1)]
+        return np.bincount(idx, minlength=k).astype(np.int64)
+
+    if bool(preserve_heavy_exact):
+        sc = float(m) * p
+        heavy = np.floor(sc).astype(np.int64)
+        ex = int(np.sum(heavy)) - m
+        if ex > 0:
+            ph = np.flatnonzero(heavy > 0)
+            heavy[ph[np.argsort(sc[ph] - heavy[ph])[:ex]]] -= 1
+        m_rem, rem = m - int(np.sum(heavy)), np.maximum(0.0, sc - heavy)
+        rs = float(np.sum(rem))
+        p_rem = (rem / rs) if rs > 0.0 else p
+        cnt = (heavy + _sys(p_rem, m_rem)) if m_rem > 0 else heavy.copy()
+    else:
+        heavy, cnt = np.zeros(k, dtype=np.int64), _sys(p, m)
+    ws, anc = 1.0 / float(m), np.repeat(np.arange(k, dtype=np.int64), cnt)
+    nu = int(np.count_nonzero(cnt > 0))
+    return WasteFreeResampleResult(anc, cnt, heavy, np.full(m, ws), ws, ess1, nu)
+
+
+def compute_allocation_log_target_np(
+    alloc: np.ndarray,
+    log_pot: np.ndarray,
+    *,
+    energy_fn: Callable[[np.ndarray], float] | None = None,
+    beta: float = 1.0,
+) -> tuple[float, float, float]:
+    """Compute exact `(log_target, log_multiplicity, energy)` for conserved allocation `alloc`."""
+    h, _, lp, bf = _val_ap(alloc, log_pot, beta)
+    lt, lm, en, _ = _state_energy(h, lp, bf, _col_supply_log_fact(h), energy_fn)
+    return lt, lm, en
+
+
+class TwoStageBalanceMisResult(NamedTuple):
+    log_q_mix: np.ndarray
+    log_w: np.ndarray
+    w_comb: np.ndarray
+    w_stage1: np.ndarray
+    ess_stage1: float
+    ess_combined: float
+    ess_gain_ratio: float
+    log_z_hat_stage1: float
+    log_z_hat_combined: float
+    stage1_mass: float
+    stage2_mass: float
+
+
+def combine_two_stage_balance_mis_np(
+    log_gamma_1: np.ndarray,
+    log_q1_on_1: np.ndarray,
+    log_q2_on_1: np.ndarray,
+    log_gamma_2: np.ndarray,
+    log_q2_on_2: np.ndarray,
+    log_q1_on_2: np.ndarray,
+) -> TwoStageBalanceMisResult:
+    """Pool Stage-1 and Stage-2 draws via exact balance-heuristic MIS mixture."""
+    lg1, lq11, lq21 = [_arr_f64(x, "stage1", (1,)) for x in (log_gamma_1, log_q1_on_1, log_q2_on_1)]
+    lg2, lq22, lq12 = [_arr_f64(x, "stage2", (1,)) for x in (log_gamma_2, log_q2_on_2, log_q1_on_2)]
+    n1, n2 = int(lg1.size), int(lg2.size)
+    if lq11.shape != (n1,) or lq21.shape != (n1,) or lq22.shape != (n2,) or lq12.shape != (n2,):
+        raise ValueError(f"Mismatched stage array shapes for N1={n1}, N2={n2}")
+    a1, a2 = np.isfinite(lg1), np.isfinite(lg2)
+    if bool(np.any(a1 & (~np.isfinite(lq11)))):
+        raise ValueError("Stage-1 alive world has zero (-inf) Stage-1 proposal density")
+    if bool(np.any(a2 & (~np.isfinite(lq22)))):
+        raise ValueError("Stage-2 alive world has zero (-inf) Stage-2 proposal density")
+    nt = n1 + n2
+    la1, la2 = math.log(float(n1) / float(nt)), math.log(float(n2) / float(nt))
+    lga = np.concatenate((lg1, lg2))
+    q1a, q2a = np.concatenate((lq11, lq12)), np.concatenate((lq21, lq22))
+    f1, f2 = np.isfinite(q1a), np.isfinite(q2a)
+    t1 = np.where(f1, la1 + np.where(f1, q1a, 0.0), -_INF)
+    t2 = np.where(f2, la2 + np.where(f2, q2a, 0.0), -_INF)
+    lq_mix, aa = _logaddexp_pair(t1, t2), np.isfinite(lga)
+    if not bool(np.any(aa)) or bool(np.any(aa & (~np.isfinite(lq_mix)))):
+        raise ValueError("MIS pool has zero alive worlds or zero mixture proposal on alive world")
+    lw, lw1 = _safe_sub(lga, lq_mix, aa), _safe_sub(lg1, lq11, a1)
+    w1, e1, s1 = _softmax_ess(lw1)
+    wc, ec, sc = _softmax_ess(lw)
+    lz1 = (s1 - math.log(float(n1))) if math.isfinite(s1) else -_INF
+    lzc, gain = sc - math.log(float(nt)), (ec / e1) if e1 > 0.0 else _INF
+    m1, m2 = float(np.sum(wc[:n1])), float(np.sum(wc[n1:]))
+    return TwoStageBalanceMisResult(lq_mix, lw, wc, w1, e1, ec, gain, lz1, lzc, m1, m2)
+
+
+class WasteFreeSmcPoolResult(NamedTuple):
+    log_inc_weights: np.ndarray
+    weights: np.ndarray
+    anc_weights: np.ndarray
+    chain_weights: np.ndarray
+    ess_pool: float
+    ess_ancestors: float
+    log_z_inc: float
+    log_z_total: float
+
+
+def score_waste_free_smc_pool_np(
+    log_gamma: np.ndarray,
+    log_pi_rejuv: np.ndarray,
+    *,
+    n_ancestors: int | None = None,
+    anc_weights: np.ndarray | None = None,
+    log_z_rejuv: float = 0.0,
+) -> WasteFreeSmcPoolResult:
+    """Reweight a Waste-Free SMC pool via exact incremental potential log_gamma - log_pi_rejuv."""
+    lg = _arr_f64(log_gamma, "log_gamma", (1, 2))
+    lpi = _arr_f64(log_pi_rejuv, "log_pi_rejuv", (1, 2))
+    if lg.shape != lpi.shape:
+        raise ValueError(f"log_gamma shape {lg.shape} != log_pi_rejuv shape {lpi.shape}")
+    lzr = _chk_f(log_z_rejuv, "log_z_rejuv")
+    aw = None if anc_weights is None else _val_prob(anc_weights, "anc_weights")
+    nt = int(lg.size)
+    if lg.ndim == 2:
+        mc, pl = int(lg.shape[0]), int(lg.shape[1])
+        if n_ancestors is not None and _chk_int(n_ancestors, "n_ancestors", 1) != mc:
+            raise ValueError(f"n_ancestors={n_ancestors} != log_gamma.shape[0]={mc}")
+    else:
+        d_mc = int(aw.size) if aw is not None else nt
+        mc = d_mc if n_ancestors is None else _chk_int(n_ancestors, "n_ancestors", 1, nt)
+        if nt % mc != 0:
+            raise ValueError(f"Total pool size {nt} not divisible by n_ancestors={mc}")
+        pl = nt // mc
+    lg2, lpi2 = lg.reshape(mc, pl), lpi.reshape(mc, pl)
+    anc_w = np.full(mc, 1.0 / float(mc)) if aw is None else aw
+    if anc_w.shape != (mc,):
+        raise ValueError(f"anc_weights shape {anc_w.shape} != ({mc},)")
+    pa = anc_w > 0.0
+    log_aw = np.where(pa, np.log(np.where(pa, anc_w, 1.0)), -_INF)[:, None]
+    alive = np.isfinite(lg2)
+    if bool(np.any(alive & (~np.isfinite(lpi2)))):
+        raise ValueError("Positive target density where rejuvenation target is zero (-inf)")
+    inc2, fa = _safe_sub(lg2, lpi2, alive), np.isfinite(log_aw)
+    with np.errstate(over="ignore"):
+        lw2 = np.where(alive & fa, np.where(alive, inc2, 0.0) + np.where(fa, log_aw, 0.0), -_INF)
+    if not bool(np.any(np.isfinite(lw2))) or bool(np.any((alive & fa) & (~np.isfinite(lw2)))):
+        raise ValueError("Waste-Free SMC pool has zero alive weights or overflowed FP64")
+    wf, ess_p, lse = _softmax_ess(lw2.ravel())
+    w2 = wf.reshape(mc, pl)
+    cw = np.asarray(np.sum(w2, axis=1), dtype=np.float64)
+    ess_a, lz_i = min(float(mc), max(1.0, 1.0 / float(np.sum(cw * cw)))), lse - math.log(float(pl))
+    lz_tot = lzr + lz_i
+    if not math.isfinite(lz_tot):
+        raise ValueError("log_z_total overflowed FP64")
+    inc_o, w_o = inc2.reshape(lg.shape), w2.reshape(lg.shape)
+    return WasteFreeSmcPoolResult(inc_o, w_o, anc_w, cw, ess_p, ess_a, lz_i, lz_tot)

@@ -4,7 +4,11 @@ mod corpus;
 mod error;
 mod mjai;
 mod replay;
+// Frozen v7/v7.1 streamers live under `legacy/ffi/` but remain ffi children so they can
+// access ffi-private manifest and error helpers without widening internal visibility.
+#[path = "../legacy/ffi/stream_v7.rs"]
 mod stream_v7;
+#[path = "../legacy/ffi/stream_v71.rs"]
 mod stream_v71;
 mod stream_v72;
 #[cfg(test)]

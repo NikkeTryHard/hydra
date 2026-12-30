@@ -16,11 +16,13 @@ import sys
 import tokenize
 from pathlib import Path
 
-C_EXTS = frozenset({".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hh", ".hpp"})
+C_EXTS = frozenset({".c", ".cc", ".cpp", ".cu", ".cuh", ".h", ".hh", ".hpp", ".inc"})
 RS_EXTS = frozenset({".rs"})
 PY_EXTS = frozenset({".py"})
 SH_EXTS = frozenset({".sh", ".bash", ".slurm", ".cmake"})
-SKIP_DIRS = frozenset({".git", ".pixi", "build", "target", "vendor", "v7", "v7.1", "__pycache__"})
+SKIP_DIRS = frozenset(
+    {".git", ".pixi", "build", "target", "vendor", "v7", "v7.1", "v8", "__pycache__"}
+)
 SKIP_EXTS = frozenset(
     {".md", ".yml", ".yaml", ".json", ".txt", ".toml", ".npz", ".bin", ".lock", ".webp"}
 )

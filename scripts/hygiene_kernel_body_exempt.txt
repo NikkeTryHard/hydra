@@ -1,0 +1,7 @@
+# Single indivisible kernel bodies >600 lines (safety valve section 1.1.9).
+mahcu/cuda/aivat/v28_accumulate.cu  # single register-tuned aivat_v28_accumulate_extra8_kernel + launcher
+mahcu/cuda/fast/self_play_hot_kernel.cu  # single register-tuned self_play_hot_kernel + launcher
+mahcu/cuda/packet/packet_warp_kernel.cu  # single frozen packet_warp_kernel + launcher
+mahcu/cuda/packet_v71/core_kernel.cu  # single frozen packet_v71_core_kernel + launcher
+mahcu/cuda/packet_v72/public_wire_kernel.cu  # single register-tuned v72_wire_extend_public_kernel + launcher
+mahcu/cuda/packet_v73/cand_feat_kernel.cu  # single register-tuned v73_cand_feat_kernel + launcher

@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import math
-import os
 import subprocess
 import sys
 from pathlib import Path
@@ -322,21 +321,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.clearml_log and not args.json_out:
         raise ValueError("--clearml-log requires --json-out <path>")
 
-    # Configure TPU scoped VMEM BEFORE importing JAX so Mosaic Pallas kernels keep full VMEM.
-    cur_libtpu = os.environ.get("LIBTPU_INIT_ARGS", "")
-    if "xla_tpu_scoped_vmem_limit_kib" not in cur_libtpu:
-        os.environ["LIBTPU_INIT_ARGS"] = (
-            cur_libtpu + f" --xla_tpu_scoped_vmem_limit_kib={int(args.scoped_vmem_kib)}"
-        ).strip()
-    if os.environ.get("JAX_COMPILATION_CACHE_DIR"):
-        os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS", "0")
-        os.environ.setdefault("JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES", "-1")
-        os.environ.setdefault("JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES", "all")
-        os.environ.setdefault("JAX_COMPILATION_CACHE_MAX_SIZE", "4294967296")
-
     tpu_pkg_root = Path(__file__).resolve().parents[1]
     if str(tpu_pkg_root) not in sys.path:
         sys.path.insert(0, str(tpu_pkg_root))
+
+    # Configure TPU scoped VMEM BEFORE importing JAX so Mosaic Pallas kernels keep full VMEM.
+    from hydra3_tpu.runtime_env import configure_tpu_runtime_env, configure_xla_cache_env
+
+    configure_tpu_runtime_env(argv, default_scoped_vmem_kib=int(args.scoped_vmem_kib))
+    configure_xla_cache_env()
 
     from hydra3_tpu.ext.eval_ext_tpu import (
         ExtEvalConfig,

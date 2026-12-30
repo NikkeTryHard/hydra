@@ -8,7 +8,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-PY_PREFIXES = ("scripts/", "mahcu/tests/", "mahcu/bench/", "mahcu/tools/", "hydra3_tpu/")
+PY_PREFIXES = (
+    "scripts/",
+    "mahcu/tests/",
+    "mahcu/bench/",
+    "mahcu/tools/",
+    "hydra3_tpu/",
+    "hydra3_v8/",
+)
 PY_EXACT = frozenset({"tests/engine_parity.py", ".githooks/pre-commit"})
 TOML_EXACT = frozenset({"pyproject.toml", "native/bc/Cargo.toml", ".cargo/config.toml"})
 
@@ -66,6 +73,17 @@ def _require_tool(root: Path, name: str, *, allow_pixi: bool = True) -> str | No
 def main() -> int:
     root = _resolve_repo_root()
     rc = _run([sys.executable, str(root / "scripts" / "check_code_hygiene.py"), str(root)], root)
+    if rc != 0:
+        return rc
+    rc = _run(
+        [
+            sys.executable,
+            str(root / "scripts" / "check_phase11_clean.py"),
+            "--summary",
+            str(root),
+        ],
+        root,
+    )
     if rc != 0:
         return rc
 

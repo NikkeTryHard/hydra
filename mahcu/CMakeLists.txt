@@ -112,7 +112,14 @@ if(MAHCU_TIDY)
     set_target_properties(mahcu_rules PROPERTIES CXX_CLANG_TIDY "${MAHCU_CLANG_TIDY}")
 endif()
 
-add_executable(mahcu_selftest tests/test_core.cpp)
+add_executable(mahcu_selftest
+    tests/test_core_main.cpp
+    tests/test_core_basics.cpp
+    tests/test_core_rulesets.cpp
+    tests/test_core_wire_contracts.cpp
+    tests/test_core_stage2b_offer.cpp
+    tests/test_core_stage2b_plus.cpp
+)
 target_link_libraries(mahcu_selftest PRIVATE mahcu_rules)
 target_compile_options(mahcu_selftest PRIVATE ${MAHCU_WARNINGS})
 if(MAHCU_WERROR)

@@ -3,7 +3,7 @@
 #include <cmath>
 #include <cstdint>
 
-#include "hydra3/kernels/v8_belief_cd1.cuh"
+#include "hydra3/shared/cd1_belief.cuh"
 
 #if defined(__CUDACC__)
 #include "v8_ptx_guards.cuh"

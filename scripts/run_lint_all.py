@@ -29,9 +29,9 @@ class CheckSpec:
 
 
 def _find_shell_scripts() -> list[str]:
-    """Match `find scripts hydra3_tpu -maxdepth 3 ( -name *.sh -o -name *.slurm )`."""
+    """Match `find scripts hydra3_tpu legacy -maxdepth 3 ( -name *.sh -o -name *.slurm )`."""
     found: list[str] = []
-    for rel_root in ("scripts", "hydra3_tpu"):
+    for rel_root in ("scripts", "hydra3_tpu", "legacy"):
         root = REPO_ROOT / rel_root
         if not root.is_dir():
             continue
@@ -172,6 +172,7 @@ def _build_checks() -> list[CheckSpec]:
             ["cargo", "fmt", "--manifest-path", RUST_MANIFEST, "--", "--check"],
         ),
         CheckSpec("hygiene", [py, "scripts/check_code_hygiene.py"]),
+        CheckSpec("phase11-clean", [py, "scripts/check_phase11_clean.py", "--summary"]),
         CheckSpec(
             "lint",
             [
@@ -185,6 +186,7 @@ def _build_checks() -> list[CheckSpec]:
                 "mahcu/bench",
                 "mahcu/tools",
                 "hydra3_tpu",
+                "hydra3_v8",
                 ".githooks/pre-commit",
             ],
         ),
@@ -202,6 +204,7 @@ def _build_checks() -> list[CheckSpec]:
                 "mahcu/bench",
                 "mahcu/tools",
                 "hydra3_tpu",
+                "hydra3_v8",
                 ".githooks/pre-commit",
             ],
         ),
@@ -210,7 +213,7 @@ def _build_checks() -> list[CheckSpec]:
             "lint-toml",
             ["taplo", "check", "pyproject.toml", RUST_MANIFEST, ".cargo/config.toml"],
         ),
-        CheckSpec("test-scripts", [py, "-m", "pytest", "-q", "scripts/cluster"]),
+        CheckSpec("test-scripts", [py, "-m", "pytest", "-q", "scripts/cluster", "legacy/cluster"]),
     ]
 
 
