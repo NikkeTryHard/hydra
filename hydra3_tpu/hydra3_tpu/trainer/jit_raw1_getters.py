@@ -45,6 +45,8 @@ from .packets import (
 from .raw_unpack_k_views import (
     _flat_raw_k_split_bounds,
     _flat_raw_k_v73_bf16_bounds,
+    _unpack_bf16_col16_steps,
+    _unpack_desc_bk_from_u32_flat,
 )
 from .raw_unpack_split import (
     _unpack_flat_raw1_actor_packed_split_bf16,
@@ -240,6 +242,13 @@ class _JitRaw1GettersMixin:
         has_ext, s_ext, n_ext_bf, has_cf, s_cf, n_cf_bf = _flat_raw_k_v73_bf16_bounds(
             slices_frozen, Bc
         )
+        pkts_s = pack_out_s[0]
+        if not has_ext and pkts_s.tok_ext_bf16 is not None:
+            pkts_s = pkts_s._replace(tok_ext_bf16=None)
+        if not has_cf and pkts_s.cand_feat_bf16 is not None:
+            pkts_s = pkts_s._replace(cand_feat_bf16=None)
+        if pkts_s is not pack_out_s[0]:
+            pack_out_s = (pkts_s,) + pack_out_s[1:]
         s_tok_bf = s_tok * 2
         s_priv_bf = s_priv * 2
         s_ext_bf = s_ext * 2
@@ -303,32 +312,42 @@ class _JitRaw1GettersMixin:
             priv_bf: jax.Array | None = (
                 None
                 if skip_priv
-                else jnp.stack(
-                    [
-                        g[s_priv_bf : s_priv_bf + n_priv_bf].reshape(Bc, 39, PRIV_EXTRA_COLS)
-                        for g in flat_bf16_steps
-                    ],
-                    axis=0,
-                ).reshape(n_grp_total, B_micro, 39, PRIV_EXTRA_COLS)
+                else _unpack_bf16_col16_steps(
+                    flat_bf16_steps,
+                    s_priv_bf,
+                    n_priv_bf,
+                    n_grp_total,
+                    B_micro,
+                    39,
+                    PRIV_EXTRA_COLS,
+                )
             )
-            tok_ext_bf: jax.Array | None = None
-            cand_feat_bf: jax.Array | None = None
-            if has_ext:
-                tok_ext_bf = jnp.stack(
-                    [
-                        g[s_ext_bf : s_ext_bf + n_ext_bf].reshape(Bc, 39, TOK_EXT_COLS_V73)
-                        for g in flat_bf16_steps
-                    ],
-                    axis=0,
-                ).reshape(n_grp_total, B_micro, 39, TOK_EXT_COLS_V73)
-            if has_cf:
-                cand_feat_bf = jnp.stack(
-                    [
-                        g[s_cf_bf : s_cf_bf + n_cf_bf].reshape(Bc, 32, CAND_FEAT_COLS_V73)
-                        for g in flat_bf16_steps
-                    ],
-                    axis=0,
-                ).reshape(n_grp_total, B_micro, 32, CAND_FEAT_COLS_V73)
+            tok_ext_bf: jax.Array | None = (
+                _unpack_bf16_col16_steps(
+                    flat_bf16_steps,
+                    s_ext_bf,
+                    n_ext_bf,
+                    n_grp_total,
+                    B_micro,
+                    39,
+                    TOK_EXT_COLS_V73,
+                )
+                if has_ext
+                else None
+            )
+            cand_feat_bf: jax.Array | None = (
+                _unpack_bf16_col16_steps(
+                    flat_bf16_steps,
+                    s_cf_bf,
+                    n_cf_bf,
+                    n_grp_total,
+                    B_micro,
+                    32,
+                    CAND_FEAT_COLS_V73,
+                )
+                if has_cf
+                else None
+            )
 
             tail_all = jnp.stack(flat_tail_steps, axis=0)
             tok_tile_u32: jax.Array | None = (
@@ -344,9 +363,9 @@ class _JitRaw1GettersMixin:
             event_lens = lax.bitcast_convert_type(tail_all[:, s_el : s_el + Bc], jnp.int32).reshape(
                 n_grp_total, B_micro
             )
-            desc_bk = lax.bitcast_convert_type(
-                tail_all[:, s_dbk : s_dbk + (Bc * 32 * 16) // 4], jnp.int8
-            ).reshape(n_grp_total, B_micro, 32, 16)
+            desc_bk = _unpack_desc_bk_from_u32_flat(
+                tail_all[:, s_dbk : s_dbk + (Bc * 32 * 16) // 4], n_grp_total, B_micro
+            )
             legal_counts = lax.bitcast_convert_type(
                 tail_all[:, s_lc : s_lc + Bc], jnp.int32
             ).reshape(n_grp_total, B_micro)
@@ -421,6 +440,8 @@ class _JitRaw1GettersMixin:
         ring_pkts_s = base_pkts_s if keep_priv else base_pkts_s._replace(priv_extra_bf16=None)
         if not eff_ext and ring_pkts_s.tok_ext_bf16 is not None:
             ring_pkts_s = ring_pkts_s._replace(tok_ext_bf16=None)
+        if not eff_cf and ring_pkts_s.cand_feat_bf16 is not None:
+            ring_pkts_s = ring_pkts_s._replace(cand_feat_bf16=None)
 
         @jax.jit(out_shardings=(ring_pkts_s, None, None))
         def _alloc_raw1_ring_fn() -> tuple[PackedRolloutGroup, jax.Array, jax.Array]:

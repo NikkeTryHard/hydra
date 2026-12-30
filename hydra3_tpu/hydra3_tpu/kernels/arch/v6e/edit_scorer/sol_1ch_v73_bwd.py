@@ -9,122 +9,22 @@ from jax import lax
 from hydra3_tpu.kernels import make_tpu_compiler_params, pl, pltpu
 from hydra3_tpu.kernels.arch.v6e.edit_scorer.common import (
     _CAND_FEAT_COLS,
-    _fast_sigmoid_tanh,
     _make_sg_block_masks_8,
 )
 from hydra3_tpu.kernels.arch.v6e.edit_scorer.sol_1ch_common import (
     _G_SUB_SB,
     _K_HALF,
     _R_DESC_HALF,
-    _sum8,
 )
+from hydra3_tpu.kernels.arch.v6e.edit_scorer.sol_1ch_v73_chosen import _run_l2_and_l1_bwd_half_v73
 from hydra3_tpu.kernels.arch.v6e.edit_scorer.sol_1ch_v73_common import (
     _accum_dsh_and_dbsc_f32_v73,
     _build_tpe_with_sg_and_sh37_v73,
     _decode_half_compact_sb_v73,
     _expand_half_with_shared37_into_mboth,
     _extract_sg_and_zero_dead_v73,
-    _sum_sublanes_8,
 )
 from hydra3_tpu.kernels.arch.v6e.edit_scorer.sol_1ch_v73_fwd import _run_l1_half_fwd_v73
-
-
-def _run_l2_and_l1_bwd_half_v73(
-    h1_t_ref,
-    aux_ref,
-    rstd_8_ref,
-    ah_col_buf,
-    dy_8xnc_ref,
-    mid_t_buf,
-    dv_t_buf,
-    dh1_t_buf,
-    da_buf,
-    wmid_ref,
-    bmid_t_ref,
-    wout_t_ref,
-    dwmid_acc,
-    dbmid_t_acc,
-    dwout_t_acc,
-    *,
-    n_cand_half: int,
-    W: int,
-    pre_rmsnorm: bool,
-    fp32_head: bool,
-) -> None:
-    """Layer-2 FWD+BWD + optional FP32 head & lane-local Pre-RMSNorm L1 BWD -> `da_buf` bf16."""
-    dot_kw = {"preferred_element_type": jnp.float32}
-    h1_t_v = h1_t_ref[...]
-    mid_t_buf[...] = lax.dot_general(
-        wmid_ref[...], h1_t_v, (((1,), (0,)), ((), ())), **dot_kw
-    ).astype(jnp.bfloat16)
-
-    for c0 in range(0, n_cand_half, 128):
-        dy_8 = dy_8xnc_ref[:, c0 : c0 + 128]
-        dy_64 = jnp.concatenate([dy_8] * 8, axis=0)
-        for w0 in range(0, W, 64):
-            v64 = (
-                mid_t_buf[w0 : w0 + 64, c0 : c0 + 128].astype(jnp.float32)
-                + h1_t_ref[w0 : w0 + 64, c0 : c0 + 128].astype(jnp.float32)
-                + bmid_t_ref[w0 : w0 + 64, :]
-            )
-            sig = _fast_sigmoid_tanh(v64)
-            h2_f = v64 * sig
-            dsilu_v = sig * (1.0 + v64 * (1.0 - sig))
-            if not fp32_head:
-                h2_f = h2_f.astype(jnp.bfloat16).astype(jnp.float32)
-                dsilu_v = dsilu_v.astype(jnp.bfloat16).astype(jnp.float32)
-            dwout_t_acc[w0 : w0 + 64, :] = dwout_t_acc[w0 : w0 + 64, :] + h2_f * dy_64
-            dv_64 = (dy_64 * wout_t_ref[w0 : w0 + 64, :]) * dsilu_v
-            dbmid_t_acc[w0 : w0 + 64, :] = dbmid_t_acc[w0 : w0 + 64, :] + dv_64
-            dv_t_buf[w0 : w0 + 64, c0 : c0 + 128] = dv_64.astype(jnp.bfloat16)
-
-    dwmid_acc[...] = dwmid_acc[...] + lax.dot_general(
-        dv_t_buf[...], h1_t_v, (((1,), (1,)), ((), ())), **dot_kw
-    )
-    dh1_t_buf[...] = lax.dot_general(
-        wmid_ref[...], dv_t_buf[...], (((0,), (0,)), ((), ())), **dot_kw
-    )
-
-    if pre_rmsnorm:
-        inv_w = jnp.float32(1.0 / float(W))
-        for c0 in range(0, n_cand_half, 128):
-            for w0 in range(0, W, 128):
-                ah_col_buf[w0 : w0 + 128, :] = jnp.swapaxes(
-                    aux_ref[c0 : c0 + 128, w0 : w0 + 128], 0, 1
-                )
-            dot_8 = jnp.zeros((8, 128), dtype=jnp.float32)
-            for w0 in range(0, W, 64):
-                dh1_64 = dh1_t_buf[w0 : w0 + 64, c0 : c0 + 128] + dv_t_buf[
-                    w0 : w0 + 64, c0 : c0 + 128
-                ].astype(jnp.float32)
-                ah_64 = ah_col_buf[w0 : w0 + 64, :].astype(jnp.float32)
-                sig_ah = _fast_sigmoid_tanh(ah_64)
-                dah_64 = dh1_64 * (sig_ah * (1.0 + ah_64 * (1.0 - sig_ah)))
-                dh1_t_buf[w0 : w0 + 64, c0 : c0 + 128] = dah_64
-                dot_8 = dot_8 + _sum8(dah_64 * ah_64)
-            cbar_8 = _sum_sublanes_8(dot_8) * inv_w
-            cbar_64 = jnp.concatenate([cbar_8] * 8, axis=0)
-            rstd_8 = rstd_8_ref[:, c0 : c0 + 128]
-            rstd_64 = jnp.concatenate([rstd_8] * 8, axis=0)
-            for w0 in range(0, W, 64):
-                dah_64 = dh1_t_buf[w0 : w0 + 64, c0 : c0 + 128]
-                ah_64 = ah_col_buf[w0 : w0 + 64, :].astype(jnp.float32)
-                da_64 = rstd_64 * (dah_64 - ah_64 * cbar_64)
-                dv_t_buf[w0 : w0 + 64, c0 : c0 + 128] = da_64.astype(jnp.bfloat16)
-            for w0 in range(0, W, 128):
-                da_buf[c0 : c0 + 128, w0 : w0 + 128] = jnp.swapaxes(
-                    dv_t_buf[w0 : w0 + 128, c0 : c0 + 128], 0, 1
-                )
-    else:
-        for r0 in range(0, n_cand_half, 128):
-            for c0 in range(0, W, 128):
-                dh1_128 = dh1_t_buf[c0 : c0 + 128, r0 : r0 + 128] + dv_t_buf[
-                    c0 : c0 + 128, r0 : r0 + 128
-                ].astype(jnp.float32)
-                dh1_t_128 = jnp.swapaxes(dh1_128, 0, 1)
-                da_buf[r0 : r0 + 128, c0 : c0 + 128] = (
-                    dh1_t_128 * aux_ref[r0 : r0 + 128, c0 : c0 + 128].astype(jnp.float32)
-                ).astype(jnp.bfloat16)
 
 
 def _edit_scorer_actor1ch_sol_v73_bwd_pallas(
@@ -153,12 +53,15 @@ def _edit_scorer_actor1ch_sol_v73_bwd_pallas(
     cf_lo: jax.Array | None = None,
     cf_hi: jax.Array | None = None,
     w_cf_t: jax.Array | None = None,
+    ch_idx_pad: jax.Array | None = None,
+    d_chosen_mid: jax.Array | None = None,
     interpret: bool = False,
 ) -> tuple[jax.Array, ...]:
     sb_tile = 2 * n_sub
     n_sb, _, W = enc_sb.shape
     n_tiles = n_sb // sb_tile
-    n_cand_half = n_sub * _G_SUB_SB * _K_HALF
+    bg = n_sub * _G_SUB_SB
+    n_cand_half = bg * _K_HALF
     n_tok = sb_tile * 128
     n_sg = sb_tile * 24
     w_sg_rows = 3 * W if has_v73 else 2 * W
@@ -167,6 +70,15 @@ def _edit_scorer_actor1ch_sol_v73_bwd_pallas(
         assert rstd_lo_8 is not None
     if has_v73:
         assert cf_lo is not None and cf_hi is not None and w_cf_t is not None
+    has_chosen = (ch_idx_pad is not None) or (d_chosen_mid is not None)
+    if has_chosen:
+        assert ch_idx_pad is not None and d_chosen_mid is not None
+        assert ch_idx_pad.shape == (n_tiles, bg, 128), (
+            f"ch_idx_pad {ch_idx_pad.shape} != {(n_tiles, bg, 128)}"
+        )
+        assert d_chosen_mid.shape == (n_tiles, bg, W), (
+            f"d_chosen_mid {d_chosen_mid.shape} != {(n_tiles, bg, W)}"
+        )
 
     def _kernel(*args):
         (
@@ -194,6 +106,11 @@ def _edit_scorer_actor1ch_sol_v73_bwd_pallas(
             pos += 3
         else:
             cf_lo_ref = cf_hi_ref = wcf_t_ref = None
+        if has_chosen:
+            ch_idx_ref, d_ch_ref = args[pos], args[pos + 1]
+            pos += 2
+        else:
+            ch_idx_ref = d_ch_ref = None
 
         (
             denc_out,
@@ -324,6 +241,9 @@ def _edit_scorer_actor1ch_sol_v73_bwd_pallas(
                 W=W,
                 pre_rmsnorm=pre_rmsnorm,
                 fp32_head=fp32_head,
+                ch_idx_ref=ch_idx_ref,
+                d_ch_ref=d_ch_ref,
+                half_off=16,
             )
             if has_v73:
                 dwcf_t_acc[...] = dwcf_t_acc[...] + lax.dot_general(
@@ -364,6 +284,9 @@ def _edit_scorer_actor1ch_sol_v73_bwd_pallas(
             W=W,
             pre_rmsnorm=pre_rmsnorm,
             fp32_head=fp32_head,
+            ch_idx_ref=ch_idx_ref,
+            d_ch_ref=d_ch_ref,
+            half_off=0,
         )
         if has_v73:
             dwcf_t_acc[...] = dwcf_t_acc[...] + lax.dot_general(
@@ -517,6 +440,14 @@ def _edit_scorer_actor1ch_sol_v73_bwd_pallas(
             ]
         )
         in_args.extend([cf_lo, cf_hi, w_cf_t])
+    if has_chosen:
+        in_specs.extend(
+            [
+                pl.BlockSpec((None, bg, 128), lambda bi: (bi, 0, 0)),
+                pl.BlockSpec((None, bg, W), lambda bi: (bi, 0, 0)),
+            ]
+        )
+        in_args.extend([ch_idx_pad, d_chosen_mid])
 
     out_shapes: list[Any] = [
         jax.ShapeDtypeStruct((n_sb, 128, W), jnp.bfloat16),
@@ -579,10 +510,11 @@ def _edit_scorer_actor1ch_sol_v73_bwd_pallas(
             ]
         )
 
+    ch_sfx = "_ch" if has_chosen else ""
     interp_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
     return pl.pallas_call(
         _kernel,
-        name=f"hydra_es_sol1ch_v73_bwd_s{n_sub}",
+        name=f"hydra_es_sol1ch_v73_bwd_s{n_sub}{ch_sfx}",
         out_shape=tuple(out_shapes),
         grid=(n_tiles,),
         in_specs=in_specs,

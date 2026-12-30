@@ -74,35 +74,40 @@ def test_5_offline_tpu_v6e_mlir_exports() -> None:
         with jax.sharding.use_abstract_mesh(mesh):
             return export.export(jax.jit(_fn), platforms=("tpu",))(x_s, sw).mlir_module()
 
-    # Rollout exports: B=512 (176 -> Dual-1024), B=2048 (688 -> Dual-1024), B=256 (88 -> Dual-512),
-    # and HYDRA3_FWD_DUAL1024=0 (176 -> Dual-512)
-    for n_sb, d1024, expect_2048 in (
-        (176, True, True),
-        (688, True, True),
-        (88, True, False),
-        (176, False, False),
-    ):
-        m = _export_ro("5m_clean", n_sb, d1024)
-        assert "stablehlo.custom_call @tpu_custom_call" in m
-        assert "hydra_rollout_noar_d6_1x6" in m
-        assert ("2048x256" in m) == expect_2048, (
-            f"RO 5m_clean n_sb={n_sb} d1024={d1024}: expect_2048={expect_2048}"
-        )
+    # Rollout exports: 5m_clean & fast12m B=512 (176 -> Dual-1024), B=2048 (688 -> Dual-1024),
+    # B=256 (88 -> Dual-512), and HYDRA3_FWD_DUAL1024=0 (176 -> Dual-512)
+    for preset, width in (("5m_clean", 256), ("fast12m", 384)):
+        for n_sb, d1024, expect_2048 in (
+            (176, True, True),
+            (688, True, True),
+            (88, True, False),
+            (176, False, False),
+        ):
+            m = _export_ro(preset, n_sb, d1024)
+            assert "stablehlo.custom_call @tpu_custom_call" in m
+            assert "hydra_rollout_noar_d6_1x6" in m
+            d1024_tag = f"{n_sb // 16}x2048x{width}xbf16"
+            d512_tag = f"{n_sb // 8}x1024x{width}xbf16"
+            assert (d1024_tag in m) == expect_2048 and (d512_tag in m) == (not expect_2048), (
+                f"RO {preset} n_sb={n_sb} d1024={d1024}: expect_2048={expect_2048}"
+            )
 
-    # BVT exports: B=2048 (n_sb=688) W=256 Dual-1024 & Dual-512, plus W=384 fast12m fallback
+    # BVT exports: B=2048 (n_sb=688) W=256 Dual-1024 & Dual-512, plus W=384 fast12m 1x6L + 3x2L BWD
     m_tr_1024 = _export_tr("5m_clean", 688, True)
-    assert "hydra_bvt_noar_d6_1x6_fwd" in m_tr_1024 and "2048x256" in m_tr_1024
+    assert "hydra_bvt_noar_d6_1x6_fwd" in m_tr_1024 and "43x2048x256xbf16" in m_tr_1024
     assert "hydra_bvt_noar_d6_2x3_s0_dual512_bwd" in m_tr_1024
     assert "hydra_bvt_noar_d6_2x3_s1_dual512_bwd" in m_tr_1024
 
     m_tr_512 = _export_tr("5m_clean", 688, False)
-    assert "hydra_bvt_noar_d6_1x6_fwd" in m_tr_512 and "2048x256" not in m_tr_512
+    assert "hydra_bvt_noar_d6_1x6_fwd" in m_tr_512 and "43x2048x256xbf16" not in m_tr_512
+    assert "86x1024x256xbf16" in m_tr_512
     assert "hydra_bvt_noar_d6_2x3_s0_dual512_bwd" in m_tr_512
 
     m_tr_w384 = _export_tr("fast12m", 688, True)
+    assert "hydra_bvt_noar_d6_1x6_fwd" in m_tr_w384
+    assert "86x1024x384xbf16" in m_tr_w384 and "43x2048x384xbf16" not in m_tr_w384
     for stg in range(3):
-        assert f"hydra_bvt_noar_d6_s{stg}_fwd" in m_tr_w384
-        assert f"hydra_bvt_noar_d6_s{stg}_bwd" in m_tr_w384
+        assert f"hydra_bvt_noar_d6_s{stg}_dual512_bwd" in m_tr_w384
 
     print(
         f"[PASS] Test 5: Offline TPU v6 lite MLIR exports "

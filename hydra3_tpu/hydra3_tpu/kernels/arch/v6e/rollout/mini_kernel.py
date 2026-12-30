@@ -8,9 +8,9 @@ from typing import TYPE_CHECKING, Any
 
 import jax
 import jax.numpy as jnp
-from jax import lax
 
 from hydra3_tpu.kernels import make_tpu_compiler_params, pl, pltpu
+from hydra3_tpu.kernels.arch.v6e.rollout import mini_schedule as _ms
 from hydra3_tpu.kernels.arch.v6e.rollout.mini_vh_epilogue import (
     StackedMiniValueHeadWeights,
     _attn_gate_p,
@@ -18,14 +18,14 @@ from hydra3_tpu.kernels.arch.v6e.rollout.mini_vh_epilogue import (
     _attn_qkt_p,
     _attn_qkv_prep_p,
     _attn_soft_p,
-    _eval_vh_cohort,
+    _eval_pma_cohort,
     _init_paired_2sb_zeros,
     _NoArRolloutCohort,
-    _res_add_and_rpa_cohort,
     _rmsnorm_fwd_cohort,
     _swiglu_cohort,
     _transpose_entry_cohort,
 )
+from hydra3_tpu.kernels.attn_s39_packed import _LOG2E
 
 if TYPE_CHECKING:
     from hydra3_tpu.kernels.arch.v6e.rollout.mini_op import StackedMiniNoArRolloutWeights
@@ -56,7 +56,7 @@ def _stage_rollout_noar_pallas(
 
     Exact explicit VMEM (`5m_clean` `W=256, F=512, H=4, D=6, 1x6L`, 1-pair attention scratch):
     - Dual-1024 (`sb_c=8, m_c=1024, m_tile=2048`): `30.44 MiB` (`11.31` w + `15.12` scr + `4.00` io2x)
-    - Dual-1024 + fused ValueHead (`vh_w != None`): `27.39 MiB` (`-3.05 MiB` net; `0` `enc_sb` HBM!)
+    - Dual-1024 + fused PMA-4 (`vh_w != None`): `28.70 MiB` (`52.55 MiB` at `fast12m W=384`; `0` `enc_sb` HBM!)
     - Dual-512  (`sb_c=4, m_c=512,  m_tile=1024`): `20.88 MiB` (`11.31` w + `7.56`  scr + `2.00` io2x)
     """
     assert depth in (2, 4, 6) and stage_depth in (2, depth) and depth % stage_depth == 0
@@ -68,7 +68,7 @@ def _stage_rollout_noar_pallas(
     n_pairs = H // 2
     n_coh = 2 if dual else 1
     use_vh = bool(is_last and (vh_w is not None))
-    n_r_coh = n_pairs_sb * 8
+    pma_rows_coh = n_pairs_sb * 32
 
     if stage_idx == 0:
         x_tiled = stage_inputs[0]
@@ -78,54 +78,12 @@ def _stage_rollout_noar_pallas(
     assert H % 2 == 0, f"Expected even heads H for dual-head pairing, got H={H}"
     assert W == H * 64, f"Expected head_dim == 64 (W == H * 64), got W={W}, H={H}"
     big_w = max(2 * F, 4 * W)
-    inv_sqrt_w_py = float(1.0 / math.sqrt(float(W)))
+    inv_sqrt_w_log2_py = float(_LOG2E / math.sqrt(float(W)))
 
-    def _mxu_wqgkv(c: _NoArRolloutCohort, wqgkv_r, l_loc: int) -> None:
-        c.big_t[0 : 4 * W, :] = lax.dot_general(
-            wqgkv_r[l_loc, :, :],
-            c.ln_t[...],
-            (((1,), (0,)), ((), ())),
-            preferred_element_type=jnp.float32,
-        ).astype(jnp.bfloat16)
-
-    def _mxu_wo(c: _NoArRolloutCohort, wo_r, l_loc: int, *, compute_rpa: bool = True) -> None:
-        skip_src = c.h_in_t if l_loc == 0 else c.h_t
-        proj = lax.dot_general(
-            wo_r[l_loc, :, :],
-            c.ag_t[...],
-            (((1,), (0,)), ((), ())),
-            preferred_element_type=jnp.float32,
-        )
-        _res_add_and_rpa_cohort(
-            skip_src, proj, c.h_t, c.rpa_buf, W=W, sb_c=sb_c, eps=eps, compute_rpa=compute_rpa
-        )
-
-    def _mxu_wgu(c: _NoArRolloutCohort, wgu_r, l_loc: int) -> None:
-        c.big_t[0 : 2 * F, :] = lax.dot_general(
-            wgu_r[l_loc, :, :],
-            c.ln_t[...],
-            (((1,), (0,)), ((), ())),
-            preferred_element_type=jnp.float32,
-        ).astype(jnp.bfloat16)
-
-    def _mxu_wdn(
-        c: _NoArRolloutCohort,
-        wdn_r,
-        l_loc: int,
-        dst_is_stage_out: bool,
-        *,
-        compute_rpa: bool,
-    ) -> None:
-        dst = c.h_out_t if dst_is_stage_out else c.h_t
-        proj = lax.dot_general(
-            wdn_r[l_loc, :, :],
-            c.act_t[...],
-            (((1,), (0,)), ((), ())),
-            preferred_element_type=jnp.float32,
-        )
-        _res_add_and_rpa_cohort(
-            c.h_t, proj, dst, c.rpa_buf, W=W, sb_c=sb_c, eps=eps, compute_rpa=compute_rpa
-        )
+    _mxu_wqgkv = partial(_ms._mxu_wqgkv, W=W)
+    _mxu_wo = partial(_ms._mxu_wo, W=W, sb_c=sb_c, eps=eps)
+    _mxu_wgu = partial(_ms._mxu_wgu, F=F)
+    _mxu_wdn = partial(_ms._mxu_wdn, W=W, sb_c=sb_c, eps=eps)
 
     def _kernel(*args):
         pos = 0
@@ -152,20 +110,10 @@ def _stage_rollout_noar_pallas(
         else:
             gfin_t_r = None
         if use_vh:
-            (
-                vh_seeds_r,
-                vh_win_r,
-                vh_bin_r,
-                vh_wsb1_r,
-                vh_wsb2_r,
-                vh_whead_r,
-                vh_bhead_r,
-                vh_alpha_r,
-            ) = args[pos : pos + 8]
-            pos += 8
+            vh_seeds_r = args[pos]
+            pos += 1
         else:
-            vh_seeds_r = vh_win_r = vh_bin_r = vh_wsb1_r = None
-            vh_wsb2_r = vh_whead_r = vh_bhead_r = vh_alpha_r = None
+            vh_seeds_r = None
 
         # 3. Stage outputs
         if is_last:
@@ -204,33 +152,18 @@ def _stage_rollout_noar_pallas(
                     row_off=ci * m_c,
                 )
             )
-        if use_vh:
-            vh_p_buf, vh_h0_buf = args[pos : pos + 2]
-            pos += 2
-        else:
-            vh_p_buf = vh_h0_buf = None
         assert pos == len(args)
 
-        _eval_vh = partial(
-            _eval_vh_cohort,
+        _eval_pma = partial(
+            _eval_pma_cohort,
             y_ref=y_ref,
             gfin_t_r=gfin_t_r,
             vh_seeds_r=vh_seeds_r,
-            vh_win_r=vh_win_r,
-            vh_bin_r=vh_bin_r,
-            vh_wsb1_r=vh_wsb1_r,
-            vh_wsb2_r=vh_wsb2_r,
-            vh_whead_r=vh_whead_r,
-            vh_bhead_r=vh_bhead_r,
-            vh_alpha_r=vh_alpha_r,
-            vh_p_buf=vh_p_buf,
-            vh_h0_buf=vh_h0_buf,
             W=W,
             sb_c=sb_c,
             eps=eps,
             n_pairs_sb=n_pairs_sb,
-            n_r_coh=n_r_coh,
-            inv_sqrt_w_py=inv_sqrt_w_py,
+            inv_sqrt_w_log2_py=inv_sqrt_w_log2_py,
         )
 
         @pl.when(pl.program_id(0) == 0)
@@ -287,7 +220,7 @@ def _stage_rollout_noar_pallas(
                     compute_rpa=(has_next or is_last),
                 )
             if use_vh:
-                _eval_vh(c, 0)
+                _eval_pma(c, 0)
             elif is_last:
                 _rmsnorm_fwd_cohort(
                     c.h_t,
@@ -306,6 +239,7 @@ def _stage_rollout_noar_pallas(
 
         # Phase-Shifted (`ATTN(A) || FFN(B)`) Base-Pointer-Disjoint Ping-Pong Schedule
         ca, cb = cohorts[0], cohorts[1]
+        layer_refs = (wqgkv_r, wo_r, wgu_r, wdn_r, gpa_t_r, gqt_r, gkt_r, gpf_t_r, bht_r)
 
         def _phase_ffn_attn(
             c_ffn: _NoArRolloutCohort,
@@ -316,6 +250,23 @@ def _stage_rollout_noar_pallas(
             advance_ffn_next: bool,
         ) -> None:
             dst_out = dst_out_last if (l_ffn == stage_depth - 1) else False
+            if n_pairs == 3:
+                _ms._rollout_phase_ffn_attn_n_pairs_3(
+                    c_ffn,
+                    c_attn,
+                    l_ffn,
+                    l_attn,
+                    layer_refs,
+                    dst_out=dst_out,
+                    advance_ffn_next=advance_ffn_next,
+                    is_last=is_last,
+                    W=W,
+                    F=F,
+                    sb_c=sb_c,
+                    n_pairs_sb=n_pairs_sb,
+                    eps=eps,
+                )
+                return
             _rmsnorm_fwd_cohort(
                 c_ffn.h_t,
                 gpf_t_r,
@@ -362,41 +313,54 @@ def _stage_rollout_noar_pallas(
             _mxu_wo(c_attn, wo_r, l_attn, compute_rpa=True)
 
         # Prologue: establish half-layer phase shift (`ca` finishes L0 ATTN; `cb` preps L0 wqgkv)
-        if stage_idx == 0:
-            _transpose_entry_cohort(x_ref, ca.h_t, W=W, sb_c=sb_c, row_off=ca.row_off)
-        _rmsnorm_fwd_cohort(
-            ca.h_in_t,
-            gpa_t_r,
-            0,
-            ca.ln_t,
-            W=W,
-            sb_c=sb_c,
-            eps=eps,
-            rpa_buf=ca.rpa_buf,
-            use_precomputed_rpa=False,
-        )
-        _mxu_wqgkv(ca, wqgkv_r, 0)
-        if stage_idx == 0:
-            _transpose_entry_cohort(x_ref, cb.h_t, W=W, sb_c=sb_c, row_off=cb.row_off)
-        _rmsnorm_fwd_cohort(
-            cb.h_in_t,
-            gpa_t_r,
-            0,
-            cb.ln_t,
-            W=W,
-            sb_c=sb_c,
-            eps=eps,
-            rpa_buf=cb.rpa_buf,
-            use_precomputed_rpa=False,
-        )
-        _mxu_wqgkv(cb, wqgkv_r, 0)
-        for p in range(n_pairs):
-            _attn_qkv_prep_p(ca, gqt_r, gkt_r, 0, p, W=W, n_pairs_sb=n_pairs_sb, eps=eps)
-            _attn_qkt_p(ca, n_pairs_sb=n_pairs_sb)
-            _attn_soft_p(ca, bht_r, 0, p, n_pairs_sb=n_pairs_sb)
-            _attn_pv_p(ca, n_pairs_sb=n_pairs_sb)
-            _attn_gate_p(ca, p, W=W, n_pairs_sb=n_pairs_sb)
-        _mxu_wo(ca, wo_r, 0, compute_rpa=True)
+        if n_pairs == 3:
+            _ms._rollout_prologue_n_pairs_3(
+                ca,
+                cb,
+                x_ref,
+                layer_refs,
+                stage_idx=stage_idx,
+                W=W,
+                sb_c=sb_c,
+                n_pairs_sb=n_pairs_sb,
+                eps=eps,
+            )
+        else:
+            if stage_idx == 0:
+                _transpose_entry_cohort(x_ref, ca.h_t, W=W, sb_c=sb_c, row_off=ca.row_off)
+            _rmsnorm_fwd_cohort(
+                ca.h_in_t,
+                gpa_t_r,
+                0,
+                ca.ln_t,
+                W=W,
+                sb_c=sb_c,
+                eps=eps,
+                rpa_buf=ca.rpa_buf,
+                use_precomputed_rpa=False,
+            )
+            _mxu_wqgkv(ca, wqgkv_r, 0)
+            if stage_idx == 0:
+                _transpose_entry_cohort(x_ref, cb.h_t, W=W, sb_c=sb_c, row_off=cb.row_off)
+            _rmsnorm_fwd_cohort(
+                cb.h_in_t,
+                gpa_t_r,
+                0,
+                cb.ln_t,
+                W=W,
+                sb_c=sb_c,
+                eps=eps,
+                rpa_buf=cb.rpa_buf,
+                use_precomputed_rpa=False,
+            )
+            _mxu_wqgkv(cb, wqgkv_r, 0)
+            for p in range(n_pairs):
+                _attn_qkv_prep_p(ca, gqt_r, gkt_r, 0, p, W=W, n_pairs_sb=n_pairs_sb, eps=eps)
+                _attn_qkt_p(ca, n_pairs_sb=n_pairs_sb)
+                _attn_soft_p(ca, bht_r, 0, p, n_pairs_sb=n_pairs_sb)
+                _attn_pv_p(ca, n_pairs_sb=n_pairs_sb)
+                _attn_gate_p(ca, p, W=W, n_pairs_sb=n_pairs_sb)
+            _mxu_wo(ca, wo_r, 0, compute_rpa=True)
 
         # Steady-state phase-shifted loop across all layers in stage
         for l_loc in range(stage_depth):
@@ -420,7 +384,7 @@ def _stage_rollout_noar_pallas(
         )
         _mxu_wgu(cb, wgu_r, last_l)
         if use_vh:
-            _eval_vh(ca, 0)
+            _eval_pma(ca, 0)
         elif is_last:
             _rmsnorm_fwd_cohort(
                 ca.h_t,
@@ -438,7 +402,7 @@ def _stage_rollout_noar_pallas(
         _swiglu_cohort(cb.big_t, cb.act_t, F=F, sb_c=sb_c)
         _mxu_wdn(cb, wdn_r, last_l, dst_out_last, compute_rpa=is_last)
         if use_vh:
-            _eval_vh(cb, n_r_coh)
+            _eval_pma(cb, pma_rows_coh)
         elif is_last:
             _rmsnorm_fwd_cohort(
                 cb.h_t,
@@ -496,35 +460,13 @@ def _stage_rollout_noar_pallas(
         call_args.append(sw.g_fin_t)
     if use_vh:
         assert vh_w is not None
-        in_specs.extend(
-            [
-                pl.BlockSpec((32, W), lambda i: (0, 0)),
-                pl.BlockSpec((4, W, W), lambda i: (0, 0, 0)),
-                pl.BlockSpec((8, W), lambda i: (0, 0)),
-                pl.BlockSpec((W, W), lambda i: (0, 0)),
-                pl.BlockSpec((W, W), lambda i: (0, 0)),
-                pl.BlockSpec((128, W), lambda i: (0, 0)),
-                pl.BlockSpec((8, 128), lambda i: (0, 0)),
-                pl.BlockSpec((8, 128), lambda i: (0, 0)),
-            ]
-        )
-        call_args.extend(
-            [
-                vh_w.seeds_32,
-                vh_w.w_in_4,
-                vh_w.b_in_8,
-                vh_w.w_sb1,
-                vh_w.w_sb2,
-                vh_w.w_head_128,
-                vh_w.b_head_8,
-                vh_w.alpha_8,
-            ]
-        )
+        in_specs.append(pl.BlockSpec((32, W), lambda i: (0, 0)))
+        call_args.append(vh_w.seeds_32)
 
     if use_vh:
-        out_rows_vh = n_coh * n_r_coh
-        out_shape: Any = jax.ShapeDtypeStruct((n_tiles, out_rows_vh, 128), jnp.float32)
-        out_specs: Any = pl.BlockSpec((None, out_rows_vh, 128), lambda i: (i, 0, 0))
+        out_rows_pma = n_coh * pma_rows_coh
+        out_shape: Any = jax.ShapeDtypeStruct((n_tiles, out_rows_pma, W), jnp.bfloat16)
+        out_specs: Any = pl.BlockSpec((None, out_rows_pma, W), lambda i: (i, 0, 0))
     elif is_last:
         out_shape = jax.ShapeDtypeStruct((n_tiles, m_tile, W), jnp.bfloat16)
         out_specs = pl.BlockSpec((None, m_tile, W), lambda i: (i, 0, 0))
@@ -549,13 +491,6 @@ def _stage_rollout_noar_pallas(
                 pltpu.VMEM((n_pairs_sb, 256, 256), jnp.bfloat16),  # v_mat (1-pair)
                 pltpu.VMEM((n_pairs_sb, 256, 256), jnp.float32),  # s_buf (1-pair)
                 pltpu.VMEM((n_pairs_sb, 256, 256), jnp.bfloat16),  # pT_buf (1-pair)
-            ]
-        )
-    if use_vh:
-        scratch_list.extend(
-            [
-                pltpu.VMEM((n_r_coh, W), jnp.bfloat16),  # vh_p_buf
-                pltpu.VMEM((n_r_coh, W), jnp.float32),  # vh_h0_buf
             ]
         )
 

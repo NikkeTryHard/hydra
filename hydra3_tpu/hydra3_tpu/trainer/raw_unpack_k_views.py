@@ -219,6 +219,34 @@ def _flat_raw_k_split_bounds(
     return can_split, s_tok, n_tok_words * 2, s_priv, n_priv_words * 2, s_tail
 
 
+def _unpack_desc_bk_from_u32_flat(
+    d_u32: jax.Array,
+    out_g: int,
+    out_m: int,
+) -> jax.Array:
+    """Zero-bloat little-endian u32 -> `[out_g, out_m, 32, 16]` i8 unpack matching `{1,3,2,0}` layout."""
+    w = jnp.swapaxes(d_u32.reshape(out_g, out_m, 128), 1, 2).reshape(out_g, 32, 4, out_m)
+    shifts = jnp.array([0, 8, 16, 24], dtype=jnp.uint32)[None, None, None, :, None]
+    b_u8 = ((w[:, :, :, None, :] >> shifts) & jnp.uint32(0xFF)).astype(jnp.uint8)
+    b_i8 = lax.bitcast_convert_type(b_u8, jnp.int8).reshape(out_g, 32, 16, out_m)
+    return jnp.transpose(b_i8, (0, 3, 1, 2))
+
+
+def _unpack_bf16_col16_steps(
+    bf16_steps: tuple[jax.Array, ...],
+    start: int,
+    span: int,
+    out_g: int,
+    out_m: int,
+    dim_mid: int,
+    dim_last: int,
+) -> jax.Array:
+    """Zero-bloat 16-col BF16 unpack `[out_g, out_m, dim_mid, dim_last]` matching `{1,3,2,0}` layout."""
+    flat = jnp.stack([g[start : start + span] for g in bf16_steps], axis=0)
+    x_gcm = jnp.swapaxes(flat.reshape(out_g, out_m, dim_mid * dim_last), 1, 2)
+    return jnp.transpose(x_gcm.reshape(out_g, dim_mid, dim_last, out_m), (0, 3, 1, 2))
+
+
 def _unpack_flat_raw_k_split_bf16(
     flat_bf16_groups: tuple[jax.Array, ...],  # G * [2 * s_tail] bf16
     flat_tail_groups: tuple[jax.Array, ...],  # G * [total_words - s_tail] u32
@@ -276,34 +304,24 @@ def _unpack_flat_raw_k_split_bf16(
     priv_bf: jax.Array | None = (
         None
         if skip_priv_extra
-        else jnp.stack(
-            [
-                g[s_priv_bf : s_priv_bf + n_priv_bf].reshape(M, 39, PRIV_EXTRA_COLS)
-                for g in flat_bf16_groups
-            ],
-            axis=0,
-        ).reshape(out_G, out_M, 39, PRIV_EXTRA_COLS)
+        else _unpack_bf16_col16_steps(
+            flat_bf16_groups, s_priv_bf, n_priv_bf, out_G, out_M, 39, PRIV_EXTRA_COLS
+        )
     )
-    tok_ext_bf: jax.Array | None = None
-    cand_feat_bf: jax.Array | None = None
-    if has_ext:
-        s_ext_bf = s_ext * 2
-        tok_ext_bf = jnp.stack(
-            [
-                g[s_ext_bf : s_ext_bf + n_ext_bf].reshape(M, 39, TOK_EXT_COLS_V73)
-                for g in flat_bf16_groups
-            ],
-            axis=0,
-        ).reshape(out_G, out_M, 39, TOK_EXT_COLS_V73)
-    if has_cf:
-        s_cf_bf = s_cf * 2
-        cand_feat_bf = jnp.stack(
-            [
-                g[s_cf_bf : s_cf_bf + n_cf_bf].reshape(M, 32, CAND_FEAT_COLS_V73)
-                for g in flat_bf16_groups
-            ],
-            axis=0,
-        ).reshape(out_G, out_M, 32, CAND_FEAT_COLS_V73)
+    tok_ext_bf: jax.Array | None = (
+        _unpack_bf16_col16_steps(
+            flat_bf16_groups, s_ext * 2, n_ext_bf, out_G, out_M, 39, TOK_EXT_COLS_V73
+        )
+        if has_ext
+        else None
+    )
+    cand_feat_bf: jax.Array | None = (
+        _unpack_bf16_col16_steps(
+            flat_bf16_groups, s_cf * 2, n_cf_bf, out_G, out_M, 32, CAND_FEAT_COLS_V73
+        )
+        if has_cf
+        else None
+    )
 
     tail_all = jnp.stack(flat_tail_groups, axis=0)
     tok_tile_u32: jax.Array | None = None
@@ -322,9 +340,9 @@ def _unpack_flat_raw_k_split_bf16(
 
     dbk_key = "desc_bk" if "desc_bk" in slices else "desc_bk_i8"
     s_dbk = _flat_slice_start(slices, dbk_key) - s_tail
-    desc_bk = lax.bitcast_convert_type(
-        tail_all[:, s_dbk : s_dbk + (M * 32 * 16) // 4], jnp.int8
-    ).reshape(out_G, out_M, 32, 16)
+    desc_bk = _unpack_desc_bk_from_u32_flat(
+        tail_all[:, s_dbk : s_dbk + (M * 32 * 16) // 4], out_G, out_M
+    )
 
     s_lc = _flat_slice_start(slices, "legal_counts") - s_tail
     legal_counts = lax.bitcast_convert_type(tail_all[:, s_lc : s_lc + M], jnp.int32).reshape(

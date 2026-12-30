@@ -214,6 +214,16 @@ def _pack_desc_4words_from_u32(
     """Zero-i8 direct 32-bit pack of little-endian `[..., 4]` u32 descriptors + valid_bit (byte 0)."""
     d_u = desc_u32 if desc_u32.dtype == jnp.uint32 else desc_u32.astype(jnp.uint32)
     u32 = jnp.uint32
+    if d_u.ndim == 3 and d_u.shape[1] == _K_MAX and d_u.shape[2] == 4:
+        b_sz = d_u.shape[0]
+        d_k4b = jnp.swapaxes(d_u.reshape(b_sz, _K_MAX * 4), 0, 1).reshape(_K_MAX, 4, b_sz)
+        w0 = (jnp.swapaxes(d_k4b[:, 0, :], 0, 1) & u32(0xFFFFFF00)) | valid_mask.astype(u32)
+        return (
+            w0,
+            jnp.swapaxes(d_k4b[:, 1, :], 0, 1),
+            jnp.swapaxes(d_k4b[:, 2, :], 0, 1),
+            jnp.swapaxes(d_k4b[:, 3, :], 0, 1),
+        )
     w0 = (d_u[..., 0] & u32(0xFFFFFF00)) | valid_mask.astype(u32)
     return w0, d_u[..., 1], d_u[..., 2], d_u[..., 3]
 

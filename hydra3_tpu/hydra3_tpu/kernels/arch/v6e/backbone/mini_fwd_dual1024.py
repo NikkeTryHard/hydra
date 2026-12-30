@@ -86,6 +86,16 @@ def _stage_fwd_packed_noar_pallas(
             preferred_element_type=jnp.float32,
         ).astype(jnp.bfloat16)
 
+    def _mxu_wqgkv_half(c: _NoArFwdCohort, wqgkv_r, l_loc: int, half: int) -> None:
+        r0 = half * 2 * W
+        r1 = r0 + 2 * W
+        c.big_t[r0:r1, :] = lax.dot_general(
+            wqgkv_r[l_loc, r0:r1, :],
+            c.ln_t[...],
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        ).astype(jnp.bfloat16)
+
     def _mxu_wo(c: _NoArFwdCohort, wo_r, l_loc: int, *, compute_rpa: bool = True) -> None:
         skip_src = c.h_in if l_loc == 0 else c.h_outs[2 * l_loc - 1]
         dst = c.h_outs[2 * l_loc]
@@ -102,6 +112,16 @@ def _stage_fwd_packed_noar_pallas(
     def _mxu_wgu(c: _NoArFwdCohort, wgu_r, l_loc: int) -> None:
         c.big_t[0 : 2 * F, :] = lax.dot_general(
             wgu_r[l_loc, :, :],
+            c.ln_t[...],
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        ).astype(jnp.bfloat16)
+
+    def _mxu_wgu_half(c: _NoArFwdCohort, wgu_r, l_loc: int, half: int) -> None:
+        r0 = half * F
+        r1 = r0 + F
+        c.big_t[r0:r1, :] = lax.dot_general(
+            wgu_r[l_loc, r0:r1, :],
             c.ln_t[...],
             (((1,), (0,)), ((), ())),
             preferred_element_type=jnp.float32,
@@ -221,6 +241,61 @@ def _stage_fwd_packed_noar_pallas(
             *,
             advance_ffn_next: bool,
         ) -> None:
+            if n_pairs == 3:
+                _fwd_attn_qkv_prep_p(
+                    c_attn, gqt_r, gkt_r, l_attn, 0, W=W, n_pairs_sb=n_pairs_sb, eps=eps
+                )
+                _fwd_attn_qkt_p(c_attn, n_pairs_sb=n_pairs_sb)
+                _rmsnorm_fwd_cohort(
+                    c_ffn.h_outs[2 * l_ffn],
+                    gpf_t_r,
+                    l_ffn,
+                    c_ffn.ln_t,
+                    W=W,
+                    sb_c=sb_c,
+                    eps=eps,
+                    rpa_buf=c_ffn.rpa_buf,
+                    use_precomputed_rpa=True,
+                )
+                _mxu_wgu_half(c_ffn, wgu_r, l_ffn, 0)
+                _fwd_attn_soft_p(c_attn, bht_r, l_attn, 0, H_pad=H_pad, n_pairs_sb=n_pairs_sb)
+                _fwd_attn_pv_p(c_attn, n_pairs_sb=n_pairs_sb)
+                _mxu_wgu_half(c_ffn, wgu_r, l_ffn, 1)
+                _fwd_attn_gate_p(c_attn, 0, W=W, n_pairs_sb=n_pairs_sb)
+                _fwd_attn_qkv_prep_p(
+                    c_attn, gqt_r, gkt_r, l_attn, 1, W=W, n_pairs_sb=n_pairs_sb, eps=eps
+                )
+                _fwd_attn_qkt_p(c_attn, n_pairs_sb=n_pairs_sb)
+                _swiglu_fwd_cohort(c_ffn.big_t, c_ffn.act_t, F=F, sb_c=sb_c)
+                _mxu_wdn(c_ffn, wdn_r, l_ffn, compute_rpa=(advance_ffn_next or is_last))
+                _fwd_attn_soft_p(c_attn, bht_r, l_attn, 1, H_pad=H_pad, n_pairs_sb=n_pairs_sb)
+                _fwd_attn_pv_p(c_attn, n_pairs_sb=n_pairs_sb)
+                if advance_ffn_next:
+                    _rmsnorm_fwd_cohort(
+                        c_ffn.h_outs[2 * l_ffn + 1],
+                        gpa_t_r,
+                        l_ffn + 1,
+                        c_ffn.ln_t,
+                        W=W,
+                        sb_c=sb_c,
+                        eps=eps,
+                        rpa_buf=c_ffn.rpa_buf,
+                        use_precomputed_rpa=True,
+                    )
+                    _mxu_wqgkv_half(c_ffn, wqgkv_r, l_ffn + 1, 0)
+                _fwd_attn_gate_p(c_attn, 1, W=W, n_pairs_sb=n_pairs_sb)
+                _fwd_attn_qkv_prep_p(
+                    c_attn, gqt_r, gkt_r, l_attn, 2, W=W, n_pairs_sb=n_pairs_sb, eps=eps
+                )
+                _fwd_attn_qkt_p(c_attn, n_pairs_sb=n_pairs_sb)
+                if advance_ffn_next:
+                    _mxu_wqgkv_half(c_ffn, wqgkv_r, l_ffn + 1, 1)
+                _fwd_attn_soft_p(c_attn, bht_r, l_attn, 2, H_pad=H_pad, n_pairs_sb=n_pairs_sb)
+                _fwd_attn_pv_p(c_attn, n_pairs_sb=n_pairs_sb)
+                _fwd_attn_gate_p(c_attn, 2, W=W, n_pairs_sb=n_pairs_sb)
+                _mxu_wo(c_attn, wo_r, l_attn, compute_rpa=True)
+                return
+
             _rmsnorm_fwd_cohort(
                 c_ffn.h_outs[2 * l_ffn],
                 gpf_t_r,
@@ -296,13 +371,28 @@ def _stage_fwd_packed_noar_pallas(
             rpa_buf=cb.rpa_buf,
             use_precomputed_rpa=False,
         )
-        _mxu_wqgkv(cb, wqgkv_r, 0)
-        for p in range(n_pairs):
-            _fwd_attn_qkv_prep_p(ca, gqt_r, gkt_r, 0, p, W=W, n_pairs_sb=n_pairs_sb, eps=eps)
+        if n_pairs == 3:
+            _fwd_attn_qkv_prep_p(ca, gqt_r, gkt_r, 0, 0, W=W, n_pairs_sb=n_pairs_sb, eps=eps)
             _fwd_attn_qkt_p(ca, n_pairs_sb=n_pairs_sb)
-            _fwd_attn_soft_p(ca, bht_r, 0, p, H_pad=H_pad, n_pairs_sb=n_pairs_sb)
+            _mxu_wqgkv_half(cb, wqgkv_r, 0, 0)
+            _fwd_attn_soft_p(ca, bht_r, 0, 0, H_pad=H_pad, n_pairs_sb=n_pairs_sb)
             _fwd_attn_pv_p(ca, n_pairs_sb=n_pairs_sb)
-            _fwd_attn_gate_p(ca, p, W=W, n_pairs_sb=n_pairs_sb)
+            _mxu_wqgkv_half(cb, wqgkv_r, 0, 1)
+            _fwd_attn_gate_p(ca, 0, W=W, n_pairs_sb=n_pairs_sb)
+            for p in (1, 2):
+                _fwd_attn_qkv_prep_p(ca, gqt_r, gkt_r, 0, p, W=W, n_pairs_sb=n_pairs_sb, eps=eps)
+                _fwd_attn_qkt_p(ca, n_pairs_sb=n_pairs_sb)
+                _fwd_attn_soft_p(ca, bht_r, 0, p, H_pad=H_pad, n_pairs_sb=n_pairs_sb)
+                _fwd_attn_pv_p(ca, n_pairs_sb=n_pairs_sb)
+                _fwd_attn_gate_p(ca, p, W=W, n_pairs_sb=n_pairs_sb)
+        else:
+            _mxu_wqgkv(cb, wqgkv_r, 0)
+            for p in range(n_pairs):
+                _fwd_attn_qkv_prep_p(ca, gqt_r, gkt_r, 0, p, W=W, n_pairs_sb=n_pairs_sb, eps=eps)
+                _fwd_attn_qkt_p(ca, n_pairs_sb=n_pairs_sb)
+                _fwd_attn_soft_p(ca, bht_r, 0, p, H_pad=H_pad, n_pairs_sb=n_pairs_sb)
+                _fwd_attn_pv_p(ca, n_pairs_sb=n_pairs_sb)
+                _fwd_attn_gate_p(ca, p, W=W, n_pairs_sb=n_pairs_sb)
         _mxu_wo(ca, wo_r, 0, compute_rpa=True)
 
         # Steady-state phase-shifted loop across all layers in stage

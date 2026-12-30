@@ -8,6 +8,7 @@ import numpy as np
 from ...optim import edm2_power_ema_beta
 from ..league_metrics_helpers import _put_one, _put_tuple
 from ..misc_helpers import eval_ema_warmup_beta
+from .kl_rollback import resolve_pending_kl_rollback
 from .state import GenerationState
 
 
@@ -209,6 +210,7 @@ def run_critic_update(self, ctx: GenerationState) -> None:
             ctx.privq_gnbs.append(ctx.gnb_r)
             ctx.privq_nfs.append(ctx.nf_r)
     ctx.privq_stepped = len(ctx.privq_gns) > 0
+    resolve_pending_kl_rollback(self, ctx)
     rl_cfg = ctx.rl_cfg
     stage_gen = ctx.stage_gen
     if (

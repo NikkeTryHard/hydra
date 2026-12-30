@@ -110,7 +110,10 @@ def _dispatch_edit_scorer(
     emit_regret_head: bool,
     fix_qmse_jacobian: bool,
     skip_q_pub_head: bool,
-) -> tuple[jax.Array | None, jax.Array | None, jax.Array | None, jax.Array | None]:
+    emit_chosen_idx: jax.Array | None = None,
+) -> tuple[
+    jax.Array | None, jax.Array | None, jax.Array | None, jax.Array | None, jax.Array | None
+]:
     want_q_opp = _has_qboost_4seat_head(params, cfg)
     want_actor_q_pub = bool(
         (not cfg.is_priv_qcritic) and ("scorer.w_q_pub_rank4" in params) and (not skip_q_pub_head)
@@ -121,6 +124,7 @@ def _dispatch_edit_scorer(
     q4_out: jax.Array | None = None
     regret_logits: jax.Array | None = None
     q_opp_rank4_logits: jax.Array | None = None
+    chosen_mid_act: jax.Array | None = None
     if cfg.uses_per_tile_readout:
         action_logits = _per_tile_readout_dispatch(
             params,
@@ -303,6 +307,10 @@ def _dispatch_edit_scorer(
                 kw_f["skip_q_pub_head"] = skip_q_pub_head
             if use_cand_direct_vmem and all_k_supports_skip_center:
                 kw_f["skip_score_center"] = True
+            chosen_mid_sink: list[jax.Array | None] = []
+            if emit_chosen_idx is not None and _fn_accepts_kwarg(all_k_fn, "emit_chosen_idx"):
+                kw_f["emit_chosen_idx"] = emit_chosen_idx
+                kw_f["chosen_mid_out"] = chosen_mid_sink
             if accepts_enc_sb or accepts_desc_bk or (all_k_supports_u32 and desc_u32 is not None):
                 used_all_k_vmem = True
                 if desc_u32 is not None and all_k_supports_u32:
@@ -362,6 +370,8 @@ def _dispatch_edit_scorer(
                     common=fb_common,
                     want_q_opp=want_q_opp,
                 )
+            if chosen_mid_sink:
+                chosen_mid_act = chosen_mid_sink[0]
         else:
             action_logits, q4_out, regret_logits, q_opp_rank4_logits = _fallback_edit_scorer(
                 params,
@@ -402,7 +412,7 @@ def _dispatch_edit_scorer(
                 cand_feat_bf16=feat_k,
                 batch_size=batch_size,
             )
-    return action_logits, q4_out, regret_logits, q_opp_rank4_logits
+    return action_logits, q4_out, regret_logits, q_opp_rank4_logits, chosen_mid_act
 
 
 def privq_tql_attn_entropy_probe(

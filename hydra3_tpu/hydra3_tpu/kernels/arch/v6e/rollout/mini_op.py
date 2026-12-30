@@ -5,14 +5,15 @@ kernels remain 100% untouched while Mini / `fast*` (`enable_attn_res=False`) mod
 zero-AttnRes vertical Pallas VMEM fast path:
 - Supports `cfg.depth in (4, 6)` and any even head count `H` with `head_dim == 64` (`W = H * 64`,
   `W % 128 == 0`, `F % 128 == 0`), including `H=4` (`W=256`), `H=6` (`W=384`), and `H=8` (`W=512`).
-- For `W == 256` and `F <= 1024` (`4m`, `5m_clean`, `6m`), fuses all `D` layers into a single
-  `1xD` Pallas kernel:
+- For `W in (256, 384)` and `F <= 1024` (`4m`, `5m_clean`, `6m`, `fast12m`), fuses all `D` layers
+  into a single `1xD` Pallas kernel (`_supports_1xd_rollout_shape`):
   - Dual-1024 (`sb_c = 8, m_c = 1024, m_tile = 2048 = 16` SBs) when `HYDRA3_FWD_DUAL1024=1`
     (default) and `n_sb >= 16` and `n_sb % 16 == 0` (e.g., `B=512 -> 176` SBs, `B=2048 -> 688` SBs,
-    zero extra padding; `30.44 MiB` explicit VMEM on `5m_clean` << `92 MiB`).
+    zero extra padding; `30.44 MiB` explicit VMEM on `5m_clean` and `52.55 MiB` on `fast12m` +
+    PMA-4, both `<< 92 MiB`).
   - Improved Dual-512 (`sb_c = 4, m_c = 512, m_tile = 1024 = 8` SBs) for `n_sb % 16 != 0` (e.g.,
-    `B=256 -> 88` SBs, zero extra padding; `20.88 MiB` on `5m_clean`), `W >= 384` (`2L` stages),
-    or `HYDRA3_FWD_DUAL1024=0`.
+    `B=256 -> 88` SBs, zero extra padding; `20.88 MiB` on `5m_clean`), `W >= 512` (or `F > 1024`,
+    which use `2L` stages), or `HYDRA3_FWD_DUAL1024=0`.
 - Zero-spill VPU / VMEM optimizations (0% math change vs XLA `model.py`):
   - 2-half `(64, 128)` online softmax with `bht_r` hoisted once per head across all `sb_c` SBs
     (`<= 20/32` VREGs, zero spills).
@@ -41,6 +42,7 @@ from hydra3_tpu.config import (
 from hydra3_tpu.kernels.arch.v6e.rollout.mini_kernel import _stage_rollout_noar_pallas
 from hydra3_tpu.kernels.arch.v6e.rollout.mini_vh_epilogue import (
     StackedMiniValueHeadWeights,
+    _simbav2_mlp_from_pma_xla,
     estimate_mini_rollout_vmem_mib,
     pack_mini_value_head_weights,
 )
@@ -65,6 +67,11 @@ def _env_bool(name: str, default: bool) -> bool:
 
 def _use_fwd_dual1024(fwd_dual1024: bool | None) -> bool:
     return _env_bool("HYDRA3_FWD_DUAL1024", True) if fwd_dual1024 is None else bool(fwd_dual1024)
+
+
+def _supports_1xd_rollout_shape(depth: int, W: int, F: int) -> bool:
+    """Return True iff `(depth, W, F)` fits a fused `1xD` Dual-1024/Dual-512 rollout kernel."""
+    return depth in (4, 6) and W in (256, 384) and F <= 1024
 
 
 _EDGE_TABLE_CACHE: dict[bytes, tuple[np.ndarray, np.ndarray]] = {}
@@ -224,17 +231,14 @@ def make_rollout_mini_noar_op(
         assert H % 2 == 0, f"Expected even heads H for dual-head pairing, got H={H}"
         assert W == H * 64, f"Expected head_dim == 64 (W == H * 64), got W={W}, H={H}"
         eps = cfg.rms_eps
-        # Fuse all D layers into one 1xD VMEM-resident kernel for W=256 (<= 35.7 MiB << 92 MiB)
-        stage_depth = cfg.depth if (W == 256 and F <= 1024) else 2
+        # Fuse all D layers into one 1xD VMEM-resident kernel for W in (256, 384), F <= 1024
+        is_1xd = _supports_1xd_rollout_shape(cfg.depth, W, F)
+        stage_depth = cfg.depth if is_1xd else 2
         n_stages = cfg.depth // stage_depth
 
         r0_bf = r0_sb if r0_sb.dtype == jnp.bfloat16 else r0_sb.astype(jnp.bfloat16)
         use_dual1024 = (
-            _use_fwd_dual1024(fwd_dual1024)
-            and W == 256
-            and F <= 1024
-            and n_sb_orig >= 16
-            and (n_sb_orig % 16 == 0)
+            _use_fwd_dual1024(fwd_dual1024) and is_1xd and n_sb_orig >= 16 and (n_sb_orig % 16 == 0)
         )
         if use_dual1024:
             dual = True
@@ -297,7 +301,7 @@ def make_rollout_mini_noar_op(
         r0_sb: jax.Array,  # [n_sb, 128, W] bf16 (n_sb EVEN)
         orig_B: int,
     ) -> tuple[jax.Array, jax.Array]:
-        """Fused backbone + ValueHead epilogue (`0` `enc_sb` HBM write/read, `-12..15 ms/gen`)."""
+        """Fused backbone + VMEM PMA-4 + full-batch XLA SimBaV2 (`0` `enc_sb` HBM round-trip)."""
         assert (
             cfg.depth in (4, 6)
             and cfg.rec_loops == 1
@@ -310,16 +314,13 @@ def make_rollout_mini_noar_op(
         F = cfg.ff_dim
         assert F % 128 == 0 and H % 2 == 0 and W == H * 64
         eps = cfg.rms_eps
-        stage_depth = cfg.depth if (W == 256 and F <= 1024) else 2
+        is_1xd = _supports_1xd_rollout_shape(cfg.depth, W, F)
+        stage_depth = cfg.depth if is_1xd else 2
         n_stages = cfg.depth // stage_depth
 
         r0_bf = r0_sb if r0_sb.dtype == jnp.bfloat16 else r0_sb.astype(jnp.bfloat16)
         use_dual1024 = (
-            _use_fwd_dual1024(fwd_dual1024)
-            and W == 256
-            and F <= 1024
-            and n_sb_orig >= 16
-            and (n_sb_orig % 16 == 0)
+            _use_fwd_dual1024(fwd_dual1024) and is_1xd and n_sb_orig >= 16 and (n_sb_orig % 16 == 0)
         )
         if use_dual1024:
             dual = True
@@ -373,13 +374,9 @@ def make_rollout_mini_noar_op(
                 cur_h = out
 
         assert y_vh_tiled is not None
-        # Each 8-row block holds 6 real games (2 SBs x 3 games) + 2 zero pad rows.
-        n_pairs_tot = n_sb_pad // 2
-        y_6 = y_vh_tiled.reshape(n_pairs_tot, 8, 128)[:, 0:6, :].reshape(n_pairs_tot * 6, 128)
-        y_live = y_6[:orig_B, :]
-        rank4 = y_live[:, 0:16].reshape(orig_B, 4, 4)
-        hlgauss = y_live[:, 16:37]
-        return rank4, hlgauss
+        return _simbav2_mlp_from_pma_xla(
+            y_vh_tiled, vh_w, n_sb_pad=n_sb_pad, orig_B=orig_B, W=W, eps=eps
+        )
 
     def _run_with_stacked(
         sw: StackedMiniNoArRolloutWeights, cfg: V72ModelConfig, res_0: jax.Array

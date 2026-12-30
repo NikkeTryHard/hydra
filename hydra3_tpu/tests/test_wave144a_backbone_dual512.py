@@ -1,22 +1,11 @@
-"""Fast CPU & offline TPU v6e MLIR verification for Wave-144A Dual-512 `5m_clean` backbone.
+"""Fast CPU & offline TPU v6e MLIR verification for Dual-512 `5m_clean` & `fast12m` backbones.
 
-Verifies `hydra3_tpu/kernels/backbone_mini_noar.py` in `< 15s` total (no multi-minute CPU Pallas
-`interpret=True` sweeps):
-1. Exact analytical VMEM budgets (`estimate_mini_noar_vmem_mib`) for `1x6L` FWD (`36.69 MiB`),
-   `2x3L` FWD (`23.88 MiB`), `2x3L` Dual-512 BWD (`43.38 MiB` S1 / `42.19 MiB` S0), `1x6L`
-   Dual-512 BWD (`68.69 MiB`), and `3x2L` Dual-512 BWD (`34.94 MiB`) — all `<= 75 MiB` safe margin
-   inside `92 MiB` scoped VMEM on TPU `v6e-1`.
-2. Shape/env-var dispatch (`HYDRA3_MINI_NOAR_DUAL512_BWD`, `HYDRA3_MINI_NOAR_FWD_STAGE_DEPTH`,
-   `HYDRA3_MINI_NOAR_BWD_STAGE_DEPTH`), seamless fallback for `4m`, `6m`, `fast12m`, and `n_sb < 8`,
-   plus real offline TPU `v6 lite` `jax.export` StableHLO/Mosaic lowering at `B=2048` (`n_sb=688`).
-3. Exact numerical FWD + BWD parity executing the unmodified Pallas kernel bodies eagerly against
-   both the existing Single-512 reference (`dual512_bwd=False`) and a pure-JAX Transformer oracle:
-   - `3x2L` Dual-512 vs `3x2L` Single-512: bit-exact `0.0` diff on `enc`, `dX`, and every `dW`.
-   - Default `1x6L` FWD + `2x3L` Dual-512 BWD vs `3x2L` Single-512: bit-exact `0.0` FWD,
-     `cosine_sim > 0.99999` on `dX` and aggregate `dW` (with reduced inter-stage BF16 truncation).
-
-Pass `--full` to additionally run multi-tile padded `B=30` (`pad_sb=6`, 2 tiles) and TPU `v6 lite`
-MLIR exports across all 5 kernel modes plus `4m`/`6m`/`fast12m` fallback presets.
+Verifies `hydra3_tpu/kernels/backbone_mini_noar.py` in `< 15s`:
+1. Exact VMEM budgets (`<= 75 MiB` inside `92 MiB` scoped VMEM) for `5m_clean` and `fast12m`.
+2. Env-var/kwarg dispatch, `fast12m` (`1x6L` Dual-512 FWD + `3x2L` Dual-512 BWD) stage-depth
+   clamping, `4m`/`6m`/`W=512`/`n_sb < 8` fallback, and offline TPU `v6 lite` MLIR export.
+3. Eager FWD + BWD parity vs Single-512 (`dual512_bwd=False`) and pure-JAX oracle (`5m_clean` and
+   `fast12m` directed-24). Pass `--full` for padded `B=30` and all MLIR mode exports.
 """
 
 from __future__ import annotations
@@ -41,7 +30,14 @@ import hydra3_tpu.kernels.backbone_mini_noar as bm  # noqa: E402
 import jax  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
 import numpy as np  # noqa: E402
-from hydra3_tpu.config import V72ModelConfig, build_edge_type_39x39  # noqa: E402
+from hydra3_tpu.config import (  # noqa: E402
+    V72ModelConfig,
+    build_edge_type_39x39,
+    build_edge_type_39x39_directed,
+)
+from hydra3_tpu.kernels.arch.v6e.backbone.vert_common import (  # noqa: E402
+    unstack_backbone_dweights_stage01,
+)
 from hydra3_tpu.safetensors_io import expected_param_specs, init_model_params  # noqa: E402
 from jax import export, lax  # noqa: E402
 from jax._src import mesh as jax_mesh  # noqa: E402
@@ -102,15 +98,10 @@ class _EagerSem:
 
 
 def _slice_from_spec(bs: Any, grid_idx: tuple[int, ...]) -> tuple[int | slice, ...]:
-    idxs = bs.index_map(*grid_idx)
-    slc: list[int | slice] = []
-    for b, ix in zip(bs.block_shape, idxs):
-        if b is None:
-            slc.append(int(ix))
-        else:
-            start = int(ix) * int(b)
-            slc.append(slice(start, start + int(b)))
-    return tuple(slc)
+    return tuple(
+        int(ix) if b is None else slice(int(ix) * int(b), (int(ix) + 1) * int(b))
+        for b, ix in zip(bs.block_shape, bs.index_map(*grid_idx))
+    )
 
 
 def _run_with_eager_pallas(fn: Any) -> Any:
@@ -151,27 +142,23 @@ def _run_with_eager_pallas(fn: Any) -> Any:
             def _call(*args: Any) -> Any:
                 in_arrs = [np.array(a, copy=True) for a in args]
                 out_arrs = [np.zeros(s.shape, dtype=s.dtype) for s in out_shapes]
-                scratches: list[Any] = []
-                for sc in scratch_shapes:
-                    if getattr(sc, "memory_space", None) == orig_pltpu.VMEM:
-                        scratches.append(_EagerRef(np.zeros(sc.shape, dtype=sc.dtype)))
-                    else:
-                        scratches.append(_EagerSem())
+                scratches: list[Any] = [
+                    _EagerRef(np.zeros(sc.shape, dtype=sc.dtype))
+                    if getattr(sc, "memory_space", None) == orig_pltpu.VMEM
+                    else _EagerSem()
+                    for sc in scratch_shapes
+                ]
                 for g_idx in itertools.product(*(range(g) for g in grid)):
                     cur_pid[0] = g_idx
-                    k_args: list[Any] = []
-                    for arr, bs in zip(in_arrs, in_specs):
-                        if bs.memory_space == orig_pltpu.HBM:
-                            k_args.append(_EagerRef(arr))
-                        else:
-                            k_args.append(_EagerRef(arr[_slice_from_spec(bs, g_idx)]))
-                    for arr, bs in zip(out_arrs, out_specs_t):
-                        if bs.memory_space == orig_pltpu.HBM:
-                            k_args.append(_EagerRef(arr))
-                        else:
-                            k_args.append(_EagerRef(arr[_slice_from_spec(bs, g_idx)]))
-                    k_args.extend(scratches)
-                    kernel(*k_args)
+                    k_args = [
+                        _EagerRef(
+                            arr
+                            if bs.memory_space == orig_pltpu.HBM
+                            else arr[_slice_from_spec(bs, g_idx)]
+                        )
+                        for arr, bs in (*zip(in_arrs, in_specs), *zip(out_arrs, out_specs_t))
+                    ]
+                    kernel(*k_args, *scratches)
                 res = tuple(jnp.asarray(a) for a in out_arrs)
                 return res if out_is_tuple else res[0]
 
@@ -252,65 +239,34 @@ def _diff_stats(a: jax.Array, b: jax.Array) -> tuple[float, float]:
 def test_1_exact_vmem_budgets() -> None:
     """Assert exact byte-level VMEM budgets stay `<= 75 MiB` inside `92 MiB` scoped VMEM."""
     cases = [
-        (
-            "1x6L FWD Dual-1024 (1-pair default)",
-            {"stage_depth": 6, "is_last": True, "is_s0": True, "is_bwd": False, "sb_c": 8},
-            56.1875,
-        ),
-        (
-            "1x6L FWD Dual-512 (1-pair)",
-            {"stage_depth": 6, "is_last": True, "is_s0": True, "is_bwd": False, "sb_c": 4},
-            33.75,
-        ),
-        (
-            "2x3L FWD S1 peak (1-pair)",
-            {"stage_depth": 3, "is_last": True, "is_s0": False, "is_bwd": False, "sb_c": 4},
-            20.9375,
-        ),
-        (
-            "2x3L Dual-512 BWD S1 (default peak)",
-            {"stage_depth": 3, "is_last": True, "is_s0": False, "is_bwd": True, "sb_c": 4},
-            43.375,
-        ),
-        (
-            "2x3L Dual-512 BWD S0 (default)",
-            {"stage_depth": 3, "is_last": False, "is_s0": True, "is_bwd": True, "sb_c": 4},
-            42.1875,
-        ),
-        (
-            "1x6L Dual-512 BWD (opt-in)",
-            {"stage_depth": 6, "is_last": True, "is_s0": True, "is_bwd": True, "sb_c": 4},
-            68.6875,
-        ),
-        (
-            "3x2L Dual-512 BWD S2 (opt-in)",
-            {"stage_depth": 2, "is_last": True, "is_s0": False, "is_bwd": True, "sb_c": 4},
-            34.9375,
-        ),
+        ("5m 1x6L FWD D1024", 256, 512, 4, 6, True, True, False, 8, 56.1875),
+        ("5m 1x6L FWD D512", 256, 512, 4, 6, True, True, False, 4, 33.75),
+        ("5m 2x3L FWD S1", 256, 512, 4, 3, True, False, False, 4, 20.9375),
+        ("5m 2x3L BWD S1", 256, 512, 4, 3, True, False, True, 4, 43.375),
+        ("5m 2x3L BWD S0", 256, 512, 4, 3, False, True, True, 4, 42.1875),
+        ("5m 1x6L BWD", 256, 512, 4, 6, True, True, True, 4, 68.6875),
+        ("5m 3x2L BWD S2", 256, 512, 4, 2, True, False, True, 4, 34.9375),
+        ("fast12m 1x6L FWD D512", 384, 1024, 6, 6, True, True, False, 4, 59.96875),
+        ("fast12m 3x2L BWD S2", 384, 1024, 6, 2, True, False, True, 4, 65.34375),
     ]
-    for label, kw, expected_mib in cases:
-        b = bm.estimate_mini_noar_vmem_mib(W=256, F=512, H=4, dual=True, **kw)
-        assert abs(b["total_mib"] - expected_mib) < 1e-6, (
-            f"{label}: got {b['total_mib']:.4f} MiB != expected {expected_mib:.4f} MiB"
+    for label, w, f, h, sd, is_last, is_s0, is_bwd, sb_c, expected_mib in cases:
+        b = bm.estimate_mini_noar_vmem_mib(
+            W=w, F=f, H=h, stage_depth=sd, is_last=is_last, is_s0=is_s0, is_bwd=is_bwd, sb_c=sb_c
         )
+        assert abs(b["total_mib"] - expected_mib) < 1e-6, f"{label}: {b['total_mib']:.4f}"
         assert b["total_mib"] <= 75.0, f"{label}: {b['total_mib']:.2f} MiB exceeds 75 MiB margin"
         print(
-            f"  [VMEM] {label:36s}: total={b['total_mib']:5.2f} MiB "
+            f"  [VMEM] {label:24s}: total={b['total_mib']:5.2f} MiB "
             f"(w={b['weights_mib']:5.2f}, dW={b['dw_acc_mib']:5.2f}, "
             f"scr={b['scratch_mib']:5.2f}, io2x={b['io_2x_mib']:5.2f})"
         )
-    # Also verify legacy 2-pair accounting (`one_pair_fwd=False`) matches Wave-144A baseline
+    # Verify fast12m Dual-1024 Train FWD exceeds 92 MiB (guarded by W == 256) and 2-pair legacy math
+    b_f12_d1024 = bm.estimate_mini_noar_vmem_mib(
+        W=384, F=1024, H=6, stage_depth=6, is_last=True, is_s0=True, is_bwd=False, sb_c=8
+    )
+    assert b_f12_d1024["total_mib"] > 92.0
     b_leg = bm.estimate_mini_noar_vmem_mib(
-        W=256,
-        F=512,
-        H=4,
-        stage_depth=6,
-        is_last=True,
-        is_s0=True,
-        is_bwd=False,
-        sb_c=4,
-        dual=True,
-        one_pair_fwd=False,
+        W=256, F=512, H=4, stage_depth=6, is_last=True, is_s0=True, is_bwd=False, one_pair_fwd=False
     )
     assert abs(b_leg["total_mib"] - 36.6875) < 1e-6
     print("[PASS] Test 1: Exact VMEM budgets (all <= 75 MiB safe margin inside 92 MiB)")
@@ -345,12 +301,17 @@ def test_2_dispatch_env_and_tpu_v6e_mlir(*, full: bool = False) -> None:
             else:
                 os.environ[k] = v
 
-    # Supported vs fallback shape guard
+    # Supported vs fallback shape guard & effective stage-depth clamping
     assert bm._supports_dual512_bwd_shape(6, 256, 512, 4, True)
+    assert bm._supports_dual512_bwd_shape(6, 384, 1024, 6, True)  # fast12m
+    assert not bm._supports_dual512_bwd_shape(6, 512, 1024, 8, True)  # W=512
     assert not bm._supports_dual512_bwd_shape(6, 256, 512, 4, False)  # tiny B < 24
     assert not bm._supports_dual512_bwd_shape(4, 256, 512, 4, True)  # 4m / 4m_nogru
     assert not bm._supports_dual512_bwd_shape(6, 256, 768, 4, True)  # 6m
-    assert not bm._supports_dual512_bwd_shape(6, 384, 1024, 6, True)  # fast12m
+    assert bm._effective_dual512_stage_depths(256, 512, 4, 6, 3) == (6, 3)
+    assert bm._effective_dual512_stage_depths(384, 1024, 6, 6, 3) == (6, 2)
+    assert bm._effective_dual512_stage_depths(384, 1024, 6, 6, 6) == (6, 2)
+    assert bm._effective_dual512_stage_depths(384, 1024, 6, 2, 2) == (2, 2)
 
     # Real offline TPU v6 lite MLIR lowering at production B=2048 (n_sb=688, 86 Dual-512 tiles)
     et = build_edge_type_39x39()
@@ -359,7 +320,7 @@ def test_2_dispatch_env_and_tpu_v6e_mlir(*, full: bool = False) -> None:
         (1,), ("x",), axis_types=(jax.sharding.AxisType.Auto,), abstract_device=dev_tpu
     )
 
-    def _export_names(preset: str, n_sb: int, **op_kw: Any) -> list[str]:
+    def _export_mlir(preset: str, n_sb: int, **op_kw: Any) -> tuple[list[str], str]:
         cfg = V72ModelConfig.from_preset(preset)
         specs = expected_param_specs(cfg)
         p_s = {k: jax.ShapeDtypeStruct(sh, jnp.float32) for k, sh in specs.items()}
@@ -379,60 +340,46 @@ def test_2_dispatch_env_and_tpu_v6e_mlir(*, full: bool = False) -> None:
         with jax.sharding.use_abstract_mesh(mesh):
             mlir = export.export(jax.jit(_grad_fn), platforms=("tpu",))(x_s, sw_s).mlir_module()
         assert "stablehlo.custom_call @tpu_custom_call" in mlir
-        return sorted({tok for tok in mlir.split('"') if tok.startswith("hydra_bvt_noar_")})
+        return sorted({tok for tok in mlir.split('"') if tok.startswith("hydra_bvt_noar_")}), mlir
+
+    def _export_names(preset: str, n_sb: int, **op_kw: Any) -> list[str]:
+        return _export_mlir(preset, n_sb, **op_kw)[0]
 
     t0 = time.perf_counter()
-    # Always verify default 5m_clean B=2048 (`1x6L` FWD + `2x3L` Dual-512 BWD)
+    # Always verify default 5m_clean & fast12m B=2048
     k_default = _export_names("5m_clean", 688)
     assert k_default == [
         "hydra_bvt_noar_d6_1x6_fwd",
         "hydra_bvt_noar_d6_2x3_s0_dual512_bwd",
         "hydra_bvt_noar_d6_2x3_s1_dual512_bwd",
     ], f"Unexpected default kernels: {k_default}"
+    k_f12, m_f12 = _export_mlir("fast12m", 688)
+    assert "86x1024x384xbf16" in m_f12 and "43x2048x384xbf16" not in m_f12
+    assert k_f12 == [
+        "hydra_bvt_noar_d6_1x6_fwd",
+        "hydra_bvt_noar_d6_s0_dual512_bwd",
+        "hydra_bvt_noar_d6_s1_dual512_bwd",
+        "hydra_bvt_noar_d6_s2_dual512_bwd",
+    ], f"Unexpected fast12m kernels: {k_f12}"
 
     if full:
+        s3_6l = sorted(f"hydra_bvt_noar_d6_s{s}_{k}" for s in range(3) for k in ("bwd", "fwd"))
         assert _export_names("5m_clean", 1368, dual512_bwd=True, bwd_stage_depth=6) == [
             "hydra_bvt_noar_d6_1x6_dual512_bwd",
             "hydra_bvt_noar_d6_1x6_fwd",
         ]
+        assert _export_names("fast12m", 688, dual512_bwd=True, bwd_stage_depth=6) == k_f12
         assert _export_names(
             "5m_clean", 688, dual512_bwd=True, fwd_stage_depth=3, bwd_stage_depth=3
-        ) == [
-            "hydra_bvt_noar_d6_2x3_s0_dual512_bwd",
-            "hydra_bvt_noar_d6_2x3_s0_fwd",
-            "hydra_bvt_noar_d6_2x3_s1_dual512_bwd",
-            "hydra_bvt_noar_d6_2x3_s1_fwd",
-        ]
-        assert _export_names("5m_clean", 688, dual512_bwd=False) == [
-            "hydra_bvt_noar_d6_s0_bwd",
-            "hydra_bvt_noar_d6_s0_fwd",
-            "hydra_bvt_noar_d6_s1_bwd",
-            "hydra_bvt_noar_d6_s1_fwd",
-            "hydra_bvt_noar_d6_s2_bwd",
-            "hydra_bvt_noar_d6_s2_fwd",
-        ]
-        assert _export_names("4m", 688) == [
-            "hydra_bvt_noar_d4_s0_bwd",
-            "hydra_bvt_noar_d4_s0_fwd",
-            "hydra_bvt_noar_d4_s1_bwd",
-            "hydra_bvt_noar_d4_s1_fwd",
-        ]
-        assert _export_names("6m", 688) == [
-            "hydra_bvt_noar_d6_s0_bwd",
-            "hydra_bvt_noar_d6_s0_fwd",
-            "hydra_bvt_noar_d6_s1_bwd",
-            "hydra_bvt_noar_d6_s1_fwd",
-            "hydra_bvt_noar_d6_s2_bwd",
-            "hydra_bvt_noar_d6_s2_fwd",
-        ]
-        assert _export_names("5m_clean", 4) == [
-            "hydra_bvt_noar_d6_s0_bwd",
-            "hydra_bvt_noar_d6_s0_fwd",
-            "hydra_bvt_noar_d6_s1_bwd",
-            "hydra_bvt_noar_d6_s1_fwd",
-            "hydra_bvt_noar_d6_s2_bwd",
-            "hydra_bvt_noar_d6_s2_fwd",
-        ]
+        ) == sorted(
+            f"hydra_bvt_noar_d6_2x3_s{s}_{k}" for s in range(2) for k in ("dual512_bwd", "fwd")
+        )
+        assert _export_names("5m_clean", 688, dual512_bwd=False) == s3_6l
+        assert _export_names("4m", 688) == sorted(
+            f"hydra_bvt_noar_d4_s{s}_{k}" for s in range(2) for k in ("bwd", "fwd")
+        )
+        assert _export_names("6m", 688) == s3_6l
+        assert _export_names("5m_clean", 4) == s3_6l
 
     print(
         f"[PASS] Test 2: Dispatch/fallback guards & TPU v6 lite MLIR export "
@@ -440,46 +387,34 @@ def test_2_dispatch_env_and_tpu_v6e_mlir(*, full: bool = False) -> None:
     )
 
 
-def test_3_exact_fwd_bwd_parity(*, full: bool = False) -> None:
-    """Verify exact FWD/dX/dW parity of Dual-512 kernels vs Single-512 & Pure-JAX XLA."""
-    cfg = V72ModelConfig.from_preset("5m_clean")
-    et = build_edge_type_39x39()
-    raw = dict(init_model_params(cfg, seed=42, zero_init_v73=False))
-    rng = np.random.default_rng(123)
+def _init_nontrivial(
+    cfg: V72ModelConfig, seed: int, rng: np.random.Generator
+) -> dict[str, jax.Array]:
+    raw = dict(init_model_params(cfg, seed=seed, zero_init_v73=False))
     for k, v in list(raw.items()):
         if k.endswith(".b_graph"):
             raw[k] = jnp.asarray(rng.normal(0.0, 0.25, size=v.shape), dtype=jnp.float32)
         elif k.endswith(".gamma") or ".gamma_" in k:
             raw[k] = jnp.asarray(1.0 + rng.normal(0.0, 0.08, size=v.shape), dtype=jnp.float32)
+    return raw
+
+
+def test_3_exact_fwd_bwd_parity(*, full: bool = False) -> None:
+    """Verify exact FWD/dX/dW parity of Dual-512 kernels vs Single-512 & Pure-JAX XLA."""
+    cfg = V72ModelConfig.from_preset("5m_clean")
+    et = build_edge_type_39x39()
+    rng = np.random.default_rng(123)
+    raw = _init_nontrivial(cfg, 42, rng)
     sw = bm.pack_mini_backbone_train_weights(raw, et, cfg=cfg)
 
-    # B=24 -> n_sb=8 (1 full Dual-512 tile); --full also tests B=30 (n_sb=10, pad_sb=6, 2 tiles)
     batch_sizes = (24, 30) if full else (24,)
-    modes = (
-        (
-            (
-                "1x6+2x3 (default)",
-                {"dual512_bwd": True, "fwd_stage_depth": 6, "bwd_stage_depth": 3},
-            ),
-            ("1x6+1x6 (opt-in)", {"dual512_bwd": True, "fwd_stage_depth": 6, "bwd_stage_depth": 6}),
-            ("2x3+2x3 (opt-in)", {"dual512_bwd": True, "fwd_stage_depth": 3, "bwd_stage_depth": 3}),
-            (
-                "3x2+3x2 (bit-exact)",
-                {"dual512_bwd": True, "fwd_stage_depth": 2, "bwd_stage_depth": 2},
-            ),
-        )
-        if full
-        else (
-            (
-                "1x6+2x3 (default)",
-                {"dual512_bwd": True, "fwd_stage_depth": 6, "bwd_stage_depth": 3},
-            ),
-            (
-                "3x2+3x2 (bit-exact)",
-                {"dual512_bwd": True, "fwd_stage_depth": 2, "bwd_stage_depth": 2},
-            ),
-        )
+    all_modes = (
+        ("1x6+2x3 (default)", {"dual512_bwd": True, "fwd_stage_depth": 6, "bwd_stage_depth": 3}),
+        ("1x6+1x6 (opt-in)", {"dual512_bwd": True, "fwd_stage_depth": 6, "bwd_stage_depth": 6}),
+        ("2x3+2x3 (opt-in)", {"dual512_bwd": True, "fwd_stage_depth": 3, "bwd_stage_depth": 3}),
+        ("3x2+3x2 (bit-exact)", {"dual512_bwd": True, "fwd_stage_depth": 2, "bwd_stage_depth": 2}),
     )
+    modes = all_modes if full else (all_modes[0], all_modes[3])
 
     t0 = time.perf_counter()
     for B in batch_sizes:
@@ -581,12 +516,75 @@ def test_3_exact_fwd_bwd_parity(*, full: bool = False) -> None:
     print(f"[PASS] Test 3: Exact FWD + BWD parity ({time.perf_counter() - t0:.2f}s)")
 
 
+def test_4_fast12m_directed24_eager_parity() -> None:
+    """Verify fast12m (`W=384, F=1024, H=6`, directed-24) 1x6L FWD + 3x2L Dual-512 BWD parity."""
+    cfg = V72ModelConfig.from_preset("fast12m", directed_graph_bias=True)
+    et_dir = build_edge_type_39x39_directed()
+    rng = np.random.default_rng(384)
+    raw = _init_nontrivial(cfg, 144, rng)
+    sw = bm.pack_mini_backbone_train_weights(raw, et_dir, cfg=cfg)
+    x_b39w = jnp.asarray(rng.normal(0.0, 0.5, size=(24, 39, 384)), dtype=jnp.bfloat16)
+    w_out = jnp.asarray(rng.normal(0.0, 1.0, size=(24, 39, 384)), dtype=jnp.float32)
+
+    def _run(**op_kw: Any) -> tuple[jax.Array, jax.Array, Any]:
+        op = bm.make_backbone_mini_noar_op(et_dir, interpret=False, **op_kw)
+
+        def _do() -> tuple[jax.Array, jax.Array, Any]:
+            def _loss(xx: jax.Array, ss: Any) -> tuple[jax.Array, jax.Array]:
+                y = op.prestacked(ss, cfg, xx)
+                return jnp.mean(y.astype(jnp.float32) * w_out), y
+
+            (_, y), (dx, dsw) = jax.value_and_grad(_loss, argnums=(0, 1), has_aux=True)(x_b39w, sw)
+            return y, dx, dsw
+
+        return _run_with_eager_pallas(_do)
+
+    y_ref, dx_ref, dsw_ref = _run(dual512_bwd=False)
+    y_got, dx_got, dsw_got = _run(dual512_bwd=True)
+    dw_ref = bm.unpack_mini_backbone_train_grads(dsw_ref, et_dir)
+    dw_got = bm.unpack_mini_backbone_train_grads(dsw_got, et_dir)
+    dw_vert = unstack_backbone_dweights_stage01(dsw_got, cfg=cfg)
+    assert dw_vert["layers.0.b_graph"].shape == (6, 24)
+    assert max(_diff_stats(dw_got[k], dw_vert[k])[0] for k in dw_got) == 0.0
+
+    f_mad, f_cos = _diff_stats(y_ref, y_got)
+    x_mad, x_cos = _diff_stats(dx_ref, dx_got)
+    w_min_cos = min(_diff_stats(dw_ref[k], dw_got[k])[1] for k in dw_ref)
+    assert f_cos >= 0.99999 and f_mad <= 0.07, f"fast12m FWD mismatch: cos={f_cos}, mad={f_mad}"
+    assert x_cos > 0.99998 and x_mad < 2e-5, f"fast12m dX mismatch: cos={x_cos}, mad={x_mad}"
+    assert w_min_cos > 0.99995, f"fast12m dW min_cos={w_min_cos}"
+
+    def _xla_loss(xx: jax.Array, p: dict[str, jax.Array]) -> tuple[jax.Array, jax.Array]:
+        y = _pure_jax_noar_backbone(p, cfg, xx, et_dir)
+        return jnp.mean(y.astype(jnp.float32) * w_out), y
+
+    (_, y_xla), (dx_xla, dw_xla) = jax.value_and_grad(_xla_loss, argnums=(0, 1), has_aux=True)(
+        x_b39w, raw
+    )
+    _, fx_cos = _diff_stats(y_xla, y_got)
+    _, xx_cos = _diff_stats(dx_xla, dx_got)
+    bg_keys = [k for k in dw_got if k.endswith(".b_graph")]
+    assert len(bg_keys) == cfg.depth
+    bg_min_cos = min(_diff_stats(dw_xla[k], dw_got[k])[1] for k in bg_keys)
+    wx_min_cos = min(_diff_stats(dw_xla[k], dw_got[k])[1] for k in dw_got)
+    assert fx_cos >= 0.9998 and xx_cos >= 0.9995, f"fast12m vs XLA: fwd={fx_cos}, dX={xx_cos}"
+    assert bg_min_cos >= 0.999 and wx_min_cos >= 0.999, (
+        f"fast12m vs XLA dW: b_graph_min={bg_min_cos}, dW_min={wx_min_cos}"
+    )
+    print(
+        f"[PASS] Test 4: fast12m directed-24 eager parity "
+        f"(fwd_cos={f_cos:.7f}, dX_cos={x_cos:.7f}, dW_min_cos={w_min_cos:.7f} | "
+        f"vs XLA: fwd={fx_cos:.6f}, dX={xx_cos:.6f}, bg_min={bg_min_cos:.6f}, dW_min={wx_min_cos:.6f})"
+    )
+
+
 def main() -> int:
     t0 = time.perf_counter()
     full = "--full" in sys.argv[1:]
     test_1_exact_vmem_budgets()
     test_2_dispatch_env_and_tpu_v6e_mlir(full=full)
     test_3_exact_fwd_bwd_parity(full=full)
+    test_4_fast12m_directed24_eager_parity()
     print(f"ALL Wave-144A Dual-512 backbone tests PASSED in {time.perf_counter() - t0:.2f}s!")
     return 0
 

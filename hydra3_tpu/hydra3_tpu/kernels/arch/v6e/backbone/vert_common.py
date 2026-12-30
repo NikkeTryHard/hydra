@@ -170,7 +170,7 @@ def stack_backbone_weights_stage01(
 ) -> StackedBackboneStage01Weights | StackedMiniNoArBackboneWeights:
     """Stack AND pre-transpose/broadcast/expand flat Nx2L params ONCE outside `lax.scan`."""
     if (cfg is not None and not cfg.enable_attn_res) or ("attnres.q.0" not in blocks_weights):
-        return pack_mini_backbone_train_weights(blocks_weights, edge_type_39=edge_type_39)
+        return pack_mini_backbone_train_weights(blocks_weights, edge_type_39=edge_type_39, cfg=cfg)
 
     eff_d = cfg.eff_depth if cfg is not None else _infer_eff_depth_from_keys(blocks_weights)
     assert eff_d >= 4 and eff_d % 2 == 0, f"Expected even eff_depth >= 4, got eff_d={eff_d}"
@@ -256,15 +256,15 @@ def unstack_backbone_dweights_stage01(
     cfg: V72ModelConfig | None = None,
 ) -> dict[str, jax.Array]:
     """Unstack + transpose/reduce/fold `StackedBackboneStage01Weights` grads ONCE after `lax.scan`."""
-    if isinstance(dw_stacked, StackedMiniNoArBackboneWeights):
-        return unpack_mini_backbone_train_grads(
-            dw_stacked, edge_type_39=edge_type_39, n_edges=n_edges
-        )
     eff_n_edges = (
         cfg.graph_edge_types
         if (cfg is not None and edge_type_39 is None and n_edges == 16)
         else n_edges
     )
+    if isinstance(dw_stacked, StackedMiniNoArBackboneWeights):
+        return unpack_mini_backbone_train_grads(
+            dw_stacked, edge_type_39=edge_type_39, n_edges=eff_n_edges
+        )
     _, e128_oh_np = _get_edge_tables_np(edge_type_39, n_edges=eff_n_edges)
     e128_oh_f32 = jnp.asarray(e128_oh_np, dtype=jnp.float32)
 

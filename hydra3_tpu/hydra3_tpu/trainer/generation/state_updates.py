@@ -144,6 +144,7 @@ class UpdateState:
     k: Any = None
     k_p: Any = None
     ki: Any = None
+    kl_rb_pending: Any = None
     kl_ref_next: Any = None
     kl_ref_ro_w: Any = None
     kl_ref_s35: Any = None

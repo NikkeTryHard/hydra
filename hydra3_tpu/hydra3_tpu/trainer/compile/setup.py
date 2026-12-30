@@ -13,6 +13,7 @@ from ...model import ParamsDict
 from ...tpu_buffers import (
     crit_slab_out_shardings,
     tpu_desc_bk_i8_format,
+    tpu_tok16_bf16_format,
     tpu_tok_bf16_format,
     tpu_u32_3d_format,
 )
@@ -192,11 +193,12 @@ def build_setup(inputs: CompileInputs) -> SetupResult:
     max_ev = inputs._max_events
     has_tok_ext = inputs._has_tok_ext
     tok_row4_fmt = tpu_tok_bf16_format(inputs._sharding)
+    tok16_fmt = tpu_tok16_bf16_format(inputs._sharding)
     u32_3d_fmt = tpu_u32_3d_format(inputs._sharding)
     desc_i8_fmt = tpu_desc_bk_i8_format(inputs._sharding)
     pkts_all_out_s = PackedRolloutGroup(
         tok_pub_bf16=tok_row4_fmt,  # type: ignore[arg-type]
-        priv_extra_bf16=tok_row4_fmt,  # type: ignore[arg-type]
+        priv_extra_bf16=tok16_fmt,  # type: ignore[arg-type]
         events_u32=u32_3d_fmt,  # type: ignore[arg-type]
         event_lens=None,  # type: ignore[arg-type]
         desc_bk=desc_i8_fmt,  # type: ignore[arg-type]
@@ -205,8 +207,8 @@ def build_setup(inputs: CompileInputs) -> SetupResult:
         b2_wait_u32=None,  # type: ignore[arg-type]
         b2_danger_u32=None,  # type: ignore[arg-type]
         actor_seat=None,  # type: ignore[arg-type]
-        tok_ext_bf16=tok_row4_fmt if has_tok_ext else None,  # type: ignore[arg-type]
-        cand_feat_bf16=None,  # type: ignore[arg-type]
+        tok_ext_bf16=tok16_fmt if has_tok_ext else None,  # type: ignore[arg-type]
+        cand_feat_bf16=tok16_fmt if bool(actor_cfg.has_cand_feat) else None,  # type: ignore[arg-type]
         tok_tile_u32=None,  # type: ignore[arg-type]
         tok_meta_bf16=None,  # type: ignore[arg-type]
     )

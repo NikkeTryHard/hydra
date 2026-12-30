@@ -3,20 +3,35 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import lax
 
+from ...config import supports_vertical_vmem_backbone
 from ...model import forward_model
 from ..packets import PackedRolloutGroup, _pkt_tokens_args
+from ..raw_unpack_split import _prefetch_d2h
 from .state import GenerationState
+
+_KL_PROBE_MAX_ROWS_PER_GROUP: int = 512
 
 
 class KLRollbackRepeatError(RuntimeError):
     """Raised by training loops when KL rollback triggers on consecutive generations."""
+
+
+class _PendingKLRollback(NamedTuple):
+    """Async post-step KL probe output paired with its pre-step rollback snapshot."""
+
+    probe_out: jax.Array
+    kl_rb_thr: float
+    pre_actor_p: Any
+    pre_actor_opt: Any
+    pre_actor_opt_steps: int
+    pre_actor_pion_inited: bool
 
 
 def _select_probe_group_indices(n_grp_total: int, num_cohorts: int) -> tuple[int, ...]:
@@ -24,6 +39,22 @@ def _select_probe_group_indices(n_grp_total: int, num_cohorts: int) -> tuple[int
     g_tot = max(1, int(n_grp_total))
     k = min(max(1, int(num_cohorts)), g_tot)
     return tuple((c * g_tot) // k for c in range(k))
+
+
+def _slice_probe_rows(
+    pkt_g: PackedRolloutGroup,
+    old_g: jax.Array,
+    hero_g: jax.Array,
+    max_rows: int = _KL_PROBE_MAX_ROWS_PER_GROUP,
+) -> tuple[PackedRolloutGroup, jax.Array, jax.Array]:
+    """Uniformly stride one `[B_micro, ...]` group to `<= max_rows` rows (identity when small)."""
+    b_micro = int(old_g.shape[0])
+    if max_rows <= 0 or b_micro <= max_rows:
+        return pkt_g, old_g, hero_g
+    stride = b_micro // max_rows
+    stop = stride * max_rows
+    sl = slice(0, stop, stride)
+    return jax.tree.map(lambda x: x[sl], pkt_g), old_g[sl], hero_g[sl]
 
 
 def _get_snapshot_actor_opt_fn(trainer: Any) -> Any:
@@ -72,6 +103,7 @@ def _forward_kl_group(
         skip_value_head=True,
         skip_belief_heads=True,
         skip_q_pub_head=True,
+        skip_encoded_output=True,
         kernel_ops=ro_ops,
     )
     assert out.action_logits is not None
@@ -120,6 +152,13 @@ def _get_post_step_kl_probe_fn(trainer: Any) -> Any:
     actor_cfg = trainer.actor_cfg
     ro_ops = trainer.rollout_kernel_ops
     num_cohorts = max(1, int(trainer.rl_cfg.num_cohorts))
+    rollout_mega = ro_ops.get("rollout_mega_6l") if isinstance(ro_ops, dict) else None
+    can_pack_ro = bool(
+        rollout_mega is not None
+        and hasattr(rollout_mega, "pack_weights")
+        and supports_vertical_vmem_backbone(actor_cfg)
+        and actor_cfg.enable_graph_bias
+    )
 
     @jax.jit
     def _post_step_kl_probe(
@@ -129,9 +168,17 @@ def _get_post_step_kl_probe_fn(trainer: Any) -> Any:
         hero: jax.Array,
         actor_nfs: tuple[jax.Array, ...] | None = None,
     ) -> jax.Array:
+        actor_p_probe = actor_p
+        if can_pack_ro and isinstance(actor_p, dict) and ("_stacked_rollout_w" not in actor_p):
+            assert rollout_mega is not None
+            actor_p_probe = {
+                **actor_p,
+                "_stacked_rollout_w": rollout_mega.pack_weights(actor_p, actor_cfg),
+            }
         if old_lp.ndim == 2:
+            pkt_s, old_s, hero_s = _slice_probe_rows(pkt, old_lp, hero)
             kl_sum_tot, n_act_tot, any_nf_tot = _forward_kl_group(
-                actor_p, actor_cfg, ro_ops, pkt, old_lp, hero
+                actor_p_probe, actor_cfg, ro_ops, pkt_s, old_s, hero_s
             )
         else:
             probe_idxs = _select_probe_group_indices(int(old_lp.shape[0]), num_cohorts)
@@ -140,8 +187,9 @@ def _get_post_step_kl_probe_fn(trainer: Any) -> Any:
             any_nf_tot = jnp.bool_(False)
             for g_idx in probe_idxs:
                 pkt_g = jax.tree.map(lambda x, i=g_idx: x[i], pkt)
+                pkt_s, old_s, hero_s = _slice_probe_rows(pkt_g, old_lp[g_idx], hero[g_idx])
                 ks_g, na_g, nf_g = _forward_kl_group(
-                    actor_p, actor_cfg, ro_ops, pkt_g, old_lp[g_idx], hero[g_idx]
+                    actor_p_probe, actor_cfg, ro_ops, pkt_s, old_s, hero_s
                 )
                 kl_sum_tot = kl_sum_tot + ks_g
                 n_act_tot = n_act_tot + na_g
@@ -165,7 +213,7 @@ def _get_post_step_kl_probe_fn(trainer: Any) -> Any:
     return _post_step_kl_probe
 
 
-def evaluate_and_maybe_rollback_actor(
+def enqueue_kl_rollback_probe(
     trainer: Any,
     ctx: GenerationState,
     *,
@@ -175,26 +223,49 @@ def evaluate_and_maybe_rollback_actor(
     pre_actor_opt_steps: int,
     pre_actor_pion_inited: bool,
 ) -> None:
-    """Evaluate post-step forward movement KL across all cohorts and rollback if unsafe."""
+    """Enqueue the post-step KL probe and async D2H prefetch without blocking the host."""
     if not ctx.actor_stepped:
         return
     probe_fn = _get_post_step_kl_probe_fn(trainer)
+    pkts_probe = (
+        ctx.pkts_all._replace(priv_extra_bf16=None)
+        if hasattr(ctx.pkts_all, "_replace")
+        and getattr(ctx.pkts_all, "priv_extra_bf16", None) is not None
+        else ctx.pkts_all
+    )
     probe_out = probe_fn(
         ctx.actor_p,
-        ctx.pkts_all,
+        pkts_probe,
         ctx.old_all,
         ctx.hero_all,
         tuple(ctx.actor_nfs or ()),
     )
-    probe_host = np.asarray(probe_out, dtype=np.float32)
+    _prefetch_d2h(probe_out)
+    ctx.kl_rb_pending = _PendingKLRollback(
+        probe_out=probe_out,
+        kl_rb_thr=float(kl_rb_thr),
+        pre_actor_p=pre_actor_p,
+        pre_actor_opt=pre_actor_opt,
+        pre_actor_opt_steps=int(pre_actor_opt_steps),
+        pre_actor_pion_inited=bool(pre_actor_pion_inited),
+    )
+
+
+def resolve_pending_kl_rollback(trainer: Any, ctx: GenerationState) -> None:
+    """Consume any in-flight KL probe result and rollback actor+opt if unsafe."""
+    pending = ctx.kl_rb_pending
+    if pending is None:
+        return
+    ctx.kl_rb_pending = None
+    probe_host = np.asarray(pending.probe_out, dtype=np.float32)
     cohort_kl = float(probe_host[0])
     any_mb_nf = bool(probe_host[1] > 0.5)
     nonfinite_trip = any_mb_nf or (not math.isfinite(cohort_kl))
-    if nonfinite_trip or (cohort_kl > kl_rb_thr):
-        ctx.actor_p = pre_actor_p
-        ctx.actor_opt = pre_actor_opt
-        trainer.actor_opt_steps = pre_actor_opt_steps
-        trainer._actor_pion_inited = pre_actor_pion_inited
+    if nonfinite_trip or (cohort_kl > pending.kl_rb_thr):
+        ctx.actor_p = pending.pre_actor_p
+        ctx.actor_opt = pending.pre_actor_opt
+        trainer.actor_opt_steps = pending.pre_actor_opt_steps
+        trainer._actor_pion_inited = pending.pre_actor_pion_inited
         ctx.actor_stepped = False
         ctx.kl_rollback_triggered = True
         ctx.kl_rollback_val = float(cohort_kl)
@@ -211,15 +282,38 @@ def evaluate_and_maybe_rollback_actor(
             reasons.append("mb_nonfinite")
         if not math.isfinite(cohort_kl):
             reasons.append("probe_nonfinite")
-        elif cohort_kl > kl_rb_thr:
+        elif cohort_kl > pending.kl_rb_thr:
             reasons.append("kl_exceeded")
         reason_s = "+".join(reasons) if reasons else "kl_exceeded"
         print(
             f"[KL-ROLLBACK]{halt_tag} gen={ctx.gen} cohort_kl={cohort_kl:.6f} "
-            f"thr={kl_rb_thr:.6f} reason={reason_s} (count={trainer.kl_rollback_count}, "
+            f"thr={pending.kl_rb_thr:.6f} reason={reason_s} (count={trainer.kl_rollback_count}, "
             f"consec={trainer._consecutive_kl_rollbacks}, "
             f"lr_mult={trainer._actor_lr_rollback_mult:g}); reverted actor+opt",
             flush=True,
         )
     else:
         trainer._consecutive_kl_rollbacks = 0
+
+
+def evaluate_and_maybe_rollback_actor(
+    trainer: Any,
+    ctx: GenerationState,
+    *,
+    kl_rb_thr: float,
+    pre_actor_p: Any,
+    pre_actor_opt: Any,
+    pre_actor_opt_steps: int,
+    pre_actor_pion_inited: bool,
+) -> None:
+    """Evaluate post-step forward movement KL across all cohorts and rollback if unsafe."""
+    enqueue_kl_rollback_probe(
+        trainer,
+        ctx,
+        kl_rb_thr=kl_rb_thr,
+        pre_actor_p=pre_actor_p,
+        pre_actor_opt=pre_actor_opt,
+        pre_actor_opt_steps=pre_actor_opt_steps,
+        pre_actor_pion_inited=pre_actor_pion_inited,
+    )
+    resolve_pending_kl_rollback(trainer, ctx)

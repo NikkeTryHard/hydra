@@ -12,7 +12,8 @@ from .kl_rollback import (
     KLRollbackRepeatError,
     _get_post_step_kl_probe_fn,
     _get_snapshot_actor_opt_fn,
-    evaluate_and_maybe_rollback_actor,
+    enqueue_kl_rollback_probe,
+    resolve_pending_kl_rollback,
 )
 from .state import GenerationState
 
@@ -393,7 +394,7 @@ def run_actor_update(self, ctx: GenerationState) -> None:
                     ctx.actor_nfs.append(ctx.nf_e)
 
         if do_kl_rb:
-            evaluate_and_maybe_rollback_actor(
+            enqueue_kl_rollback_probe(
                 self,
                 ctx,
                 kl_rb_thr=kl_rb_thr,
@@ -407,13 +408,17 @@ def run_actor_update(self, ctx: GenerationState) -> None:
         elif ctx.actor_stepped and self._consecutive_kl_rollbacks:
             self._consecutive_kl_rollbacks = 0
 
-        # Stage S3 Periodic-Refresh Semi-Online Buffer-OPD consumer (1 dense microbatch/gen)
-        if (
+        has_opd_buf_step = bool(
             self._has_opd_buffer
             and (self._opd_buffer is not None)
             and (ctx.actor_opd_buf_fn is not None)
-            and ctx.actor_stepped
-        ):
+        )
+        if has_opd_buf_step:
+            # OPD buffer step donates ctx.actor_p/ctx.actor_opt, so resolve pending KL rollback now.
+            resolve_pending_kl_rollback(self, ctx)
+
+        # Stage S3 Periodic-Refresh Semi-Online Buffer-OPD consumer (1 dense microbatch/gen)
+        if has_opd_buf_step and ctx.actor_stepped:
             ctx.t_ob0 = time.perf_counter()
             ctx.b_opd_sz = max(1, int(getattr(ctx.rl_cfg, "opd_buffer_batch_size", 512)))
             ctx.buf_batch = self._opd_buffer.sample_batch(ctx.b_opd_sz)

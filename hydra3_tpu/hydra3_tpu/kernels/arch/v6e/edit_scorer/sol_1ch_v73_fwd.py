@@ -17,6 +17,7 @@ from hydra3_tpu.kernels.arch.v6e.edit_scorer.sol_1ch_common import (
     _R_DESC_HALF,
     _sum8,
 )
+from hydra3_tpu.kernels.arch.v6e.edit_scorer.sol_1ch_v73_chosen import _make_chosen_sel_8x128
 from hydra3_tpu.kernels.arch.v6e.edit_scorer.sol_1ch_v73_common import (
     _build_tpe_with_sg_and_sh37_v73,
     _decode_half_compact_sb_v73,
@@ -109,25 +110,53 @@ def _run_l2_and_vpu_head_fwd_v73(
     n_cand_half: int,
     W: int,
     fp32_head: bool,
+    ch_idx_ref=None,
+    chosen_mid_out=None,
+    half_off: int = 0,
 ) -> None:
-    """Layer-2 `[W, n_cand_half]` GEMM + fused VPU SiLU (optional pure FP32 head) + 1-ch `w_out`."""
+    """Layer-2 `[W, n_cand_half]` GEMM + fused VPU SiLU + 1-ch `w_out` (+ optional `chosen_mid`)."""
     dot_kw = {"preferred_element_type": jnp.float32}
+    want_ch = (ch_idx_ref is not None) and (chosen_mid_out is not None)
     mid_t_buf[...] = lax.dot_general(
         wmid_ref[...], h1_t_buf[...], (((1,), (0,)), ((), ())), **dot_kw
     ).astype(jnp.bfloat16)
     for c0 in range(0, n_cand_half, 128):
         acc_8 = jnp.zeros((8, 128), dtype=jnp.float32)
-        for w0 in range(0, W, 64):
-            v64 = (
-                mid_t_buf[w0 : w0 + 64, c0 : c0 + 128].astype(jnp.float32)
-                + h1_t_buf[w0 : w0 + 64, c0 : c0 + 128].astype(jnp.float32)
-                + bmid_t_ref[w0 : w0 + 64, :]
-            )
-            sig = _fast_sigmoid_tanh(v64)
-            h2_f = v64 * sig
-            if not fp32_head:
-                h2_f = h2_f.astype(jnp.bfloat16).astype(jnp.float32)
-            acc_8 = acc_8 + _sum8(h2_f * wout_t_ref[w0 : w0 + 64, :])
+        g0 = c0 >> 4
+        sel_8x128 = (
+            _make_chosen_sel_8x128(ch_idx_ref, g0=g0, half_off=half_off) if want_ch else None
+        )
+        for w128 in range(0, W, 128):
+            h2_pair: list[jax.Array] = []
+            for sub_w in (0, 64):
+                w0 = w128 + sub_w
+                v64 = (
+                    mid_t_buf[w0 : w0 + 64, c0 : c0 + 128].astype(jnp.float32)
+                    + h1_t_buf[w0 : w0 + 64, c0 : c0 + 128].astype(jnp.float32)
+                    + bmid_t_ref[w0 : w0 + 64, :]
+                )
+                sig = _fast_sigmoid_tanh(v64)
+                h2_f = v64 * sig
+                if not fp32_head:
+                    h2_f = h2_f.astype(jnp.bfloat16).astype(jnp.float32)
+                acc_8 = acc_8 + _sum8(h2_f * wout_t_ref[w0 : w0 + 64, :])
+                if want_ch:
+                    h2_pair.append(h2_f.astype(jnp.bfloat16))
+            if want_ch:
+                assert sel_8x128 is not None
+                ch_w128 = lax.dot_general(
+                    sel_8x128,
+                    jnp.concatenate(h2_pair, axis=0),
+                    (((1,), (1,)), ((), ())),
+                    **dot_kw,
+                ).astype(jnp.bfloat16)
+                if half_off == 0:
+                    chosen_mid_out[g0 : g0 + 8, w128 : w128 + 128] = ch_w128
+                else:
+                    chosen_mid_out[g0 : g0 + 8, w128 : w128 + 128] = (
+                        chosen_mid_out[g0 : g0 + 8, w128 : w128 + 128].astype(jnp.float32)
+                        + ch_w128.astype(jnp.float32)
+                    ).astype(jnp.bfloat16)
         out_8xnc_ref[:, c0 : c0 + 128] = acc_8
 
 
@@ -153,18 +182,25 @@ def _edit_scorer_actor1ch_sol_v73_fwd_pallas(
     cf_lo: jax.Array | None = None,  # [n_tiles, n_cand_half, 16] bf16
     cf_hi: jax.Array | None = None,  # [n_tiles, n_cand_half, 16] bf16
     w_cf_t: jax.Array | None = None,  # [16, W] bf16
+    ch_idx_pad: jax.Array | None = None,  # [n_tiles, bg, 128] i32
     interpret: bool = False,
 ) -> tuple[jax.Array, ...]:
     sb_tile = 2 * n_sub
     n_sb, _, W = enc_sb.shape
     n_tiles = n_sb // sb_tile
-    n_cand_half = n_sub * _G_SUB_SB * _K_HALF
+    bg = n_sub * _G_SUB_SB
+    n_cand_half = bg * _K_HALF
     n_tok = sb_tile * 128
     n_sg = sb_tile * 24
     w_sg_rows = 3 * W if has_v73 else 2 * W
     assert w_sg.shape == (w_sg_rows, W), f"w_sg {w_sg.shape} != {(w_sg_rows, W)}"
     if has_v73:
         assert cf_lo is not None and cf_hi is not None and w_cf_t is not None
+    emit_chosen = ch_idx_pad is not None
+    if emit_chosen:
+        assert ch_idx_pad is not None and ch_idx_pad.shape == (n_tiles, bg, 128), (
+            f"ch_idx_pad {None if ch_idx_pad is None else ch_idx_pad.shape} != {(n_tiles, bg, 128)}"
+        )
 
     def _kernel(*args):
         pos = 0
@@ -195,6 +231,11 @@ def _edit_scorer_actor1ch_sol_v73_fwd_pallas(
             pos += 3
         else:
             cf_lo_ref = cf_hi_ref = wcf_t_ref = None
+        if emit_chosen:
+            ch_idx_ref = args[pos]
+            pos += 1
+        else:
+            ch_idx_ref = None
 
         out_lo_ref, out_hi_ref = args[pos], args[pos + 1]
         pos += 2
@@ -208,6 +249,11 @@ def _edit_scorer_actor1ch_sol_v73_fwd_pallas(
                 rstd_lo_8_out = None
         else:
             h1_lo_t_out = aux_lo_out = rstd_lo_8_out = None
+        if emit_chosen:
+            chosen_mid_out = args[pos]
+            pos += 1
+        else:
+            chosen_mid_out = None
 
         tpe_buf, sg_raw_buf, meta_buf, tr_buf, mboth_buf, h1_buf, h1_t_buf, mid_t_buf = args[
             pos : pos + 8
@@ -274,6 +320,9 @@ def _edit_scorer_actor1ch_sol_v73_fwd_pallas(
             n_cand_half=n_cand_half,
             W=W,
             fp32_head=fp32_head,
+            ch_idx_ref=ch_idx_ref,
+            chosen_mid_out=chosen_mid_out,
+            half_off=0,
         )
 
         has_hi = has_hi_smem[pl.program_id(0)]
@@ -311,6 +360,9 @@ def _edit_scorer_actor1ch_sol_v73_fwd_pallas(
                 n_cand_half=n_cand_half,
                 W=W,
                 fp32_head=fp32_head,
+                ch_idx_ref=ch_idx_ref,
+                chosen_mid_out=chosen_mid_out,
+                half_off=16,
             )
 
         @pl.when(has_hi == 0)
@@ -352,6 +404,9 @@ def _edit_scorer_actor1ch_sol_v73_fwd_pallas(
             ]
         )
         in_args.extend([cf_lo, cf_hi, w_cf_t])
+    if emit_chosen:
+        in_specs.append(pl.BlockSpec((None, bg, 128), lambda bi: (bi, 0, 0)))
+        in_args.append(ch_idx_pad)
 
     out_shapes: list[Any] = [
         jax.ShapeDtypeStruct((n_tiles, 8, n_cand_half), jnp.float32),
@@ -377,6 +432,9 @@ def _edit_scorer_actor1ch_sol_v73_fwd_pallas(
         if pre_rmsnorm:
             out_shapes.append(jax.ShapeDtypeStruct((n_tiles, 8, n_cand_half), jnp.float32))
             out_specs.append(pl.BlockSpec((None, 8, n_cand_half), lambda bi: (bi, 0, 0)))
+    if emit_chosen:
+        out_shapes.append(jax.ShapeDtypeStruct((n_tiles, bg, W), jnp.bfloat16))
+        out_specs.append(pl.BlockSpec((None, bg, W), lambda bi: (bi, 0, 0)))
 
     h1_rows = max(n_cand_half, 2 * n_sg)
     scratch: list[Any] = [
@@ -394,7 +452,8 @@ def _edit_scorer_actor1ch_sol_v73_fwd_pallas(
     if save_lo_for_bwd and pre_rmsnorm:
         scratch.append(pltpu.VMEM((384, 128), jnp.float32))  # rstd_stage_buf
 
-    k_name = f"hydra_es_sol1ch_v73_fwd_{'trn' if save_lo_for_bwd else 'ro'}_s{n_sub}"
+    ch_sfx = "_ch" if emit_chosen else ""
+    k_name = f"hydra_es_sol1ch_v73_fwd_{'trn' if save_lo_for_bwd else 'ro'}_s{n_sub}{ch_sfx}"
     interp_arg = pltpu.InterpretParams(detect_races=True) if interpret else False
     return pl.pallas_call(
         _kernel,

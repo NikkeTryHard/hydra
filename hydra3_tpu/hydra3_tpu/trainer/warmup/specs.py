@@ -8,7 +8,11 @@ import jax.numpy as jnp
 from ...config import CAND_FEAT_COLS_V73, PRIV_EXTRA_COLS, PUBLIC_WIRE_WIDTH, TOK_EXT_COLS_V73
 from ...kernels.stem_pack_3g_packed_vmem import TOK_META_ROWS as _TOK_META_ROWS
 from ...kernels.stem_pack_3g_packed_vmem import TOK_TILE_U32_COLS as _TOK_TILE_U32_COLS
-from ...tpu_buffers import CriticReplayGroup
+from ...tpu_buffers import (
+    CriticReplayGroup,
+    tpu_tok16_bf16_format,
+    tpu_tok_bf16_3d_format,
+)
 from ..packets import (
     BootRawPacket,
     PackedRolloutGroup,
@@ -44,6 +48,13 @@ def _build_warmup_specs(
     s_f32 = env.s_f32
     tok_row4_fmt = env.tok_row4_fmt
     u32_3d_fmt = env.u32_3d_fmt
+    tok16_fmt = tpu_tok16_bf16_format(env.sh) if tok_row4_fmt is not None else None
+    tv_cap = int(self._tv_ring.cap) if self._tv_ring is not None else 0
+    tok_3d_fmt = (
+        tpu_tok_bf16_3d_format(env.sh)
+        if (tok_row4_fmt is not None and tv_cap >= 64 and (tv_cap % 64) == 0)
+        else None
+    )
 
     part_pkt_sds = PartitionedLeagueStep(
         maj_tok_pad128_u16=_sds((self._b_hero, 39, 128), jnp.uint16),
@@ -97,7 +108,7 @@ def _build_warmup_specs(
             else _sds((n_grp_total, B_micro, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16, fmt=tok_row4_fmt)
         ),
         priv_extra_bf16=_sds(
-            (n_grp_total, B_micro, 39, PRIV_EXTRA_COLS), jnp.bfloat16, fmt=tok_row4_fmt
+            (n_grp_total, B_micro, 39, PRIV_EXTRA_COLS), jnp.bfloat16, fmt=tok16_fmt
         ),
         events_u32=_sds((n_grp_total, B_micro, max_ev), jnp.uint32, fmt=u32_3d_fmt),
         event_lens=_sds((n_grp_total, B_micro), jnp.int32),
@@ -108,12 +119,12 @@ def _build_warmup_specs(
         b2_danger_u32=_sds(b2_all_sh, jnp.uint32),
         actor_seat=_sds((n_grp_total, B_micro), jnp.int32),
         tok_ext_bf16=(
-            _sds((n_grp_total, B_micro, 39, TOK_EXT_COLS_V73), jnp.bfloat16, fmt=tok_row4_fmt)
+            _sds((n_grp_total, B_micro, 39, TOK_EXT_COLS_V73), jnp.bfloat16, fmt=tok16_fmt)
             if has_tok_ext
             else None
         ),
         cand_feat_bf16=(
-            _sds((n_grp_total, B_micro, 32, CAND_FEAT_COLS_V73), jnp.bfloat16)
+            _sds((n_grp_total, B_micro, 32, CAND_FEAT_COLS_V73), jnp.bfloat16, fmt=tok16_fmt)
             if has_cand_feat
             else None
         ),
@@ -251,7 +262,7 @@ def _build_warmup_specs(
             )
         else:
             tv_ring_sds_tmp = (
-                _sds((self._tv_ring.cap, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16),
+                _sds((self._tv_ring.cap, 39, PUBLIC_WIRE_WIDTH), jnp.bfloat16, fmt=tok_3d_fmt),
                 _sds((self._tv_ring.cap, 39, PRIV_EXTRA_COLS), jnp.bfloat16),
                 _sds((self._tv_ring.cap, max_ev), jnp.uint32),
                 _sds((self._tv_ring.cap,), jnp.int32),

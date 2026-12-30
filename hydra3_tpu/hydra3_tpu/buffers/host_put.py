@@ -35,6 +35,8 @@ _TvHostRingBridge: Any = getattr(_mext, "TvHostRingBridge", None) if _mext is no
 
 _DEFAULT_REPLAY_MAX_HBM_BYTES: int = 12 * 1024**3  # 12 GiB safety guard on 31.25 GiB v6e HBM
 _SLAB_UPDATE_JIT_CACHE: dict[Any, Any] = {}
+_TV_RING_BATCH_JIT_CACHE: dict[Any, Any] = {}
+_PIN_TOK3D_JIT_CACHE: dict[Any, Any] = {}
 _BF16_NP_DTYPE: np.dtype[Any] = np.dtype(jnp.bfloat16)
 _XC_BATCHED_DEVICE_PUT: Any = getattr(_xc, "batched_device_put", None) if _xc is not None else None
 _FAST_PUT_DTYPES: frozenset[np.dtype[Any]] = frozenset(
@@ -234,6 +236,16 @@ def _fallback_is_cpu(device: Any) -> bool:
     return False
 
 
+def _is_cpu_device_or_sharding(device: Any) -> bool:
+    if hasattr(device, "platform"):
+        return bool(device.platform == "cpu")
+    mesh = getattr(device, "mesh", None)
+    abs_dev = getattr(mesh, "abstract_device", None) if mesh is not None else None
+    if abs_dev is not None and hasattr(abs_dev, "platform"):
+        return bool(abs_dev.platform == "cpu")
+    return _fallback_is_cpu(device)
+
+
 def fast_put_one(
     arr: Any,
     device: jax.Device | jax.sharding.Sharding,
@@ -341,6 +353,26 @@ def tpu_tok_bf16_format(device: jax.Device | jax.sharding.Sharding) -> Format:
     return Format(Layout(major_to_minor=(0, 1, 2, 3), tiling=((8, 128), (2, 1))), sh)
 
 
+def tpu_tok_bf16_3d_format(device: jax.Device | jax.sharding.Sharding) -> Format:
+    """Row-major `{2,1,0:T(8,128)(2,1)}` Format for 3D `[cap, 39, 128]` bf16 TV ring slabs."""
+    sh = (
+        device
+        if isinstance(device, jax.sharding.Sharding)
+        else jax.sharding.SingleDeviceSharding(device)
+    )
+    return Format(Layout(major_to_minor=(0, 1, 2), tiling=((8, 128), (2, 1))), sh)
+
+
+def tpu_tok16_bf16_format(device: jax.Device | jax.sharding.Sharding) -> Format:
+    """Zero-bloat `{1,3,2,0:T(8,128)(2,1)}` Format for 4D `[G, B, D, 16]` bf16 slabs."""
+    sh = (
+        device
+        if isinstance(device, jax.sharding.Sharding)
+        else jax.sharding.SingleDeviceSharding(device)
+    )
+    return Format(Layout(major_to_minor=(0, 2, 3, 1), tiling=((8, 128), (2, 1))), sh)
+
+
 def tpu_u32_3d_format(device: jax.Device | jax.sharding.Sharding) -> Format:
     """Row-major `{2,1,0:T(8,128)}` Format for 3D `[G, B, D]` u32 slabs (0-copy axis-0 slice)."""
     sh = (
@@ -352,13 +384,13 @@ def tpu_u32_3d_format(device: jax.Device | jax.sharding.Sharding) -> Format:
 
 
 def tpu_desc_bk_i8_format(device: jax.Device | jax.sharding.Sharding) -> Format:
-    """Zero-pad `{1,2,3,0:T(8,128)(4,1)}` Format for 4D `[G, B, 32, 16]` i8 `desc_bk` slabs."""
+    """Zero-pad `{1,3,2,0:T(8,128)(4,1)}` Format for 4D `[G, B, 32, 16]` i8 `desc_bk` slabs."""
     sh = (
         device
         if isinstance(device, jax.sharding.Sharding)
         else jax.sharding.SingleDeviceSharding(device)
     )
-    return Format(Layout(major_to_minor=(0, 3, 2, 1), tiling=((8, 128), (4, 1))), sh)
+    return Format(Layout(major_to_minor=(0, 2, 3, 1), tiling=((8, 128), (4, 1))), sh)
 
 
 @jax.jit(donate_argnums=(0,))
@@ -408,3 +440,57 @@ def _tv_ring_update_chunk_packed_jit(
     return tuple(
         lax.dynamic_update_slice_in_dim(r, c, start_idx, axis=0) for r, c in zip(ring, c_items)
     )
+
+
+def get_pin_tok_3d_jit(device: jax.Device | jax.sharding.Sharding) -> Any:
+    """Return cached JIT pinning 3D `[cap, 39, 128]` bf16 TV ring to `{2,1,0:T(8,128)(2,1)}`."""
+    hit = _PIN_TOK3D_JIT_CACHE.get(device)
+    if hit is not None:
+        return hit
+    out_fmt = None if _is_cpu_device_or_sharding(device) else tpu_tok_bf16_3d_format(device)
+
+    @jax.jit(out_shardings=out_fmt)
+    def _pin_tok_3d_jit(x: jax.Array) -> jax.Array:
+        return x
+
+    _PIN_TOK3D_JIT_CACHE[device] = _pin_tok_3d_jit
+    return _pin_tok_3d_jit
+
+
+def get_tv_ring_update_blocks_jit(
+    device: jax.Device | jax.sharding.Sharding,
+    n_fields: int,
+    *,
+    pin_tok0_3d: bool,
+) -> Any:
+    """Return cached donated batched block-scatter JIT for 64-row TV ring updates."""
+    eff_pin = bool(pin_tok0_3d) and (not _is_cpu_device_or_sharding(device))
+    key = (device, int(n_fields), eff_pin)
+    hit = _TV_RING_BATCH_JIT_CACHE.get(key)
+    if hit is not None:
+        return hit
+    out_s: Any = (
+        (tpu_tok_bf16_3d_format(device),) + (None,) * (int(n_fields) - 1) if eff_pin else None
+    )
+
+    @jax.jit(donate_argnums=(0,), out_shardings=out_s)
+    def _tv_ring_update_blocks_jit(
+        ring: tuple[jax.Array, ...],
+        chunks_b: tuple[jax.Array, ...],
+        row_starts: jax.Array,
+        n_valid: jax.Array,
+    ) -> tuple[jax.Array, ...]:
+        def _body(i: jax.Array, r_cur: tuple[jax.Array, ...]) -> tuple[jax.Array, ...]:
+            start_row = row_starts[i]
+            out_fields: list[jax.Array] = []
+            for r, c in zip(r_cur, chunks_b, strict=True):
+                blk = lax.dynamic_index_in_dim(c, i, axis=0, keepdims=False)
+                if c.dtype == jnp.uint16 and r.dtype == jnp.bfloat16:
+                    blk = lax.bitcast_convert_type(blk, jnp.bfloat16)
+                out_fields.append(lax.dynamic_update_slice_in_dim(r, blk, start_row, axis=0))
+            return tuple(out_fields)
+
+        return lax.fori_loop(jnp.int32(0), n_valid.astype(jnp.int32), _body, ring)
+
+    _TV_RING_BATCH_JIT_CACHE[key] = _tv_ring_update_blocks_jit
+    return _tv_ring_update_blocks_jit

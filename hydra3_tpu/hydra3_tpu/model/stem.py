@@ -127,6 +127,9 @@ class ModelOutputs(NamedTuple):
     assign4x4_logits: jax.Array | None = (
         None  # [B, 4, 4] f32 double-centered 9-DoF logits (PrivQ critic_assign4x4 only)
     )
+    chosen_mid_act: jax.Array | None = (
+        None  # [B, W] bf16 fused EditScorer chosen-action mid activation (optional SOL path)
+    )
 
 
 def _bf16(x: jax.Array) -> jax.Array:

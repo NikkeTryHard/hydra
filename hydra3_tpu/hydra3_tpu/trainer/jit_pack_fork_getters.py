@@ -35,6 +35,8 @@ from .packets import (
 from .raw_unpack_k_views import (
     _flat_raw_k_split_bounds,
     _flat_raw_k_v73_bf16_bounds,
+    _unpack_bf16_col16_steps,
+    _unpack_desc_bk_from_u32_flat,
 )
 from .raw_unpack_split import (
     _unpack_flat_slice_actor_u32,
@@ -95,6 +97,8 @@ class _JitPackForkGettersMixin:
         ring_pkts_s = base_pkts_s if keep_priv else base_pkts_s._replace(priv_extra_bf16=None)
         if not has_ext and ring_pkts_s.tok_ext_bf16 is not None:
             ring_pkts_s = ring_pkts_s._replace(tok_ext_bf16=None)
+        if not has_cf and ring_pkts_s.cand_feat_bf16 is not None:
+            ring_pkts_s = ring_pkts_s._replace(cand_feat_bf16=None)
 
         @jax.jit(donate_argnums=(0, 1, 2), out_shardings=(ring_pkts_s, None, None, None, None))
         def pack_store_raw1_k_fn(
@@ -137,35 +141,26 @@ class _JitPackForkGettersMixin:
                     axis=0,
                 ).reshape(B_micro, 39, PUBLIC_WIRE_WIDTH)
 
-            priv_bf = jnp.stack(
-                [
-                    g[s_priv_bf : s_priv_bf + n_priv_bf].reshape(Bc, 39, PRIV_EXTRA_COLS)
-                    for g in bf16_k
-                ],
-                axis=0,
-            ).reshape(B_micro, 39, PRIV_EXTRA_COLS)
-            tok_ext_bf: jax.Array | None = (
-                jnp.stack(
-                    [
-                        g[s_ext_bf : s_ext_bf + n_ext_bf].reshape(Bc, 39, TOK_EXT_COLS_V73)
-                        for g in bf16_k
-                    ],
-                    axis=0,
-                ).reshape(B_micro, 39, TOK_EXT_COLS_V73)
+            priv_bf_1 = _unpack_bf16_col16_steps(
+                bf16_k, s_priv_bf, n_priv_bf, 1, B_micro, 39, PRIV_EXTRA_COLS
+            )
+            priv_bf = priv_bf_1[0]
+            tok_ext_bf_1: jax.Array | None = (
+                _unpack_bf16_col16_steps(
+                    bf16_k, s_ext_bf, n_ext_bf, 1, B_micro, 39, TOK_EXT_COLS_V73
+                )
                 if has_ext
                 else None
             )
-            cand_feat_bf: jax.Array | None = (
-                jnp.stack(
-                    [
-                        g[s_cf_bf : s_cf_bf + n_cf_bf].reshape(Bc, 32, CAND_FEAT_COLS_V73)
-                        for g in bf16_k
-                    ],
-                    axis=0,
-                ).reshape(B_micro, 32, CAND_FEAT_COLS_V73)
+            tok_ext_bf = tok_ext_bf_1[0] if tok_ext_bf_1 is not None else None
+            cand_feat_bf_1: jax.Array | None = (
+                _unpack_bf16_col16_steps(
+                    bf16_k, s_cf_bf, n_cf_bf, 1, B_micro, 32, CAND_FEAT_COLS_V73
+                )
                 if has_cf
                 else None
             )
+            cand_feat_bf = cand_feat_bf_1[0] if cand_feat_bf_1 is not None else None
 
             tail_stack = jnp.stack(tail_k, axis=0)
             tok_tile_u32: jax.Array | None = (
@@ -179,9 +174,10 @@ class _JitPackForkGettersMixin:
             event_lens = lax.bitcast_convert_type(
                 tail_stack[:, s_el : s_el + Bc], jnp.int32
             ).reshape(B_micro)
-            desc_bk = lax.bitcast_convert_type(
-                tail_stack[:, s_dbk : s_dbk + (Bc * 32 * 16) // 4], jnp.int8
-            ).reshape(B_micro, 32, 16)
+            desc_bk_1 = _unpack_desc_bk_from_u32_flat(
+                tail_stack[:, s_dbk : s_dbk + (Bc * 32 * 16) // 4], 1, B_micro
+            )
+            desc_bk = desc_bk_1[0]
             legal_counts = lax.bitcast_convert_type(
                 tail_stack[:, s_lc : s_lc + Bc], jnp.int32
             ).reshape(B_micro)
@@ -221,7 +217,7 @@ class _JitPackForkGettersMixin:
                 ),
                 priv_extra_bf16=(
                     lax.dynamic_update_slice_in_dim(
-                        pkts_ring.priv_extra_bf16, priv_bf[None], g_idx_d, axis=0
+                        pkts_ring.priv_extra_bf16, priv_bf_1, g_idx_d, axis=0
                     )
                     if (keep_priv and pkts_ring.priv_extra_bf16 is not None)
                     else None
@@ -233,7 +229,7 @@ class _JitPackForkGettersMixin:
                     pkts_ring.event_lens, event_lens[None], g_idx_d, axis=0
                 ),
                 desc_bk=lax.dynamic_update_slice_in_dim(
-                    pkts_ring.desc_bk, desc_bk[None], g_idx_d, axis=0
+                    pkts_ring.desc_bk, desc_bk_1, g_idx_d, axis=0
                 ),
                 legal_counts=lax.dynamic_update_slice_in_dim(
                     pkts_ring.legal_counts, legal_counts[None], g_idx_d, axis=0
@@ -246,17 +242,19 @@ class _JitPackForkGettersMixin:
                 ),
                 tok_ext_bf16=(
                     lax.dynamic_update_slice_in_dim(
-                        pkts_ring.tok_ext_bf16, tok_ext_bf[None], g_idx_d, axis=0
+                        pkts_ring.tok_ext_bf16, tok_ext_bf_1, g_idx_d, axis=0
                     )
-                    if (has_ext and pkts_ring.tok_ext_bf16 is not None and tok_ext_bf is not None)
+                    if (has_ext and pkts_ring.tok_ext_bf16 is not None and tok_ext_bf_1 is not None)
                     else None
                 ),
                 cand_feat_bf16=(
                     lax.dynamic_update_slice_in_dim(
-                        pkts_ring.cand_feat_bf16, cand_feat_bf[None], g_idx_d, axis=0
+                        pkts_ring.cand_feat_bf16, cand_feat_bf_1, g_idx_d, axis=0
                     )
                     if (
-                        has_cf and pkts_ring.cand_feat_bf16 is not None and cand_feat_bf is not None
+                        has_cf
+                        and pkts_ring.cand_feat_bf16 is not None
+                        and cand_feat_bf_1 is not None
                     )
                     else None
                 ),

@@ -294,6 +294,10 @@ class TerminalVerifiedRing(
         self._sync_chunk: int = 64 if self._block_size == 64 else min(512, self.cap)
         self._sync_full_count: int = 0
         self._sync_delta_chunks: int = 0
+        self._sync_delta_calls: int = 0
+        self._sync_stage_bufs: tuple[np.ndarray, ...] | None = None
+        self._sync_stage_starts: np.ndarray | None = None
+        self._sync_stage_max_bucket: int = 0
         self._heldout_masks: list[np.ndarray] = [
             self._build_heldout_mask_cohort(c) for c in range(self.C)
         ]

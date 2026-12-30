@@ -96,6 +96,8 @@ def edit_scorer_all_k_vmem(
     sb_per_tile: int | None = None,
     enc_sb: jax.Array | None = None,
     orig_B: int | None = None,
+    emit_chosen_idx: jax.Array | None = None,
+    chosen_mid_out: list[jax.Array | None] | None = None,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None]: ...
 
 
@@ -128,6 +130,8 @@ def edit_scorer_all_k_vmem(
     sb_per_tile: int | None = None,
     enc_sb: jax.Array | None = None,
     orig_B: int | None = None,
+    emit_chosen_idx: jax.Array | None = None,
+    chosen_mid_out: list[jax.Array | None] | None = None,
 ) -> tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]: ...
 
 
@@ -161,6 +165,8 @@ def edit_scorer_all_k_vmem(
     enc_sb: jax.Array
     | None = None,  # [n_sb, 128, W] 3-game packed backbone output (ZERO HBM copy!)
     orig_B: int | None = None,  # Original unpadded batch size B <= n_sb * 3
+    emit_chosen_idx: jax.Array | None = None,  # Optional [B] i32 chosen slot for fused `chosen_mid`
+    chosen_mid_out: list[jax.Array | None] | None = None,  # Sink list receiving `[B, W]` bf16
 ) -> (
     tuple[jax.Array, jax.Array | None, jax.Array | None]
     | tuple[jax.Array, jax.Array | None, jax.Array | None, jax.Array | None]
@@ -416,7 +422,12 @@ def edit_scorer_all_k_vmem(
     elif n_sub_sol is not None:
         assert enc_sb is not None
         w_args = _scorer_weight_args(params, shared_40, params["scorer.w_out"], has_v73=has_v73)
-        if (not has_v73) and (not use_pre_rms) and (not use_fp32_head):
+        if (
+            (not has_v73)
+            and (not use_pre_rms)
+            and (not use_fp32_head)
+            and (emit_chosen_idx is None)
+        ):
             from hydra3_tpu.kernels.edit_scorer_actor1ch_sol_vmem import get_actor1ch_sol_core_op
 
             sol_op = get_actor1ch_sol_core_op(n_sub=n_sub_sol, interpret=interpret)
@@ -426,19 +437,28 @@ def edit_scorer_all_k_vmem(
                 get_actor1ch_sol_v73_core_op,
             )
 
+            emit_ch = emit_chosen_idx is not None
             sol_v73_op = get_actor1ch_sol_v73_core_op(
                 n_sub=n_sub_sol,
                 has_v73=has_v73,
                 pre_rmsnorm=use_pre_rms,
                 fp32_head=use_fp32_head,
                 rms_eps=float(cfg.rms_eps),
+                emit_chosen_mid=emit_ch,
                 interpret=interpret,
             )
             if has_v73:
                 assert cf_use is not None
-                raw_out_bk = sol_v73_op(enc_sb, desc_bk_use, valid_bk, cf_use, *w_args)
+                sol_args = (enc_sb, desc_bk_use, valid_bk, cf_use, *w_args)
             else:
-                raw_out_bk = sol_v73_op(enc_sb, desc_bk_use, valid_bk, *w_args)
+                sol_args = (enc_sb, desc_bk_use, valid_bk, *w_args)
+            if emit_ch:
+                assert emit_chosen_idx is not None
+                raw_out_bk, chosen_mid_bk = sol_v73_op(*sol_args, emit_chosen_idx)
+                if chosen_mid_out is not None:
+                    chosen_mid_out.append(chosen_mid_bk)
+            else:
+                raw_out_bk = sol_v73_op(*sol_args)
         q_rk4_raw_bk = jnp.zeros((B, _K_MAX, 4), dtype=jnp.float32)
     else:
         w_head_8 = _pack_w_head_8(

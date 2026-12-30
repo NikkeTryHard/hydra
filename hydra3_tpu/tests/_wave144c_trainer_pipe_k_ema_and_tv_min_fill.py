@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from hydra3_tpu.tpu_buffers import tpu_tok16_bf16_format
+
 from ._h3_w144c_common import (
     Any,
     Hydra3TpuTrainer,
@@ -396,10 +398,15 @@ def test_5_wave147e_donated_raw1_ring_format_and_warmup() -> None:
         )
         try:
             # Win C: verify exact zero-bloat Format(Layout(...)) pins
+            tok16_fmt = tpu_tok16_bf16_format(tr._sharding)
+            assert tok16_fmt.layout.major_to_minor == (0, 2, 3, 1)
+            assert tok16_fmt.layout.tiling == ((8, 128), (2, 1))
             assert tr._u32_3d_fmt.layout.major_to_minor == (0, 1, 2)
             assert tr._u32_3d_fmt.layout.tiling == ((8, 128),)
-            assert tr._desc_i8_fmt.layout.major_to_minor == (0, 3, 2, 1)
+            assert tr._desc_i8_fmt.layout.major_to_minor == (0, 2, 3, 1)
             assert tr._desc_i8_fmt.layout.tiling == ((8, 128), (4, 1))
+            assert tr._pkts_all_out_s.priv_extra_bf16 == tok16_fmt
+            assert tr._pkts_all_out_s.tok_ext_bf16 == tok16_fmt
             assert tr._pkts_all_out_s.events_u32 == tr._u32_3d_fmt
             assert tr._pkts_all_out_s.desc_bk == tr._desc_i8_fmt
             assert tr._pkts_all_packed_out_s.tok_tile_u32 == tr._u32_3d_fmt

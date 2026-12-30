@@ -8,7 +8,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
-from hydra3_tpu.config import V72ModelConfig
+from hydra3_tpu.config import HL_GAUSS_BINS, V72ModelConfig
 from hydra3_tpu.kernels.attn_s39_packed import _LOG2E
 
 
@@ -22,12 +22,16 @@ def estimate_mini_rollout_vmem_mib(
     is_s0: bool = True,
     sb_c: int = 8,
     dual: bool = True,
+    with_vh: bool = False,
 ) -> dict[str, float]:
     """Exact byte-accurate explicit VMEM budget (MiB) for `rollout_mini_noar` kernels.
 
     Verified `5m_clean` (`W=256, F=512, H=4, D=6, 1x6L`, 1-pair attention scratch) budgets:
     - Dual-1024 (`sb_c=8, m_c=1024, m_tile=2048`): `30.44 MiB` (`w=11.31, scr=15.12, io2x=4.00`)
+    - Dual-1024 + PMA-4 (`with_vh=True`): `28.70 MiB` (`w=11.33, scr=15.12, io2x=2.25`)
     - Dual-512  (`sb_c=4, m_c=512,  m_tile=1024`): `20.88 MiB` (`w=11.31, scr=7.56,  io2x=2.00`)
+    Verified `fast12m` (`W=384, F=1024, H=6, D=6, 1x6L`) + PMA-4 (`with_vh=True`):
+    - Dual-1024 (`sb_c=8`): `52.55 MiB` (`w=26.55, scr=22.62, io2x=3.38`, `<< 92 MiB`)
     """
     m_c = sb_c * 128
     m_tile = 2 * m_c if dual else m_c
@@ -35,9 +39,12 @@ def estimate_mini_rollout_vmem_mib(
     n_pairs_sb = sb_c // 2
     big_w = max(2 * F, 4 * W)
     mib = float(1024 * 1024)
+    use_vh = bool(is_last and with_vh)
 
     w_per_l = (4 * W * W + W * W + 2 * F * W + W * F + 4 * W * 128) * 2 + H * 128 * 128 * 4
-    w_bytes = stage_depth * w_per_l + (W * 128 * 2 if is_last else 0)
+    w_bytes = (
+        stage_depth * w_per_l + (W * 128 * 2 if is_last else 0) + (32 * W * 2 if use_vh else 0)
+    )
     # Per-cohort scratch: h_t, ln_t, ag_t, big_t, act_t (bf16), rpa_buf (2,8,m_c f32),
     # 1-pair attention scratch (n_pairs_sb slots of q/k/v/pT bf16 + s_buf f32)
     scr_per_coh = (
@@ -47,7 +54,12 @@ def estimate_mini_rollout_vmem_mib(
     )
     scr_bytes = n_coh * scr_per_coh
     io_in = (m_tile * W * 2) if is_s0 else (n_coh * W * m_c * 2)
-    io_out = (m_tile * W * 2) if is_last else (n_coh * W * m_c * 2)
+    if use_vh:
+        io_out = n_coh * n_pairs_sb * 32 * W * 2
+    elif is_last:
+        io_out = m_tile * W * 2
+    else:
+        io_out = n_coh * W * m_c * 2
     io_2x_bytes = 2 * (io_in + io_out)
     total = w_bytes + scr_bytes + io_2x_bytes
     return {
@@ -74,11 +86,11 @@ def _max8(v64: jax.Array) -> jax.Array:
 
 
 class StackedMiniValueHeadWeights(NamedTuple):
-    """Pre-packed TPU VMEM weights for fused ValueHead epilogue (`~0.85 MiB` at `W=256`)."""
+    """Pre-packed ValueHead weights: `seeds_32` in VMEM (`24 KiB` at `W=384`) + XLA SimBaV2 tail."""
 
     seeds_32: jax.Array  # [32, W] bf16 (4 blocks of 8 identical rows, block k = pma_seeds[k])
     w_in_4: jax.Array  # [4, W, W] bf16 (seed-sliced critic.w_in [W, 4*W])
-    b_in_8: jax.Array  # [8, W] bf16 (broadcast critic.b_in)
+    b_in_8: jax.Array  # [8, W] f32 (bf16-rounded broadcast critic.b_in)
     w_sb1: jax.Array  # [W, W] bf16 (critic.w_sb1)
     w_sb2: jax.Array  # [W, W] bf16 (critic.w_sb2)
     w_head_128: jax.Array  # [128, W] bf16 ([w_rank4(16); w_hlgauss(21); zeros(91)])
@@ -89,23 +101,34 @@ class StackedMiniValueHeadWeights(NamedTuple):
 def pack_mini_value_head_weights(
     params: dict[str, jax.Array], cfg: V72ModelConfig
 ) -> StackedMiniValueHeadWeights:
-    """Pack `critic.*` ValueHead parameters into native `(8, 128)`-aligned TPU VMEM tensors."""
+    """Pack `critic.*` ValueHead parameters into VMEM `seeds_32` + full-batch XLA SimBaV2 leaves."""
     W = int(cfg.width)
     seeds_4 = params["critic.pma_seeds"].astype(jnp.bfloat16)  # [4, W]
     seeds_32 = jnp.repeat(seeds_4, 8, axis=0)  # [32, W]
     w_in = params["critic.w_in"].astype(jnp.bfloat16)  # [W, 4*W]
     w_in_4 = jnp.swapaxes(w_in.reshape(W, 4, W), 0, 1)  # [4, W, W]
-    b_in_8 = jnp.broadcast_to(params["critic.b_in"].astype(jnp.bfloat16)[None, :], (8, W))
+    b_in_8 = jnp.broadcast_to(
+        params["critic.b_in"].astype(jnp.bfloat16).astype(jnp.float32)[None, :], (8, W)
+    )
     w_sb1 = params["critic.w_sb1"].astype(jnp.bfloat16)
     w_sb2 = params["critic.w_sb2"].astype(jnp.bfloat16)
     w_rk4 = params["critic.w_rank4"].astype(jnp.bfloat16)  # [16, W]
     w_hlg = params["critic.w_hlgauss"].astype(jnp.bfloat16)  # [21, W]
     n_hlg = int(w_hlg.shape[0])
+    assert w_rk4.shape == (16, W), (
+        f"Unexpected critic.w_rank4 shape {w_rk4.shape}, expected (16, {W})"
+    )
+    assert n_hlg == HL_GAUSS_BINS == 21, (
+        f"Unexpected hlgauss bins {n_hlg}; fused ValueHead expects HL_GAUSS_BINS == 21"
+    )
     pad_h = 128 - 16 - n_hlg
-    assert pad_h >= 0, f"Unexpected hlgauss bins {n_hlg} > 112"
     w_head_128 = jnp.concatenate([w_rk4, w_hlg, jnp.zeros((pad_h, W), dtype=jnp.bfloat16)], axis=0)
     b_rk4 = params["critic.b_rank4"].astype(jnp.float32)
     b_hlg = params["critic.b_hlgauss"].astype(jnp.float32)
+    assert b_rk4.shape == (16,), f"Unexpected critic.b_rank4 shape {b_rk4.shape}, expected (16,)"
+    assert b_hlg.shape == (HL_GAUSS_BINS,), (
+        f"Unexpected critic.b_hlgauss shape {b_hlg.shape}, expected ({HL_GAUSS_BINS},)"
+    )
     b_head_1 = jnp.concatenate([b_rk4, b_hlg, jnp.zeros((pad_h,), dtype=jnp.float32)], axis=0)
     b_head_8 = jnp.broadcast_to(b_head_1[None, :], (8, 128))
     alpha_8 = jnp.broadcast_to(params["critic.alpha_sb1"].astype(jnp.float32)[0:1, None], (8, 128))
@@ -419,30 +442,20 @@ def _attn_gate_p(c: _NoArRolloutCohort, p: int, *, W: int, n_pairs_sb: int) -> N
                 ).astype(jnp.bfloat16)
 
 
-def _eval_vh_cohort(
+def _eval_pma_cohort(
     c: _NoArRolloutCohort,
     out_row_off: int,
     *,
     y_ref,
     gfin_t_r,
     vh_seeds_r,
-    vh_win_r,
-    vh_bin_r,
-    vh_wsb1_r,
-    vh_wsb2_r,
-    vh_whead_r,
-    vh_bhead_r,
-    vh_alpha_r,
-    vh_p_buf,
-    vh_h0_buf,
     W: int,
     sb_c: int,
     eps: float,
     n_pairs_sb: int,
-    n_r_coh: int,
-    inv_sqrt_w_py: float,
+    inv_sqrt_w_log2_py: float,
 ) -> None:
-    """Fused Final-RMSNorm (zero transpose) + PMA-4 + SimBaV2 + rank4/hlgauss in VMEM."""
+    """Fused Final-RMSNorm (zero transpose) + batched 4-seed `exp2` PMA-4 pooling in VMEM."""
     _rmsnorm_fwd_cohort(
         c.h_t,
         gfin_t_r,
@@ -455,106 +468,97 @@ def _eval_vh_cohort(
         rpa_buf=c.rpa_buf,
         use_precomputed_rpa=True,
     )
-    z_32xm = lax.dot_general(
-        vh_seeds_r[...],
-        c.ln_t[...],
-        (((1,), (0,)), ((), ())),
-        preferred_element_type=jnp.float32,
-    ) * jnp.float32(inv_sqrt_w_py)
-    r8 = lax.broadcasted_iota(jnp.int32, (8, 128), 0)
-    c128 = lax.broadcasted_iota(jnp.int32, (8, 128), 1)
+    r32 = lax.broadcasted_iota(jnp.int32, (32, 128), 0) & jnp.int32(7)
+    c128 = lax.broadcasted_iota(jnp.int32, (32, 128), 1)
     m_sb0 = (
-        ((r8 == 0) & (c128 < 39))
-        | ((r8 == 1) & (c128 >= 39) & (c128 < 78))
-        | ((r8 == 2) & (c128 >= 78) & (c128 < 117))
+        ((r32 == 0) & (c128 < 39))
+        | ((r32 == 1) & (c128 >= 39) & (c128 < 78))
+        | ((r32 == 2) & (c128 >= 78) & (c128 < 117))
     )
     m_sb1 = (
-        ((r8 == 3) & (c128 < 39))
-        | ((r8 == 4) & (c128 >= 39) & (c128 < 78))
-        | ((r8 == 5) & (c128 >= 78) & (c128 < 117))
+        ((r32 == 3) & (c128 < 39))
+        | ((r32 == 4) & (c128 >= 39) & (c128 < 78))
+        | ((r32 == 5) & (c128 >= 78) & (c128 < 117))
     )
-    vh_h0_buf[...] = jnp.zeros((n_r_coh, W), dtype=jnp.float32)
-    for k in range(4):
-        z_k = z_32xm[k * 8 : (k + 1) * 8, :]
-        for p in range(n_pairs_sb):
-            z0 = z_k[:, (2 * p) * 128 : (2 * p + 1) * 128]
-            z1 = z_k[:, (2 * p + 1) * 128 : (2 * p + 2) * 128]
-            zm0 = jnp.where(m_sb0, z0, jnp.float32(-1.0e9))
-            ex0 = jnp.where(
-                m_sb0, jnp.exp(zm0 - jnp.max(zm0, axis=1, keepdims=True)), jnp.float32(0.0)
-            )
-            al0 = (
-                ex0 / jnp.maximum(jnp.sum(ex0, axis=1, keepdims=True), jnp.float32(1.0e-30))
-            ).astype(jnp.bfloat16)
-            zm1 = jnp.where(m_sb1, z1, jnp.float32(-1.0e9))
-            ex1 = jnp.where(
-                m_sb1, jnp.exp(zm1 - jnp.max(zm1, axis=1, keepdims=True)), jnp.float32(0.0)
-            )
-            al1 = (
-                ex1 / jnp.maximum(jnp.sum(ex1, axis=1, keepdims=True), jnp.float32(1.0e-30))
-            ).astype(jnp.bfloat16)
-            al_2sb = jnp.concatenate([al0, al1], axis=1)
-            enc_2sb = c.ln_t[:, p * 256 : (p + 1) * 256]
-            vh_p_buf[p * 8 : (p + 1) * 8, :] = lax.dot_general(
-                al_2sb,
+    neg_inf = jnp.float32(-1.0e9)
+    zero_f = jnp.float32(0.0)
+    eps_s = jnp.float32(1.0e-30)
+    scale_f = jnp.float32(inv_sqrt_w_log2_py)
+    for p in range(n_pairs_sb):
+        enc_2sb = c.ln_t[:, p * 256 : (p + 1) * 256]
+        z_2sb = (
+            lax.dot_general(
+                vh_seeds_r[...],
                 enc_2sb,
-                (((1,), (1,)), ((), ())),
+                (((1,), (0,)), ((), ())),
                 preferred_element_type=jnp.float32,
-            ).astype(jnp.bfloat16)
-        vh_h0_buf[...] = vh_h0_buf[...] + lax.dot_general(
-            vh_p_buf[...],
-            vh_win_r[k, :, :],
+            )
+            * scale_f
+        )
+        z0 = z_2sb[:, 0:128]
+        zm0 = jnp.where(m_sb0, z0, neg_inf)
+        ex0 = jnp.where(m_sb0, jnp.exp2(zm0 - jnp.max(zm0, axis=1, keepdims=True)), zero_f)
+        al0 = (
+            ex0 * lax.reciprocal(jnp.maximum(jnp.sum(ex0, axis=1, keepdims=True), eps_s))
+        ).astype(jnp.bfloat16)
+        z1 = z_2sb[:, 128:256]
+        zm1 = jnp.where(m_sb1, z1, neg_inf)
+        ex1 = jnp.where(m_sb1, jnp.exp2(zm1 - jnp.max(zm1, axis=1, keepdims=True)), zero_f)
+        al1 = (
+            ex1 * lax.reciprocal(jnp.maximum(jnp.sum(ex1, axis=1, keepdims=True), eps_s))
+        ).astype(jnp.bfloat16)
+        al_2sb = jnp.concatenate([al0, al1], axis=1)
+        y_ref[out_row_off + p * 32 : out_row_off + (p + 1) * 32, :] = lax.dot_general(
+            al_2sb,
+            enc_2sb,
+            (((1,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        ).astype(jnp.bfloat16)
+
+
+def _simbav2_mlp_from_pma_xla(
+    pma_tiled: jax.Array,
+    vh_w: StackedMiniValueHeadWeights,
+    *,
+    n_sb_pad: int,
+    orig_B: int,
+    W: int,
+    eps: float,
+) -> tuple[jax.Array, jax.Array]:
+    """Full-batch XLA SimBaV2 ValueHead tail from Pallas PMA-4 output (`100%` MXU util)."""
+    n_pairs_tot = n_sb_pad // 2
+    pma_6 = pma_tiled.reshape(n_pairs_tot, 4, 8, W)[:, :, 0:6, :]
+    pooled = jnp.swapaxes(pma_6, 1, 2).reshape(n_pairs_tot * 6, 4 * W)[:orig_B, :]
+    w_in = jnp.swapaxes(vh_w.w_in_4, 0, 1).reshape(W, 4 * W)
+    h0_mm = lax.dot_general(
+        pooled, w_in, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+    ).astype(jnp.bfloat16)
+    b_in = vh_w.b_in_8[0, :].astype(jnp.float32)
+    h0 = jax.nn.silu(h0_mm.astype(jnp.float32) + b_in[None, :]).astype(jnp.bfloat16)
+    z1 = lax.dot_general(
+        h0, vh_w.w_sb1, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+    ).astype(jnp.bfloat16)
+    a1 = jax.nn.relu(z1.astype(jnp.float32)).astype(jnp.bfloat16)
+    r = lax.dot_general(
+        a1, vh_w.w_sb2, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+    ).astype(jnp.bfloat16)
+    x_f = h0.astype(jnp.float32)
+    r_f = r.astype(jnp.float32)
+    eps_f = jnp.float32(eps)
+    x_hat = x_f * lax.rsqrt(jnp.sum(x_f * x_f, axis=-1, keepdims=True) + eps_f)
+    r_hat = r_f * lax.rsqrt(jnp.sum(r_f * r_f, axis=-1, keepdims=True) + eps_f)
+    a = vh_w.alpha_8[0, 0].astype(jnp.float32)
+    y = (jnp.float32(1.0) - a) * x_hat + a * r_hat
+    h_fin = (y * lax.rsqrt(jnp.sum(y * y, axis=-1, keepdims=True) + eps_f)).astype(jnp.bfloat16)
+    out_37 = (
+        lax.dot_general(
+            h_fin,
+            vh_w.w_head_128[:37, :],
             (((1,), (1,)), ((), ())),
             preferred_element_type=jnp.float32,
         )
-    b_in_8 = vh_bin_r[...].astype(jnp.float32)
-    for r0 in range(0, n_r_coh, 8):
-        vh_p_buf[r0 : r0 + 8, :] = jax.nn.silu(vh_h0_buf[r0 : r0 + 8, :] + b_in_8).astype(
-            jnp.bfloat16
-        )
-    z_sb1 = lax.dot_general(
-        vh_p_buf[...],
-        vh_wsb1_r[...],
-        (((1,), (1,)), ((), ())),
-        preferred_element_type=jnp.float32,
+        + vh_w.b_head_8[0:1, :37]
     )
-    a_sb1 = jax.nn.relu(z_sb1).astype(jnp.bfloat16)
-    vh_h0_buf[...] = lax.dot_general(
-        a_sb1,
-        vh_wsb2_r[...],
-        (((1,), (1,)), ((), ())),
-        preferred_element_type=jnp.float32,
-    )
-    eps_f = jnp.float32(eps)
-    a_8 = vh_alpha_r[...]
-    oma_8 = jnp.float32(1.0) - a_8
-    for r0 in range(0, n_r_coh, 8):
-        x_sq = jnp.zeros((8, 1), dtype=jnp.float32)
-        r_sq = jnp.zeros((8, 1), dtype=jnp.float32)
-        for c0 in range(0, W, 128):
-            xc = vh_p_buf[r0 : r0 + 8, c0 : c0 + 128].astype(jnp.float32)
-            rc = vh_h0_buf[r0 : r0 + 8, c0 : c0 + 128]
-            x_sq = x_sq + jnp.sum(xc * xc, axis=1, keepdims=True)
-            r_sq = r_sq + jnp.sum(rc * rc, axis=1, keepdims=True)
-        x_rs = lax.rsqrt(x_sq + eps_f)
-        r_rs = lax.rsqrt(r_sq + eps_f)
-        ys: list[jax.Array] = []
-        y_sq = jnp.zeros((8, 1), dtype=jnp.float32)
-        for c0 in range(0, W, 128):
-            xc = vh_p_buf[r0 : r0 + 8, c0 : c0 + 128].astype(jnp.float32)
-            rc = vh_h0_buf[r0 : r0 + 8, c0 : c0 + 128]
-            yt = oma_8 * (xc * x_rs) + a_8 * (rc * r_rs)
-            ys.append(yt)
-            y_sq = y_sq + jnp.sum(yt * yt, axis=1, keepdims=True)
-        y_rs = lax.rsqrt(y_sq + eps_f)
-        for idx_c, c0 in enumerate(range(0, W, 128)):
-            vh_p_buf[r0 : r0 + 8, c0 : c0 + 128] = (ys[idx_c] * y_rs).astype(jnp.bfloat16)
-    out_f = lax.dot_general(
-        vh_p_buf[...],
-        vh_whead_r[...],
-        (((1,), (1,)), ((), ())),
-        preferred_element_type=jnp.float32,
-    )
-    b_h8 = vh_bhead_r[...]
-    for r0 in range(0, n_r_coh, 8):
-        y_ref[out_row_off + r0 : out_row_off + r0 + 8, :] = out_f[r0 : r0 + 8, :] + b_h8
+    rank4 = out_37[:, 0:16].reshape(orig_B, 4, 4)
+    hlgauss = out_37[:, 16:37]
+    return rank4, hlgauss

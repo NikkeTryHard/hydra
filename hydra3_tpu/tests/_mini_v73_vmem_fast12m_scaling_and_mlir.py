@@ -240,20 +240,25 @@ def test_fast12m_v6_clean_scaling_arm_parity_and_mlir() -> None:
 
         assert len(mlir_tr) > 1000, f"fast12m {arm_tag} B=2048 MLIR too short"
         assert "stablehlo.custom_call @tpu_custom_call" in mlir_tr
+        assert "hydra_bvt_noar_d6_1x6_fwd" in mlir_tr, (
+            f"fast12m {arm_tag} missing hydra_bvt_noar_d6_1x6_fwd in B=2048 MLIR"
+        )
+        assert "86x1024x384xbf16" in mlir_tr and "43x2048x384xbf16" not in mlir_tr, (
+            f"fast12m {arm_tag} must use Dual-512 (86x1024x384) in B=2048 Train FWD"
+        )
         for stg in range(3):
-            assert f"hydra_bvt_noar_d6_s{stg}_fwd" in mlir_tr, (
-                f"fast12m {arm_tag} missing hydra_bvt_noar_d6_s{stg}_fwd in B=2048 MLIR"
-            )
-            assert f"hydra_bvt_noar_d6_s{stg}_bwd" in mlir_tr, (
-                f"fast12m {arm_tag} missing hydra_bvt_noar_d6_s{stg}_bwd in B=2048 MLIR"
+            assert f"hydra_bvt_noar_d6_s{stg}_dual512_bwd" in mlir_tr, (
+                f"fast12m {arm_tag} missing hydra_bvt_noar_d6_s{stg}_dual512_bwd in B=2048 MLIR"
             )
 
         assert len(mlir_ro) > 1000, f"fast12m {arm_tag} B=512 rollout MLIR too short"
         assert "stablehlo.custom_call @tpu_custom_call" in mlir_ro
-        for stg in range(3):
-            assert f"hydra_rollout_noar_d6_s{stg}_2l" in mlir_ro, (
-                f"fast12m {arm_tag} missing hydra_rollout_noar_d6_s{stg}_2l in B=512 MLIR"
-            )
+        assert "hydra_rollout_noar_d6_1x6" in mlir_ro, (
+            f"fast12m {arm_tag} missing hydra_rollout_noar_d6_1x6 in B=512 MLIR"
+        )
+        assert "11x2048x384xbf16" in mlir_ro and "22x1024x384xbf16" not in mlir_ro, (
+            f"fast12m {arm_tag} missing Dual-1024 11x2048x384 tile in B=512 rollout MLIR"
+        )
 
     # 3. CPU interpret=True Fwd + Bwd parity against XLA reference (B=12, matching _MINI_PRESETS)
     tr_ops, ro_ops = make_kernel_ops("tier2", interpret=True)

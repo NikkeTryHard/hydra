@@ -7,7 +7,12 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 
-from .mini_common import _resolve_tiling, _supports_dual512_bwd_shape, _use_fwd_dual1024
+from .mini_common import (
+    _effective_dual512_stage_depths,
+    _resolve_tiling,
+    _supports_dual512_bwd_shape,
+    _use_fwd_dual1024,
+)
 from .mini_fwd_dual1024 import _stage_fwd_packed_noar_pallas
 from .mini_fwd_single import _stage_fwd_2l_noar_pallas
 
@@ -48,15 +53,19 @@ def _make_mini_run_fwd_stages(
         if pad_sb > 0:
             r0_bf = jnp.pad(r0_bf, ((0, pad_sb), (0, 0), (0, 0)), constant_values=jnp.bfloat16(0.0))
 
+        eff_fwd_sd, _ = _effective_dual512_stage_depths(W, F, H, fwd_sd_cfg, bwd_sd_cfg)
         use_packed_fwd = (
             use_dual_bwd_cfg
             and _supports_dual512_bwd_shape(depth, W, F, H, dual)
-            and fwd_sd_cfg in (3, 6)
+            and eff_fwd_sd in (3, 6)
         )
         if use_packed_fwd:
-            if fwd_sd_cfg == 6:
+            if eff_fwd_sd == 6:
                 use_d1024 = (
-                    _use_fwd_dual1024(fwd_dual1024) and n_sb_orig >= 16 and (n_sb_orig % 16 == 0)
+                    W == 256
+                    and _use_fwd_dual1024(fwd_dual1024)
+                    and n_sb_orig >= 16
+                    and (n_sb_orig % 16 == 0)
                 )
                 if use_d1024:
                     n_tiles_d1024 = n_sb_orig // 16

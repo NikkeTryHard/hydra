@@ -118,6 +118,28 @@ def actor_mb_setup(state: ActorMbState) -> ActorMbState:
                     eff_kernel_ops["backbone_vert_train"] = proxy_bb
                 if "backbone_vert_fn" in eff_kernel_ops:
                     eff_kernel_ops["backbone_vert_fn"] = proxy_bb
+    cand_tgt_w_setup = float(getattr(rl_cfg, "cand_target_weight", 0.0))
+    if (
+        cand_tgt_w_setup > 0.0
+        and ("cand_target.w" in actor_params)
+        and use_dense_bk
+        and (
+            (state.chosen_local is not None)
+            or (state.chosen_flat is not None and cand_offsets is not None)
+        )
+        and _fn_accepts_kwarg(forward_model, "emit_chosen_idx")
+    ):
+        if state.chosen_local is not None:
+            ch_loc_ct = state.chosen_local.astype(jnp.int32)
+        else:
+            assert state.chosen_flat is not None and cand_offsets is not None
+            ch_loc_ct = state.chosen_flat.astype(jnp.int32) - cand_offsets.astype(jnp.int32)
+        ct_row_ok = hero_b & (state.hlgauss_mask.astype(jnp.float32) > 0.0)
+        qpub_fwd_kw["emit_chosen_idx"] = jnp.where(
+            ct_row_ok,
+            jnp.clip(ch_loc_ct, 0, 31),
+            jnp.int32(-1),
+        )
     out = forward_model(
         actor_params,
         cfg,

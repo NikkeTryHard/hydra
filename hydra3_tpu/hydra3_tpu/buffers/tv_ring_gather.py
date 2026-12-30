@@ -8,12 +8,17 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from .critic_ring import _prefault_zero
 from .host_put import (
     _BF16_NP_DTYPE,
     _tv_ring_update_chunk_jit,
     _tv_ring_update_chunk_packed_jit,
     fast_put_tuple,
+    get_pin_tok_3d_jit,
+    get_tv_ring_update_blocks_jit,
 )
+
+_TV_SYNC_BUCKETS: tuple[int, ...] = (16, 32, 64, 128, 256, 320)
 
 
 class _TvRingGatherMixin:
@@ -162,12 +167,72 @@ class _TvRingGatherMixin:
             items = items + (u4_act_arr[idx],)
         return fast_put_tuple(items, device)
 
+    def _host_v_fields(self) -> tuple[tuple[np.ndarray, bool], ...]:
+        """Return `(host_arr, is_bf16_u16)` tuples in exact `self._dev_cache` order."""
+        if self.packed_tok_pub:
+            assert self.v_tok_tile is not None and self.v_tok_meta is not None
+            fields: list[tuple[np.ndarray, bool]] = [
+                (self.v_tok_tile, False),
+                (self.v_tok_meta, True),
+                (self.v_priv_ex, True),
+                (self.v_events, False),
+                (self.v_ev_lens, False),
+                (self.v_ch_desc, False),
+                (self.v_ret, False),
+                (self.v_rk4, False),
+            ]
+        else:
+            fields = [
+                (self.v_tok_pub, True),
+                (self.v_priv_ex, True),
+                (self.v_events, False),
+                (self.v_ev_lens, False),
+                (self.v_ch_desc, False),
+                (self.v_ret, False),
+                (self.v_rk4, False),
+            ]
+        if self.has_tok_ext:
+            assert self.v_tok_ext is not None
+            fields.append((self.v_tok_ext, True))
+        if self.has_cand_feat:
+            assert self.v_ch_cf is not None
+            fields.append((self.v_ch_cf, True))
+        if self.has_multi_utility:
+            assert self.v_u4_act is not None
+            fields.append((self.v_u4_act, False))
+        return tuple(fields)
+
+    def _ensure_sync_stage_bufs(
+        self,
+        fields: tuple[tuple[np.ndarray, bool], ...],
+    ) -> tuple[tuple[np.ndarray, ...], np.ndarray, int]:
+        """Lazily allocate prefaulted `[max_b, 64, *tail]` host staging buffers for batched delta sync."""
+        bufs = self._sync_stage_bufs
+        starts = self._sync_stage_starts
+        max_b = self._sync_stage_max_bucket
+        if bufs is not None and starts is not None and len(bufs) == len(fields) and max_b > 0:
+            return bufs, starts, max_b
+        max_b = min(320, self._n_v_blocks)
+        new_bufs: list[np.ndarray] = []
+        for arr, _is_bf16 in fields:
+            b = np.zeros((max_b, 64) + arr.shape[1:], dtype=arr.dtype)
+            _prefault_zero(b)
+            new_bufs.append(b)
+        new_starts = np.zeros((max_b,), dtype=np.int32)
+        _prefault_zero(new_starts)
+        bufs_t = tuple(new_bufs)
+        self._sync_stage_bufs = bufs_t
+        self._sync_stage_starts = new_starts
+        self._sync_stage_max_bucket = max_b
+        return bufs_t, new_starts, max_b
+
     def sync_verified_to_device(self, device: jax.Device) -> tuple[jax.Array, ...]:
         """Keep fixed-shape `[cap, ...]` verified training ring (`v_*` ONLY) resident in TPU HBM.
 
-        Uses fixed-chunk (`min(512, cap)`, ~4.3 MB/gen) donated in-place `dynamic_update_slice_in_dim`
-        so XLA never recompiles as `v_fill` grows and only newly committed training entries traverse
-        PCIe. Held-out calibration ring `u_*` is never mixed into `_dev_cache`.
+        Uses coalesced bucketed 64-row block-scatter (`_block_size == 64`) or fixed-chunk donated
+        in-place `dynamic_update_slice_in_dim` so XLA never recompiles as `v_fill` grows and only
+        newly committed training entries traverse PCIe. Held-out calibration ring `u_*` is never
+        mixed into `_dev_cache`.
         """
         is_cpu = device.platform == "cpu"
 
@@ -186,45 +251,22 @@ class _TvRingGatherMixin:
                 for b_id in range(s_lo // 64, (s_hi + 63) // 64):
                     self._v_dirty_blocks.add(b_id)
 
+        fields = self._host_v_fields()
+        n_fields = len(fields)
         need_full = (
             self._dev_cache is None
             or self._dev_cache_device != device
+            or len(self._dev_cache) != n_fields
             or self._v_dirty_count >= self.cap
             or (self._block_size == 64 and len(self._v_dirty_blocks) >= self._n_v_blocks)
         )
         if need_full:
-            if self.packed_tok_pub:
-                assert self.v_tok_tile is not None and self.v_tok_meta is not None
-                full_vals: tuple[Any, ...] = (
-                    self.v_tok_tile,
-                    self.v_tok_meta.view(_BF16_NP_DTYPE),
-                    self.v_priv_ex.view(_BF16_NP_DTYPE),
-                    self.v_events,
-                    self.v_ev_lens,
-                    self.v_ch_desc,
-                    self.v_ret,
-                    self.v_rk4,
-                )
-            else:
-                full_vals = (
-                    self.v_tok_pub.view(_BF16_NP_DTYPE),
-                    self.v_priv_ex.view(_BF16_NP_DTYPE),
-                    self.v_events,
-                    self.v_ev_lens,
-                    self.v_ch_desc,
-                    self.v_ret,
-                    self.v_rk4,
-                )
-            if self.has_tok_ext:
-                assert self.v_tok_ext is not None
-                full_vals = full_vals + (self.v_tok_ext.view(_BF16_NP_DTYPE),)
-            if self.has_cand_feat:
-                assert self.v_ch_cf is not None
-                full_vals = full_vals + (self.v_ch_cf.view(_BF16_NP_DTYPE),)
-            if self.has_multi_utility:
-                assert self.v_u4_act is not None
-                full_vals = full_vals + (self.v_u4_act,)
+            full_vals: tuple[Any, ...] = tuple(
+                arr.view(_BF16_NP_DTYPE) if is_bf16 else arr for arr, is_bf16 in fields
+            )
             d = _put_safe(full_vals)
+            if (not is_cpu) and (not self.packed_tok_pub) and (self._block_size == 64):
+                d = (get_pin_tok_3d_jit(device)(d[0]),) + d[1:]
             self._dev_cache = tuple(d)
             self._dev_cache_ver = self.v_committed_total
             self._dev_cache_device = device
@@ -243,64 +285,89 @@ class _TvRingGatherMixin:
             assert cur_dev is not None
             return cur_dev
 
-        # Delta sync ONLY newly committed training blocks in fixed `chunk`-sized slices (0 recompiles!)
-        chunk = self._sync_chunk
         ring = self._dev_cache
         assert ring is not None
-        base_fields = 8 if self.packed_tok_pub else 7
-        n_fields = (
-            base_fields
-            + int(self.has_tok_ext)
-            + int(self.has_cand_feat)
-            + int(self.has_multi_utility)
-        )
-        upd_jit = (
-            _tv_ring_update_chunk_packed_jit if self.packed_tok_pub else _tv_ring_update_chunk_jit
-        )
-
-        def _push_chunk_at(p: int) -> None:
-            nonlocal ring
-            sl = slice(p, p + chunk)
-            if self.packed_tok_pub:
-                assert self.v_tok_tile is not None and self.v_tok_meta is not None
-                chunk_vals: tuple[Any, ...] = (
-                    self.v_tok_tile[sl],
-                    self.v_tok_meta[sl],
-                    self.v_priv_ex[sl],
-                    self.v_events[sl],
-                    self.v_ev_lens[sl],
-                    self.v_ch_desc[sl],
-                    self.v_ret[sl],
-                    self.v_rk4[sl],
-                )
-            else:
-                chunk_vals = (
-                    self.v_tok_pub[sl],
-                    self.v_priv_ex[sl],
-                    self.v_events[sl],
-                    self.v_ev_lens[sl],
-                    self.v_ch_desc[sl],
-                    self.v_ret[sl],
-                    self.v_rk4[sl],
-                )
-            if self.has_tok_ext:
-                assert self.v_tok_ext is not None
-                chunk_vals = chunk_vals + (self.v_tok_ext[sl],)
-            if self.has_cand_feat:
-                assert self.v_ch_cf is not None
-                chunk_vals = chunk_vals + (self.v_ch_cf[sl],)
-            if self.has_multi_utility:
-                assert self.v_u4_act is not None
-                chunk_vals = chunk_vals + (self.v_u4_act[sl],)
-            c_raw_p = _put_safe(chunk_vals + (np.int32(p),))
-            ring = upd_jit(ring, c_raw_p[:n_fields], c_raw_p[n_fields])
-            self._sync_delta_chunks += 1
+        self._dev_cache = None
 
         if self._block_size == 64:
-            for b_id in sorted(self._v_dirty_blocks):
-                _push_chunk_at(b_id * 64)
+            dirty_ids = sorted(self._v_dirty_blocks)
+            if dirty_ids:
+                stage_bufs, starts_buf, max_b = self._ensure_sync_stage_bufs(fields)
+                upd_blocks_jit = get_tv_ring_update_blocks_jit(
+                    device, n_fields, pin_tok0_3d=(not self.packed_tok_pub)
+                )
+                n_blks = self._n_v_blocks
+                src_blks = tuple(
+                    src_arr.reshape((n_blks, 64) + src_arr.shape[1:]) for src_arr, _ in fields
+                )
+                n_dirty = len(dirty_ids)
+                off = 0
+                while off < n_dirty:
+                    if not is_cpu and any(
+                        hasattr(x, "is_ready") and not x.is_ready() for x in ring
+                    ):
+                        jax.block_until_ready(ring)
+                    rem = n_dirty - off
+                    if rem >= max_b:
+                        bucket = max_b
+                    else:
+                        bucket = next(
+                            (b for b in _TV_SYNC_BUCKETS if b >= rem and b < max_b),
+                            max_b,
+                        )
+                    take = min(rem, bucket)
+                    batch_ids = dirty_ids[off : off + take]
+                    runs: list[tuple[int, int]] = []
+                    r0 = batch_ids[0]
+                    rlen = 1
+                    for b_cur in batch_ids[1:]:
+                        if b_cur == r0 + rlen:
+                            rlen += 1
+                        else:
+                            runs.append((r0, rlen))
+                            r0 = b_cur
+                            rlen = 1
+                    runs.append((r0, rlen))
+                    for src_blk, dst_buf in zip(src_blks, stage_bufs, strict=True):
+                        pos = 0
+                        for b0, rl in runs:
+                            dst_buf[pos : pos + rl] = src_blk[b0 : b0 + rl]
+                            pos += rl
+                    for j, b_id in enumerate(batch_ids):
+                        starts_buf[j] = b_id * 64
+                    if take < bucket:
+                        starts_buf[take:bucket] = 0
+                    put_items: tuple[Any, ...] = tuple(
+                        dst_buf[:bucket].view(_BF16_NP_DTYPE) if is_bf16 else dst_buf[:bucket]
+                        for (_src, is_bf16), dst_buf in zip(fields, stage_bufs, strict=True)
+                    ) + (starts_buf[:bucket], np.int32(take))
+                    dev_items = _put_safe(put_items)
+                    ring = upd_blocks_jit(
+                        ring,
+                        dev_items[:n_fields],
+                        dev_items[n_fields],
+                        dev_items[n_fields + 1],
+                    )
+                    self._sync_delta_chunks += take
+                    self._sync_delta_calls += 1
+                    off += take
             self._v_dirty_blocks.clear()
         else:
+            chunk = self._sync_chunk
+            upd_jit = (
+                _tv_ring_update_chunk_packed_jit
+                if self.packed_tok_pub
+                else _tv_ring_update_chunk_jit
+            )
+
+            def _push_chunk_at(p: int) -> None:
+                nonlocal ring
+                sl = slice(p, p + chunk)
+                chunk_vals: tuple[Any, ...] = tuple(arr[sl] for arr, _ in fields)
+                c_raw_p = _put_safe(chunk_vals + (np.int32(p),))
+                ring = upd_jit(ring, c_raw_p[:n_fields], c_raw_p[n_fields])
+                self._sync_delta_chunks += 1
+
             start = self._v_dirty_start
             cnt = self._v_dirty_count
             spans: list[tuple[int, int]] = []
@@ -308,9 +375,9 @@ class _TvRingGatherMixin:
                 spans.append((start, start + cnt))
             else:
                 spans.append((start, self.cap))
-                rem = (start + cnt) - self.cap
-                if rem > 0:
-                    spans.append((0, rem))
+                rem_u = (start + cnt) - self.cap
+                if rem_u > 0:
+                    spans.append((0, rem_u))
             for s_lo, s_hi in spans:
                 cur = s_lo
                 while cur < s_hi:

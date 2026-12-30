@@ -18,6 +18,7 @@ from .raw_unpack_k import (
 )
 from .raw_unpack_k_views import (
     _flat_raw_k_split_bounds,
+    _flat_raw_k_v73_bf16_bounds,
     _unpack_flat_raw_k_split_bf16,
 )
 from .raw_views import (
@@ -73,6 +74,15 @@ class _JitPackGroupsGettersMixin:
             pack_out_s = self._pack_out_s_packed_nopriv if skip_priv else self._pack_out_s_packed
         else:
             pack_out_s = self._pack_out_s_nopriv if skip_priv else self._pack_out_s
+        has_ext, _, _, has_cf, _, _ = _flat_raw_k_v73_bf16_bounds(slices_frozen, B_st)
+        if pack_out_s is not None and pack_out_s[0] is not None:
+            pkts_s = pack_out_s[0]
+            if not has_ext and pkts_s.tok_ext_bf16 is not None:
+                pkts_s = pkts_s._replace(tok_ext_bf16=None)
+            if not has_cf and pkts_s.cand_feat_bf16 is not None:
+                pkts_s = pkts_s._replace(cand_feat_bf16=None)
+            if pkts_s is not pack_out_s[0]:
+                pack_out_s = (pkts_s,) + pack_out_s[1:]
 
         if use_split:
             if use_both_lp and pre_unpart_old_lp:

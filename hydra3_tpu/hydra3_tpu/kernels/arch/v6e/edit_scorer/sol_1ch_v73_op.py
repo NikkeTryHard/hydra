@@ -14,6 +14,11 @@ from hydra3_tpu.kernels.arch.v6e.edit_scorer.sol_1ch_common import (
 from hydra3_tpu.kernels.arch.v6e.edit_scorer.sol_1ch_v73_bwd import (
     _edit_scorer_actor1ch_sol_v73_bwd_pallas,
 )
+from hydra3_tpu.kernels.arch.v6e.edit_scorer.sol_1ch_v73_chosen import (
+    _pack_chosen_idx_sb,
+    _pack_d_chosen_mid_sb,
+    _unpack_chosen_mid_sb,
+)
 from hydra3_tpu.kernels.arch.v6e.edit_scorer.sol_1ch_v73_common import (
     _pack_cf_split16_sb,
     _pack_shared_37_to_6x8,
@@ -43,6 +48,7 @@ def _prep_common_inputs(
     w_hero: jax.Array | None = None,
     cand_feat_bk: jax.Array | None = None,
     w_cand_feat: jax.Array | None = None,
+    chosen_idx: jax.Array | None = None,
 ) -> dict[str, Any]:
     """Prepare shared BF16/FP32 packed VMEM inputs for primal and training `_fwd`."""
     orig_b = valid_bk.shape[0]
@@ -59,6 +65,11 @@ def _prep_common_inputs(
     else:
         w_sg = jnp.concatenate([w_seat, w_glob], axis=0).astype(jnp.bfloat16)
         cf_lo = cf_hi = w_cf_t = None
+    ch_idx_pad = (
+        _pack_chosen_idx_sb(chosen_idx, valid_bk, n_tiles, n_sub=n_sub)
+        if chosen_idx is not None
+        else None
+    )
     b_mid_src = (
         b_mid.astype(jnp.float32) if fp32_head else b_mid.astype(jnp.bfloat16).astype(jnp.float32)
     )
@@ -81,6 +92,7 @@ def _prep_common_inputs(
         "cf_lo": cf_lo,
         "cf_hi": cf_hi,
         "w_cf_t": w_cf_t,
+        "ch_idx_pad": ch_idx_pad,
     }
 
 
@@ -116,13 +128,14 @@ def _call_fwd_impl(
         cf_lo=p["cf_lo"],
         cf_hi=p["cf_hi"],
         w_cf_t=p["w_cf_t"],
+        ch_idx_pad=p["ch_idx_pad"],
         interpret=interpret,
     )
 
 
 def _call_bwd_impl(
     res: tuple[Any, ...],
-    d_raw_out: jax.Array,
+    g_out: Any,
     *,
     sb_tile: int,
     n_sub: int,
@@ -130,7 +143,8 @@ def _call_bwd_impl(
     pre_rmsnorm: bool,
     fp32_head: bool,
     rms_eps: float,
-    interpret: bool,
+    emit_chosen_mid: bool = False,
+    interpret: bool = False,
 ) -> tuple[Any, ...]:
     (
         enc_m,
@@ -142,6 +156,7 @@ def _call_bwd_impl(
         rstd_lo_8,
         cf_lo,
         cf_hi,
+        ch_idx_pad,
         valid_bk,
         w_tpe,
         w_sg,
@@ -155,6 +170,12 @@ def _call_bwd_impl(
     ) = res
     n_sb, _, W = enc_m.shape
     n_tiles = n_sb // sb_tile
+    if emit_chosen_mid:
+        d_raw_out, d_chosen_mid = g_out
+        d_ch_pad = _pack_d_chosen_mid_sb(d_chosen_mid, n_tiles, n_sub=n_sub)
+    else:
+        d_raw_out = g_out
+        d_ch_pad = None
     dy_lo_8, dy_hi_8 = _pack_dy_split16_sb(d_raw_out, valid_bk, n_tiles, n_sub=n_sub)
     bwd_outs = _edit_scorer_actor1ch_sol_v73_bwd_pallas(
         enc_m,
@@ -181,6 +202,8 @@ def _call_bwd_impl(
         cf_lo=cf_lo,
         cf_hi=cf_hi,
         w_cf_t=w_cf_t,
+        ch_idx_pad=ch_idx_pad,
+        d_chosen_mid=d_ch_pad,
         interpret=interpret,
     )
     denc_sb, dwtpe, dwsg, dwmid, dbmid_t, dbsc_8, dsh_blk, dwout_t = bwd_outs[0:8]
@@ -208,10 +231,12 @@ def _call_bwd_impl(
             dw_out,
         )
         typed_w = tuple(g.astype(c.dtype) for g, c in zip(raw_w, dt_carriers[1:]))
-        return (denc_out, None, None, None, *typed_w)
-    raw_w = (dw_tp, dw_te, dw_seat, dw_glob, dwmid, db_mid, d_sh40, dw_out)
-    typed_w = tuple(g.astype(c.dtype) for g, c in zip(raw_w, dt_carriers[1:]))
-    return (denc_out, None, None, *typed_w)
+        base_grads: tuple[Any, ...] = (denc_out, None, None, None, *typed_w)
+    else:
+        raw_w = (dw_tp, dw_te, dw_seat, dw_glob, dwmid, db_mid, d_sh40, dw_out)
+        typed_w = tuple(g.astype(c.dtype) for g, c in zip(raw_w, dt_carriers[1:]))
+        base_grads = (denc_out, None, None, *typed_w)
+    return (*base_grads, None) if emit_chosen_mid else base_grads
 
 
 def _pack_res(
@@ -234,6 +259,7 @@ def _pack_res(
         rstd_lo_8,
         p["cf_lo"],
         p["cf_hi"],
+        p["ch_idx_pad"],
         valid_bk,
         p["w_tpe"],
         p["w_sg"],
@@ -247,6 +273,89 @@ def _pack_res(
     )
 
 
+def _unpack_core_args(
+    args: tuple[jax.Array, ...],
+    *,
+    has_v73: bool,
+    emit_chosen_mid: bool,
+    sb_tile: int,
+    n_sub: int,
+    fp32_head: bool,
+) -> tuple[dict[str, Any], jax.Array, tuple[jax.Array, ...]]:
+    if emit_chosen_mid:
+        *base, chosen_idx = args
+    else:
+        base, chosen_idx = list(args), None
+    if has_v73:
+        (
+            enc_sb,
+            desc_in,
+            valid_bk,
+            cand_feat_bk,
+            w_tp,
+            w_te,
+            w_seat,
+            w_glob,
+            w_hero,
+            w_cand_feat,
+            w_mid,
+            b_mid,
+            shared_40,
+            w_out,
+        ) = base
+        diff_src = (
+            enc_sb,
+            w_tp,
+            w_te,
+            w_seat,
+            w_glob,
+            w_hero,
+            w_cand_feat,
+            w_mid,
+            b_mid,
+            shared_40,
+            w_out,
+        )
+    else:
+        (
+            enc_sb,
+            desc_in,
+            valid_bk,
+            w_tp,
+            w_te,
+            w_seat,
+            w_glob,
+            w_mid,
+            b_mid,
+            shared_40,
+            w_out,
+        ) = base
+        cand_feat_bk = w_hero = w_cand_feat = None
+        diff_src = (enc_sb, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_out)
+    p = _prep_common_inputs(
+        enc_sb,
+        desc_in,
+        valid_bk,
+        w_tp,
+        w_te,
+        w_seat,
+        w_glob,
+        w_mid,
+        b_mid,
+        shared_40,
+        w_out,
+        sb_tile=sb_tile,
+        n_sub=n_sub,
+        fp32_head=fp32_head,
+        w_hero=w_hero,
+        cand_feat_bk=cand_feat_bk,
+        w_cand_feat=w_cand_feat,
+        chosen_idx=chosen_idx,
+    )
+    dt_carriers = tuple(jnp.empty((0,), dtype=x.dtype) for x in diff_src)
+    return p, valid_bk, dt_carriers
+
+
 def _make_actor1ch_sol_v73_core_op(
     *,
     n_sub: int,
@@ -254,6 +363,7 @@ def _make_actor1ch_sol_v73_core_op(
     pre_rmsnorm: bool,
     fp32_head: bool,
     rms_eps: float = 1.0e-6,
+    emit_chosen_mid: bool = False,
     interpret: bool = False,
 ):
     sb_tile = 2 * n_sub
@@ -265,178 +375,41 @@ def _make_actor1ch_sol_v73_core_op(
         "rms_eps": rms_eps,
         "interpret": interpret,
     }
-    kw_bwd = {"sb_tile": sb_tile, **kw_fwd}
-
-    if not has_v73:
-
-        @partial(jax.custom_vjp)
-        def _core_op_v72_ext(
-            enc_sb: jax.Array,
-            desc_in: jax.Array,
-            valid_bk: jax.Array,
-            w_tp: jax.Array,
-            w_te: jax.Array,
-            w_seat: jax.Array,
-            w_glob: jax.Array,
-            w_mid: jax.Array,
-            b_mid: jax.Array,
-            shared_40: jax.Array,
-            w_out: jax.Array,
-        ) -> jax.Array:
-            p = _prep_common_inputs(
-                enc_sb,
-                desc_in,
-                valid_bk,
-                w_tp,
-                w_te,
-                w_seat,
-                w_glob,
-                w_mid,
-                b_mid,
-                shared_40,
-                w_out,
-                sb_tile=sb_tile,
-                n_sub=n_sub,
-                fp32_head=fp32_head,
-            )
-            out_lo_8, out_hi_8 = _call_fwd_impl(p, save_lo_for_bwd=False, **kw_fwd)
-            return _unpack_out_split16_sb(out_lo_8, out_hi_8, p["orig_b"], n_sub=n_sub)
-
-        def _fwd_v72_ext(
-            enc_sb, desc_in, valid_bk, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_out
-        ):
-            p = _prep_common_inputs(
-                enc_sb,
-                desc_in,
-                valid_bk,
-                w_tp,
-                w_te,
-                w_seat,
-                w_glob,
-                w_mid,
-                b_mid,
-                shared_40,
-                w_out,
-                sb_tile=sb_tile,
-                n_sub=n_sub,
-                fp32_head=fp32_head,
-            )
-            fwd_outs = _call_fwd_impl(p, save_lo_for_bwd=True, **kw_fwd)
-            raw_out = _unpack_out_split16_sb(fwd_outs[0], fwd_outs[1], p["orig_b"], n_sub=n_sub)
-            dt_carriers = tuple(
-                jnp.empty((0,), dtype=x.dtype)
-                for x in (enc_sb, w_tp, w_te, w_seat, w_glob, w_mid, b_mid, shared_40, w_out)
-            )
-            return raw_out, _pack_res(p, fwd_outs, valid_bk, dt_carriers, pre_rmsnorm=pre_rmsnorm)
-
-        def _bwd_v72_ext(res, d_raw_out):
-            return _call_bwd_impl(res, d_raw_out, **kw_bwd)
-
-        _core_op_v72_ext.defvjp(_fwd_v72_ext, _bwd_v72_ext)
-        return _core_op_v72_ext
+    kw_bwd = {"sb_tile": sb_tile, "emit_chosen_mid": emit_chosen_mid, **kw_fwd}
+    kw_unpack = {
+        "has_v73": has_v73,
+        "emit_chosen_mid": emit_chosen_mid,
+        "sb_tile": sb_tile,
+        "n_sub": n_sub,
+        "fp32_head": fp32_head,
+    }
 
     @partial(jax.custom_vjp)
-    def _core_op_v73(
-        enc_sb: jax.Array,
-        desc_in: jax.Array,
-        valid_bk: jax.Array,
-        cand_feat_bk: jax.Array,
-        w_tp: jax.Array,
-        w_te: jax.Array,
-        w_seat: jax.Array,
-        w_glob: jax.Array,
-        w_hero: jax.Array,
-        w_cand_feat: jax.Array,
-        w_mid: jax.Array,
-        b_mid: jax.Array,
-        shared_40: jax.Array,
-        w_out: jax.Array,
-    ) -> jax.Array:
-        p = _prep_common_inputs(
-            enc_sb,
-            desc_in,
-            valid_bk,
-            w_tp,
-            w_te,
-            w_seat,
-            w_glob,
-            w_mid,
-            b_mid,
-            shared_40,
-            w_out,
-            sb_tile=sb_tile,
-            n_sub=n_sub,
-            fp32_head=fp32_head,
-            w_hero=w_hero,
-            cand_feat_bk=cand_feat_bk,
-            w_cand_feat=w_cand_feat,
-        )
-        out_lo_8, out_hi_8 = _call_fwd_impl(p, save_lo_for_bwd=False, **kw_fwd)
-        return _unpack_out_split16_sb(out_lo_8, out_hi_8, p["orig_b"], n_sub=n_sub)
+    def _core_op(*args: jax.Array) -> Any:
+        p, _, _ = _unpack_core_args(args, **kw_unpack)
+        fwd_outs = _call_fwd_impl(p, save_lo_for_bwd=False, **kw_fwd)
+        raw_out = _unpack_out_split16_sb(fwd_outs[0], fwd_outs[1], p["orig_b"], n_sub=n_sub)
+        if emit_chosen_mid:
+            return raw_out, _unpack_chosen_mid_sb(fwd_outs[-1], p["orig_b"])
+        return raw_out
 
-    def _fwd_v73(
-        enc_sb,
-        desc_in,
-        valid_bk,
-        cand_feat_bk,
-        w_tp,
-        w_te,
-        w_seat,
-        w_glob,
-        w_hero,
-        w_cand_feat,
-        w_mid,
-        b_mid,
-        shared_40,
-        w_out,
-    ):
-        p = _prep_common_inputs(
-            enc_sb,
-            desc_in,
-            valid_bk,
-            w_tp,
-            w_te,
-            w_seat,
-            w_glob,
-            w_mid,
-            b_mid,
-            shared_40,
-            w_out,
-            sb_tile=sb_tile,
-            n_sub=n_sub,
-            fp32_head=fp32_head,
-            w_hero=w_hero,
-            cand_feat_bk=cand_feat_bk,
-            w_cand_feat=w_cand_feat,
-        )
+    def _fwd(*args: jax.Array):
+        p, valid_bk, dt_carriers = _unpack_core_args(args, **kw_unpack)
         fwd_outs = _call_fwd_impl(p, save_lo_for_bwd=True, **kw_fwd)
         raw_out = _unpack_out_split16_sb(fwd_outs[0], fwd_outs[1], p["orig_b"], n_sub=n_sub)
-        dt_carriers = tuple(
-            jnp.empty((0,), dtype=x.dtype)
-            for x in (
-                enc_sb,
-                w_tp,
-                w_te,
-                w_seat,
-                w_glob,
-                w_hero,
-                w_cand_feat,
-                w_mid,
-                b_mid,
-                shared_40,
-                w_out,
-            )
-        )
-        return raw_out, _pack_res(p, fwd_outs, valid_bk, dt_carriers, pre_rmsnorm=pre_rmsnorm)
+        res = _pack_res(p, fwd_outs, valid_bk, dt_carriers, pre_rmsnorm=pre_rmsnorm)
+        if emit_chosen_mid:
+            return (raw_out, _unpack_chosen_mid_sb(fwd_outs[-1], p["orig_b"])), res
+        return raw_out, res
 
-    def _bwd_v73(res, d_raw_out):
-        return _call_bwd_impl(res, d_raw_out, **kw_bwd)
+    def _bwd(res, g_out):
+        return _call_bwd_impl(res, g_out, **kw_bwd)
 
-    _core_op_v73.defvjp(_fwd_v73, _bwd_v73)
-    return _core_op_v73
+    _core_op.defvjp(_fwd, _bwd)
+    return _core_op
 
 
-_ACTOR1CH_SOL_V73_CACHE: dict[tuple[int, bool, bool, bool, float, bool], Any] = {}
+_ACTOR1CH_SOL_V73_CACHE: dict[tuple[int, bool, bool, bool, float, bool, bool], Any] = {}
 
 
 def get_actor1ch_sol_v73_core_op(
@@ -446,6 +419,7 @@ def get_actor1ch_sol_v73_core_op(
     pre_rmsnorm: bool,
     fp32_head: bool,
     rms_eps: float = 1.0e-6,
+    emit_chosen_mid: bool = False,
     interpret: bool = False,
 ):
     """Return cached v7.3 / Pre-RMSNorm / FP32-head 1-ch Actor SOL `custom_vjp` EditScorer op."""
@@ -455,6 +429,7 @@ def get_actor1ch_sol_v73_core_op(
         bool(pre_rmsnorm),
         bool(fp32_head),
         float(rms_eps),
+        bool(emit_chosen_mid),
         bool(interpret),
     )
     op = _ACTOR1CH_SOL_V73_CACHE.get(key)
@@ -465,6 +440,7 @@ def get_actor1ch_sol_v73_core_op(
             pre_rmsnorm=pre_rmsnorm,
             fp32_head=fp32_head,
             rms_eps=rms_eps,
+            emit_chosen_mid=emit_chosen_mid,
             interpret=interpret,
         )
         _ACTOR1CH_SOL_V73_CACHE[key] = op

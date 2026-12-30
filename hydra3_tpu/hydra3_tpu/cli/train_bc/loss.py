@@ -30,6 +30,8 @@ from hydra3_tpu.config import SEQ_LEN, V72ModelConfig
 from hydra3_tpu.kernels.attn_s39_packed import unpack_games_3_3d
 from hydra3_tpu.model import (
     ParamsDict,
+    _f32,
+    _gemm_bf16_to_f32,
     b1_cd1_fused_kl_loss,
     cand_target_head_forward,
     forward_model,
@@ -74,6 +76,22 @@ def actor_bc_microbatch_loss(
     ev_u32 = mb.events_u32 if actor_cfg.enable_event_gru else None
     ev_lens = mb.event_lens_i32 if actor_cfg.enable_event_gru else None
 
+    want_cand_target = bool(
+        bc_cfg.need_cand_target
+        and ("cand_target.w" in actor_params)
+        and (mb.kyoku_dpts_f32 is not None)
+        and (bc_cfg.cand_target_all_rows or mb.critic_mask_f32 is not None)
+    )
+    ct_valid: jax.Array | None = None
+    emit_ch_idx: jax.Array | None = None
+    if want_cand_target:
+        if bc_cfg.cand_target_all_rows:
+            ct_valid = aux_valid
+        else:
+            assert mb.critic_mask_f32 is not None
+            ct_valid = aux_valid & (mb.critic_mask_f32.astype(jnp.float32) > 0.0)
+        emit_ch_idx = jnp.where(ct_valid, ch_safe, jnp.int32(-1))
+
     out = forward_model(
         actor_params,
         actor_cfg,
@@ -89,6 +107,7 @@ def actor_bc_microbatch_loss(
         skip_belief_heads=not (bc_cfg.need_b1 or bc_cfg.need_b2),
         skip_q_pub_head=True,
         kernel_ops=kernel_ops,
+        emit_chosen_idx=emit_ch_idx,
     )
     assert out.action_logits is not None
 
@@ -214,28 +233,34 @@ def actor_bc_microbatch_loss(
 
     # Optional Actor CandidateTarget auxiliary head
     l_ct = jnp.float32(0.0)
-    if (
-        bc_cfg.need_cand_target
-        and ("cand_target.w" in actor_params)
-        and (mb.kyoku_dpts_f32 is not None)
-        and (bc_cfg.cand_target_all_rows or mb.critic_mask_f32 is not None)
-    ):
-        enc_b39 = (
-            unpack_games_3_3d(out.encoded, int(out.encoded.shape[0]), B)
-            if int(out.encoded.shape[1]) != SEQ_LEN
-            else out.encoded
-        )
-        b_ar = jnp.arange(B, dtype=jnp.int32)
-        chosen_desc_b = mb.cand_desc_i8[b_ar, ch_safe]
-        chosen_cf_b = cand_feat_bf16[b_ar, ch_safe] if cand_feat_bf16 is not None else None
-        ct_logits = cand_target_head_forward(
-            actor_params,
-            actor_cfg,
-            enc_b39,
-            chosen_desc_b,
-            chosen_cand_feat_bf16=chosen_cf_b,
-            stop_grad_scorer=bool(bc_cfg.cand_target_stop_grad),
-        )
+    if want_cand_target:
+        assert ct_valid is not None and mb.kyoku_dpts_f32 is not None
+        if out.chosen_mid_act is not None:
+            ch_mid = (
+                lax.stop_gradient(out.chosen_mid_act)
+                if bc_cfg.cand_target_stop_grad
+                else out.chosen_mid_act
+            )
+            ct_logits = _gemm_bf16_to_f32(ch_mid, actor_params["cand_target.w"]) + _f32(
+                actor_params["cand_target.b"]
+            )
+        else:
+            enc_b39 = (
+                unpack_games_3_3d(out.encoded, int(out.encoded.shape[0]), B)
+                if int(out.encoded.shape[1]) != SEQ_LEN
+                else out.encoded
+            )
+            b_ar = jnp.arange(B, dtype=jnp.int32)
+            chosen_desc_b = mb.cand_desc_i8[b_ar, ch_safe]
+            chosen_cf_b = cand_feat_bf16[b_ar, ch_safe] if cand_feat_bf16 is not None else None
+            ct_logits = cand_target_head_forward(
+                actor_params,
+                actor_cfg,
+                enc_b39,
+                chosen_desc_b,
+                chosen_cand_feat_bf16=chosen_cf_b,
+                stop_grad_scorer=bool(bc_cfg.cand_target_stop_grad),
+            )
         h_f = lax.stop_gradient(mb.kyoku_dpts_f32.astype(jnp.float32))
         t_gain = (h_f >= 1000.0).astype(jnp.float32)
         t_bigwin = (h_f >= 3900.0).astype(jnp.float32)
@@ -247,11 +272,6 @@ def actor_bc_microbatch_loss(
             + _bce_elem_with_logits(ct_logits[:, 2], t_loss)
             + _huber_loss(ct_logits[:, 3] - t_dpts, 1.0)
         )
-        if bc_cfg.cand_target_all_rows:
-            ct_valid = aux_valid
-        else:
-            assert mb.critic_mask_f32 is not None
-            ct_valid = aux_valid & (mb.critic_mask_f32.astype(jnp.float32) > 0.0)
         inv_ct = jnp.where(
             eff_denoms.ct_n > 0.0,
             jnp.float32(1.0) / jnp.maximum(eff_denoms.ct_n, jnp.float32(1.0)),

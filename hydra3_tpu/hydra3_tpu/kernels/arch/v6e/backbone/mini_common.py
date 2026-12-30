@@ -82,8 +82,21 @@ def _resolve_dual512_bwd_plan(
 
 
 def _supports_dual512_bwd_shape(depth: int, W: int, F: int, H: int, dual: bool) -> bool:
-    """Return True iff `(depth, W, F, H, dual)` uses the fused `5m_clean` Dual-512/1024 path."""
-    return bool(dual and depth == 6 and W == 256 and F == 512 and H == 4)
+    """Return True iff `(depth, W, F, H, dual)` uses the fused Dual-512/1024 path."""
+    return bool(
+        dual
+        and depth == 6
+        and ((W == 256 and F == 512 and H == 4) or (W == 384 and F == 1024 and H == 6))
+    )
+
+
+def _effective_dual512_stage_depths(
+    W: int, F: int, H: int, fwd_sd_cfg: int, bwd_sd_cfg: int
+) -> tuple[int, int]:
+    """Resolve effective `(fwd_sd, bwd_sd)` enforcing `fast12m` (`W=384`) VMEM caps."""
+    if W == 384 and F == 1024 and H == 6:
+        return (2 if fwd_sd_cfg == 2 else 6), 2
+    return fwd_sd_cfg, bwd_sd_cfg
 
 
 def _use_fwd_dual1024(fwd_dual1024: bool | None) -> bool:

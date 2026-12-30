@@ -498,6 +498,7 @@ def _tiled_outputs(
     tap_sb: jax.Array | None,
     n_sb: int,
     enc_b39_cache: jax.Array | None,
+    chosen_mid_act: jax.Array | None = None,
 ) -> ModelOutputs:
     # 5. Zero-copy enc_sb ValueHead (XLA batched PMA-4 + single-dot K=16 VJP; beats Pallas on v6e!)
     rank4_logits = None
@@ -559,4 +560,5 @@ def _tiled_outputs(
         loop_tap=loop_tap_out,
         perm24_logits=perm24_logits,
         assign4x4_logits=assign4x4_logits,
+        chosen_mid_act=chosen_mid_act,
     )

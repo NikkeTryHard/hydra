@@ -13,8 +13,13 @@ ParamsDict = dict[str, jax.Array]
 
 def _extract_kind_from_desc_u32(desc_u32: jax.Array) -> jax.Array:
     """Extract signed action kind (byte 1) as `int32` from `[..., 4]` little-endian `uint32` descriptors."""
-    d0 = desc_u32[..., 0]
-    d0_u = d0 if d0.dtype == jnp.uint32 else d0.astype(jnp.uint32)
+    d_u = desc_u32 if desc_u32.dtype == jnp.uint32 else desc_u32.astype(jnp.uint32)
+    if d_u.ndim == 3 and d_u.shape[1] == 32 and d_u.shape[2] == 4:
+        b_sz = d_u.shape[0]
+        d_k4b = jnp.swapaxes(d_u.reshape(b_sz, 128), 0, 1).reshape(32, 4, b_sz)
+        d0_u = jnp.swapaxes(d_k4b[:, 0, :], 0, 1)
+    else:
+        d0_u = d_u[..., 0]
     kind_u = ((d0_u >> jnp.uint32(8)) & jnp.uint32(0xFF)).astype(jnp.int32)
     return (kind_u ^ jnp.int32(128)) - jnp.int32(128)
 

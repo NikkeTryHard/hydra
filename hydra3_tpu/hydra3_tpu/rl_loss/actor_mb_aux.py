@@ -8,7 +8,9 @@ from jax import lax
 
 from ..config import SEQ_LEN
 from ..model import (
+    _f32,
     _fn_accepts_kwarg,
+    _gemm_bf16_to_f32,
     b1_cd1_fused_kl_loss,
     backbone_forward,
     cand_target_head_forward,
@@ -225,57 +227,68 @@ def actor_mb_aux(state: ActorMbState) -> ActorMbState:
     use_cand_tgt = bool((cand_tgt_w > 0.0) and ("cand_target.w" in actor_params))
     l_cand_tgt = jnp.float32(0.0)
     if use_cand_tgt:
-        b_ar_ct = jnp.arange(B, dtype=jnp.int32)
-        if use_dense_bk:
-            assert ch_local is not None
-            if desc_bk is not None:
-                chosen_desc_b = desc_bk[b_ar_ct, ch_local]
-            else:
-                assert desc_i8 is not None and cand_offsets is not None
-                ch_f_idx = (
-                    chosen_flat.astype(jnp.int32)
-                    if chosen_flat is not None
-                    else jnp.minimum(
-                        cand_offsets.astype(jnp.int32) + ch_local, desc_i8.shape[0] - 1
+        chosen_mid_act = getattr(out, "chosen_mid_act", None)
+        if chosen_mid_act is not None:
+            ch_mid = (
+                lax.stop_gradient(chosen_mid_act)
+                if bool(getattr(rl_cfg, "cand_target_stop_grad", False))
+                else chosen_mid_act
+            )
+            ct_logits = _gemm_bf16_to_f32(ch_mid, actor_params["cand_target.w"]) + _f32(
+                actor_params["cand_target.b"]
+            )
+        else:
+            b_ar_ct = jnp.arange(B, dtype=jnp.int32)
+            if use_dense_bk:
+                assert ch_local is not None
+                if desc_bk is not None:
+                    chosen_desc_b = desc_bk[b_ar_ct, ch_local]
+                else:
+                    assert desc_i8 is not None and cand_offsets is not None
+                    ch_f_idx = (
+                        chosen_flat.astype(jnp.int32)
+                        if chosen_flat is not None
+                        else jnp.minimum(
+                            cand_offsets.astype(jnp.int32) + ch_local, desc_i8.shape[0] - 1
+                        )
                     )
-                )
+                    chosen_desc_b = desc_i8[ch_f_idx]
+                if cand_feat_bf16 is None:
+                    chosen_cf_b: jax.Array | None = None
+                elif cand_feat_bf16.ndim == 3:
+                    chosen_cf_b = cand_feat_bf16[b_ar_ct, ch_local]
+                else:
+                    assert chosen_flat is not None or cand_offsets is not None
+                    ch_cf_idx = (
+                        chosen_flat.astype(jnp.int32)
+                        if chosen_flat is not None
+                        else jnp.minimum(
+                            cand_offsets.astype(jnp.int32) + ch_local,
+                            cand_feat_bf16.shape[0] - 1,
+                        )
+                    )
+                    chosen_cf_b = cand_feat_bf16[ch_cf_idx]
+            else:
+                assert desc_i8 is not None and chosen_flat is not None
+                ch_f_idx = chosen_flat.astype(jnp.int32)
                 chosen_desc_b = desc_i8[ch_f_idx]
-            if cand_feat_bf16 is None:
-                chosen_cf_b: jax.Array | None = None
-            elif cand_feat_bf16.ndim == 3:
-                chosen_cf_b = cand_feat_bf16[b_ar_ct, ch_local]
+                chosen_cf_b = cand_feat_bf16[ch_f_idx] if cand_feat_bf16 is not None else None
+
+            if out.encoded.shape[1] != SEQ_LEN:
+                from ..kernels.attn_s39_packed import unpack_games_3_3d
+
+                enc_b39w = unpack_games_3_3d(out.encoded, out.encoded.shape[0], B)
             else:
-                assert chosen_flat is not None or cand_offsets is not None
-                ch_cf_idx = (
-                    chosen_flat.astype(jnp.int32)
-                    if chosen_flat is not None
-                    else jnp.minimum(
-                        cand_offsets.astype(jnp.int32) + ch_local,
-                        cand_feat_bf16.shape[0] - 1,
-                    )
-                )
-                chosen_cf_b = cand_feat_bf16[ch_cf_idx]
-        else:
-            assert desc_i8 is not None and chosen_flat is not None
-            ch_f_idx = chosen_flat.astype(jnp.int32)
-            chosen_desc_b = desc_i8[ch_f_idx]
-            chosen_cf_b = cand_feat_bf16[ch_f_idx] if cand_feat_bf16 is not None else None
+                enc_b39w = out.encoded
 
-        if out.encoded.shape[1] != SEQ_LEN:
-            from ..kernels.attn_s39_packed import unpack_games_3_3d
-
-            enc_b39w = unpack_games_3_3d(out.encoded, out.encoded.shape[0], B)
-        else:
-            enc_b39w = out.encoded
-
-        ct_logits = cand_target_head_forward(
-            actor_params,
-            cfg,
-            enc_b39w,
-            chosen_desc_b,
-            chosen_cand_feat_bf16=chosen_cf_b,
-            stop_grad_scorer=bool(getattr(rl_cfg, "cand_target_stop_grad", False)),
-        )
+            ct_logits = cand_target_head_forward(
+                actor_params,
+                cfg,
+                enc_b39w,
+                chosen_desc_b,
+                chosen_cand_feat_bf16=chosen_cf_b,
+                stop_grad_scorer=bool(getattr(rl_cfg, "cand_target_stop_grad", False)),
+            )
         hlg_f = lax.stop_gradient(hlgauss_tgt.astype(jnp.float32))
         w_ct = jnp.maximum(hlgauss_mask.astype(jnp.float32), 0.0) * hero_f
         t_gain = (hlg_f >= 1000.0).astype(jnp.float32)

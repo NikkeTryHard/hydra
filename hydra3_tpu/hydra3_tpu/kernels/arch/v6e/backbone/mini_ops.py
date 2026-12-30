@@ -16,6 +16,7 @@ from .mini_bwd_stage import _stage_bwd_2l_noar_pallas
 from .mini_common import (
     StackedMiniNoArBackboneWeights,
     _allow_dual_512,
+    _effective_dual512_stage_depths,
     _pack_games_3_typed,
     _resolve_dual512_bwd_plan,
     _resolve_tiling,
@@ -206,12 +207,12 @@ def make_backbone_mini_noar_op(
 
         use_dual_bwd = use_dual_bwd_cfg and _supports_dual512_bwd_shape(depth, W, F, H, dual)
         if use_dual_bwd:
-            bwd_sd = bwd_sd_cfg
+            eff_fwd_sd, bwd_sd = _effective_dual512_stage_depths(W, F, H, fwd_sd_cfg, bwd_sd_cfg)
             n_stages = depth // bwd_sd
             act_layout = (
                 "packed_all"
-                if fwd_sd_cfg == 6
-                else ("packed_stage" if fwd_sd_cfg == 3 else "unpacked")
+                if eff_fwd_sd == 6
+                else ("packed_stage" if eff_fwd_sd == 3 else "unpacked")
             )
             d_enc_tiled = d_enc_bf.reshape(n_tiles_fwd, m_tile, W)
             dh_carry_pair: tuple[jax.Array, jax.Array] | None = None

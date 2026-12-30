@@ -59,6 +59,7 @@ def forward_model(
     stop_grad_tap_tail: bool = True,
     cand_readout_idx: jax.Array | None = None,
     skip_encoded_output: bool = False,
+    emit_chosen_idx: jax.Array | None = None,
 ) -> ModelOutputs:
     """Full Hydra3 v7.2/v7.3 forward pass (Actor or PrivQCritic)."""
     ops = kernel_ops or {}
@@ -343,7 +344,7 @@ def forward_model(
 
         # 3. Backbone staying natively in [n_sb, 128, W] (ZERO pack/unpack!)
         use_fused_rollout_vh = (
-            os.environ.get("HYDRA3_FUSE_ROLLOUT_VH", "1") != "0"
+            os.environ.get("HYDRA3_FUSE_ROLLOUT_VH", "0") == "1"
             and bool(skip_encoded_output)
             and (not cfg.enable_attn_res)
             and cfg.depth in (4, 6)
@@ -435,32 +436,35 @@ def forward_model(
             return enc_b39_cache
 
         # 4. Zero-copy enc_sb EditScorer (ZERO [B, 39, W] materialization!)
-        action_logits, q4_disp, regret_logits, q_opp_rank4_logits = _dispatch_edit_scorer(
-            params,
-            cfg,
-            enc_sb,
-            is_sb=True,
-            orig_b=orig_B,
-            get_enc_b39=_get_enc_b39,
-            ops=ops,
-            has_v73_scorer=has_v73_scorer,
-            cf_bf=cf_bf,
-            ch_cf_bf=ch_cf_bf,
-            cand_feat_bf16=cand_feat_bf16,
-            chosen_desc_i8=chosen_desc_i8,
-            chosen_cand_feat_bf16=chosen_cand_feat_bf16,
-            desc_i8=desc_i8,
-            cand_game_id=cand_game_id,
-            desc_bk=desc_bk,
-            desc_u32=desc_u32,
-            cand_offsets=cand_offsets,
-            legal_counts=legal_counts,
-            return_dense_bk=return_dense_bk,
-            cand_readout_idx=cand_readout_idx,
-            u4=u4,
-            emit_regret_head=emit_regret_head,
-            fix_qmse_jacobian=fix_qmse_jacobian,
-            skip_q_pub_head=skip_q_pub_head,
+        action_logits, q4_disp, regret_logits, q_opp_rank4_logits, chosen_mid_act = (
+            _dispatch_edit_scorer(
+                params,
+                cfg,
+                enc_sb,
+                is_sb=True,
+                orig_b=orig_B,
+                get_enc_b39=_get_enc_b39,
+                ops=ops,
+                has_v73_scorer=has_v73_scorer,
+                cf_bf=cf_bf,
+                ch_cf_bf=ch_cf_bf,
+                cand_feat_bf16=cand_feat_bf16,
+                chosen_desc_i8=chosen_desc_i8,
+                chosen_cand_feat_bf16=chosen_cand_feat_bf16,
+                desc_i8=desc_i8,
+                cand_game_id=cand_game_id,
+                desc_bk=desc_bk,
+                desc_u32=desc_u32,
+                cand_offsets=cand_offsets,
+                legal_counts=legal_counts,
+                return_dense_bk=return_dense_bk,
+                cand_readout_idx=cand_readout_idx,
+                u4=u4,
+                emit_regret_head=emit_regret_head,
+                fix_qmse_jacobian=fix_qmse_jacobian,
+                skip_q_pub_head=skip_q_pub_head,
+                emit_chosen_idx=emit_chosen_idx,
+            )
         )
         q_rank4_logits = q4_disp if cfg.is_priv_qcritic else None
         actor_q_pub_rank4_logits = None if cfg.is_priv_qcritic else q4_disp
@@ -484,6 +488,7 @@ def forward_model(
             tap_sb=tap_sb,
             n_sb=n_sb,
             enc_b39_cache=enc_b39_cache,
+            chosen_mid_act=chosen_mid_act,
         )
 
     loop_tap_ref: jax.Array | None = None
@@ -516,32 +521,35 @@ def forward_model(
             kernel_ops=kernel_ops,
         )
 
-    action_logits, q4_disp, regret_logits, q_opp_rank4_logits = _dispatch_edit_scorer(
-        params,
-        cfg,
-        encoded,
-        is_sb=False,
-        orig_b=int(encoded.shape[0]),
-        get_enc_b39=lambda: encoded,
-        ops=ops,
-        has_v73_scorer=has_v73_scorer,
-        cf_bf=None,
-        ch_cf_bf=None,
-        cand_feat_bf16=cand_feat_bf16,
-        chosen_desc_i8=chosen_desc_i8,
-        chosen_cand_feat_bf16=chosen_cand_feat_bf16,
-        desc_i8=desc_i8,
-        cand_game_id=cand_game_id,
-        desc_bk=desc_bk,
-        desc_u32=desc_u32,
-        cand_offsets=cand_offsets,
-        legal_counts=legal_counts,
-        return_dense_bk=return_dense_bk,
-        cand_readout_idx=cand_readout_idx,
-        u4=u4,
-        emit_regret_head=emit_regret_head,
-        fix_qmse_jacobian=fix_qmse_jacobian,
-        skip_q_pub_head=skip_q_pub_head,
+    action_logits, q4_disp, regret_logits, q_opp_rank4_logits, chosen_mid_act = (
+        _dispatch_edit_scorer(
+            params,
+            cfg,
+            encoded,
+            is_sb=False,
+            orig_b=int(encoded.shape[0]),
+            get_enc_b39=lambda: encoded,
+            ops=ops,
+            has_v73_scorer=has_v73_scorer,
+            cf_bf=None,
+            ch_cf_bf=None,
+            cand_feat_bf16=cand_feat_bf16,
+            chosen_desc_i8=chosen_desc_i8,
+            chosen_cand_feat_bf16=chosen_cand_feat_bf16,
+            desc_i8=desc_i8,
+            cand_game_id=cand_game_id,
+            desc_bk=desc_bk,
+            desc_u32=desc_u32,
+            cand_offsets=cand_offsets,
+            legal_counts=legal_counts,
+            return_dense_bk=return_dense_bk,
+            cand_readout_idx=cand_readout_idx,
+            u4=u4,
+            emit_regret_head=emit_regret_head,
+            fix_qmse_jacobian=fix_qmse_jacobian,
+            skip_q_pub_head=skip_q_pub_head,
+            emit_chosen_idx=emit_chosen_idx,
+        )
     )
     q_rank4_logits = q4_disp if cfg.is_priv_qcritic else None
     actor_q_pub_rank4_logits = None if cfg.is_priv_qcritic else q4_disp
@@ -583,4 +591,5 @@ def forward_model(
         loop_tap=loop_tap_ref,
         perm24_logits=perm24_logits,
         assign4x4_logits=assign4x4_logits,
+        chosen_mid_act=chosen_mid_act,
     )
