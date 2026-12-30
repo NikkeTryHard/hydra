@@ -83,6 +83,7 @@ add_executable(test_mahcu_tpu_host
     tests/mahcu_tpu_host/report5_wire8_feature_tests.cpp
     tests/mahcu_tpu_host/report5_wire8_pool_parity_tests.cpp
     tests/mahcu_tpu_host/report5_wire8_tests.cpp
+    tests/mahcu_tpu_host/resample_unseen_wall_tests.cpp
     tests/mahcu_tpu_host/s3_and_wave64a_support.cpp
     tests/mahcu_tpu_host/s3_permutation_fuzzer_tests.cpp
     tests/mahcu_tpu_host/s3_suit_equivariance_tests.cpp

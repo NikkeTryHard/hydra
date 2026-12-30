@@ -186,7 +186,8 @@ void bind_mahcu_tpu_pool_b(nb::module_& m) {
                    src_indices,
                std::uint64_t pair_seed_base,
                bool skip_compact,
-               const nb::object& per_seat_draw_queues) {
+               const nb::object& per_seat_draw_queues,
+               bool resample_unseen_wall) {
                 const int n_pairs = static_cast<int>(src_indices.shape(0));
                 const auto* ptr = src_indices.data();
                 const int ps_mode =
@@ -199,7 +200,8 @@ void bind_mahcu_tpu_pool_b(nb::module_& m) {
                     n_pairs,
                     pair_seed_base,
                     skip_compact,
-                    ps_mode
+                    ps_mode,
+                    resample_unseen_wall
                 );
             },
             nb::arg("src_cohort"),
@@ -207,7 +209,8 @@ void bind_mahcu_tpu_pool_b(nb::module_& m) {
             nb::arg("src_indices"),
             nb::arg("pair_seed_base"),
             nb::arg("skip_compact") = false,
-            nb::arg("per_seat_draw_queues") = nb::none()
+            nb::arg("per_seat_draw_queues") = nb::none(),
+            nb::arg("resample_unseen_wall") = false
         )
         .def(
             "clear_fork_snaps",
@@ -290,7 +293,8 @@ void bind_mahcu_tpu_pool_b(nb::module_& m) {
                int src_pair_offset,
                bool skip_compact,
                const nb::object& per_seat_draw_queues,
-               bool encode_belief) {
+               bool encode_belief,
+               bool resample_unseen_wall) {
                 const int ps_mode =
                     parse_optional_tri_bool(per_seat_draw_queues, "per_seat_draw_queues");
                 nb::gil_scoped_release release;
@@ -302,7 +306,8 @@ void bind_mahcu_tpu_pool_b(nb::module_& m) {
                     src_pair_offset,
                     skip_compact,
                     ps_mode,
-                    encode_belief
+                    encode_belief,
+                    resample_unseen_wall
                 );
             },
             nb::arg("dst_cohort"),
@@ -312,7 +317,8 @@ void bind_mahcu_tpu_pool_b(nb::module_& m) {
             nb::arg("src_pair_offset") = 0,
             nb::arg("skip_compact") = false,
             nb::arg("per_seat_draw_queues") = nb::none(),
-            nb::arg("encode_belief") = true
+            nb::arg("encode_belief") = true,
+            nb::arg("resample_unseen_wall") = false
         )
         .def(
             "materialize_crn_forks_indexed",
@@ -325,7 +331,8 @@ void bind_mahcu_tpu_pool_b(nb::module_& m) {
                bool encode_priv,
                bool skip_compact,
                const nb::object& per_seat_draw_queues,
-               bool encode_belief) {
+               bool encode_belief,
+               bool resample_unseen_wall) {
                 const int num_roots = static_cast<int>(snap_indices.shape(0));
                 const auto* ptr = snap_indices.data();
                 const int ps_mode =
@@ -340,7 +347,8 @@ void bind_mahcu_tpu_pool_b(nb::module_& m) {
                     encode_priv,
                     skip_compact,
                     ps_mode,
-                    encode_belief
+                    encode_belief,
+                    resample_unseen_wall
                 );
             },
             nb::arg("dst_cohort"),
@@ -350,7 +358,8 @@ void bind_mahcu_tpu_pool_b(nb::module_& m) {
             nb::arg("encode_priv") = true,
             nb::arg("skip_compact") = false,
             nb::arg("per_seat_draw_queues") = nb::none(),
-            nb::arg("encode_belief") = true
+            nb::arg("encode_belief") = true,
+            nb::arg("resample_unseen_wall") = false
         )
         .def(
             "materialize_imag_deals",

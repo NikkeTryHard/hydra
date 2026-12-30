@@ -13,7 +13,8 @@ void MahCuTpuPool::materialize_crn_forks_indexed(
     bool encode_priv,
     bool skip_compact,
     int per_seat_draw_queues,
-    bool encode_belief
+    bool encode_belief,
+    bool resample_unseen_wall
 ) {
     check_cohort(dst_cohort);
     if (num_roots < 0 || k_branches < 1 ||
@@ -66,6 +67,14 @@ void MahCuTpuPool::materialize_crn_forks_indexed(
                     dst[lane0] = snap_st;
                     if (use_ps) {
                         vr2_detail::enable_per_seat_queues_on_state(tables_, rules_, dst[lane0]);
+                    }
+                    if (resample_unseen_wall) {
+                        vr2_detail::resample_unseen_wall_on_state(
+                            tables_,
+                            rules_,
+                            dst[lane0],
+                            pseed
+                        );
                     }
                 } else {
                     dst[lane] = dst[lane0];

@@ -59,7 +59,8 @@ void MahCuTpuPool::clone_crn_pairs(
     int num_pairs,
     u64 pair_seed_base,
     bool skip_compact,
-    int per_seat_draw_queues
+    int per_seat_draw_queues,
+    bool resample_unseen_wall
 ) {
     check_cohort(src_cohort);
     check_cohort(dst_cohort);
@@ -102,6 +103,9 @@ void MahCuTpuPool::clone_crn_pairs(
             dst[d0] = sst[sg];
             if (use_ps) {
                 vr2_detail::enable_per_seat_queues_on_state(tables_, rules_, dst[d0]);
+            }
+            if (resample_unseen_wall) {
+                vr2_detail::resample_unseen_wall_on_state(tables_, rules_, dst[d0], pseed);
             }
             dst[d1] = dst[d0];
             dsd[d0] = pseed;
@@ -281,7 +285,8 @@ void MahCuTpuPool::materialize_crn_forks(
     int src_pair_offset,
     bool skip_compact,
     int per_seat_draw_queues,
-    bool encode_belief
+    bool encode_belief,
+    bool resample_unseen_wall
 ) {
     check_cohort(dst_cohort);
     if (src_pair_offset < 0 || num_pairs < 0 || num_pairs > batch_ / 2 ||
@@ -314,6 +319,9 @@ void MahCuTpuPool::materialize_crn_forks(
             dst[d0] = fork_snaps_[static_cast<std::size_t>(src_p)];
             if (use_ps) {
                 vr2_detail::enable_per_seat_queues_on_state(tables_, rules_, dst[d0]);
+            }
+            if (resample_unseen_wall) {
+                vr2_detail::resample_unseen_wall_on_state(tables_, rules_, dst[d0], pseed);
             }
             dst[d1] = dst[d0];
             dsd[d0] = pseed;

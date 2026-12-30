@@ -119,6 +119,9 @@ int main(int argc, char** argv) try {
     if (!test_wave146f_packed_tv_bridge(tables_dir)) {
         return 1;
     }
+    if (!test_resample_unseen_wall_crn_forks(tables_dir)) {
+        return 1;
+    }
 
     std::printf("ALL MAHCU TPU HOST TESTS PASSED!\n");
     return 0;

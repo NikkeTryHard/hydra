@@ -230,6 +230,7 @@ bool test_step_defaults_and_scaled_threads_parity(const std::string& tables_dir)
 bool test_wave143a_fix_c_primitives(const std::string& tables_dir);
 bool test_wave145d_packed_tok_pub_wiring(const std::string& tables_dir);
 bool test_wave146f_packed_tv_bridge(const std::string& tables_dir);
+bool test_resample_unseen_wall_crn_forks(const std::string& tables_dir);
 constexpr int B37 = 128;
 int p_face(int f, const int pi[3]);
 int p_t37(int t, const int pi[3]);

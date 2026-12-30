@@ -169,7 +169,8 @@ public:
         int num_pairs,
         u64 pair_seed_base,
         bool skip_compact = false,
-        int per_seat_draw_queues = -1
+        int per_seat_draw_queues = -1,
+        bool resample_unseen_wall = false
     );
     void clear_fork_snaps() noexcept;
     int fork_snap_count() const noexcept;
@@ -191,7 +192,8 @@ public:
         int src_pair_offset = 0,
         bool skip_compact = false,
         int per_seat_draw_queues = -1,
-        bool encode_belief = true
+        bool encode_belief = true,
+        bool resample_unseen_wall = false
     );
     void materialize_crn_forks_indexed(
         int dst_cohort,
@@ -202,7 +204,8 @@ public:
         bool encode_priv = true,
         bool skip_compact = false,
         int per_seat_draw_queues = -1,
-        bool encode_belief = true
+        bool encode_belief = true,
+        bool resample_unseen_wall = false
     );
     void materialize_imag_deals_into(
         int cohort,
