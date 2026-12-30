@@ -162,3 +162,17 @@ missing-import = true
 bad-return = true
 missing-argument = true
 unexpected-keyword = true
+
+[tool.pytest.ini_options]
+norecursedirs = [
+    ".git",
+    ".pixi",
+    "build",
+    "native",
+    "vendor",
+    "v7",
+    "v7.1",
+    "v8",
+    "experiments",
+    "runs",
+]
