@@ -30,13 +30,16 @@ def estimate_mini_rollout_vmem_mib(
     - Dual-1024 (`sb_c=8, m_c=1024, m_tile=2048`): `30.44 MiB` (`w=11.31, scr=15.12, io2x=4.00`)
     - Dual-1024 + PMA-4 (`with_vh=True`): `28.70 MiB` (`w=11.33, scr=15.12, io2x=2.25`)
     - Dual-512  (`sb_c=4, m_c=512,  m_tile=1024`): `20.88 MiB` (`w=11.31, scr=7.56,  io2x=2.00`)
-    Verified `fast12m` (`W=384, F=1024, H=6, D=6, 1x6L`) + PMA-4 (`with_vh=True`):
-    - Dual-1024 (`sb_c=8`): `52.55 MiB` (`w=26.55, scr=22.62, io2x=3.38`, `<< 92 MiB`)
+    Verified `fast12m` (`W=384, F=1024, H=6, D=6, 1x6L`, all-3-pair `n_slots=6` lockstep) budgets:
+    - Dual-512 (`sb_c=4, with_vh=False`): `46.84 MiB` (`w=26.53, scr=17.31, io2x=3.00`, `<< 92 MiB`)
+    - Dual-512 + PMA-4 (`with_vh=True`):  `45.55 MiB` (`w=26.55, scr=17.31, io2x=1.69`, `<< 92 MiB`)
     """
     m_c = sb_c * 128
     m_tile = 2 * m_c if dual else m_c
     n_coh = 2 if dual else 1
     n_pairs_sb = sb_c // 2
+    n_pairs = H // 2
+    n_attn_slots = (n_pairs * n_pairs_sb) if (dual and n_pairs == 3) else n_pairs_sb
     big_w = max(2 * F, 4 * W)
     mib = float(1024 * 1024)
     use_vh = bool(is_last and with_vh)
@@ -46,11 +49,11 @@ def estimate_mini_rollout_vmem_mib(
         stage_depth * w_per_l + (W * 128 * 2 if is_last else 0) + (32 * W * 2 if use_vh else 0)
     )
     # Per-cohort scratch: h_t, ln_t, ag_t, big_t, act_t (bf16), rpa_buf (2,8,m_c f32),
-    # 1-pair attention scratch (n_pairs_sb slots of q/k/v/pT bf16 + s_buf f32)
+    # attention scratch (n_attn_slots of q/k/v/pT bf16 + s_buf f32)
     scr_per_coh = (
         (3 * W * m_c + big_w * m_c + F * m_c) * 2
         + 2 * 8 * m_c * 4
-        + n_pairs_sb * 256 * 256 * (4 * 2 + 4)
+        + n_attn_slots * 256 * 256 * (4 * 2 + 4)
     )
     scr_bytes = n_coh * scr_per_coh
     io_in = (m_tile * W * 2) if is_s0 else (n_coh * W * m_c * 2)
@@ -172,11 +175,11 @@ class _NoArRolloutCohort(NamedTuple):
     big_t: Any  # VMEM [big_w, m_c] bf16
     act_t: Any  # VMEM [F, m_c] bf16
     rpa_buf: Any  # VMEM [2, 8, m_c] f32 (shared: fused rpa[0] / online-softmax (m0, l0))
-    q_mat: Any  # VMEM [n_pairs_sb, 256, 256] bf16 (1-pair scratch)
-    k_mat: Any  # VMEM [n_pairs_sb, 256, 256] bf16 (1-pair scratch)
-    v_mat: Any  # VMEM [n_pairs_sb, 256, 256] bf16 (1-pair scratch)
-    s_buf: Any  # VMEM [n_pairs_sb, 256, 256] f32 (1-pair scratch)
-    pT_buf: Any  # VMEM [n_pairs_sb, 256, 256] bf16 (1-pair scratch)
+    q_mat: Any  # VMEM [n_attn_slots, 256, 256] bf16
+    k_mat: Any  # VMEM [n_attn_slots, 256, 256] bf16
+    v_mat: Any  # VMEM [n_attn_slots, 256, 256] bf16
+    s_buf: Any  # VMEM [n_attn_slots, 256, 256] f32
+    pT_buf: Any  # VMEM [n_attn_slots, 256, 256] bf16
     row_off: int  # 0 for Cohort A, m_c for Cohort B
 
 
@@ -229,7 +232,7 @@ def _res_add_and_rpa_cohort(
 def _rmsnorm_fwd_cohort(
     src_t_ref,
     g_t_ref,
-    g_layer: int | None,
+    g_layer: Any,
     out_buf,
     *,
     W: int,
@@ -308,32 +311,35 @@ def _attn_qkv_prep_p(
     c: _NoArRolloutCohort,
     gqt_r,
     gkt_r,
-    l_loc: int,
+    l_loc: Any,
     p: int,
     *,
     W: int,
     n_pairs_sb: int,
     eps: float,
+    slot_base: int = 0,
 ) -> None:
-    """VPU: 1-pair QK-RMSNorm + V-pack for head-pair `p` into `[n_pairs_sb, 256, 256]` buffers."""
+    """VPU: 1-pair QK-RMSNorm + V-pack for head-pair `p` into `[n_slots, 256, 256]` buffers."""
     inv64 = 1.0 / 64.0
     c0 = p * 128
     for hi in (0, 1):
         r0 = hi * 64
         gq = gqt_r[l_loc, c0 + r0 : c0 + r0 + 64, :].astype(jnp.float32)
         for pi in range(n_pairs_sb):
+            idx = slot_base + pi
             s0 = pi * 256
             for sb_off in (0, 128):
                 s_abs = s0 + sb_off
                 qh = c.big_t[c0 + r0 : c0 + r0 + 64, s_abs : s_abs + 128].astype(jnp.float32)
                 rq = lax.rsqrt(jnp.sum(_sum8(qh * qh), axis=0, keepdims=True) * inv64 + eps)
-                c.q_mat[pi, sb_off + r0 : sb_off + r0 + 64, sb_off : sb_off + 128] = (
+                c.q_mat[idx, sb_off + r0 : sb_off + r0 + 64, sb_off : sb_off + 128] = (
                     qh * rq * gq
                 ).astype(jnp.bfloat16)
     for hi, k_col in ((0, 0), (1, 128)):
         r0 = hi * 64
         gk = gkt_r[l_loc, c0 + r0 : c0 + r0 + 64, :].astype(jnp.float32)
         for pi in range(n_pairs_sb):
+            idx = slot_base + pi
             s0 = pi * 256
             for sb_off in (0, 128):
                 s_abs = s0 + sb_off
@@ -341,33 +347,37 @@ def _attn_qkv_prep_p(
                     jnp.float32
                 )
                 rk = lax.rsqrt(jnp.sum(_sum8(kh * kh), axis=0, keepdims=True) * inv64 + eps)
-                c.k_mat[pi, sb_off + r0 : sb_off + r0 + 64, k_col : k_col + 128] = (
+                c.k_mat[idx, sb_off + r0 : sb_off + r0 + 64, k_col : k_col + 128] = (
                     kh * rk * gk
                 ).astype(jnp.bfloat16)
     for pi in range(n_pairs_sb):
+        idx = slot_base + pi
         s0 = pi * 256
         for sb_off in (0, 128):
             s_abs = s0 + sb_off
-            c.v_mat[pi, sb_off : sb_off + 64, 0:128] = c.big_t[
+            c.v_mat[idx, sb_off : sb_off + 64, 0:128] = c.big_t[
                 3 * W + c0 : 3 * W + c0 + 64, s_abs : s_abs + 128
             ]
-            c.v_mat[pi, sb_off + 64 : sb_off + 128, 128:256] = c.big_t[
+            c.v_mat[idx, sb_off + 64 : sb_off + 128, 128:256] = c.big_t[
                 3 * W + c0 + 64 : 3 * W + c0 + 128, s_abs : s_abs + 128
             ]
 
 
-def _attn_qkt_p(c: _NoArRolloutCohort, *, n_pairs_sb: int) -> None:
+def _attn_qkt_p(c: _NoArRolloutCohort, *, n_pairs_sb: int, slot_base: int = 0) -> None:
     """MXU: 1-pair `[256, 256] @ [256, 256]` QK^T GEMMs (`n_pairs_sb` tiles)."""
     for pi in range(n_pairs_sb):
-        c.s_buf[pi, :, :] = lax.dot_general(
-            c.k_mat[pi, :, :],
-            c.q_mat[pi, :, :],
+        idx = slot_base + pi
+        c.s_buf[idx, :, :] = lax.dot_general(
+            c.k_mat[idx, :, :],
+            c.q_mat[idx, :, :],
             (((0,), (0,)), ((), ())),
             preferred_element_type=jnp.float32,
         )
 
 
-def _attn_soft_p(c: _NoArRolloutCohort, bht_r, l_loc: int, p: int, *, n_pairs_sb: int) -> None:
+def _attn_soft_p(
+    c: _NoArRolloutCohort, bht_r, l_loc: Any, p: int, *, n_pairs_sb: int, slot_base: int = 0
+) -> None:
     """VPU: 2-half `(64, 128)` online softmax with hoisted `b0`/`b1` (`<= 20/32` VREGs, 0 spills)."""
     scale_log2 = 0.125 * _LOG2E
     h0 = 2 * p
@@ -376,25 +386,27 @@ def _attn_soft_p(c: _NoArRolloutCohort, bht_r, l_loc: int, p: int, *, n_pairs_sb
         # Pass 1: hoist b0 [0:64, :] ONCE per head across all sb_c superblocks
         b0 = bht_r[l_loc, h_idx, 0:64, :]
         for pi in range(n_pairs_sb):
+            idx = slot_base + pi
             s0_base = pi * 256
             for sb_off in (0, 128):
                 s_abs = s0_base + sb_off
-                s0 = c.s_buf[pi, h_off : h_off + 64, sb_off : sb_off + 128] * scale_log2 + b0
+                s0 = c.s_buf[idx, h_off : h_off + 64, sb_off : sb_off + 128] * scale_log2 + b0
                 m0 = jnp.max(_max8(s0), axis=0, keepdims=True)
                 s0_shift = jnp.where(m0 > -1.0e20, s0 - m0, jnp.float32(-1.0e9))
                 e0 = jnp.exp2(s0_shift)
                 l0 = jnp.sum(_sum8(e0), axis=0, keepdims=True)
-                c.s_buf[pi, h_off : h_off + 64, sb_off : sb_off + 128] = e0
+                c.s_buf[idx, h_off : h_off + 64, sb_off : sb_off + 128] = e0
                 c.rpa_buf[0, :, s_abs : s_abs + 128] = jnp.broadcast_to(m0, (8, 128))
                 c.rpa_buf[1, :, s_abs : s_abs + 128] = jnp.broadcast_to(l0, (8, 128))
 
         # Pass 2: hoist b1 [64:128, :] ONCE per head; finish online rescale & write p1 then p0
         b1 = bht_r[l_loc, h_idx, 64:128, :]
         for pi in range(n_pairs_sb):
+            idx = slot_base + pi
             s0_base = pi * 256
             for sb_off in (0, 128):
                 s_abs = s0_base + sb_off
-                s1 = c.s_buf[pi, h_off + 64 : h_off + 128, sb_off : sb_off + 128] * scale_log2 + b1
+                s1 = c.s_buf[idx, h_off + 64 : h_off + 128, sb_off : sb_off + 128] * scale_log2 + b1
                 m1 = jnp.max(_max8(s1), axis=0, keepdims=True)
                 m0 = c.rpa_buf[0, 0:1, s_abs : s_abs + 128]
                 l0 = c.rpa_buf[1, 0:1, s_abs : s_abs + 128]
@@ -405,35 +417,39 @@ def _attn_soft_p(c: _NoArRolloutCohort, bht_r, l_loc: int, p: int, *, n_pairs_sb
                 l = alpha * l0 + jnp.sum(_sum8(e1), axis=0, keepdims=True)
                 l_safe = jnp.where(l > 0.0, l, jnp.float32(1.0))
                 inv_l = jnp.where(l > 0.0, lax.reciprocal(l_safe), jnp.float32(0.0))
-                c.pT_buf[pi, h_off + 64 : h_off + 128, sb_off : sb_off + 128] = (e1 * inv_l).astype(
-                    jnp.bfloat16
-                )
-                e0 = c.s_buf[pi, h_off : h_off + 64, sb_off : sb_off + 128]
-                c.pT_buf[pi, h_off : h_off + 64, sb_off : sb_off + 128] = (
+                c.pT_buf[idx, h_off + 64 : h_off + 128, sb_off : sb_off + 128] = (
+                    e1 * inv_l
+                ).astype(jnp.bfloat16)
+                e0 = c.s_buf[idx, h_off : h_off + 64, sb_off : sb_off + 128]
+                c.pT_buf[idx, h_off : h_off + 64, sb_off : sb_off + 128] = (
                     e0 * (alpha * inv_l)
                 ).astype(jnp.bfloat16)
 
 
-def _attn_pv_p(c: _NoArRolloutCohort, *, n_pairs_sb: int) -> None:
+def _attn_pv_p(c: _NoArRolloutCohort, *, n_pairs_sb: int, slot_base: int = 0) -> None:
     """MXU: 1-pair `[256, 256] @ [256, 256]` PV GEMMs (`n_pairs_sb` tiles)."""
     for pi in range(n_pairs_sb):
-        c.s_buf[pi, :, :] = lax.dot_general(
-            c.v_mat[pi, :, :],
-            c.pT_buf[pi, :, :],
+        idx = slot_base + pi
+        c.s_buf[idx, :, :] = lax.dot_general(
+            c.v_mat[idx, :, :],
+            c.pT_buf[idx, :, :],
             (((1,), (0,)), ((), ())),
             preferred_element_type=jnp.float32,
         )
 
 
-def _attn_gate_p(c: _NoArRolloutCohort, p: int, *, W: int, n_pairs_sb: int) -> None:
+def _attn_gate_p(
+    c: _NoArRolloutCohort, p: int, *, W: int, n_pairs_sb: int, slot_base: int = 0
+) -> None:
     """VPU: `(32, 128)` sub-tiled output sigmoid gate for head-pair `p` (`<= 12/32` VREGs)."""
     c0 = p * 128
     for pi in range(n_pairs_sb):
+        idx = slot_base + pi
         s0 = pi * 256
         for sb_off in (0, 128):
             s_abs = s0 + sb_off
             for r0 in (0, 32, 64, 96):
-                o_v = c.s_buf[pi, sb_off + r0 : sb_off + r0 + 32, sb_off : sb_off + 128]
+                o_v = c.s_buf[idx, sb_off + r0 : sb_off + r0 + 32, sb_off : sb_off + 128]
                 g_v = c.big_t[W + c0 + r0 : W + c0 + r0 + 32, s_abs : s_abs + 128].astype(
                     jnp.float32
                 )
@@ -454,6 +470,7 @@ def _eval_pma_cohort(
     eps: float,
     n_pairs_sb: int,
     inv_sqrt_w_log2_py: float,
+    hoist_z: bool = False,
 ) -> None:
     """Fused Final-RMSNorm (zero transpose) + batched 4-seed `exp2` PMA-4 pooling in VMEM."""
     _rmsnorm_fwd_cohort(
@@ -484,24 +501,39 @@ def _eval_pma_cohort(
     zero_f = jnp.float32(0.0)
     eps_s = jnp.float32(1.0e-30)
     scale_f = jnp.float32(inv_sqrt_w_log2_py)
+    z_all = (
+        lax.dot_general(
+            vh_seeds_r[...],
+            c.ln_t[...],
+            (((1,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+        * scale_f
+        if hoist_z
+        else None
+    )
     for p in range(n_pairs_sb):
         enc_2sb = c.ln_t[:, p * 256 : (p + 1) * 256]
-        z_2sb = (
-            lax.dot_general(
-                vh_seeds_r[...],
-                enc_2sb,
-                (((1,), (0,)), ((), ())),
-                preferred_element_type=jnp.float32,
+        if z_all is not None:
+            z0 = z_all[:, p * 256 : p * 256 + 128]
+            z1 = z_all[:, p * 256 + 128 : (p + 1) * 256]
+        else:
+            z_2sb = (
+                lax.dot_general(
+                    vh_seeds_r[...],
+                    enc_2sb,
+                    (((1,), (0,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+                * scale_f
             )
-            * scale_f
-        )
-        z0 = z_2sb[:, 0:128]
+            z0 = z_2sb[:, 0:128]
+            z1 = z_2sb[:, 128:256]
         zm0 = jnp.where(m_sb0, z0, neg_inf)
         ex0 = jnp.where(m_sb0, jnp.exp2(zm0 - jnp.max(zm0, axis=1, keepdims=True)), zero_f)
         al0 = (
             ex0 * lax.reciprocal(jnp.maximum(jnp.sum(ex0, axis=1, keepdims=True), eps_s))
         ).astype(jnp.bfloat16)
-        z1 = z_2sb[:, 128:256]
         zm1 = jnp.where(m_sb1, z1, neg_inf)
         ex1 = jnp.where(m_sb1, jnp.exp2(zm1 - jnp.max(zm1, axis=1, keepdims=True)), zero_f)
         al1 = (

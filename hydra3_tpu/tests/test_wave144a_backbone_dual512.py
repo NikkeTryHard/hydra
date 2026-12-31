@@ -246,7 +246,7 @@ def test_1_exact_vmem_budgets() -> None:
         ("5m 2x3L BWD S0", 256, 512, 4, 3, False, True, True, 4, 42.1875),
         ("5m 1x6L BWD", 256, 512, 4, 6, True, True, True, 4, 68.6875),
         ("5m 3x2L BWD S2", 256, 512, 4, 2, True, False, True, 4, 34.9375),
-        ("fast12m 1x6L FWD D512", 384, 1024, 6, 6, True, True, False, 4, 59.96875),
+        ("fast12m 1x6L FWD D512", 384, 1024, 6, 6, True, True, False, 4, 66.71875),
         ("fast12m 3x2L BWD S2", 384, 1024, 6, 2, True, False, True, 4, 65.34375),
     ]
     for label, w, f, h, sd, is_last, is_s0, is_bwd, sb_c, expected_mib in cases:

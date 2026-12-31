@@ -346,18 +346,21 @@ def _make_mini_dual512_helpers(
             init_src="zero",
         )
 
+    def _h_slot(c: _NoArBwdCohort, idx: Any):
+        return c.h_blk.at[idx] if c.h_blk is not None else c.h_acts[idx]
+
     def _ffn_dy_ref(c: _NoArBwdCohort, use_dh_in: bool):
         return c.dh_in if use_dh_in else c.dy_t
 
-    def _vpu_ffn_prep(c: _NoArBwdCohort, l_loc: int, gpf_t_r, *, use_dh_in: bool) -> None:
+    def _vpu_ffn_prep(c: _NoArBwdCohort, l_loc: Any, gpf_t_r, *, use_dh_in: bool) -> None:
         if not use_dh_in:
             _copy_t_tile(c.dh_t_acc, c.dy_t, W=W, sb_c=sb_c, cast_dtype=jnp.bfloat16)
         _rmsnorm_recomp_tile(
-            c.h_acts[2 * l_loc + 1], gpf_t_r, l_loc, c.ln_t, c.rstd_buf, W=W, sb_c=sb_c, eps=eps
+            _h_slot(c, 2 * l_loc + 1), gpf_t_r, l_loc, c.ln_t, c.rstd_buf, W=W, sb_c=sb_c, eps=eps
         )
 
     def _mxu_ffn_fwd_dact(
-        c: _NoArBwdCohort, l_loc: int, wgu_r, wdn_t_r, *, use_dh_in: bool
+        c: _NoArBwdCohort, l_loc: Any, wgu_r, wdn_t_r, *, use_dh_in: bool
     ) -> None:
         dy_ref = _ffn_dy_ref(c, use_dh_in)
         c.big_a[0 : 2 * F, :] = lax.dot_general(
@@ -373,7 +376,7 @@ def _make_mini_dual512_helpers(
             preferred_element_type=jnp.float32,
         ).astype(jnp.bfloat16)
 
-    def _mxu_ffn_dln(c: _NoArBwdCohort, l_loc: int, wgu_t_r) -> None:
+    def _mxu_ffn_dln(c: _NoArBwdCohort, l_loc: Any, wgu_t_r) -> None:
         c.dln_t[...] = lax.dot_general(
             wgu_t_r[l_loc, :, :],
             c.big_b[0 : 2 * F, :],
@@ -382,7 +385,7 @@ def _make_mini_dual512_helpers(
         )
 
     def _mxu_ffn_dw(
-        c: _NoArBwdCohort, l_loc: int, dwdn_acc, dwgu_t_acc, *, use_dh_in: bool
+        c: _NoArBwdCohort, l_loc: Any, dwdn_acc, dwgu_t_acc, *, use_dh_in: bool
     ) -> None:
         dy_ref = _ffn_dy_ref(c, use_dh_in)
         dwdn_acc[l_loc, :, :] = dwdn_acc[l_loc, :, :] + lax.dot_general(
@@ -399,10 +402,10 @@ def _make_mini_dual512_helpers(
         )
 
     def _vpu_ffn_ln_bwd(
-        c: _NoArBwdCohort, l_loc: int, gpf_t_r, dgpf_t_acc, *, use_dh_in: bool
+        c: _NoArBwdCohort, l_loc: Any, gpf_t_r, dgpf_t_acc, *, use_dh_in: bool
     ) -> None:
         _rmsnorm_bwd_accum_tile(
-            c.h_acts[2 * l_loc + 1],
+            _h_slot(c, 2 * l_loc + 1),
             gpf_t_r,
             l_loc,
             c.dln_t,
@@ -414,13 +417,13 @@ def _make_mini_dual512_helpers(
             init_src=c.dh_in if use_dh_in else None,
         )
 
-    def _vpu_attn_prep(c: _NoArBwdCohort, l_loc: int, gpa_t_r) -> None:
+    def _vpu_attn_prep(c: _NoArBwdCohort, l_loc: Any, gpa_t_r) -> None:
         _copy_t_tile(c.dh_t_acc, c.dy_t, W=W, sb_c=sb_c, cast_dtype=jnp.bfloat16)
         _rmsnorm_recomp_tile(
-            c.h_acts[2 * l_loc], gpa_t_r, l_loc, c.ln_t, c.rstd_buf, W=W, sb_c=sb_c, eps=eps
+            _h_slot(c, 2 * l_loc), gpa_t_r, l_loc, c.ln_t, c.rstd_buf, W=W, sb_c=sb_c, eps=eps
         )
 
-    def _mxu_attn_fwd_dog(c: _NoArBwdCohort, l_loc: int, wqgkv_r, wo_t_r) -> None:
+    def _mxu_attn_fwd_dog(c: _NoArBwdCohort, l_loc: Any, wqgkv_r, wo_t_r) -> None:
         c.big_a[0 : 4 * W, :] = lax.dot_general(
             wqgkv_r[l_loc, :, :],
             c.ln_t[...],
@@ -434,7 +437,7 @@ def _make_mini_dual512_helpers(
             preferred_element_type=jnp.float32,
         ).astype(jnp.bfloat16)
 
-    def _mxu_attn_dwo(c: _NoArBwdCohort, l_loc: int, dwo_acc) -> None:
+    def _mxu_attn_dwo(c: _NoArBwdCohort, l_loc: Any, dwo_acc) -> None:
         dwo_acc[l_loc, :, :] = dwo_acc[l_loc, :, :] + lax.dot_general(
             c.dy_t[...],
             c.act_t[0:W, :],
@@ -442,7 +445,7 @@ def _make_mini_dual512_helpers(
             preferred_element_type=jnp.float32,
         )
 
-    def _mxu_attn_dln(c: _NoArBwdCohort, l_loc: int, wqgkv_t_r) -> None:
+    def _mxu_attn_dln(c: _NoArBwdCohort, l_loc: Any, wqgkv_t_r) -> None:
         c.dln_t[...] = lax.dot_general(
             wqgkv_t_r[l_loc, :, :],
             c.big_b[0 : 4 * W, :],
@@ -450,7 +453,7 @@ def _make_mini_dual512_helpers(
             preferred_element_type=jnp.float32,
         )
 
-    def _mxu_attn_dwqgkv(c: _NoArBwdCohort, l_loc: int, dwqgkv_t_acc) -> None:
+    def _mxu_attn_dwqgkv(c: _NoArBwdCohort, l_loc: Any, dwqgkv_t_acc) -> None:
         dwqgkv_t_acc[l_loc, :, :] = dwqgkv_t_acc[l_loc, :, :] + lax.dot_general(
             c.ln_t[...],
             c.big_b[0 : 4 * W, :],
@@ -460,7 +463,7 @@ def _make_mini_dual512_helpers(
 
     def _vpu_attn_ln_bwd(
         c: _NoArBwdCohort,
-        l_loc: int,
+        l_loc: Any,
         gpa_t_r,
         dgpa_t_acc,
         dh0_out,
@@ -468,7 +471,7 @@ def _make_mini_dual512_helpers(
         is_stage_exit: bool,
     ) -> None:
         _rmsnorm_bwd_accum_tile(
-            c.h_acts[2 * l_loc],
+            _h_slot(c, 2 * l_loc),
             gpa_t_r,
             l_loc,
             c.dln_t,

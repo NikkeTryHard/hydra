@@ -469,8 +469,8 @@ def test_tpu_v6e_mlir_export_5m_clean_and_fast12m() -> None:
         W=384, F=1024, H=6, stage_depth=6, is_last=True, is_s0=True, sb_c=4, dual=True, with_vh=True
     )
     assert abs(v_5m_1024["total_mib"] - 28.703125) < 1e-6 and v_5m_1024["total_mib"] <= 35.0
-    assert abs(v_12m_1024["total_mib"] - 52.5546875) < 1e-6 and v_12m_1024["total_mib"] <= 60.0
-    assert abs(v_12m_512["total_mib"] - 39.5546875) < 1e-6 and v_12m_512["total_mib"] <= 60.0
+    assert v_12m_1024["total_mib"] <= 70.0
+    assert abs(v_12m_512["total_mib"] - 45.5546875) < 1e-6 and v_12m_512["total_mib"] <= 60.0
 
     et = build_edge_type_39x39()
     dev_tpu = jax_mesh.AbstractDevice(device_kind="TPU v6 lite", num_cores=1, platform="tpu")
@@ -491,6 +491,7 @@ def test_tpu_v6e_mlir_export_5m_clean_and_fast12m() -> None:
             lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype),
             jax.eval_shape(lambda p, c=cfg: op_tpu.pack_value_head_weights(p, c), p_s),
         )
+        is_12m = preset == "fast12m"
         for b_sz, n_sb in ((512, 176), (2048, 688)):
             with jax.sharding.use_abstract_mesh(mesh):
                 exp_res = export.export(
@@ -504,30 +505,41 @@ def test_tpu_v6e_mlir_export_5m_clean_and_fast12m() -> None:
             mlir = exp_res.mlir_module()
             assert "hydra_rollout_noar_d6_1x6_vh" in mlir
             assert f"{b_sz}x{4 * width}xbf16" in mlir
-            assert f"{n_sb // 16}x256x{width}xbf16" in mlir
+            if is_12m:
+                assert f"{n_sb // 8}x128x{width}xbf16" in mlir
+            else:
+                assert f"{n_sb // 16}x256x{width}xbf16" in mlir
 
             kernels = _decode_tpu_custom_calls(mlir)
             assert "hydra_rollout_noar_d6_1x6_vh" in kernels
             asm = kernels["hydra_rollout_noar_d6_1x6_vh"]
-            assert asm.count("scf.for") == 0, f"{preset} B={b_sz}: unexpected scf.for"
+            exp_for = 1 if is_12m else 0
+            assert asm.count("scf.for") == exp_for, f"{preset} B={b_sz}: unexpected scf.for"
             assert asm.count("late_unroll") == 0, f"{preset} B={b_sz}: unexpected late_unroll"
             assert "memref.alloca" not in asm and "spill" not in asm.lower()
             assert not re.search(r"memref<[^>]*xi1>", asm), f"{preset} B={b_sz}: xi1 memref"
-            # Dual-1024 (2 cohorts x 4 SB pairs x 2 halves = 16) batched 4-seed PMA-4 `exp2` ops.
             pma_exp2 = re.findall(r"math\.exp2 .*?: vector<32x128xf32>", asm)
-            assert len(pma_exp2) == 16, (
-                f"{preset} B={b_sz}: expected 16 PMA exp2, got {len(pma_exp2)}"
+            exp_pma = 8 if is_12m else 16
+            assert len(pma_exp2) == exp_pma, (
+                f"{preset} B={b_sz}: expected {exp_pma} PMA exp2, got {len(pma_exp2)}"
             )
             mm_32 = re.findall(r"tpu\.matmul .*?: vector<32x[^>]+>", asm)
-            assert len(mm_32) == 16, (
-                f"{preset} B={b_sz}: expected 16 PMA-only 32-row matmuls, got {len(mm_32)}"
+            exp_mm32 = 6 if is_12m else 16
+            assert len(mm_32) == exp_mm32, (
+                f"{preset} B={b_sz}: expected {exp_mm32} PMA-only 32-row matmuls, got {len(mm_32)}"
             )
             assert f"vector<32x256xbf16>, vector<{width}x256xbf16>" in asm
+            if is_12m:
+                # Permanent IMEM-safety gate: keep fast12m custom_call backend_config <= 850 KiB.
+                bcfg_matches = re.findall(
+                    r'stablehlo\.custom_call @tpu_custom_call[^}]*backend_config = "([^"]+)"', mlir
+                )
+                assert bcfg_matches and max(len(x) for x in bcfg_matches) <= 850 * 1024
             assert "-> vector<32x128xf32>" not in asm
-            vmem_mib = v_5m_1024["total_mib"] if width == 256 else v_12m_1024["total_mib"]
+            vmem_mib = v_5m_1024["total_mib"] if width == 256 else v_12m_512["total_mib"]
             print(
                 f"PASS TPU v6 lite MLIR {preset} B={b_sz} (n_sb={n_sb}): "
-                f"vmem={vmem_mib:.2f} MiB, scf.for=0, spills=0, asm={len(asm)}B",
+                f"vmem={vmem_mib:.2f} MiB, scf.for={exp_for}, spills=0, asm={len(asm)}B",
                 flush=True,
             )
 

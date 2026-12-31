@@ -115,6 +115,7 @@ def estimate_mini_noar_vmem_mib(
     sb_c: int = 4,
     dual: bool = True,
     one_pair_fwd: bool = True,
+    lockstep_1loop_fwd: bool | None = None,
 ) -> dict[str, float]:
     """Exact byte-accurate explicit VMEM budget (MiB) for Dual-1024/Dual-512 no-AR FWD or BWD.
 
@@ -125,13 +126,14 @@ def estimate_mini_noar_vmem_mib(
     - `io_2x_mib`: 2x Mosaic double-buffered streaming activation/gradient/LSE BlockSpecs.
     - `total_mib`: exact sum (`<= 75 MiB` safe margin inside `92 MiB` scoped VMEM on TPU v6e-1).
 
-    Verified `5m_clean` (`W=256, F=512, H=4, D=6, n_coh=2`) budgets:
-    - `1x6L` Dual-1024 FWD (`sb_c=8, 1-pair`):                         `56.19 MiB`
-    - `1x6L` Dual-512  FWD (`sb_c=4, 1-pair`):                         `33.75 MiB`
-    - `2x3L` Dual-512  FWD (`sb_c=4, 1-pair`, S1 peak):                `20.94 MiB`
-    - `2x3L` Dual-512  BWD (`stage_depth=3, S1 peak / S0`):            `43.38 / 42.19 MiB`
-    - `1x6L` Dual-512  BWD (`stage_depth=6, is_last=True, is_s0=True`):`68.69 MiB`
-    - `3x2L` Dual-512  BWD (`stage_depth=2, S2 peak`):                 `34.94 MiB`
+    Verified `5m_clean` (`W=256, F=512, H=4, D=6, n_coh=2`) & `fast12m` (`W=384, F=1024, H=6`) budgets:
+    - `5m_clean 1x6L` Dual-1024 FWD (`sb_c=8, 1-pair`):                      `56.19 MiB`
+    - `5m_clean 1x6L` Dual-512  FWD (`sb_c=4, 1-pair`):                      `33.75 MiB`
+    - `5m_clean 2x3L` Dual-512  FWD (`sb_c=4, 1-pair`, S1 peak):             `20.94 MiB`
+    - `5m_clean 2x3L` Dual-512  BWD (`stage_depth=3, S1 peak / S0`):         `43.38 / 42.19 MiB`
+    - `5m_clean 1x6L` Dual-512  BWD (`stage_depth=6, is_last=True`):         `68.69 MiB`
+    - `5m_clean 3x2L` Dual-512  BWD (`stage_depth=2, S2 peak`):              `34.94 MiB`
+    - `fast12m  1x6L` Dual-512  FWD (`sb_c=4, lockstep all-3-pair + h_cur`): `66.72 MiB`
     """
     m_c = sb_c * 128
     m_tile = 2 * m_c if dual else m_c
@@ -148,11 +150,23 @@ def estimate_mini_noar_vmem_mib(
         w_per_l = (4 * W * W + W * W + 2 * F * W + W * F + 4 * W * 128) * 2 + H * 128 * 128 * 4
         w_bytes = stage_depth * w_per_l + (W * 128 * 2 if is_last else 0)
         dw_bytes = 0
-        # Per-cohort scratch: ln_t, ag_t, big_t, act_t, [rpa_buf], q/k/v/pT bf16, s_buf f32
-        attn_slots = n_pairs_sb if one_pair_fwd else n_slots_qk
-        rpa_bytes = (2 * 8 * m_c * 4) if one_pair_fwd else 0
+        # Per-cohort scratch: ln_t, ag_t, big_t, act_t, [h_cur], [rpa_buf], q/k/v/pT bf16, s_buf f32
+        use_lockstep = (
+            (is_s0 and is_last and W == 384 and F == 1024 and H == 6 and sb_c == 4 and dual)
+            if lockstep_1loop_fwd is None
+            else bool(lockstep_1loop_fwd)
+        )
+        if use_lockstep:
+            attn_slots = n_slots_qk
+            rpa_bytes = 2 * 8 * m_c * 4
+            h_cur_bytes = W * m_c * 2
+        else:
+            attn_slots = n_pairs_sb if one_pair_fwd else n_slots_qk
+            rpa_bytes = (2 * 8 * m_c * 4) if one_pair_fwd else 0
+            h_cur_bytes = 0
         scr_per_coh = (
             (2 * W * m_c + big_w * m_c + F * m_c) * 2
+            + h_cur_bytes
             + rpa_bytes
             + attn_slots * 256 * 256 * (4 * 2 + 4)
         )
@@ -518,6 +532,7 @@ class _NoArBwdCohort(NamedTuple):
     pT_buf: Any  # VMEM [n_pairs_sb, 256, 256] bf16 (1-slot)
     r_buf: Any  # VMEM [n_slots_qk, 64, 128] f32 (all n_pairs)
     D_buf: Any  # VMEM [n_pairs_sb, 32, 128] f32 (1-slot)
+    h_blk: Any = None  # optional [2*stage_depth, W, m_c] bf16 ref for dynamic l_loc indexing
 
 
 def _pack_games_3_typed(x_b39w: jax.Array, align_sb: int) -> tuple[jax.Array, int, int]:

@@ -7,13 +7,14 @@ zero-AttnRes vertical Pallas VMEM fast path:
   `W % 128 == 0`, `F % 128 == 0`), including `H=4` (`W=256`), `H=6` (`W=384`), and `H=8` (`W=512`).
 - For `W in (256, 384)` and `F <= 1024` (`4m`, `5m_clean`, `6m`, `fast12m`), fuses all `D` layers
   into a single `1xD` Pallas kernel (`_supports_1xd_rollout_shape`):
-  - Dual-1024 (`sb_c = 8, m_c = 1024, m_tile = 2048 = 16` SBs) when `HYDRA3_FWD_DUAL1024=1`
-    (default) and `n_sb >= 16` and `n_sb % 16 == 0` (e.g., `B=512 -> 176` SBs, `B=2048 -> 688` SBs,
-    zero extra padding; `30.44 MiB` explicit VMEM on `5m_clean` and `52.55 MiB` on `fast12m` +
-    PMA-4, both `<< 92 MiB`).
-  - Improved Dual-512 (`sb_c = 4, m_c = 512, m_tile = 1024 = 8` SBs) for `n_sb % 16 != 0` (e.g.,
-    `B=256 -> 88` SBs, zero extra padding; `20.88 MiB` on `5m_clean`), `W >= 512` (or `F > 1024`,
-    which use `2L` stages), or `HYDRA3_FWD_DUAL1024=0`.
+  - `W=256` (`5m_clean`): Dual-1024 (`sb_c = 8, m_c = 1024, m_tile = 2048 = 16` SBs) when
+    `HYDRA3_FWD_DUAL1024=1` (default) and `n_sb >= 16` and `n_sb % 16 == 0` (`30.44 MiB` explicit
+    VMEM; `28.70 MiB` + PMA-4), falling back to Dual-512 (`20.88 MiB`) when `n_sb % 16 != 0`.
+  - `W=384` (`fast12m`, `H=6, F=1024, D=6`): IMEM-clean Dual-512 (`sb_c = 4, m_c = 512,
+    m_tile = 1024 = 8` SBs; `grid=22` at `B=512`, `grid=86` at `B=2048`) with all-3-pair
+    (`n_slots = 6`) unsplit lockstep `ATTN_A || ATTN_B` + `FFN_A || FFN_B` ping-pong wrapped in
+    `lax.fori_loop` over `l_loc` (`46.84 MiB` VMEM, `45.55 MiB` + hoisted Win-3B PMA-4, `<< 92 MiB`).
+  - `W >= 512` (or `F > 1024`): Dual-512 `2L` stages.
 - Zero-spill VPU / VMEM optimizations (0% math change vs XLA `model.py`):
   - 2-half `(64, 128)` online softmax with `bht_r` hoisted once per head across all `sb_c` SBs
     (`<= 20/32` VREGs, zero spills).
@@ -238,7 +239,11 @@ def make_rollout_mini_noar_op(
 
         r0_bf = r0_sb if r0_sb.dtype == jnp.bfloat16 else r0_sb.astype(jnp.bfloat16)
         use_dual1024 = (
-            _use_fwd_dual1024(fwd_dual1024) and is_1xd and n_sb_orig >= 16 and (n_sb_orig % 16 == 0)
+            W == 256
+            and _use_fwd_dual1024(fwd_dual1024)
+            and is_1xd
+            and n_sb_orig >= 16
+            and (n_sb_orig % 16 == 0)
         )
         if use_dual1024:
             dual = True
@@ -320,7 +325,11 @@ def make_rollout_mini_noar_op(
 
         r0_bf = r0_sb if r0_sb.dtype == jnp.bfloat16 else r0_sb.astype(jnp.bfloat16)
         use_dual1024 = (
-            _use_fwd_dual1024(fwd_dual1024) and is_1xd and n_sb_orig >= 16 and (n_sb_orig % 16 == 0)
+            W == 256
+            and _use_fwd_dual1024(fwd_dual1024)
+            and is_1xd
+            and n_sb_orig >= 16
+            and (n_sb_orig % 16 == 0)
         )
         if use_dual1024:
             dual = True

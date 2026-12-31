@@ -54,10 +54,11 @@ def _stage_rollout_noar_pallas(
 ):
     """Build one `stage_depth`-layer zero-AttnRes Rollout Pallas kernel (`1xD` fused or `2L` stage).
 
-    Exact explicit VMEM (`5m_clean` `W=256, F=512, H=4, D=6, 1x6L`, 1-pair attention scratch):
-    - Dual-1024 (`sb_c=8, m_c=1024, m_tile=2048`): `30.44 MiB` (`11.31` w + `15.12` scr + `4.00` io2x)
-    - Dual-1024 + fused PMA-4 (`vh_w != None`): `28.70 MiB` (`52.55 MiB` at `fast12m W=384`; `0` `enc_sb` HBM!)
-    - Dual-512  (`sb_c=4, m_c=512,  m_tile=1024`): `20.88 MiB` (`11.31` w + `7.56`  scr + `2.00` io2x)
+    Exact explicit VMEM:
+    - `5m_clean` (`W=256, F=512, H=4, D=6, 1x6L`, 1-pair attention scratch):
+      - Dual-1024 (`sb_c=8`): `30.44 MiB` (`28.70 MiB` + PMA-4); Dual-512 (`sb_c=4`): `20.88 MiB`
+    - `fast12m` (`W=384, F=1024, H=6, D=6, 1x6L`, all-3-pair `n_slots=6` lockstep + `fori_loop`):
+      - Dual-512 (`sb_c=4`): `46.84 MiB` (`45.55 MiB` + PMA-4, `<< 92 MiB`; `0` `enc_sb` HBM!)
     """
     assert depth in (2, 4, 6) and stage_depth in (2, depth) and depth % stage_depth == 0
     n_stages = depth // stage_depth
@@ -66,6 +67,9 @@ def _stage_rollout_noar_pallas(
     m_tile = 2 * m_c if dual else m_c
     n_pairs_sb = sb_c // 2
     n_pairs = H // 2
+    use_lockstep_3pair = bool(dual and n_pairs == 3)
+    n_attn_slots = (n_pairs * n_pairs_sb) if use_lockstep_3pair else n_pairs_sb
+    hoist_pma_z = bool(n_pairs == 3 and sb_c <= 4)
     n_coh = 2 if dual else 1
     use_vh = bool(is_last and (vh_w is not None))
     pma_rows_coh = n_pairs_sb * 32
@@ -164,12 +168,13 @@ def _stage_rollout_noar_pallas(
             eps=eps,
             n_pairs_sb=n_pairs_sb,
             inv_sqrt_w_log2_py=inv_sqrt_w_log2_py,
+            hoist_z=hoist_pma_z,
         )
 
         @pl.when(pl.program_id(0) == 0)
         def _init():
             for c in cohorts:
-                _init_paired_2sb_zeros(c.q_mat, c.k_mat, c.v_mat, n_pairs_sb)
+                _init_paired_2sb_zeros(c.q_mat, c.k_mat, c.v_mat, n_attn_slots)
 
         dst_out_last = not is_last
 
@@ -237,9 +242,34 @@ def _stage_rollout_noar_pallas(
                 )
             return
 
-        # Phase-Shifted (`ATTN(A) || FFN(B)`) Base-Pointer-Disjoint Ping-Pong Schedule
+        # Dual-cohort ping-pong schedule:
+        # - `H=6` (`n_pairs=3`, `fast12m`): IMEM-clean all-3-pair unsplit lockstep (`fori_loop`)
+        # - `H=4`/`H=8` (`5m_clean`, `W=512`): untouched phase-shifted 1-pair ping-pong
         ca, cb = cohorts[0], cohorts[1]
         layer_refs = (wqgkv_r, wo_r, wgu_r, wdn_r, gpa_t_r, gqt_r, gkt_r, gpf_t_r, bht_r)
+        if use_lockstep_3pair:
+            _ms._rollout_lockstep_all_pairs(
+                ca,
+                cb,
+                x_ref,
+                layer_refs,
+                stage_idx=stage_idx,
+                stage_depth=stage_depth,
+                is_last=is_last,
+                use_vh=use_vh,
+                y_ref=y_ref,
+                gfin_t_r=gfin_t_r,
+                eval_pma=_eval_pma,
+                pma_rows_coh=pma_rows_coh,
+                W=W,
+                F=F,
+                sb_c=sb_c,
+                n_pairs=n_pairs,
+                n_pairs_sb=n_pairs_sb,
+                eps=eps,
+                use_fori_loop=not isinstance(pl.program_id(0), int),
+            )
+            return
 
         def _phase_ffn_attn(
             c_ffn: _NoArRolloutCohort,
@@ -250,23 +280,6 @@ def _stage_rollout_noar_pallas(
             advance_ffn_next: bool,
         ) -> None:
             dst_out = dst_out_last if (l_ffn == stage_depth - 1) else False
-            if n_pairs == 3:
-                _ms._rollout_phase_ffn_attn_n_pairs_3(
-                    c_ffn,
-                    c_attn,
-                    l_ffn,
-                    l_attn,
-                    layer_refs,
-                    dst_out=dst_out,
-                    advance_ffn_next=advance_ffn_next,
-                    is_last=is_last,
-                    W=W,
-                    F=F,
-                    sb_c=sb_c,
-                    n_pairs_sb=n_pairs_sb,
-                    eps=eps,
-                )
-                return
             _rmsnorm_fwd_cohort(
                 c_ffn.h_t,
                 gpf_t_r,
@@ -313,54 +326,41 @@ def _stage_rollout_noar_pallas(
             _mxu_wo(c_attn, wo_r, l_attn, compute_rpa=True)
 
         # Prologue: establish half-layer phase shift (`ca` finishes L0 ATTN; `cb` preps L0 wqgkv)
-        if n_pairs == 3:
-            _ms._rollout_prologue_n_pairs_3(
-                ca,
-                cb,
-                x_ref,
-                layer_refs,
-                stage_idx=stage_idx,
-                W=W,
-                sb_c=sb_c,
-                n_pairs_sb=n_pairs_sb,
-                eps=eps,
-            )
-        else:
-            if stage_idx == 0:
-                _transpose_entry_cohort(x_ref, ca.h_t, W=W, sb_c=sb_c, row_off=ca.row_off)
-            _rmsnorm_fwd_cohort(
-                ca.h_in_t,
-                gpa_t_r,
-                0,
-                ca.ln_t,
-                W=W,
-                sb_c=sb_c,
-                eps=eps,
-                rpa_buf=ca.rpa_buf,
-                use_precomputed_rpa=False,
-            )
-            _mxu_wqgkv(ca, wqgkv_r, 0)
-            if stage_idx == 0:
-                _transpose_entry_cohort(x_ref, cb.h_t, W=W, sb_c=sb_c, row_off=cb.row_off)
-            _rmsnorm_fwd_cohort(
-                cb.h_in_t,
-                gpa_t_r,
-                0,
-                cb.ln_t,
-                W=W,
-                sb_c=sb_c,
-                eps=eps,
-                rpa_buf=cb.rpa_buf,
-                use_precomputed_rpa=False,
-            )
-            _mxu_wqgkv(cb, wqgkv_r, 0)
-            for p in range(n_pairs):
-                _attn_qkv_prep_p(ca, gqt_r, gkt_r, 0, p, W=W, n_pairs_sb=n_pairs_sb, eps=eps)
-                _attn_qkt_p(ca, n_pairs_sb=n_pairs_sb)
-                _attn_soft_p(ca, bht_r, 0, p, n_pairs_sb=n_pairs_sb)
-                _attn_pv_p(ca, n_pairs_sb=n_pairs_sb)
-                _attn_gate_p(ca, p, W=W, n_pairs_sb=n_pairs_sb)
-            _mxu_wo(ca, wo_r, 0, compute_rpa=True)
+        if stage_idx == 0:
+            _transpose_entry_cohort(x_ref, ca.h_t, W=W, sb_c=sb_c, row_off=ca.row_off)
+        _rmsnorm_fwd_cohort(
+            ca.h_in_t,
+            gpa_t_r,
+            0,
+            ca.ln_t,
+            W=W,
+            sb_c=sb_c,
+            eps=eps,
+            rpa_buf=ca.rpa_buf,
+            use_precomputed_rpa=False,
+        )
+        _mxu_wqgkv(ca, wqgkv_r, 0)
+        if stage_idx == 0:
+            _transpose_entry_cohort(x_ref, cb.h_t, W=W, sb_c=sb_c, row_off=cb.row_off)
+        _rmsnorm_fwd_cohort(
+            cb.h_in_t,
+            gpa_t_r,
+            0,
+            cb.ln_t,
+            W=W,
+            sb_c=sb_c,
+            eps=eps,
+            rpa_buf=cb.rpa_buf,
+            use_precomputed_rpa=False,
+        )
+        _mxu_wqgkv(cb, wqgkv_r, 0)
+        for p in range(n_pairs):
+            _attn_qkv_prep_p(ca, gqt_r, gkt_r, 0, p, W=W, n_pairs_sb=n_pairs_sb, eps=eps)
+            _attn_qkt_p(ca, n_pairs_sb=n_pairs_sb)
+            _attn_soft_p(ca, bht_r, 0, p, n_pairs_sb=n_pairs_sb)
+            _attn_pv_p(ca, n_pairs_sb=n_pairs_sb)
+            _attn_gate_p(ca, p, W=W, n_pairs_sb=n_pairs_sb)
+        _mxu_wo(ca, wo_r, 0, compute_rpa=True)
 
         # Steady-state phase-shifted loop across all layers in stage
         for l_loc in range(stage_depth):
@@ -486,11 +486,11 @@ def _stage_rollout_noar_pallas(
                 pltpu.VMEM((big_w, m_c), jnp.bfloat16),  # big_t
                 pltpu.VMEM((F, m_c), jnp.bfloat16),  # act_t
                 pltpu.VMEM((2, 8, m_c), jnp.float32),  # rpa_buf / online-softmax aux
-                pltpu.VMEM((n_pairs_sb, 256, 256), jnp.bfloat16),  # q_mat (1-pair)
-                pltpu.VMEM((n_pairs_sb, 256, 256), jnp.bfloat16),  # k_mat (1-pair)
-                pltpu.VMEM((n_pairs_sb, 256, 256), jnp.bfloat16),  # v_mat (1-pair)
-                pltpu.VMEM((n_pairs_sb, 256, 256), jnp.float32),  # s_buf (1-pair)
-                pltpu.VMEM((n_pairs_sb, 256, 256), jnp.bfloat16),  # pT_buf (1-pair)
+                pltpu.VMEM((n_attn_slots, 256, 256), jnp.bfloat16),  # q_mat
+                pltpu.VMEM((n_attn_slots, 256, 256), jnp.bfloat16),  # k_mat
+                pltpu.VMEM((n_attn_slots, 256, 256), jnp.bfloat16),  # v_mat
+                pltpu.VMEM((n_attn_slots, 256, 256), jnp.float32),  # s_buf
+                pltpu.VMEM((n_attn_slots, 256, 256), jnp.bfloat16),  # pT_buf
             ]
         )
 

@@ -256,8 +256,8 @@ def test_fast12m_v6_clean_scaling_arm_parity_and_mlir() -> None:
         assert "hydra_rollout_noar_d6_1x6" in mlir_ro, (
             f"fast12m {arm_tag} missing hydra_rollout_noar_d6_1x6 in B=512 MLIR"
         )
-        assert "11x2048x384xbf16" in mlir_ro and "22x1024x384xbf16" not in mlir_ro, (
-            f"fast12m {arm_tag} missing Dual-1024 11x2048x384 tile in B=512 rollout MLIR"
+        assert "22x1024x384xbf16" in mlir_ro and "11x2048x384xbf16" not in mlir_ro, (
+            f"fast12m {arm_tag} must use IMEM-clean Dual-512 22x1024x384 tile in B=512 rollout MLIR"
         )
 
     # 3. CPU interpret=True Fwd + Bwd parity against XLA reference (B=12, matching _MINI_PRESETS)

@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import jax.numpy as jnp
+from jax import lax
 
 from hydra3_tpu.kernels import pl, pltpu
 
@@ -20,7 +21,7 @@ from .mini_bwd_ffn import (
     _bwd_dual_p_softv,
     _swiglu_bwd_cohort,
 )
-from .mini_common import _init_paired_2sb_zeros, _NoArBwdCohort
+from .mini_common import _copy_t_tile, _init_paired_2sb_zeros, _NoArBwdCohort
 
 
 def _make_mini_dual512_bwd_kernel(
@@ -131,6 +132,12 @@ def _make_mini_dual512_bwd_kernel(
             dgfin_t_acc = None
 
         # 5. Base-pointer-disjoint per-cohort workspace scratch
+        # Fold `l_loc` with `lax.fori_loop` on `fast12m` (`W=384, F=1024, H=6`, `3x2L` packed_all)
+        # so Mosaic stays well under TPU v6e's ~4 MiB IMEM cap (zero IMEM overlay DMA swaps) while
+        # preserving 3 stages, 0 extra `dh` HBM handoffs, and straight-line 3-pair Attention BWD.
+        use_layer_loop = (
+            W == 384 and F == 1024 and H == 6 and stage_depth == 2 and act_layout == "packed_all"
+        )
         cohorts: list[_NoArBwdCohort] = []
         for ci in range(n_coh):
             raw_a = raw_acts_per_coh[ci]
@@ -181,6 +188,7 @@ def _make_mini_dual512_bwd_kernel(
                     pT_buf=pT_buf,
                     r_buf=r_buf,
                     D_buf=D_buf,
+                    h_blk=raw_a[0] if use_layer_loop else None,
                 )
             )
 
@@ -216,22 +224,8 @@ def _make_mini_dual512_bwd_kernel(
 
         ca, cb = cohorts[0], cohorts[1]
         l_top = stage_depth - 1
-        top_use_dh_in = not has_fin
 
-        # Stage prologue: VPU(A) -> MXU(A) || VPU(B)
-        if has_fin:
-            _run_final_norm_bwd(ca, denc_r, gfin_t_r, dgfin_t_acc)
-        _vpu_ffn_prep(ca, l_top, gpf_t_r, use_dh_in=top_use_dh_in)
-        _mxu_ffn_fwd_dact(ca, l_top, wgu_r, wdn_t_r, use_dh_in=top_use_dh_in)
-        if has_fin:
-            _run_final_norm_bwd(cb, denc_r, gfin_t_r, dgfin_t_acc)
-        _vpu_ffn_prep(cb, l_top, gpf_t_r, use_dh_in=top_use_dh_in)
-
-        # Seamless reverse layer loop (`l_top .. 0`) with 100% VPU || MXU ping-pong
-        for l_loc in range(l_top, -1, -1):
-            use_dh_in = (l_loc == l_top) and (not has_fin)
-            is_stage_exit = l_loc == 0
-
+        def _run_layer_core(l_loc: Any, *, use_dh_in: bool) -> None:
             # Step 1: MXU(B) FFN fwd+dact || VPU(A) SwiGLU bwd
             _mxu_ffn_fwd_dact(cb, l_loc, wgu_r, wdn_t_r, use_dh_in=use_dh_in)
             _swiglu_bwd_cohort(ca.big_a, ca.dact_t, ca.act_t, ca.big_b, F=F, sb_c=sb_c)
@@ -296,32 +290,107 @@ def _make_mini_dual512_bwd_kernel(
                     ca, p, l_loc, gqt_r, gkt_r, dgqt_acc, dgkt_acc, W=W, n_pairs_sb=n_pairs_sb
                 )
 
-            # Step 8: ATTN epilogue + seamless cross-layer bridge (`l_loc -> l_loc - 1`)
-            _mxu_attn_dln(ca, l_loc, wqgkv_t_r)
-            _bwd_dual_p_qknb(
-                cb,
-                n_pairs - 1,
-                l_loc,
-                gqt_r,
-                gkt_r,
-                dgqt_acc,
-                dgkt_acc,
-                W=W,
-                n_pairs_sb=n_pairs_sb,
-            )
-            _mxu_attn_dwqgkv(ca, l_loc, dwqgkv_t_acc)
-            _mxu_attn_dln(cb, l_loc, wqgkv_t_r)
-            _vpu_attn_ln_bwd(ca, l_loc, gpa_t_r, dgpa_t_acc, dh0_out, is_stage_exit=is_stage_exit)
-            _mxu_attn_dwqgkv(cb, l_loc, dwqgkv_t_acc)
-            if not is_stage_exit:
-                l_next = l_loc - 1
-                # Overlap VPU(A) next-layer FFN prep behind MXU(B) dwqgkv, then MXU(A) behind VPU(B)
-                _vpu_ffn_prep(ca, l_next, gpf_t_r, use_dh_in=False)
-                _mxu_ffn_fwd_dact(ca, l_next, wgu_r, wdn_t_r, use_dh_in=False)
-                _vpu_attn_ln_bwd(cb, l_loc, gpa_t_r, dgpa_t_acc, dh0_out, is_stage_exit=False)
-                _vpu_ffn_prep(cb, l_next, gpf_t_r, use_dh_in=False)
+        if use_layer_loop:
+            # Stage prologue: initialize FP32 `dh_t_acc` identically for both layers in the loop
+            if has_fin:
+                _run_final_norm_bwd(ca, denc_r, gfin_t_r, dgfin_t_acc)
+                _run_final_norm_bwd(cb, denc_r, gfin_t_r, dgfin_t_acc)
             else:
-                _vpu_attn_ln_bwd(cb, l_loc, gpa_t_r, dgpa_t_acc, dh0_out, is_stage_exit=True)
+                _copy_t_tile(ca.dh_in, ca.dh_t_acc, W=W, sb_c=sb_c, cast_dtype=jnp.float32)
+                _copy_t_tile(cb.dh_in, cb.dh_t_acc, W=W, sb_c=sb_c, cast_dtype=jnp.float32)
+
+            def _loop_layer_body(step: Any, _: None) -> None:
+                l_loc = (l_top - step) if isinstance(pid, int) else (jnp.int32(l_top) - step)
+                _vpu_ffn_prep(ca, l_loc, gpf_t_r, use_dh_in=False)
+                _mxu_ffn_fwd_dact(ca, l_loc, wgu_r, wdn_t_r, use_dh_in=False)
+                _vpu_ffn_prep(cb, l_loc, gpf_t_r, use_dh_in=False)
+                _run_layer_core(l_loc, use_dh_in=False)
+                _mxu_attn_dln(ca, l_loc, wqgkv_t_r)
+                _bwd_dual_p_qknb(
+                    cb,
+                    n_pairs - 1,
+                    l_loc,
+                    gqt_r,
+                    gkt_r,
+                    dgqt_acc,
+                    dgkt_acc,
+                    W=W,
+                    n_pairs_sb=n_pairs_sb,
+                )
+                _mxu_attn_dwqgkv(ca, l_loc, dwqgkv_t_acc)
+                _vpu_attn_ln_bwd(ca, l_loc, gpa_t_r, dgpa_t_acc, None, is_stage_exit=False)
+                _mxu_attn_dln(cb, l_loc, wqgkv_t_r)
+                _mxu_attn_dwqgkv(cb, l_loc, dwqgkv_t_acc)
+                _vpu_attn_ln_bwd(cb, l_loc, gpa_t_r, dgpa_t_acc, None, is_stage_exit=False)
+
+            if isinstance(pid, int):
+                for step_i in range(stage_depth):
+                    _loop_layer_body(step_i, None)
+            else:
+                lax.fori_loop(0, stage_depth, _loop_layer_body, None)
+
+            # Stage exit writeout (bit-exact BF16 cast / 128x128 transpose from FP32 `dh_t_acc`)
+            if is_s0:
+                for c in cohorts:
+                    for c0 in range(0, W, 128):
+                        for sb in range(sb_c):
+                            s_abs = sb * 128
+                            h0 = c.dh_t_acc[c0 : c0 + 64, s_abs : s_abs + 128].astype(jnp.bfloat16)
+                            h1 = c.dh_t_acc[c0 + 64 : c0 + 128, s_abs : s_abs + 128].astype(
+                                jnp.bfloat16
+                            )
+                            dh0_out[c.row_off + s_abs : c.row_off + s_abs + 128, c0 : c0 + 128] = (
+                                jnp.swapaxes(jnp.concatenate([h0, h1], axis=0), 0, 1)
+                            )
+            else:
+                _copy_t_tile(ca.dh_t_acc, ca.dh_out, W=W, sb_c=sb_c, cast_dtype=jnp.bfloat16)
+                _copy_t_tile(cb.dh_t_acc, cb.dh_out, W=W, sb_c=sb_c, cast_dtype=jnp.bfloat16)
+        else:
+            top_use_dh_in = not has_fin
+
+            # Stage prologue: VPU(A) -> MXU(A) || VPU(B)
+            if has_fin:
+                _run_final_norm_bwd(ca, denc_r, gfin_t_r, dgfin_t_acc)
+            _vpu_ffn_prep(ca, l_top, gpf_t_r, use_dh_in=top_use_dh_in)
+            _mxu_ffn_fwd_dact(ca, l_top, wgu_r, wdn_t_r, use_dh_in=top_use_dh_in)
+            if has_fin:
+                _run_final_norm_bwd(cb, denc_r, gfin_t_r, dgfin_t_acc)
+            _vpu_ffn_prep(cb, l_top, gpf_t_r, use_dh_in=top_use_dh_in)
+
+            # Seamless reverse layer loop (`l_top .. 0`) with 100% VPU || MXU ping-pong
+            for l_loc in range(l_top, -1, -1):
+                use_dh_in = (l_loc == l_top) and (not has_fin)
+                is_stage_exit = l_loc == 0
+                _run_layer_core(l_loc, use_dh_in=use_dh_in)
+
+                # Step 8: ATTN epilogue + seamless cross-layer bridge (`l_loc -> l_loc - 1`)
+                _mxu_attn_dln(ca, l_loc, wqgkv_t_r)
+                _bwd_dual_p_qknb(
+                    cb,
+                    n_pairs - 1,
+                    l_loc,
+                    gqt_r,
+                    gkt_r,
+                    dgqt_acc,
+                    dgkt_acc,
+                    W=W,
+                    n_pairs_sb=n_pairs_sb,
+                )
+                _mxu_attn_dwqgkv(ca, l_loc, dwqgkv_t_acc)
+                _mxu_attn_dln(cb, l_loc, wqgkv_t_r)
+                _vpu_attn_ln_bwd(
+                    ca, l_loc, gpa_t_r, dgpa_t_acc, dh0_out, is_stage_exit=is_stage_exit
+                )
+                _mxu_attn_dwqgkv(cb, l_loc, dwqgkv_t_acc)
+                if not is_stage_exit:
+                    l_next = l_loc - 1
+                    # Overlap VPU(A) next-layer FFN prep behind MXU(B) dwqgkv, then MXU(A) behind VPU(B)
+                    _vpu_ffn_prep(ca, l_next, gpf_t_r, use_dh_in=False)
+                    _mxu_ffn_fwd_dact(ca, l_next, wgu_r, wdn_t_r, use_dh_in=False)
+                    _vpu_attn_ln_bwd(cb, l_loc, gpa_t_r, dgpa_t_acc, dh0_out, is_stage_exit=False)
+                    _vpu_ffn_prep(cb, l_next, gpf_t_r, use_dh_in=False)
+                else:
+                    _vpu_attn_ln_bwd(cb, l_loc, gpa_t_r, dgpa_t_acc, dh0_out, is_stage_exit=True)
 
         @pl.when(pid == n_tiles - 1)
         def _flush():

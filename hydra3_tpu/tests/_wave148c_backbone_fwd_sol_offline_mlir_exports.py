@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+
 try:
     from _wave148c_backbone_fwd_sol_common import (
         Any,
@@ -74,12 +76,23 @@ def test_5_offline_tpu_v6e_mlir_exports() -> None:
         with jax.sharding.use_abstract_mesh(mesh):
             return export.export(jax.jit(_fn), platforms=("tpu",))(x_s, sw).mlir_module()
 
-    # Rollout exports: 5m_clean & fast12m B=512 (176 -> Dual-1024), B=2048 (688 -> Dual-1024),
-    # B=256 (88 -> Dual-512), and HYDRA3_FWD_DUAL1024=0 (176 -> Dual-512)
+    def _assert_imem_bcfg_cap(mlir: str, label: str, cap_kib: int = 850) -> None:
+        # Permanent TPU v6e IMEM-safety gate (prevents >4 MiB VLIW overlay DMA thrashing).
+        matches = re.findall(
+            r'stablehlo\.custom_call @tpu_custom_call[^}]*backend_config = "([^"]+)"', mlir
+        )
+        assert matches, f"{label}: no tpu_custom_call backend_config found"
+        max_kib = max(len(m) for m in matches) / 1024.0
+        assert max_kib <= cap_kib, (
+            f"{label}: max backend_config={max_kib:.1f} KiB exceeds IMEM cap {cap_kib} KiB"
+        )
+
+    # Rollout exports: 5m_clean uses Dual-1024 at n_sb=176/688 and Dual-512 at n_sb=88 / d1024=False;
+    # fast12m (W=384) always uses IMEM-clean Dual-512 all-3-pair lockstep (<= 850 KiB bcfg).
     for preset, width in (("5m_clean", 256), ("fast12m", 384)):
         for n_sb, d1024, expect_2048 in (
-            (176, True, True),
-            (688, True, True),
+            (176, True, width == 256),
+            (688, True, width == 256),
             (88, True, False),
             (176, False, False),
         ):
@@ -91,6 +104,8 @@ def test_5_offline_tpu_v6e_mlir_exports() -> None:
             assert (d1024_tag in m) == expect_2048 and (d512_tag in m) == (not expect_2048), (
                 f"RO {preset} n_sb={n_sb} d1024={d1024}: expect_2048={expect_2048}"
             )
+            if preset == "fast12m":
+                _assert_imem_bcfg_cap(m, f"RO fast12m n_sb={n_sb} d1024={d1024}")
 
     # BVT exports: B=2048 (n_sb=688) W=256 Dual-1024 & Dual-512, plus W=384 fast12m 1x6L + 3x2L BWD
     m_tr_1024 = _export_tr("5m_clean", 688, True)
@@ -108,6 +123,7 @@ def test_5_offline_tpu_v6e_mlir_exports() -> None:
     assert "86x1024x384xbf16" in m_tr_w384 and "43x2048x384xbf16" not in m_tr_w384
     for stg in range(3):
         assert f"hydra_bvt_noar_d6_s{stg}_dual512_bwd" in m_tr_w384
+    _assert_imem_bcfg_cap(m_tr_w384, "BVT fast12m FWD+BWD")
 
     print(
         f"[PASS] Test 5: Offline TPU v6 lite MLIR exports "
