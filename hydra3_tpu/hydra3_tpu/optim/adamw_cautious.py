@@ -36,6 +36,7 @@ def _cautious_adamw_tensor(
     cautious_mask: bool = False,
     cautious_wd: bool = False,
     gate_wd_on_nonzero_grad: bool = False,
+    wd_lr: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Clean decoupled AdamW (default) with optional Cautious mask/WD (128-element warp groups).
 
@@ -72,13 +73,16 @@ def _cautious_adamw_tensor(
         u = u_raw
 
     if wd > 0.0:
+        eff_wd_lr = lr if wd_lr is None else wd_lr
         if gate_wd_on_nonzero_grad:
             has_grad = jnp.any(gf != 0.0)
             wd_cond = (has_grad & ((u * wf) > 0.0)) if cautious_wd else has_grad
-            wd_term = jnp.where(wd_cond, lr * wd * wf, 0.0)
+            wd_term = jnp.where(wd_cond, eff_wd_lr * wd * wf, 0.0)
         else:
             wd_term = (
-                jnp.where((u * wf) > 0.0, lr * wd * wf, 0.0) if cautious_wd else (lr * wd * wf)
+                jnp.where((u * wf) > 0.0, eff_wd_lr * wd * wf, 0.0)
+                if cautious_wd
+                else (eff_wd_lr * wd * wf)
             )
     else:
         wd_term = 0.0
@@ -226,7 +230,7 @@ def _cautious_adamw_packed(
             )
         )
         wd_active = (wd_mask & ((U * W) > 0.0)) if cautious_wd else wd_mask
-        wd_term = jnp.where(wd_active, lr_eff * wd * W, 0.0)
+        wd_term = jnp.where(wd_active, lr * wd * W, 0.0)
     else:
         wd_term = 0.0
     W_new = W - lr_eff * U - wd_term
@@ -308,6 +312,7 @@ def _cautious_adamw_update(
             cautious_mask=cautious_mask,
             cautious_wd=cautious_wd,
             gate_wd_on_nonzero_grad=_is_zero_grad_wd_gated_key(k),
+            wd_lr=lr,
         )
         upd_p[k] = w_o
         upd_m[k] = m_o

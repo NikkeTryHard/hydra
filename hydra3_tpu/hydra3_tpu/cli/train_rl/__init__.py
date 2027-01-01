@@ -41,6 +41,7 @@ from hydra3_tpu.cli.train_rl.io_utils import (
     _splitmix64,
     derive_pool_seed,
     parse_league_opp_weights,
+    parse_pin_resume_gens,
 )
 from hydra3_tpu.cli.train_rl.league import (
     _DEFAULT_STYLE4,
@@ -72,6 +73,8 @@ from hydra3_tpu.cli.train_rl.resume_bundle import (
     load_and_verify_resume_bundle,
     save_resume_bundle_atomic,
 )
+from hydra3_tpu.cli.train_rl.startup import _resolve_stage_target_gens
+from hydra3_tpu.cli.train_rl.telemetry_log import _prune_jsonl_from_gen
 
 __all__ = [
     "CRITIC_ASSIGN4X4_WARMSTART_SCALE",
@@ -102,11 +105,13 @@ __all__ = [
     "_parse_float4",
     "_parse_meta_bool",
     "_pool_cls_supports_kwarg",
+    "_prune_jsonl_from_gen",
     "_reconcile_resume_arch_flags",
     "_resolve_actor_b2_meta",
     "_resolve_git_sha",
     "_resolve_initial_eval_ema_steps",
     "_resolve_new_stage_kl_ref_path",
+    "_resolve_stage_target_gens",
     "_sanitize_style4",
     "_select_4d_style_evict_idx",
     "_select_league_evict_idx",
@@ -125,6 +130,7 @@ __all__ = [
     "maybe_rescale_privq_assign4x4_warmstart",
     "parse_args",
     "parse_league_opp_weights",
+    "parse_pin_resume_gens",
     "resolve_actor_readout_cfg",
     "resolve_privq_critic_assign4x4",
     "resolve_privq_critic_perm24",

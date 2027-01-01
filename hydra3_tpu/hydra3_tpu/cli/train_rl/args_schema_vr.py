@@ -349,6 +349,15 @@ def add_vr_and_runtime_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--indep-dir-seeds", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--save-every", type=int, default=160)
     p.add_argument(
+        "--pin-resume-gens",
+        type=str,
+        default="",
+        help=(
+            "Comma-separated positive gens to pin as immutable full resume_bundle_genXXXXX/ "
+            "snapshots via atomic hardlinks/copies (empty => disabled, 0%% overhead)"
+        ),
+    )
+    p.add_argument(
         "--soup-save-every",
         type=int,
         default=0,

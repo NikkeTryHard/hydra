@@ -214,8 +214,10 @@ def build_sweep_post_assemble(
                     tok_meta_bf16=pkts_all.tok_meta_bf16,
                 )
 
-        # P1-4: Hero-mask adv_mean & adv_std telemetry so losing league opponents never skew adv_mean!
-        hero_stat_f = hero_all.reshape(n_steps, Bc).astype(jnp.float32)
+        # P1-4 + P2: Mask adv_mean & adv_std to active hero decision ticks (lc >= 2)
+        # so losing league opponents and forced ticks (lc <= 1) never skew telemetry.
+        hero_stat_m = hero_all.astype(jnp.bool_) & (pkts_all.legal_counts.astype(jnp.int32) >= 2)
+        hero_stat_f = hero_stat_m.reshape(n_steps, Bc).astype(jnp.float32)
         hero_stat_n = jnp.maximum(jnp.sum(hero_stat_f), jnp.float32(1.0))
         adv_mean_hero = jnp.sum(adv_td_tb * hero_stat_f) / hero_stat_n
         adv_std_hero = jnp.sqrt(

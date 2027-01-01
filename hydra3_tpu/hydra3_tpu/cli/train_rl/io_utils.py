@@ -130,10 +130,20 @@ def _should_run_inline_eval(
 
 
 def _should_flush_periodic_bundle(
-    gen: int, *, save_every: int, target_gens: int, best_improved: bool
+    gen: int,
+    *,
+    save_every: int,
+    target_gens: int,
+    best_improved: bool,
+    pin_resume_gens: frozenset[int] = frozenset(),
 ) -> bool:
     """Return True when periodic or milestone checkpoint bundle flush should run at `gen`."""
-    return (save_every > 0 and gen % save_every == 0) or gen == target_gens or best_improved
+    return (
+        (save_every > 0 and gen % save_every == 0)
+        or gen == target_gens
+        or best_improved
+        or (gen in pin_resume_gens)
+    )
 
 
 def _should_save_soup_snapshot(
@@ -174,6 +184,28 @@ def _parse_float4(
     if len(parts) != 4:
         raise ValueError(f"Expected 4 comma-separated floats, got {spec!r}")
     return (parts[0], parts[1], parts[2], parts[3])
+
+
+def parse_pin_resume_gens(spec: str) -> frozenset[int]:
+    """Parse comma-separated positive generation integers from `--pin-resume-gens`."""
+    s = str(spec or "").strip()
+    if not s:
+        return frozenset()
+    vals: set[int] = set()
+    for raw_tok in s.split(","):
+        tok = raw_tok.strip()
+        if not tok:
+            continue
+        try:
+            g = int(tok)
+        except ValueError as exc:
+            raise ValueError(
+                f"--pin-resume-gens must be comma-separated positive ints, got {spec!r}"
+            ) from exc
+        if g <= 0:
+            raise ValueError(f"--pin-resume-gens entries must be > 0, got {g} in {spec!r}")
+        vals.add(g)
+    return frozenset(vals)
 
 
 def parse_league_opp_weights(

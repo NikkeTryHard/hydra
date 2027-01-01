@@ -89,6 +89,7 @@ def test_4_optimizer_adamw_pion_hyperball_nan_guard_wd() -> None:
             eps=rl_adamw.adam_eps,
             bc1_inv=bc1_inv,
             bc2_inv=bc2_inv,
+            wd_lr=jnp.float32(1e-3),
         )
         max_aw_diff = max(
             max_aw_diff,

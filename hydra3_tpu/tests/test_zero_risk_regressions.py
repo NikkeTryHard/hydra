@@ -164,6 +164,7 @@ def test_tpu2_optim_nonfinite_preserves_region_b_moments() -> None:
             eps=rl_cfg.adam_eps,
             bc1_inv=bc1_inv,
             bc2_inv=bc2_inv,
+            wd_lr=lr,
         )
         assert bool(jnp.array_equal(p_fin[k], ref_p)), f"Finite Region-B param mismatch: {k}"
         assert bool(jnp.array_equal(opt_fin.adam_m[k], ref_m)), (

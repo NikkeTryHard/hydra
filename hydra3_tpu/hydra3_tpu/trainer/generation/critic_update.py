@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import time
+from typing import Any
 
 import jax
+import jax.numpy as jnp
 import numpy as np
 
 from ...optim import edm2_power_ema_beta
@@ -10,6 +12,13 @@ from ..league_metrics_helpers import _put_one, _put_tuple
 from ..misc_helpers import eval_ema_warmup_beta
 from .kl_rollback import resolve_pending_kl_rollback
 from .state import GenerationState
+
+
+@jax.jit
+def _mean_aux_steps_jit(
+    steps: tuple[dict[str, jax.Array], ...],
+) -> dict[str, jax.Array]:
+    return jax.tree.map(lambda *xs: jnp.mean(jnp.stack(xs), axis=0), *steps)
 
 
 def run_critic_update(self, ctx: GenerationState) -> None:
@@ -23,6 +32,7 @@ def run_critic_update(self, ctx: GenerationState) -> None:
     ctx.crit_aux = {}
     ctx.tv_aux = {}
     ctx.fork_aux = {}
+    tv_aux_steps: list[dict[str, Any]] = []
     ctx.route_fork_to_replay = bool(
         ctx.eff_critic_epochs == 1
         and ctx.n_mb == 1
@@ -64,9 +74,10 @@ def run_critic_update(self, ctx: GenerationState) -> None:
                 )
                 ctx.extra_g_in = ctx.fk_g
                 ctx.has_extra_here = True
+            tv_aux_sep: dict[str, Any] | None = None
             if ctx.has_tv_here and self._use_separate_tv:
                 assert ctx.tv_ring_dev is not None
-                ctx.tv_g, ctx.tv_aux = self._tv_separate_grad_fn(
+                ctx.tv_g, tv_aux_sep = self._tv_separate_grad_fn(
                     ctx.privq_p,
                     ctx.tv_ring_dev,
                     ctx.tv_fill_d,
@@ -124,24 +135,35 @@ def run_critic_update(self, ctx: GenerationState) -> None:
             )
             ctx.extra_g_in = None
             if ctx.has_tv_here:
-                if self._use_unified_tv:
-                    ctx.tv_aux = ctx.tv_aux_step
-                if float(getattr(ctx.rl_cfg, "critic_rollout_weight", 1.0)) <= 0.0 and ctx.tv_aux:
-                    ctx.crit_aux = {
-                        **ctx.crit_aux,
-                        "q_act_rk4_ce": ctx.tv_aux["tv_q_rk4_ce"],
-                        "v_rk4_ce": ctx.tv_aux["tv_v_rk4_ce"],
-                        "q_mse": ctx.tv_aux["tv_q_mse"],
-                        "critic_ev": ctx.tv_aux["tv_critic_ev"],
-                        "critic_bias": ctx.tv_aux["tv_critic_bias"],
-                        "loss_critic": ctx.tv_aux["tv_q_rk4_ce"],
-                    }
+                tv_aux_cur = ctx.tv_aux_step if self._use_unified_tv else tv_aux_sep
+                if tv_aux_cur:
+                    tv_aux_steps.append(tv_aux_cur)
                 self.tv_opt_steps += 1
             self.critic_opt_steps += 1
             ctx.privq_gns.append(ctx.gn_c)
             ctx.privq_gnas.append(ctx.gna_c)
             ctx.privq_gnbs.append(ctx.gnb_c)
             ctx.privq_nfs.append(ctx.nf_c)
+    if tv_aux_steps:
+        ctx.tv_aux = (
+            tv_aux_steps[0] if len(tv_aux_steps) == 1 else _mean_aux_steps_jit(tuple(tv_aux_steps))
+        )
+        if ctx.pure_tv_critic and ctx.tv_aux:
+            pure_vhead = (
+                float(getattr(ctx.rl_cfg, "q_rk4_weight", 0.0)) <= 0.0
+                and float(getattr(ctx.rl_cfg, "q_mse_weight", 0.0)) <= 0.0
+            )
+            ctx.crit_aux = {
+                **ctx.crit_aux,
+                "q_act_rk4_ce": ctx.tv_aux["tv_q_rk4_ce"],
+                "v_rk4_ce": ctx.tv_aux["tv_v_rk4_ce"],
+                "q_mse": ctx.tv_aux["tv_q_mse"],
+                "critic_ev": ctx.tv_aux["tv_critic_ev"],
+                "critic_bias": ctx.tv_aux["tv_critic_bias"],
+                "loss_critic": (
+                    ctx.tv_aux["tv_v_rk4_ce"] if pure_vhead else ctx.tv_aux["tv_q_rk4_ce"]
+                ),
+            }
     if (
         ctx.rl_cfg.critic_replay_gens > 0
         and ctx.rl_cfg.critic_replay_passes > 0

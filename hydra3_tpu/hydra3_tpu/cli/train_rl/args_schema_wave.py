@@ -92,6 +92,15 @@ def add_wave9_and_opd_args(p: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Start a new stage (resets stage-relative WSD clock + ProRL opt/EMA reset; preemption resumes remain bit-exact)",
     )
+    p.add_argument(
+        "--allow-horizon-extend",
+        action="store_true",
+        default=False,
+        help=(
+            "Explicitly authorize extending saved stage_target_gens on non---new-stage resume "
+            "(default False: fail closed to prevent silent WSD LR-schedule drift / 5x LR jump)"
+        ),
+    )
     p.add_argument("--lr-power", type=float, default=0.5)
     p.add_argument("--kl-unif-power", type=float, default=0.3)
     p.add_argument("--adv-spread-filter-q", type=float, default=0.0)

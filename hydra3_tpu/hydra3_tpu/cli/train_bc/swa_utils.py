@@ -197,6 +197,15 @@ def emit_bc_log_record(
     _append_jsonl(metrics_path, rec)
 
 
+def compute_partial_batch_lr_scale(active_in_batch: int, global_batch: int) -> float:
+    """Return LR scale `min(1.0, active_in_batch / global_batch)` for partial tail batches."""
+    gb = int(global_batch)
+    act = int(active_in_batch)
+    if gb <= 0 or act <= 0:
+        return 0.0
+    return 1.0 if act >= gb else float(act) / float(gb)
+
+
 def mask_excess_active_rows(
     actor_weight_f32: np.ndarray,
     critic_mask_f32: np.ndarray | None,
@@ -488,7 +497,8 @@ class SwaTracker:
         tail_frac: float = 0.04,
     ) -> None:
         self.out_dir = Path(out_dir)
-        self.enabled = int(num_snapshots) > 0
+        self.num_snapshots = max(0, int(num_snapshots))
+        self.enabled = self.num_snapshots > 0
         self.target_steps_list = compute_swa_target_steps(target_steps, num_snapshots, tail_frac)
         self._next_idx = 0
         self.saved_paths: list[Path] = []
@@ -546,7 +556,7 @@ class SwaTracker:
     ) -> Path | None:
         if (not self.enabled) or int(step) <= 0:
             return None
-        if int(step) not in self.saved_steps:
+        if len(self.saved_paths) < self.num_snapshots and int(step) not in self.saved_steps:
             self.capture(
                 actor_params,
                 actor_cfg,

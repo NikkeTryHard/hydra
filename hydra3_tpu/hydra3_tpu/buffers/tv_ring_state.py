@@ -460,6 +460,8 @@ class _TvRingStateMixin:
             self.v_committed_total = int(meta[2])
             self.u_fill = uf
             self.u_ptr = int(meta[4]) % self.unif_cap
+            if self.u_ptr < self.u_fill < self.unif_cap:
+                self.u_ptr = self.u_fill
             self.u_committed_total = int(meta[5])
             self.verified_total = int(meta[6])
             if self._block_size == 64:

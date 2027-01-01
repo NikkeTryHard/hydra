@@ -46,6 +46,7 @@ def save_resume_bundle_atomic(
     league_dir: Path | None = None,
     active_league_paths: list[str] | None = None,
     bundle_only_model_blobs: list[tuple[str, dict[str, np.ndarray], dict[str, str]]] | None = None,
+    pin_dir: Path | None = None,
 ) -> dict[str, str]:
     """Atomically stage and swap a complete `resume_bundle/` with `resume_bundle.prev/` backup.
 
@@ -150,7 +151,63 @@ def save_resume_bundle_atomic(
     for fname, _, _ in model_blobs:
         _link_or_copy_atomic(bundle_dir / fname, out_dir / fname)
     _atomic_write_text(out_dir / "checkpoint_meta.json", m_txt)
+    if pin_dir is not None:
+        _pin_resume_bundle_atomic(bundle_dir, Path(pin_dir))
     return file_hashes
+
+
+_PIN_META_ORDER: tuple[str, ...] = ("trainer_state.json", "CURRENT", "checkpoint_meta.json")
+
+
+def _pin_resume_bundle_atomic(bundle_dir: Path, pin_dir: Path) -> bool:
+    """Atomically snapshot `bundle_dir` into immutable `pin_dir` via hardlinks/copies.
+
+    Uses a dot-prefixed temp directory so sync daemons never observe a partial snapshot,
+    writes payload files before metadata (`checkpoint_meta.json` LAST), and refuses to
+    overwrite an already-existing `pin_dir`.
+    """
+    if pin_dir.exists() or pin_dir.is_symlink():
+        print(f"[PIN] Preserving existing immutable {pin_dir}", flush=True)
+        return False
+    pin_tmp = pin_dir.parent / f".{pin_dir.name}.tmp.{os.getpid()}"
+    if pin_tmp.is_symlink() or pin_tmp.is_file():
+        pin_tmp.unlink()
+    elif pin_tmp.exists():
+        shutil.rmtree(pin_tmp)
+    pin_tmp.mkdir(parents=True, exist_ok=True)
+    try:
+        created_subdirs: set[Path] = set()
+        for src_p in sorted(bundle_dir.rglob("*")):
+            if not src_p.is_file():
+                continue
+            rel = src_p.relative_to(bundle_dir)
+            if any(pt.startswith(".") for pt in rel.parts):
+                continue
+            if len(rel.parts) == 1 and rel.name in _PIN_META_ORDER:
+                continue
+            dst_p = pin_tmp / rel
+            if dst_p.parent != pin_tmp:
+                dst_p.parent.mkdir(parents=True, exist_ok=True)
+                cur = dst_p.parent
+                while cur != pin_tmp:
+                    created_subdirs.add(cur)
+                    cur = cur.parent
+            _link_or_copy_atomic(src_p, dst_p)
+        for meta_name in _PIN_META_ORDER:
+            src_m = bundle_dir / meta_name
+            if src_m.is_file():
+                _link_or_copy_atomic(src_m, pin_tmp / meta_name)
+        for sub_d in sorted(created_subdirs, key=lambda p: len(p.parts), reverse=True):
+            _fsync_dir(sub_d)
+        _fsync_dir(pin_tmp)
+        os.rename(pin_tmp, pin_dir)
+        _fsync_dir(pin_dir.parent)
+        print(f"[PIN] Pinned immutable resume bundle -> {pin_dir}", flush=True)
+        return True
+    except BaseException:
+        if pin_tmp.exists() or pin_tmp.is_symlink():
+            shutil.rmtree(pin_tmp, ignore_errors=True)
+        raise
 
 
 def load_and_verify_resume_bundle(resume_dir: str | Path) -> dict[str, Any]:

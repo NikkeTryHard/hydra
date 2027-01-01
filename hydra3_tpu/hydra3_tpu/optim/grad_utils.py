@@ -31,12 +31,13 @@ def _is_belief_key(key: str) -> bool:
 
 
 def _is_zero_grad_wd_gated_key(key: str) -> bool:
-    """Return True for head parameters (`belief.*`, `scorer.*`) whose WD/L2-Init gate on nonzero grad.
+    """Return True for head parameters whose WD/L2-Init gate on nonzero grad.
 
-    Protects frozen belief heads during RL (when b1/b2 weights are 0) and untrained PrivQ
-    `scorer.*` weights during Pure-V BC (`q_rk4=0, q_mse=0`, exact 0.0 scorer gradient).
+    Protects frozen belief heads during RL (when b1/b2 weights are 0), unused Actor
+    ValueHead/CandTarget (`critic.*`, `cand_target.*`) and PrivQ HL-Gauss weights, and
+    untrained PrivQ `scorer.*` weights during Pure-V BC/RL (exact 0.0 gradient).
     """
-    return key.startswith(("belief.", "scorer."))
+    return key.startswith(("belief.", "scorer.", "critic.", "cand_target."))
 
 
 def param_allows_wd(key: str) -> bool:

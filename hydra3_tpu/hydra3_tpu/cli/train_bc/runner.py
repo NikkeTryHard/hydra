@@ -41,6 +41,7 @@ from hydra3_tpu.cli.train_bc.state import (
 )
 from hydra3_tpu.cli.train_bc.swa_utils import (
     SwaTracker,
+    compute_partial_batch_lr_scale,
     emit_bc_log_record,
     fetch_next_device_batch_budgeted,
     format_bc_startup_banner,
@@ -305,6 +306,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             step += 1
             cur_a_lr, cur_q_lr, cur_ls = wsd_step_schedules_bc(bc_cfg, step, sched_total_steps)
+            s_lr = compute_partial_batch_lr_scale(cur_pkt.valid_count, bc_cfg.global_batch)
+            cur_a_lr, cur_q_lr = cur_a_lr * s_lr, cur_q_lr if compact_privq else cur_q_lr * s_lr
 
             if profile_window is not None and step == profile_window[0]:
                 _flush_pending_log()
@@ -535,10 +538,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                         t_run_start=t_run_start,
                         t_window_start=t_window_start,
                     )
-
-                # Reset window stats AFTER validation/save so next window measures pure training speed.
-                t_window_start = time.perf_counter()
-                _reset_window()
+                    t_window_start = time.perf_counter()
+                    _reset_window()
+                else:
+                    t_window_start += time.perf_counter() - now
 
             cur_pkt, cur_hit_cap = nxt_pkt, nxt_hit_cap
 

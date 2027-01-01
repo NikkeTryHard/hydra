@@ -218,6 +218,7 @@ def init_runtime_state(
             self.u4_np,
             slots_per_lane=rl_cfg.tv_critic_slots,
             capacity=rl_cfg.tv_critic_cap,
+            unif_eval_cap=(8192 if int(rl_cfg.tv_critic_cap) >= 16384 else 2048),
             seed=self.seed + 77,
             p_calib=rl_cfg.tv_p_calib,
             c_tv=rl_cfg.tv_c_train,

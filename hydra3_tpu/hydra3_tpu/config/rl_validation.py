@@ -219,33 +219,32 @@ class _RlValidationMixin:
                 "rb_gate_kappa > 0.0 requires Reverse-KL (kl_ema_forward=False): "
                 "Theorem 87 K_gate is exact ONLY for Reverse-KL"
             )
-        if rb_kappa > 0.0:
-            aq_s = float(self.alpha_q_start)
-            aq_e = float(self.alpha_q_end)
-            if (
-                bool(self.use_q_boost)
-                or (not math.isfinite(aq_s))
-                or aq_s > 0.0
-                or (not math.isfinite(aq_e))
-                or aq_e > 0.0
-                or bool(self.adaptive_dr_cstar)
-                or bool(self.kuba_baseline)
-            ):
-                raise ValueError(
-                    "rb_gate_kappa > 0.0 requires Pure-V PPO "
-                    "(use_q_boost=False, alpha_q_start=0.0, alpha_q_end=0.0, "
-                    "adaptive_dr_cstar=False, kuba_baseline=False, dr_control_variate=False) "
-                    "per Theorem 87: "
-                    f"got use_q_boost={self.use_q_boost!r}, alpha_q_start={self.alpha_q_start!r}, "
-                    f"alpha_q_end={self.alpha_q_end!r}, "
-                    f"adaptive_dr_cstar={self.adaptive_dr_cstar!r}, "
-                    f"kuba_baseline={self.kuba_baseline!r}"
-                )
-            if bool(self.dr_control_variate):
-                # Theorem 87 requires Pure-V PPO (alpha_q == 0, no DR Q-critic term).
-                # `dr_control_variate` defaults to True on V72RlConfig and is not exposed
-                # as a CLI flag in train_tpu_v72.py; normalize it to False once Pure-V is verified.
-                object.__setattr__(self, "dr_control_variate", False)
+        aq_s = float(self.alpha_q_start)
+        aq_e = float(self.alpha_q_end)
+        is_pure_v = (
+            (not bool(self.use_q_boost))
+            and math.isfinite(aq_s)
+            and aq_s <= 0.0
+            and math.isfinite(aq_e)
+            and aq_e <= 0.0
+            and (not bool(self.adaptive_dr_cstar))
+            and (not bool(self.kuba_baseline))
+        )
+        if rb_kappa > 0.0 and (not is_pure_v):
+            raise ValueError(
+                "rb_gate_kappa > 0.0 requires Pure-V PPO "
+                "(use_q_boost=False, alpha_q_start=0.0, alpha_q_end=0.0, "
+                "adaptive_dr_cstar=False, kuba_baseline=False, dr_control_variate=False) "
+                "per Theorem 87: "
+                f"got use_q_boost={self.use_q_boost!r}, alpha_q_start={self.alpha_q_start!r}, "
+                f"alpha_q_end={self.alpha_q_end!r}, "
+                f"adaptive_dr_cstar={self.adaptive_dr_cstar!r}, "
+                f"kuba_baseline={self.kuba_baseline!r}"
+            )
+        if is_pure_v and bool(self.dr_control_variate):
+            # Pure-V PPO has alpha_q == 0 and no DR Q-critic term; normalizing the default-True
+            # `dr_control_variate` to False unlocks `static_zero_alpha_q = True` with 0% math change.
+            object.__setattr__(self, "dr_control_variate", False)
         if si_eps > 0.0:
             _ = self.to_single_interv_config()
 

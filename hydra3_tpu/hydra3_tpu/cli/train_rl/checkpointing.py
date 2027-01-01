@@ -104,6 +104,7 @@ class CheckpointCoordinator:
         from_scratch = startup.from_scratch
         stage_start_gen = startup.stage_start_gen
         stage_target_gens = startup.stage_target_gens
+        pin_resume_gens = startup.pin_resume_gens
         wire_version = startup.wire_version
         edm2_sigma_by_key = startup.edm2_sigma_by_key
         use_actor_gpa = startup.use_actor_gpa
@@ -512,6 +513,11 @@ class CheckpointCoordinator:
             trainer._tv_ring.save_state_npz(tv_staged)
 
         active_league_snap = list(league_ckpt_paths)
+        pin_dir = (
+            bundle_dir.parent / f"{bundle_dir.name}_gen{cur_gen:05d}"
+            if cur_gen in pin_resume_gens
+            else None
+        )
 
         def _commit_bundle() -> None:
             save_resume_bundle_atomic(
@@ -527,6 +533,7 @@ class CheckpointCoordinator:
                 league_dir=league_dir if league_enabled else None,
                 active_league_paths=active_league_snap if league_enabled else None,
                 bundle_only_model_blobs=bundle_only_blobs or None,
+                pin_dir=pin_dir,
             )
 
         if synchronous:

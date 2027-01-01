@@ -284,7 +284,14 @@ HYDRA3_TPU_ALWAYS_INLINE bool EncodeV73ExtAndCandFeatWork::stage2() noexcept {
     if (tables.valid()) {
         const int hero_base_sh =
             is_discard_node ? static_cast<int>(sh.min_d_sh) : static_cast<int>(sh.full_sh);
-        clamp_yaku_dist_to_shanten_v73(hero_yd, tables, h37, cur_melds, actor_mc, hero_base_sh);
+        clamp_yaku_dist_to_shanten_v73(
+            hero_yd,
+            tables,
+            h37,
+            cur_melds,
+            actor_mc,
+            hero_base_sh > 0 ? hero_base_sh : 0
+        );
     }
     auto d6 = [](u8 dist) noexcept -> float {
         return clampf(fdiv_exact(static_cast<float>(6 - static_cast<int>(dist)), 6.0F), 0.0F, 1.0F);

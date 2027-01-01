@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from hydra3_tpu.cli.train_rl.ckpt_resume import _PRESET_CHOICES
-from hydra3_tpu.cli.train_rl.io_utils import parse_league_opp_weights
+from hydra3_tpu.cli.train_rl.io_utils import parse_league_opp_weights, parse_pin_resume_gens
 from hydra3_tpu.cli.train_rl.resume_arch import (
     _cli_flag_explicit,
     _normalize_optional_ckpt_path,
@@ -294,6 +294,8 @@ def finalize_parsed_args(args: argparse.Namespace, raw_argv: list[str]) -> argpa
         raise ValueError(f"--wsd-stable-frac must be in [0, 1], got {args.wsd_stable_frac}")
     if int(args.stage_target_gens) < 0:
         raise ValueError(f"--stage-target-gens must be >= 0, got {args.stage_target_gens}")
+    args.pin_resume_gens = str(args.pin_resume_gens).strip()
+    parse_pin_resume_gens(args.pin_resume_gens)
     if int(args.vgrp_min_round) < 0:
         raise ValueError(f"--vgrp-min-round must be >= 0, got {args.vgrp_min_round}")
     if args.fork_stop_at_kyoku and not (args.use_vgrp or args.vgrp_for_forks):

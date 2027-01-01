@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from hydra3_tpu.cli.train_rl.io_utils import _atomic_write_text
 from hydra3_tpu.config import V72ModelConfig, V72RlConfig, payoff_vector, payoff_vector_f64
 
 
@@ -107,6 +108,9 @@ def log_startup_summary(
             extra_flags.append(f"kl_ema_pow={rl_cfg.kl_ema_power:g}")
     if rl_cfg.kl_ref_frozen_bc:
         extra_flags.append("kl_ref_frozen_bc=1")
+    pin_gens_str = str(getattr(args, "pin_resume_gens", "") or "").strip()
+    if pin_gens_str:
+        extra_flags.append(f"pin_gens={pin_gens_str}")
     if rl_cfg.kl_cov_frac > 0.0 and rl_cfg.kl_cov_coef > 0.0:
         extra_flags.append(
             f"kl_cov=({rl_cfg.kl_cov_mode},f={rl_cfg.kl_cov_frac:g},c={rl_cfg.kl_cov_coef:g})"
@@ -214,6 +218,46 @@ def log_startup_summary(
             f"u4={u4_str} avoid4_ratio={avoid4_ratio:.4f}",
             flush=True,
         )
+
+
+def _prune_jsonl_from_gen(
+    path: Path,
+    start_gen: int,
+    gen_keys: tuple[str, ...] = ("gen", "iter"),
+) -> int:
+    """Atomically prune JSONL rows with gen >= `start_gen` (plus torn lines) on same-dir resume."""
+    if not path.is_file():
+        return 0
+    cutoff = int(start_gen)
+    kept: list[str] = []
+    removed = 0
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            rec = json.loads(s)
+            if not isinstance(rec, dict):
+                removed += 1
+                continue
+            g_val: int | None = None
+            for key in gen_keys:
+                raw_g = rec.get(key)
+                if raw_g is not None:
+                    if isinstance(raw_g, bool):
+                        raise TypeError("boolean generation value")
+                    g_val = int(raw_g)
+                    break
+        except (json.JSONDecodeError, OverflowError, TypeError, ValueError):
+            removed += 1
+            continue
+        if g_val is not None and g_val >= cutoff:
+            removed += 1
+            continue
+        kept.append(s)
+    if removed > 0:
+        _atomic_write_text(path, ("\n".join(kept) + "\n") if kept else "")
+    return removed
 
 
 def record_generation_metrics(

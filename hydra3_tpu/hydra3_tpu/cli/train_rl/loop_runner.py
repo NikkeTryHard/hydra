@@ -39,6 +39,7 @@ from hydra3_tpu.cli.train_rl.model_setup import ModelArtifacts, load_model_artif
 from hydra3_tpu.cli.train_rl.rl_config_builder import build_rl_config
 from hydra3_tpu.cli.train_rl.startup import StartupState, prepare_startup
 from hydra3_tpu.cli.train_rl.telemetry_log import (
+    _prune_jsonl_from_gen,
     log_generation,
     log_startup_summary,
     record_generation_metrics,
@@ -114,6 +115,15 @@ def run_training_loop(
     alert_hist: list[dict[str, float]] = []
     xprof_active = False
     last_saved_gen = start_gen - 1
+    if start_gen > 1 and startup.same_out_dir_resume:
+        pruned_m = _prune_jsonl_from_gen(metrics_path, start_gen)
+        pruned_a = _prune_jsonl_from_gen(alerts_path, start_gen)
+        if pruned_m > 0 or pruned_a > 0:
+            print(
+                f"[RESUME] Pruned uncommitted JSONL rows >= gen {start_gen}: "
+                f"metrics={pruned_m}, alerts={pruned_a}",
+                flush=True,
+            )
     r12_dash: Any = None
     r12_panel_path = str(getattr(args, "r12_dashboard_panel", "") or "").strip()
     if r12_panel_path:
@@ -383,6 +393,7 @@ def run_training_loop(
                 save_every=args.save_every,
                 target_gens=args.gens,
                 best_improved=best_improved,
+                pin_resume_gens=startup.pin_resume_gens,
             ):
                 coord.flush_checkpoint_bundle(
                     gen,

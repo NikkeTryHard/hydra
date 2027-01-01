@@ -238,8 +238,8 @@ def test_non_belief_zero_grad_still_decays_without_l2_init() -> None:
         rl_cfg=rl_cfg,
     )
     for k in ("stem.w", "event_gru.dw1_w"):
-        mult = float(rl_cfg.event_gru_dw_lr_mult) if k == "event_gru.dw1_w" else 1.0
-        scale = np.float32(1.0) - np.float32(lr) * np.float32(mult) * np.float32(wd)
+        # Weight decay is strictly decoupled from key_lr_mults (base lr * wd, never lr * 5 * wd).
+        scale = np.float32(1.0) - np.float32(lr) * np.float32(wd)
         expected = np.array(params[k]) * scale
         np.testing.assert_allclose(np.array(p_next[k]), expected, rtol=1e-6, atol=1e-7)
 

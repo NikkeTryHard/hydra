@@ -323,6 +323,7 @@ def test_muon_simbav2_and_schedules() -> None:
             eps=rl_cfg.adam_eps,
             bc1_inv=bc1_inv,
             bc2_inv=bc2_inv,
+            wd_lr=jnp.float32(1e-4),
         )
         rb_max_diff = max(
             rb_max_diff,

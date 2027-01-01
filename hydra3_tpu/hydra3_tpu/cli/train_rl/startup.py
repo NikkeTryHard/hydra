@@ -16,7 +16,12 @@ from hydra3_tpu.cli.train_rl.config_resolve import (
     _validate_wave4_startup_args,
     resolve_rl_model_configs,
 )
-from hydra3_tpu.cli.train_rl.io_utils import _REPO_ROOT, _parse_float4, _resolve_git_sha
+from hydra3_tpu.cli.train_rl.io_utils import (
+    _REPO_ROOT,
+    _parse_float4,
+    _resolve_git_sha,
+    parse_pin_resume_gens,
+)
 from hydra3_tpu.cli.train_rl.league import _sanitize_style4
 from hydra3_tpu.cli.train_rl.resume_arch import _reconcile_resume_arch_flags
 from hydra3_tpu.cli.train_rl.resume_bundle import (
@@ -100,6 +105,58 @@ class StartupState:
     eff_actor_anchor_wd: float
     mext: Any
     args: argparse.Namespace
+    pin_resume_gens: frozenset[int] = frozenset()
+
+
+def _resolve_stage_target_gens(
+    *,
+    has_resume_dir: bool,
+    same_out_dir_resume: bool,
+    do_new_stage_reset: bool,
+    stage_start_gen: int,
+    prev_stage_target_gens: int,
+    bundle_gen: int,
+    req_gens: int,
+    req_stage_target_gens: int,
+    allow_horizon_extend: bool,
+) -> int:
+    """Resolve `stage_target_gens` fail-closed against silent WSD horizon drift on resume."""
+    req_gens_span = max(1, int(req_gens) - int(stage_start_gen))
+    if do_new_stage_reset or (not has_resume_dir):
+        return int(req_stage_target_gens) if int(req_stage_target_gens) > 0 else req_gens_span
+    prev_tgt = int(prev_stage_target_gens)
+    exp_tgt = int(req_stage_target_gens)
+    if prev_tgt <= 0:
+        return max(exp_tgt, req_gens_span)
+    if exp_tgt > 0 and exp_tgt < prev_tgt:
+        raise ValueError(
+            f"[STAGE] Refusing to shrink saved stage_target_gens ({prev_tgt} -> {exp_tgt}) "
+            f"on non---new-stage resume (stage_start_gen={stage_start_gen}, bundle_gen={bundle_gen}); "
+            "keep --stage-target-gens matching the saved horizon or use --new-stage in a new --out-dir."
+        )
+    candidate = max(prev_tgt, exp_tgt, req_gens_span)
+    if candidate > prev_tgt:
+        if not allow_horizon_extend:
+            mode = "same-dir" if same_out_dir_resume else "cross-dir non---new-stage"
+            raise ValueError(
+                f"[STAGE] Refusing silent horizon extension on {mode} resume: "
+                f"saved stage_target_gens={prev_tgt} (stage_start_gen={stage_start_gen}, "
+                f"bundle_gen={bundle_gen}), requested --gens={req_gens} "
+                f"--stage-target-gens={exp_tgt} -> candidate={candidate}. "
+                "Extending stage_target_gens shifts WSD decay forward and can cause a "
+                "1/lr_min_ratio (e.g. 5x) LR jump on cooled optimizer moments. "
+                "Pass --allow-horizon-extend explicitly (e.g. when branching from a pre-decay "
+                "pinned resume_bundle_genXXXXX/ into a new --out-dir) or use --new-stage."
+            )
+        mode = "same-dir" if same_out_dir_resume else "cross-dir"
+        print(
+            f"[STAGE][ALLOW-HORIZON-EXTEND] Explicitly extending {mode} resume "
+            f"stage_target_gens: {prev_tgt} -> {candidate} "
+            f"(stage_start_gen={stage_start_gen}, bundle_gen={bundle_gen}, gens={req_gens})",
+            flush=True,
+        )
+        return candidate
+    return prev_tgt
 
 
 def prepare_startup(args: argparse.Namespace) -> StartupState:
@@ -124,6 +181,7 @@ def prepare_startup(args: argparse.Namespace) -> StartupState:
     kl_unif_fwd_cat_w = _parse_float4(args.kl_unif_fwd_cat_weights, allow_empty=False)
     assert ent_cat_w is not None
     league_mix = _parse_float4(args.league_table_mix, allow_empty=True)
+    pin_resume_gens = parse_pin_resume_gens(str(getattr(args, "pin_resume_gens", "") or ""))
     use_muon = args.opt_mode != "adamw"
     dev = jax.devices()[0]
     start_gen = int(args.start_gen)
@@ -159,6 +217,7 @@ def prepare_startup(args: argparse.Namespace) -> StartupState:
     resumed_from_root: Path | None = None
     resumed_bundle_dir: Path | None = None
     resumed_verified_paths: dict[str, Path] = {}
+    resumed_bundle_gen: int = 0
     stage_start_gen: int = 0
     stage_target_gens: int = 0
     resumed_total_decs: int = 0
@@ -169,7 +228,8 @@ def prepare_startup(args: argparse.Namespace) -> StartupState:
         r_root = Path(bundle_info["root"])
         resumed_from_root = r_root
         resumed_bundle_dir = Path(bundle_info["bundle_dir"])
-        start_gen = max(start_gen, int(bundle_info["gen"]) + 1)
+        resumed_bundle_gen = int(bundle_info["gen"])
+        start_gen = max(start_gen, resumed_bundle_gen + 1)
         from_scratch = bool(from_scratch or bundle_info["from_scratch"])
         ts_d = bundle_info["trainer_state"]
         meta_d = bundle_info["meta"]
@@ -260,10 +320,16 @@ def prepare_startup(args: argparse.Namespace) -> StartupState:
     if do_new_stage_reset:
         cur_stage_base = max(0, int(start_gen) - 1)
         stage_start_gen = cur_stage_base
-        stage_target_gens = (
-            int(args.stage_target_gens)
-            if int(args.stage_target_gens) > 0
-            else max(1, int(args.gens) - int(stage_start_gen))
+        stage_target_gens = _resolve_stage_target_gens(
+            has_resume_dir=bool(args.resume_dir),
+            same_out_dir_resume=same_out_dir_resume,
+            do_new_stage_reset=True,
+            stage_start_gen=stage_start_gen,
+            prev_stage_target_gens=stage_target_gens,
+            bundle_gen=resumed_bundle_gen,
+            req_gens=int(args.gens),
+            req_stage_target_gens=int(args.stage_target_gens),
+            allow_horizon_extend=bool(getattr(args, "allow_horizon_extend", False)),
         )
         if args.init_actor:
             init_actor_path = args.init_actor
@@ -303,25 +369,17 @@ def prepare_startup(args: argparse.Namespace) -> StartupState:
             f"stage_target_gens={stage_target_gens} (opt & EMA refs reset cleanly)",
             flush=True,
         )
-    elif same_out_dir_resume:
-        prev_stage_target_gens = int(stage_target_gens)
-        stage_target_gens = max(
-            prev_stage_target_gens,
-            int(args.stage_target_gens),
-            max(1, int(args.gens) - int(stage_start_gen)),
-        )
-        if stage_target_gens != prev_stage_target_gens:
-            print(
-                f"[STAGE] Extended same-dir resume stage_target_gens: "
-                f"{prev_stage_target_gens} -> {stage_target_gens} "
-                f"(stage_start_gen={stage_start_gen}, gens={args.gens})",
-                flush=True,
-            )
     else:
-        stage_target_gens = (
-            int(args.stage_target_gens)
-            if int(args.stage_target_gens) > 0
-            else max(1, int(args.gens) - int(stage_start_gen))
+        stage_target_gens = _resolve_stage_target_gens(
+            has_resume_dir=bool(args.resume_dir),
+            same_out_dir_resume=same_out_dir_resume,
+            do_new_stage_reset=False,
+            stage_start_gen=stage_start_gen,
+            prev_stage_target_gens=stage_target_gens,
+            bundle_gen=resumed_bundle_gen,
+            req_gens=int(args.gens),
+            req_stage_target_gens=int(args.stage_target_gens),
+            allow_horizon_extend=bool(getattr(args, "allow_horizon_extend", False)),
         )
 
     if bool(args.kl_ref_frozen_bc):
@@ -485,4 +543,5 @@ def prepare_startup(args: argparse.Namespace) -> StartupState:
         eff_actor_anchor_wd=eff_actor_anchor_wd,
         mext=mext,
         args=args,
+        pin_resume_gens=pin_resume_gens,
     )

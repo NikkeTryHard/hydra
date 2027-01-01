@@ -20,7 +20,13 @@ class _TvRingCommitMixin:
         self._commit_ho_rk4 = np.empty((new_cap, 4), dtype=np.int8)
 
     def _alloc_v_dst_slots(self, n_all: int) -> np.ndarray:
-        """Allocate `n_all` destination row slots across 64-row blocks, shuffling on full-ring wrap."""
+        """Allocate `n_all` destination row slots across 64-row blocks.
+
+        Uses dense linear fill while `v_fill < cap` (zero uninitialized prefix holes),
+        then switches to 64-block super-tile striped allocation at steady state so
+        consecutive snapshots from one finished hanchan land in distinct 64-row blocks
+        while keeping per-generation dirty-block H2D sync bounded.
+        """
         if n_all > self._commit_buf_cap:
             self._ensure_commit_buf_cap(n_all)
         n_blk = self._n_v_blocks
@@ -37,25 +43,53 @@ class _TvRingCommitMixin:
         pos = 0
         rem = n_all
         cur_filled = self.v_fill
+        stripe_w = min(64, max(1, n_blk // 2))
         while rem > 0:
-            blk_id = int(self._v_blk_order[self._v_blk_cursor])
-            avail = 64 - self._v_blk_off
-            take = min(rem, avail)
-            base = blk_id * 64 + self._v_blk_off
-            out[pos : pos + take] = np.arange(base, base + take, dtype=np.int32)
-            self._v_dirty_blocks.add(blk_id)
-            pos += take
-            rem -= take
-            cur_filled = min(cur_filled + take, self.cap)
-            self._v_blk_off += take
-            if self._v_blk_off >= 64:
-                self._v_blk_off = 0
-                self._v_blk_cursor += 1
-                if self._v_blk_cursor >= n_blk:
-                    self._v_blk_cursor = 0
-                    if cur_filled >= self.cap:
-                        self._v_blk_order = self._slot_rng.permutation(n_blk).astype(np.int32)
-                        self._v_blk_is_shuffled = True
+            if cur_filled < self.cap:
+                blk_id = int(self._v_blk_order[self._v_blk_cursor])
+                avail = 64 - self._v_blk_off
+                take = min(rem, avail, self.cap - cur_filled)
+                base = blk_id * 64 + self._v_blk_off
+                out[pos : pos + take] = np.arange(base, base + take, dtype=np.int32)
+                self._v_dirty_blocks.add(blk_id)
+                pos += take
+                rem -= take
+                cur_filled += take
+                self._v_blk_off += take
+                if self._v_blk_off >= 64:
+                    self._v_blk_off = 0
+                    self._v_blk_cursor += 1
+                    if self._v_blk_cursor >= n_blk:
+                        self._v_blk_cursor = 0
+                        if cur_filled >= self.cap:
+                            self._v_blk_order = self._slot_rng.permutation(n_blk).astype(np.int32)
+                            self._v_blk_is_shuffled = True
+            else:
+                stripe_start = (self._v_blk_cursor // stripe_w) * stripe_w
+                cur_w = min(stripe_w, n_blk - stripe_start)
+                blk_in_stripe = self._v_blk_cursor - stripe_start
+                row_off = self._v_blk_off
+                take = min(rem, cur_w - blk_in_stripe)
+                blks = self._v_blk_order[
+                    stripe_start + blk_in_stripe : stripe_start + blk_in_stripe + take
+                ]
+                out[pos : pos + take] = blks * np.int32(64) + np.int32(row_off)
+                self._v_dirty_blocks.update(blks.tolist())
+                pos += take
+                rem -= take
+                blk_in_stripe += take
+                if blk_in_stripe >= cur_w:
+                    blk_in_stripe = 0
+                    row_off += 1
+                    if row_off >= 64:
+                        row_off = 0
+                        stripe_start += cur_w
+                        if stripe_start >= n_blk:
+                            stripe_start = 0
+                            self._v_blk_order = self._slot_rng.permutation(n_blk).astype(np.int32)
+                            self._v_blk_is_shuffled = True
+                self._v_blk_cursor = stripe_start + blk_in_stripe
+                self._v_blk_off = row_off
         return out
 
     def _write_ring_batch(
@@ -396,6 +430,11 @@ class _TvRingCommitMixin:
 
         committed = 0
         if ho_off > 0:
+            # When resuming a smaller u_ring (e.g. 2048) into a larger unif_cap (8192),
+            # a wrapped u_ptr < u_fill would overwrite [:u_fill] while advancing u_fill
+            # into unwritten zero rows [u_fill:]; pin u_ptr to u_fill until dense.
+            if self.u_ptr < self.u_fill < self.unif_cap:
+                self.u_ptr = self.u_fill
             u_dst_tok: np.ndarray | tuple[np.ndarray, np.ndarray] = (
                 (self.u_tok_tile, self.u_tok_meta)  # type: ignore[assignment]
                 if self.packed_tok_pub
